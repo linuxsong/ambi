@@ -213,6 +213,30 @@ func (p *plat) syncAccessibilityWindowStates() {
 	}
 }
 
+func (p *plat) atUISafePoint() bool {
+	return p != nil && p.uiBusy == 0 && !p.shuttingDown && !p.dead
+}
+
+func (p *plat) canFlushAccessibility() bool {
+	return p.atUISafePoint() && !p.axFlushing
+}
+
+func (p *plat) canScheduleAccessibilityFlush() bool {
+	return p.canFlushAccessibility() && !p.axFlushPosted && !p.uia.retry.armed && (p.helper != 0 || p.postAX != nil)
+}
+
+// canFlushAccessibility reports whether w is at a top-level UI safe point
+// outside Frame. It deliberately omits !w.p.axFlushing so both per-window
+// flushes inside plat.flushAccessibility and activateOnWMGetObject Step 6
+// can share it.
+func (w *window) canFlushAccessibility() bool {
+	return w != nil && !w.closed && !w.inFrame && w.p.atUISafePoint()
+}
+
+func (w *window) canQueryHandlerInUIA() bool {
+	return w.canFlushAccessibility() && !w.p.axFlushing && w.h != nil
+}
+
 func (w *window) scheduleAccessibilityFlush() {
 	if w.closed || w.ax == nil {
 		return
@@ -221,20 +245,17 @@ func (w *window) scheduleAccessibilityFlush() {
 		return
 	}
 	w.ax.updateNeeded = true
-	if w.p.uiBusy == 0 && !w.p.axFlushing && !w.inFrame && !w.p.uia.retry.armed {
+	if !w.inFrame {
 		w.p.scheduleAccessibilityFlush()
 	}
 }
 
 func (p *plat) scheduleAccessibilityFlush() {
-	if p.axFlushPosted || p.axFlushing || p.shuttingDown || p.dead {
+	if !p.canScheduleAccessibilityFlush() {
 		return
 	}
 	if p.postAX != nil {
 		p.axFlushPosted = p.postAX()
-		return
-	}
-	if p.helper == 0 {
 		return
 	}
 	p.axFlushPosted = postMessage(p.helper, wmAmbiAX, 0, 0)
@@ -258,10 +279,7 @@ func (p *plat) hasPendingDisconnectFlush() bool {
 }
 
 func (p *plat) maybeScheduleAccessibilityFlush() {
-	if p.uiBusy != 0 || p.axFlushing || p.axFlushPosted || p.shuttingDown || p.dead || (p.helper == 0 && p.postAX == nil) {
-		return
-	}
-	if p.uia.retry.armed {
+	if !p.canScheduleAccessibilityFlush() {
 		return
 	}
 	if p.hasPendingDisconnectFlush() || p.hasPendingWindowFlush() {
@@ -270,7 +288,7 @@ func (p *plat) maybeScheduleAccessibilityFlush() {
 }
 
 func (p *plat) flushAccessibility() {
-	if p.uiBusy != 0 || p.axFlushing || p.shuttingDown || p.dead {
+	if !p.canFlushAccessibility() {
 		return
 	}
 	hasWindowWork := p.hasPendingWindowFlush()
@@ -294,7 +312,7 @@ func (p *plat) flushAccessibility() {
 			if w.flushAccessibility() {
 				eventsBlocked = true
 			}
-			if p.uiBusy != 0 || p.shuttingDown || p.dead {
+			if !p.atUISafePoint() {
 				break
 			}
 		}
@@ -330,10 +348,10 @@ func (w *window) clearAccessibilityAnnouncements() {
 }
 
 func (w *window) flushAccessibility() bool {
-	kit := w.ax
-	if kit == nil || w.closed || w.inFrame || w.p.uiBusy != 0 {
+	if !w.canFlushAccessibility() || w.ax == nil {
 		return false
 	}
+	kit := w.ax
 	if w.hidden {
 		kit.adapter.ClearAnnouncements()
 	}
@@ -414,7 +432,7 @@ func (w *window) activateAccessibility() {
 	} else {
 		w.RequestFrame()
 	}
-	if !w.closed && !w.inFrame && w.p.uiBusy == 0 && w.frameRequested && !(w.panel != nil && w.hidden) {
+	if w.canDeliverSyncFrame() {
 		w.frameRequested = false
 		w.deliverFrame(platform.FrameInfo{})
 	}

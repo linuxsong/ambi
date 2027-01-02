@@ -553,14 +553,23 @@ func TestWindowStateWin32(t *testing.T) {
 		h.activate(rw)
 		h.do(func() {
 			defer rw.Close()
-			runSubclassedExit := func(focusCb func()) {
-				reentryOrigProc = call(procSetWindowLongPtrW, rw.hwnd, gwlWndProc, reentrySubclassProc)
+			runSubclassed := func(target *window, focusCb func(), action func()) {
+				reentryOrigProc = call(procSetWindowLongPtrW, target.hwnd, gwlWndProc, reentrySubclassProc)
 				if reentryOrigProc == 0 {
 					t.Fatalf("SetWindowLongPtrW(GWLP_WNDPROC) failed")
 				}
-				defer call(procSetWindowLongPtrW, rw.hwnd, gwlWndProc, reentryOrigProc)
+				origProc := reentryOrigProc
+				defer func() {
+					reentryOnNCCalc = nil
+					if target.hwnd != 0 && call(procIsWindow, target.hwnd) != 0 {
+						call(procSetWindowLongPtrW, target.hwnd, gwlWndProc, origProc)
+					}
+				}()
 				reentryOnNCCalc = focusCb
-				rw.SetFullScreen(false)
+				action()
+			}
+			runSubclassedExit := func(focusCb func()) {
+				runSubclassed(rw, focusCb, func() { rw.SetFullScreen(false) })
 			}
 
 			rw.SetMaximized(true)
@@ -581,9 +590,9 @@ func TestWindowStateWin32(t *testing.T) {
 			runSubclassedExit(func() {
 				fired = true
 				rw.handle(wmSetFocus, 0, 0)
-				if rw.geomPhase != win32PhaseExitingReenterFullScreen || rw.savedRestore != savedBefore {
-					t.Fatalf("single re-entry during exit: phase=%v, savedRestore mutated=%v",
-						rw.geomPhase, rw.savedRestore != savedBefore)
+				if rw.geomPhase != win32PhaseExitingFullScreen || rw.pendingGeom != win32PendingReenterFullScreen || rw.savedRestore != savedBefore {
+					t.Fatalf("single re-entry during exit: phase=%v pending=%v, savedRestore mutated=%v",
+						rw.geomPhase, rw.pendingGeom, rw.savedRestore != savedBefore)
 				}
 			})
 			fr.onFocus = nil
@@ -604,19 +613,19 @@ func TestWindowStateWin32(t *testing.T) {
 			runSubclassedExit(func() {
 				fired = true
 				rw.handle(wmSetFocus, 0, 0)
-				if rw.geomPhase != win32PhaseExitingFullScreen || rw.savedRestore != savedBefore {
-					t.Fatalf("cancelled re-entry during exit: phase=%v, savedRestore mutated=%v",
-						rw.geomPhase, rw.savedRestore != savedBefore)
+				if rw.geomPhase != win32PhaseExitingFullScreen || rw.pendingGeom != win32PendingNone || rw.savedRestore != savedBefore {
+					t.Fatalf("cancelled re-entry during exit: phase=%v pending=%v, savedRestore mutated=%v",
+						rw.geomPhase, rw.pendingGeom, rw.savedRestore != savedBefore)
 				}
 			})
 			fr.onFocus = nil
 			if !fired || rw.State() != platform.WindowStateMaximized || call(procIsZoomed, rw.hwnd) == 0 ||
-				rw.geomPhase != win32PhaseIdle || rw.savedRestore.hasPlacement() {
-				t.Fatalf("cancelled re-entry final state: fired=%v state=%v zoomed=%v phase=%v hasPlacement=%v",
-					fired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.savedRestore.hasPlacement())
+				rw.geomPhase != win32PhaseIdle || rw.pendingGeom != win32PendingNone || rw.savedRestore.hasPlacement() {
+				t.Fatalf("cancelled re-entry final state: fired=%v state=%v zoomed=%v phase=%v pending=%v hasPlacement=%v",
+					fired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.pendingGeom, rw.savedRestore.hasPlacement())
 			}
 
-			// (3) SetFullScreen(false) inside synchronous StateChanged() cancels PendingReenterFullScreen.
+			// (3) SetFullScreen(false) inside synchronous StateChanged() cancels pending reenter fullscreen.
 			rw.SetFullScreen(true)
 			rw.handle(wmKillFocus, 0, 0)
 			fr.onFocus = func(active bool) {
@@ -628,9 +637,10 @@ func TestWindowStateWin32(t *testing.T) {
 			fr.onStateChanged = func() {
 				fr.onStateChanged = nil
 				stateCbFired = true
-				if rw.State() != platform.WindowStateMaximized || rw.geomPhase != win32PhasePendingReenterFullScreen || rw.savedRestore.hasPlacement() {
-					t.Fatalf("StateChanged during pending re-entry: state=%v phase=%v hasPlacement=%v",
-						rw.State(), rw.geomPhase, rw.savedRestore.hasPlacement())
+				if rw.State() != platform.WindowStateMaximized || rw.geomPhase != win32PhaseIdle ||
+					rw.pendingGeom != win32PendingReenterFullScreen || rw.savedRestore.hasPlacement() {
+					t.Fatalf("StateChanged during pending re-entry: state=%v phase=%v pending=%v hasPlacement=%v",
+						rw.State(), rw.geomPhase, rw.pendingGeom, rw.savedRestore.hasPlacement())
 				}
 				rw.SetFullScreen(false)
 			}
@@ -642,12 +652,12 @@ func TestWindowStateWin32(t *testing.T) {
 			fr.onFocus = nil
 			fr.onStateChanged = nil
 			if !fired || !stateCbFired || rw.State() != platform.WindowStateMaximized || call(procIsZoomed, rw.hwnd) == 0 ||
-				rw.geomPhase != win32PhaseIdle || rw.savedRestore.hasPlacement() {
-				t.Fatalf("StateChanged SetFullScreen(false) cancel final: fired=%v stateCb=%v state=%v zoomed=%v phase=%v hasPlacement=%v",
-					fired, stateCbFired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.savedRestore.hasPlacement())
+				rw.geomPhase != win32PhaseIdle || rw.pendingGeom != win32PendingNone || rw.savedRestore.hasPlacement() {
+				t.Fatalf("StateChanged SetFullScreen(false) cancel final: fired=%v stateCb=%v state=%v zoomed=%v phase=%v pending=%v hasPlacement=%v",
+					fired, stateCbFired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.pendingGeom, rw.savedRestore.hasPlacement())
 			}
 
-			// (4) SetMaximized(false) inside synchronous StateChanged() overrides PendingReenterFullScreen to Normal.
+			// (4) SetMaximized(false) inside synchronous StateChanged() overrides pending reenter fullscreen to Normal.
 			rw.SetFullScreen(true)
 			rw.handle(wmKillFocus, 0, 0)
 			fr.onFocus = func(active bool) {
@@ -659,9 +669,9 @@ func TestWindowStateWin32(t *testing.T) {
 			fr.onStateChanged = func() {
 				fr.onStateChanged = nil
 				stateCbFired = true
-				if rw.State() != platform.WindowStateMaximized || rw.geomPhase != win32PhasePendingReenterFullScreen {
-					t.Fatalf("StateChanged before SetMaximized(false): state=%v phase=%v",
-						rw.State(), rw.geomPhase)
+				if rw.State() != platform.WindowStateMaximized || rw.geomPhase != win32PhaseIdle || rw.pendingGeom != win32PendingReenterFullScreen {
+					t.Fatalf("StateChanged before SetMaximized(false): state=%v phase=%v pending=%v",
+						rw.State(), rw.geomPhase, rw.pendingGeom)
 				}
 				rw.SetMaximized(false)
 			}
@@ -673,9 +683,46 @@ func TestWindowStateWin32(t *testing.T) {
 			fr.onFocus = nil
 			fr.onStateChanged = nil
 			if !fired || !stateCbFired || rw.State() != platform.WindowStateNormal || call(procIsZoomed, rw.hwnd) != 0 ||
-				rw.geomPhase != win32PhaseIdle || rw.savedRestore.hasPlacement() {
-				t.Fatalf("StateChanged SetMaximized(false) override final: fired=%v stateCb=%v state=%v zoomed=%v phase=%v hasPlacement=%v",
-					fired, stateCbFired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.savedRestore.hasPlacement())
+				rw.geomPhase != win32PhaseIdle || rw.pendingGeom != win32PendingNone || rw.savedRestore.hasPlacement() {
+				t.Fatalf("StateChanged SetMaximized(false) override final: fired=%v stateCb=%v state=%v zoomed=%v phase=%v pending=%v hasPlacement=%v",
+					fired, stateCbFired, rw.State(), call(procIsZoomed, rw.hwnd) != 0, rw.geomPhase, rw.pendingGeom, rw.savedRestore.hasPlacement())
+			}
+
+			// (5) Reentrant Close() during exitFullScreen converges geomPhase and pendingGeom cleanly.
+			rw.SetFullScreen(true)
+			fired = false
+			runSubclassedExit(func() {
+				fired = true
+				rw.SetFullScreen(true)
+				rw.Close()
+			})
+			if !fired || !rw.closed || rw.geomPhase != win32PhaseIdle || rw.pendingGeom != win32PendingNone || rw.savedRestore.hasPlacement() {
+				t.Fatalf("reentrant Close during exitFullScreen: fired=%v closed=%v phase=%v pending=%v hasPlacement=%v",
+					fired, rw.closed, rw.geomPhase, rw.pendingGeom, rw.savedRestore.hasPlacement())
+			}
+
+			// (6) Reentrant Close() during enterFullScreen converges geomPhase and pendingGeom cleanly.
+			pwEnter, enterErr := h.p.NewWindow(platform.WindowOptions{
+				Title:     "reentry-enter-close",
+				Width:     300,
+				Height:    200,
+				Resizable: true,
+			}, &recorder{})
+			if enterErr != nil {
+				t.Fatalf("NewWindow enter-close: %v", enterErr)
+			}
+			rwEnter := pwEnter.(*window)
+			defer rwEnter.Close()
+			fired = false
+			runSubclassed(rwEnter, func() {
+				fired = true
+				rwEnter.Close()
+			}, func() {
+				rwEnter.SetFullScreen(true)
+			})
+			if !fired || !rwEnter.closed || rwEnter.geomPhase != win32PhaseIdle || rwEnter.pendingGeom != win32PendingNone || rwEnter.savedRestore.hasPlacement() {
+				t.Fatalf("reentrant Close during enterFullScreen: fired=%v closed=%v phase=%v pending=%v hasPlacement=%v",
+					fired, rwEnter.closed, rwEnter.geomPhase, rwEnter.pendingGeom, rwEnter.savedRestore.hasPlacement())
 			}
 		})
 	})
@@ -917,12 +964,14 @@ func TestWindowPlacementWin32(t *testing.T) {
 			defer wFocusHide.Close()
 			wFocusHide.Activate()
 			if !wFocusHide.hidden || call(procIsWindowVisible, wFocusHide.hwnd) != 0 ||
-				wFocusHide.State() != platform.WindowStateNormal || wFocusHide.geomPhase == win32PhasePendingMaximized ||
+				wFocusHide.State() != platform.WindowStateNormal || wFocusHide.pendingGeom != win32PendingNone ||
+				wFocusHide.isInitializingGeometry() ||
 				slices.Contains(frHide.visibility, true) ||
 				wFocusHide.Placement() != "" || wFocusHide.pendingPlacement != initPl {
-				failf("reentrant Hide in Activate leaked state: hidden=%v vis=%v events=%v state=%v phase=%v pl=%q pending=%q",
+				failf("reentrant Hide in Activate leaked state: hidden=%v vis=%v events=%v state=%v phase=%v pending=%v init=%v pl=%q pendingPl=%q",
 					wFocusHide.hidden, call(procIsWindowVisible, wFocusHide.hwnd) != 0, frHide.visibility,
-					wFocusHide.State(), wFocusHide.geomPhase, wFocusHide.Placement(), wFocusHide.pendingPlacement)
+					wFocusHide.State(), wFocusHide.geomPhase, wFocusHide.pendingGeom, wFocusHide.isInitializingGeometry(),
+					wFocusHide.Placement(), wFocusHide.pendingPlacement)
 				return
 			}
 			// Retrying Activate after clearing reentrant Hide consumes preserved pendingPlacement.
@@ -935,8 +984,56 @@ func TestWindowPlacementWin32(t *testing.T) {
 				return
 			}
 
+			// Reentrant Hide() followed immediately by Activate() inside first-show Activate()
+			// invalidates the outer geomInit token so only the inner Activate emits VisibilityChanged(true).
+			wFocusHide.Activate()
+			var wHideReactivate *window
+			hideReactivateFired := false
+			frHideReactivate := &focusReentryRecorder{}
+			frHideReactivate.onFocus = func(f bool) {
+				if f && !hideReactivateFired && wHideReactivate != nil {
+					hideReactivateFired = true
+					wHideReactivate.Hide()
+					wHideReactivate.Activate()
+				}
+			}
+			pwHR, err := h.p.NewWindow(platform.WindowOptions{
+				Title: "win32-activate-reenter-hide-activate", Width: 320, Height: 220, Resizable: true, Hidden: true,
+				State: platform.WindowStateMaximized, Placement: initPl,
+			}, frHideReactivate)
+			if err != nil {
+				failf("NewWindow reenter-hide-activate: %v", err)
+				return
+			}
+			wHideReactivate = pwHR.(*window)
+			defer wHideReactivate.Close()
+			wHideReactivate.Activate()
+			visTrue, visFalse := 0, 0
+			for _, v := range frHideReactivate.visibility {
+				if v {
+					visTrue++
+				} else {
+					visFalse++
+				}
+			}
+			if !hideReactivateFired || wHideReactivate.closed || wHideReactivate.hidden ||
+				call(procIsWindowVisible, wHideReactivate.hwnd) == 0 ||
+				wHideReactivate.isInitializingGeometry() ||
+				wHideReactivate.pendingGeom != win32PendingNone ||
+				wHideReactivate.pendingPlacement != "" || wHideReactivate.Placement() == "" ||
+				wHideReactivate.State() != platform.WindowStateNormal ||
+				visTrue != 1 || visFalse != 1 {
+				failf("reentrant Hide+Activate in first Activate: fired=%v closed=%v hidden=%v visible=%v init=%v pending=%v pendingPl=%q pl=%q state=%v vis=%v",
+					hideReactivateFired, wHideReactivate.closed, wHideReactivate.hidden,
+					call(procIsWindowVisible, wHideReactivate.hwnd) != 0,
+					wHideReactivate.isInitializingGeometry(), wHideReactivate.pendingGeom,
+					wHideReactivate.pendingPlacement, wHideReactivate.Placement(),
+					wHideReactivate.State(), frHideReactivate.visibility)
+				return
+			}
+
 			// Synchronous Close() inside SW_HIDE blur callback during first-show Hide() keeps
-			// win32PhaseInitializing across ShowWindow(swHide) so retire() cannot write dirty savedPlacement.
+			// geomInit active across ShowWindow(swHide) so retire() cannot write dirty savedPlacement.
 			wFocusHide.Activate()
 			var wHideClose *window
 			hideTriggered := false

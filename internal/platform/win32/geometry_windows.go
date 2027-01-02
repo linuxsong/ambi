@@ -13,6 +13,18 @@ var _ platform.GeometryWindow = (*window)(nil)
 
 func (w *window) overlayActive() bool { return w.overlay() && !w.geomPhase.fullScreenStyleActive() }
 
+func (w *window) isInitializingGeometry() bool {
+	return w.geomInit.isActive()
+}
+
+func (w *window) isGeomIdle() bool {
+	return w.geomPhase == win32PhaseIdle && !w.isInitializingGeometry() && w.pendingGeom == win32PendingNone
+}
+
+func (w *window) canEmitGeometryCallback() bool {
+	return !w.isInitializingGeometry() && !w.geomPhase.isFullScreenTransition()
+}
+
 func (w *window) canMaximize() bool {
 	return w.style&wsMaximizeBox != 0 && w.kind != platform.WindowKindDialog && w.kind != platform.WindowKindUtility
 }
@@ -36,7 +48,7 @@ func (w *window) currentState() platform.WindowState {
 }
 
 func (w *window) reportStateIfChanged() {
-	if !w.ready || w.closed || w.geomPhase.suppressingCallbacks() || w.panel != nil {
+	if !w.ready || w.closed || !w.canEmitGeometryCallback() || w.panel != nil {
 		return
 	}
 	st := w.currentState()
@@ -74,7 +86,7 @@ func (w *window) SetSize(width, height float32) {
 // Update the restore snapshot before Resized reads it, but never capture a
 // transient full-screen rectangle or the maximized client area.
 func (w *window) updateNormalSizeAfterDPI(client rect, state platform.WindowState) {
-	if w.geomPhase != win32PhaseIdle || state != platform.WindowStateNormal || client.width() <= 0 || client.height() <= 0 {
+	if !w.isGeomIdle() || state != platform.WindowStateNormal || client.width() <= 0 || client.height() <= 0 {
 		return
 	}
 	w.width, w.height = client.width(), client.height()
@@ -105,9 +117,7 @@ func (w *window) SetMaximized(maximized bool) {
 		if !w.canMaximize() {
 			return
 		}
-		if w.geomPhase == win32PhasePendingReenterFullScreen {
-			w.geomPhase = win32PhaseIdle
-		}
+		w.pendingGeom = win32PendingNone
 		if w.geomPhase.isFullScreen() {
 			w.exitFullScreen(true)
 			return
@@ -118,8 +128,8 @@ func (w *window) SetMaximized(maximized bool) {
 		call(procShowWindow, w.hwnd, swShowMaximized)
 		return
 	}
-	if w.geomPhase == win32PhasePendingReenterFullScreen {
-		w.geomPhase = win32PhaseIdle
+	if w.pendingGeom == win32PendingReenterFullScreen || w.pendingGeom == win32PendingMaximized {
+		w.pendingGeom = win32PendingNone
 	}
 	if w.geomPhase.isFullScreen() || call(procIsZoomed, w.hwnd) == 0 {
 		return
@@ -137,18 +147,15 @@ func (w *window) SetFullScreen(fullScreen bool) {
 			return
 		}
 		if w.geomPhase.exitingFullScreen() {
-			w.geomPhase = win32PhaseExitingReenterFullScreen
+			w.pendingGeom = win32PendingReenterFullScreen
 			return
 		}
+		w.pendingGeom = win32PendingNone
 		w.enterFullScreen(true)
 		return
 	}
-	switch w.geomPhase {
-	case win32PhaseExitingReenterFullScreen:
-		w.geomPhase = win32PhaseExitingFullScreen
-		return
-	case win32PhasePendingReenterFullScreen:
-		w.geomPhase = win32PhaseIdle
+	if w.pendingGeom == win32PendingReenterFullScreen || w.pendingGeom == win32PendingFullScreen {
+		w.pendingGeom = win32PendingNone
 		return
 	}
 	if !w.geomPhase.isFullScreen() {
@@ -354,14 +361,18 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 }
 
 func (w *window) refreshPlacement() {
-	if w.closed || w.panel != nil || w.hwnd == 0 || w.geomPhase == win32PhaseInitializing {
+	if w.isInitializingGeometry() {
 		return
 	}
-	if w.hidden {
+	w.capturePlacement()
+}
+
+func (w *window) capturePlacement() {
+	if w.closed || w.panel != nil || w.hwnd == 0 || w.hidden {
 		return
 	}
 	var wp windowPlacement
-	if (w.geomPhase.fullScreenStyleActive() || w.geomPhase.exitingFullScreen()) && w.savedRestore.hasPlacement() {
+	if w.geomPhase != win32PhaseIdle && w.savedRestore.hasPlacement() {
 		wp = w.savedRestore.placement
 	} else {
 		wp = windowPlacement{length: uint32(unsafe.Sizeof(windowPlacement{}))}
@@ -400,28 +411,32 @@ func (w *window) refreshPlacement() {
 	}
 }
 
-func (w *window) captureNormalPlacementNow() {
-	prev := w.geomPhase
-	w.geomPhase = win32PhaseIdle
-	w.refreshPlacement()
-	w.geomPhase = prev
-}
-
 func (w *window) applyPendingInitialState() {
 	if w.closed || w.panel != nil || w.hidden {
 		return
 	}
-	phase := w.geomPhase
-	switch phase {
-	case win32PhasePendingMaximized:
-		w.geomPhase = win32PhaseIdle
-		w.captureNormalPlacementNow()
+	action := w.pendingGeom
+	switch action {
+	case win32PendingMaximized:
+		w.pendingGeom = win32PendingNone
+		w.capturePlacement()
 		w.SetMaximized(true)
-	case win32PhasePendingFullScreen:
-		w.geomPhase = win32PhaseIdle
-		w.captureNormalPlacementNow()
+	case win32PendingFullScreen:
+		w.pendingGeom = win32PendingNone
+		w.capturePlacement()
 		w.SetFullScreen(true)
+	case win32PendingNone, win32PendingReenterFullScreen:
 	}
+}
+
+func (w *window) abortFullScreenIfClosed() bool {
+	if !w.closed {
+		return false
+	}
+	w.geomPhase = win32PhaseIdle
+	w.pendingGeom = win32PendingNone
+	w.savedRestore = win32SavedRestore{}
+	return true
 }
 
 func (w *window) monitorRect() (rect, bool) {
@@ -453,16 +468,25 @@ func (w *window) enterFullScreen(notify bool) {
 	w.geomPhase = win32PhaseEnteringFullScreen
 	if w.menu != 0 {
 		call(procSetMenu, w.hwnd, 0)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	if w.legacyOverlayFrame {
 		var zeroMargins [4]int32
 		call(procDwmExtendFrameIntoClientArea, w.hwnd, uintptr(unsafe.Pointer(&zeroMargins)))
 	}
 	call(procSetWindowLongPtrW, w.hwnd, gwlStyle, win32FullScreenStyle(style))
+	if w.abortFullScreenIfClosed() {
+		return
+	}
 	call(procSetWindowPos, w.hwnd, hwndTop,
 		uintptr(monRect.left), uintptr(monRect.top),
 		uintptr(monRect.width()), uintptr(monRect.height()),
 		swpNoZOrder|swpNoOwnerZOrder|swpNoActivate|swpFrameChanged)
+	if w.abortFullScreenIfClosed() {
+		return
+	}
 	w.geomPhase = win32PhaseFullScreen
 	w.syncAfterFullScreenTransition(notify)
 }
@@ -476,9 +500,15 @@ func (w *window) exitFullScreen(restoreMaximized bool) {
 
 	if baseStyle := restore.style &^ wsMaximize; baseStyle != 0 {
 		call(procSetWindowLongPtrW, w.hwnd, gwlStyle, baseStyle)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	if w.menu != 0 {
 		call(procSetMenu, w.hwnd, w.menu)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	if w.legacyOverlayFrame {
 		margins := [4]int32{0, 0, 1, 0}
@@ -490,21 +520,26 @@ func (w *window) exitFullScreen(restoreMaximized bool) {
 	} else if restoreMaximized {
 		call(procShowWindow, w.hwnd, swShowMaximized)
 	}
+	if w.abortFullScreenIfClosed() {
+		return
+	}
 	call(procSetWindowPos, w.hwnd, 0, 0, 0, 0, 0,
 		swpNoMove|swpNoSize|swpNoZOrder|swpNoOwnerZOrder|swpNoActivate|swpFrameChanged)
-	if w.menu != 0 && !w.closed {
+	if w.abortFullScreenIfClosed() {
+		return
+	}
+	if w.menu != 0 {
 		call(procDrawMenuBar, w.hwnd)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	w.savedRestore = win32SavedRestore{}
-	next := win32PhaseIdle
-	if w.geomPhase == win32PhaseExitingReenterFullScreen {
-		next = win32PhasePendingReenterFullScreen
-	}
-	w.geomPhase = next
+	w.geomPhase = win32PhaseIdle
 	w.refreshPlacement()
 	w.syncAfterFullScreenTransition(true)
-	if w.geomPhase == win32PhasePendingReenterFullScreen {
-		w.geomPhase = win32PhaseIdle
+	if !w.closed && w.pendingGeom == win32PendingReenterFullScreen {
+		w.pendingGeom = win32PendingNone
 		w.SetFullScreen(true)
 	}
 }
@@ -546,7 +581,7 @@ func (w *window) syncFullScreenBounds() {
 }
 
 func (w *window) reportOverlayFullScreenTitleBar() {
-	if !w.overlay() || w.closed || w.geomPhase.suppressingCallbacks() {
+	if !w.overlay() || w.closed || !w.canEmitGeometryCallback() {
 		return
 	}
 	w.titleBarMaximized = w.Maximized()

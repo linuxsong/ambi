@@ -26,34 +26,137 @@ func TestWindowBufferSizeAndInterface(t *testing.T) {
 	}
 }
 
-func TestWindowCanDeliverSyncResizeGuards(t *testing.T) {
-	p := &plat{}
-	base := func() *window {
-		return &window{p: p, inSizeMove: true, frameRequested: true}
+func TestWindowCanDeliverSyncFrameAndResizeGuards(t *testing.T) {
+	baseFrame := func() *window {
+		return &window{p: &plat{}, frameRequested: true}
 	}
-	if !base().canDeliverSyncResize() {
+	if !baseFrame().canDeliverSyncFrame() {
+		t.Fatal("expected ready window with requested frame to allow sync frame")
+	}
+	visiblePanel := baseFrame()
+	visiblePanel.panel = &trayPanel{window: visiblePanel}
+	if !visiblePanel.canDeliverSyncFrame() {
+		t.Fatal("expected visible tray panel with requested frame to allow sync frame")
+	}
+	if (*window)(nil).canDeliverSyncFrame() || (*window)(nil).canDeliverSyncResize() {
+		t.Fatal("nil window must not allow sync frame or sync resize")
+	}
+
+	frameCases := []struct {
+		name   string
+		mutate func(w *window)
+	}{
+		{"nil_plat", func(w *window) { w.p = nil }},
+		{"no_frame_requested", func(w *window) { w.frameRequested = false }},
+		{"in_frame", func(w *window) { w.inFrame = true }},
+		{"ui_busy", func(w *window) { w.p.uiBusy = 1 }},
+		{"shutting_down", func(w *window) { w.p.shuttingDown = true }},
+		{"dead_plat", func(w *window) { w.p.dead = true }},
+		{"closed", func(w *window) { w.closed = true }},
+		{"hidden_panel", func(w *window) { w.panel = &trayPanel{window: w}; w.hidden = true }},
+	}
+	for _, tc := range frameCases {
+		t.Run("sync_frame/"+tc.name, func(t *testing.T) {
+			w := baseFrame()
+			tc.mutate(w)
+			if w.canDeliverSyncFrame() {
+				t.Fatalf("canDeliverSyncFrame() = true, want false for %s", tc.name)
+			}
+		})
+	}
+
+	baseResize := func() *window {
+		return &window{p: &plat{}, inSizeMove: true, frameRequested: true}
+	}
+	if !baseResize().canDeliverSyncResize() {
 		t.Fatal("expected active live-resize window with requested frame to allow SyncResize")
 	}
-	cases := []struct {
+	resizeCases := []struct {
 		name   string
 		mutate func(w *window)
 	}{
 		{"minimized", func(w *window) { w.minimized = true }},
 		{"not_in_size_move", func(w *window) { w.inSizeMove = false }},
+		{"nil_plat", func(w *window) { w.p = nil }},
 		{"no_frame_requested", func(w *window) { w.frameRequested = false }},
 		{"in_frame", func(w *window) { w.inFrame = true }},
+		{"ui_busy", func(w *window) { w.p.uiBusy = 1 }},
+		{"shutting_down", func(w *window) { w.p.shuttingDown = true }},
+		{"dead_plat", func(w *window) { w.p.dead = true }},
 		{"closed", func(w *window) { w.closed = true }},
 		{"hidden_panel", func(w *window) { w.panel = &trayPanel{window: w}; w.hidden = true }},
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			w := base()
+	for _, tc := range resizeCases {
+		t.Run("sync_resize/"+tc.name, func(t *testing.T) {
+			w := baseResize()
 			tc.mutate(w)
 			if w.canDeliverSyncResize() {
 				t.Fatalf("canDeliverSyncResize() = true, want false for %s", tc.name)
 			}
 		})
 	}
+}
+
+func TestWindowGeometryGatePredicates(t *testing.T) {
+	cases := []struct {
+		name        string
+		phase       win32GeometryPhase
+		pending     win32PendingGeometryAction
+		initActive  bool
+		wantInit    bool
+		wantIdle    bool
+		wantCanEmit bool
+	}{
+		{"idle_clear", win32PhaseIdle, win32PendingNone, false, false, true, true},
+		{"idle_initializing", win32PhaseIdle, win32PendingNone, true, true, false, false},
+		{"idle_pending_maximized", win32PhaseIdle, win32PendingMaximized, false, false, false, true},
+		{"idle_pending_fullscreen", win32PhaseIdle, win32PendingFullScreen, false, false, false, true},
+		{"idle_pending_reenter", win32PhaseIdle, win32PendingReenterFullScreen, false, false, false, true},
+		{"entering_fullscreen", win32PhaseEnteringFullScreen, win32PendingNone, false, false, false, false},
+		{"fullscreen_steady", win32PhaseFullScreen, win32PendingNone, false, false, false, true},
+		{"fullscreen_initializing", win32PhaseFullScreen, win32PendingNone, true, true, false, false},
+		{"exiting_fullscreen", win32PhaseExitingFullScreen, win32PendingNone, false, false, false, false},
+		{"exiting_with_pending_reenter", win32PhaseExitingFullScreen, win32PendingReenterFullScreen, false, false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &window{geomPhase: tc.phase, pendingGeom: tc.pending}
+			if tc.initActive {
+				w.geomInit.begin()
+			}
+			if got := w.isInitializingGeometry(); got != tc.wantInit {
+				t.Errorf("isInitializingGeometry() = %v, want %v", got, tc.wantInit)
+			}
+			if got := w.isGeomIdle(); got != tc.wantIdle {
+				t.Errorf("isGeomIdle() = %v, want %v", got, tc.wantIdle)
+			}
+			if got := w.canEmitGeometryCallback(); got != tc.wantCanEmit {
+				t.Errorf("canEmitGeometryCallback() = %v, want %v", got, tc.wantCanEmit)
+			}
+		})
+	}
+
+	t.Run("abort_fullscreen_converges_when_closed", func(t *testing.T) {
+		open := &window{
+			geomPhase:    win32PhaseEnteringFullScreen,
+			pendingGeom:  win32PendingReenterFullScreen,
+			savedRestore: win32SavedRestore{style: wsOverlappedWindow},
+		}
+		if open.abortFullScreenIfClosed() {
+			t.Fatal("abortFullScreenIfClosed() = true on live window")
+		}
+		if open.geomPhase != win32PhaseEnteringFullScreen || open.pendingGeom != win32PendingReenterFullScreen || open.savedRestore.style != wsOverlappedWindow {
+			t.Fatalf("live window state mutated: phase=%v pending=%v style=%#x", open.geomPhase, open.pendingGeom, open.savedRestore.style)
+		}
+
+		open.closed = true
+		if !open.abortFullScreenIfClosed() {
+			t.Fatal("abortFullScreenIfClosed() = false on closed window")
+		}
+		if open.geomPhase != win32PhaseIdle || open.pendingGeom != win32PendingNone || open.savedRestore != (win32SavedRestore{}) {
+			t.Fatalf("closed window state not converged: phase=%v pending=%v saved=%+v", open.geomPhase, open.pendingGeom, open.savedRestore)
+		}
+	})
 }
 
 func TestWindowDragThresholdUsesCurrentDPI(t *testing.T) {

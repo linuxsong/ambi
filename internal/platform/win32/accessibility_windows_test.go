@@ -1070,3 +1070,200 @@ func TestAccessibilityEnvPrecedence(t *testing.T) {
 		}
 	})
 }
+
+func TestAccessibilitySchedulingAndFlushGates(t *testing.T) {
+	t.Run("platform_gate_combinations", func(t *testing.T) {
+		var nilPlat *plat
+		if nilPlat.atUISafePoint() || nilPlat.canFlushAccessibility() || nilPlat.canScheduleAccessibilityFlush() {
+			t.Fatal("nil plat must report false for all accessibility gates")
+		}
+
+		cases := []struct {
+			name         string
+			mutate       func(*plat)
+			wantSafe     bool
+			wantFlush    bool
+			wantSchedule bool
+		}{
+			{"ready_with_post_hook", nil, true, true, true},
+			{"ready_with_helper_only", func(p *plat) { p.postAX = nil; p.helper = 1 }, true, true, true},
+			{"no_helper_or_post_hook", func(p *plat) { p.postAX = nil; p.helper = 0 }, true, true, false},
+			{"ui_busy", func(p *plat) { p.uiBusy = 1 }, false, false, false},
+			{"shutting_down", func(p *plat) { p.shuttingDown = true }, false, false, false},
+			{"dead", func(p *plat) { p.dead = true }, false, false, false},
+			{"ax_flushing", func(p *plat) { p.axFlushing = true }, true, false, false},
+			{"ax_flush_posted", func(p *plat) { p.axFlushPosted = true }, true, true, false},
+			{"uia_retry_armed", func(p *plat) { p.uia.retry.armed = true }, true, true, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := &plat{postAX: func() bool { return true }}
+				if tc.mutate != nil {
+					tc.mutate(p)
+				}
+				if got := p.atUISafePoint(); got != tc.wantSafe {
+					t.Errorf("atUISafePoint() = %v, want %v", got, tc.wantSafe)
+				}
+				if got := p.canFlushAccessibility(); got != tc.wantFlush {
+					t.Errorf("canFlushAccessibility() = %v, want %v", got, tc.wantFlush)
+				}
+				if got := p.canScheduleAccessibilityFlush(); got != tc.wantSchedule {
+					t.Errorf("canScheduleAccessibilityFlush() = %v, want %v", got, tc.wantSchedule)
+				}
+			})
+		}
+	})
+
+	t.Run("schedule_source_guard_blocks_direct_calls", func(t *testing.T) {
+		var nilPlat *plat
+		nilPlat.scheduleAccessibilityFlush()
+
+		blockedCases := []struct {
+			name   string
+			mutate func(*plat)
+		}{
+			{"ui_busy", func(p *plat) { p.uiBusy = 1 }},
+			{"uia_retry_armed", func(p *plat) { p.uia.retry.armed = true }},
+			{"ax_flushing", func(p *plat) { p.axFlushing = true }},
+			{"ax_flush_posted", func(p *plat) { p.axFlushPosted = true }},
+			{"shutting_down", func(p *plat) { p.shuttingDown = true }},
+			{"dead", func(p *plat) { p.dead = true }},
+		}
+		for _, tc := range blockedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				posts := 0
+				p := &plat{
+					postAX: func() bool {
+						posts++
+						return true
+					},
+				}
+				tc.mutate(p)
+				p.scheduleAccessibilityFlush()
+				if posts != 0 {
+					t.Fatalf("direct scheduleAccessibilityFlush posted %d times under %s, want 0", posts, tc.name)
+				}
+			})
+		}
+
+		posts := 0
+		p := &plat{
+			postAX: func() bool {
+				posts++
+				return true
+			},
+		}
+		p.scheduleAccessibilityFlush()
+		if posts != 1 || !p.axFlushPosted {
+			t.Fatalf("ready scheduleAccessibilityFlush posts=%d axFlushPosted=%v, want (1, true)", posts, p.axFlushPosted)
+		}
+	})
+
+	t.Run("window_flush_and_handler_query_gates", func(t *testing.T) {
+		var nilWin *window
+		if nilWin.canFlushAccessibility() || nilWin.canQueryHandlerInUIA() {
+			t.Fatal("nil window must report false for accessibility gates")
+		}
+
+		cases := []struct {
+			name      string
+			mutate    func(*window)
+			wantFlush bool
+			wantQuery bool
+		}{
+			{"ready", nil, true, true},
+			{"ax_flushing_allows_window_flush_blocks_handler_query", func(w *window) { w.p.axFlushing = true }, true, false},
+			{"nil_handler_allows_window_flush_blocks_handler_query", func(w *window) { w.h = nil }, true, false},
+			{"nil_plat", func(w *window) { w.p = nil }, false, false},
+			{"closed", func(w *window) { w.closed = true }, false, false},
+			{"in_frame", func(w *window) { w.inFrame = true }, false, false},
+			{"ui_busy", func(w *window) { w.p.uiBusy = 1 }, false, false},
+			{"shutting_down", func(w *window) { w.p.shuttingDown = true }, false, false},
+			{"dead", func(w *window) { w.p.dead = true }, false, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				w := &window{p: &plat{}, h: &recorder{}}
+				if tc.mutate != nil {
+					tc.mutate(w)
+				}
+				if got := w.canFlushAccessibility(); got != tc.wantFlush {
+					t.Errorf("canFlushAccessibility() = %v, want %v", got, tc.wantFlush)
+				}
+				if got := w.canQueryHandlerInUIA(); got != tc.wantQuery {
+					t.Errorf("canQueryHandlerInUIA() = %v, want %v", got, tc.wantQuery)
+				}
+			})
+		}
+	})
+
+	t.Run("window_flush_blocks_shutdown_dead_and_in_frame", func(t *testing.T) {
+		blockedCases := []struct {
+			name   string
+			mutate func(*window)
+		}{
+			{"shutting_down", func(w *window) { w.p.shuttingDown = true }},
+			{"dead", func(w *window) { w.p.dead = true }},
+			{"in_frame", func(w *window) { w.inFrame = true }},
+			{"ui_busy", func(w *window) { w.p.uiBusy = 1 }},
+			{"closed", func(w *window) { w.closed = true }},
+		}
+		for _, tc := range blockedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				bridge := &fakeAccessKitBridge{publishes: true}
+				w := &window{
+					p:     &plat{},
+					dpi:   96,
+					ready: true,
+					ax:    &accessKitWindow{adapter: bridge, updateNeeded: true},
+				}
+				tc.mutate(w)
+				if blocked := w.flushAccessibility(); blocked || bridge.updates != 0 || !w.ax.updateNeeded {
+					t.Fatalf("flushAccessibility under %s = blocked:%v updates:%d updateNeeded:%v, want (false, 0, true)",
+						tc.name, blocked, bridge.updates, w.ax.updateNeeded)
+				}
+			})
+		}
+
+		// Per-window flush still runs inside plat.flushAccessibility while p.axFlushing is true.
+		bridge := &fakeAccessKitBridge{publishes: true}
+		w := &window{
+			p:     &plat{axFlushing: true},
+			dpi:   96,
+			ready: true,
+			ax:    &accessKitWindow{adapter: bridge, updateNeeded: true},
+		}
+		if blocked := w.flushAccessibility(); blocked || bridge.updates != 1 || w.ax.updateNeeded {
+			t.Fatalf("flushAccessibility during axFlushing = blocked:%v updates:%d updateNeeded:%v, want (false, 1, false)",
+				blocked, bridge.updates, w.ax.updateNeeded)
+		}
+	})
+
+	t.Run("uia_disconnect_gate_preserves_shutdown_drain", func(t *testing.T) {
+		var nilPlat *plat
+		if nilPlat.canFlushUIADisconnect(false) || nilPlat.canFlushUIADisconnect(true) {
+			t.Fatal("nil plat must block UIA disconnect flush")
+		}
+		p := &plat{shuttingDown: true}
+		if p.canFlushUIADisconnect(false) {
+			t.Fatal("canFlushUIADisconnect(false) must be false during shutdown")
+		}
+		if !p.canFlushUIADisconnect(true) {
+			t.Fatal("canFlushUIADisconnect(true) must remain true during shutdown drain")
+		}
+		p.dead = true
+		if p.canFlushUIADisconnect(true) {
+			t.Fatal("canFlushUIADisconnect(true) must be false when plat is dead")
+		}
+		p.dead = false
+		p.uiBusy = 1
+		if p.canFlushUIADisconnect(true) {
+			t.Fatal("canFlushUIADisconnect(true) must be false while uiBusy > 0")
+		}
+		p.uiBusy = 0
+		p.order = []*window{{p: p, inFrame: true}}
+		if p.canFlushUIADisconnect(true) {
+			t.Fatal("canFlushUIADisconnect(true) must be false while any window is in Frame")
+		}
+	})
+}

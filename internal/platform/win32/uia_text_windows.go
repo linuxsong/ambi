@@ -347,10 +347,7 @@ func (b *uiaBridge) queryTextCandidate(rec *uiaNodeRecord, curFocusRID int32, g 
 
 func (b *uiaBridge) syncTextFields() {
 	w := b.w
-	if w == nil || w.closed || b.state != uiaBridgeActive || w.h == nil || w.p == nil {
-		return
-	}
-	if w.p.shuttingDown || w.p.dead || w.inFrame || w.p.uiBusy != 0 {
+	if !w.canFlushAccessibility() || b.state != uiaBridgeActive || w.h == nil {
 		return
 	}
 	curFocusRID := b.currentTextFocusRID()
@@ -990,8 +987,7 @@ func (r *uiaTextRangeObj) selectRange() uint32 {
 		return preHR
 	}
 	w, p := b.w, b.w.p
-	if !w.closed && !p.shuttingDown && !p.dead &&
-		!w.inFrame && p.uiBusy == 0 && !p.axFlushing {
+	if w.canQueryHandlerInUIA() {
 		startSeq, startTextEp, startFocusEp := b.appliedSeq, b.text.epoch, b.text.focusEpoch
 		startFocused := b.effectiveFocused()
 		p.enterUI()

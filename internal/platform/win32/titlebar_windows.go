@@ -83,7 +83,7 @@ func (w *window) PlaceControls(left, right platform.Rect)          {}
 func (w *window) BeginMove()                                       {} // HTCAPTION starts the native move.
 
 func (w *window) reportTitleBarMaximized() bool {
-	if !w.overlay() || w.closed || w.geomPhase.suppressingCallbacks() {
+	if !w.overlay() || w.closed || !w.canEmitGeometryCallback() {
 		return false
 	}
 	if maximized := w.Maximized(); maximized != w.titleBarMaximized {

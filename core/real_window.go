@@ -4,7 +4,6 @@ import (
 	"errors"
 	"math"
 	"os"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -64,7 +63,6 @@ type realWindowHost struct {
 	skipStreak      int
 	presentedFrames uint64
 	seenPaints      uint64
-	lastInputTime   time.Time
 }
 
 func snapshotWindowPhysSize(pw platform.Window, width, height, scale float32) (int, int) {
@@ -110,6 +108,7 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 
 func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window, error) {
 	a := h.app
+	winStart := a.profileWindowOpenStart()
 	fonts, err := a.ensureFontsWithLocale(true, fontLocaleRequest{})
 	if err != nil {
 		return nil, err
@@ -243,6 +242,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errWindowClosedDuringOpen
 	}
 	wh.targetKind = target.Kind
+	w.metricSetHasPresentationBinder(target.Binder != nil)
 	var surf renderSurface
 	err = h.withGPUOp(func() error {
 		var serr error
@@ -285,6 +285,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errWindowClosedDuringOpen
 	}
 	committed = true
+	a.profileAttachWindow(w, winStart)
 
 	if !opts.Hidden && wh.platVisible {
 		wh.requestNativeFrame()
@@ -603,6 +604,7 @@ func (wh *realWindowHost) onNeedsFrame() {
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
 	}
+	wh.win.metricInvalidated()
 	if wh.txDepth > 0 {
 		wh.needsDeferredWake = true
 		return
@@ -619,6 +621,7 @@ func (wh *realWindowHost) requestNativeFrame() {
 		return
 	}
 	wh.frameRequested = true
+	idleProbeRecordFrameRequest()
 	pw.RequestFrame()
 }
 
@@ -669,6 +672,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	if !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtResizeMove)
 	pw, permit := wh.win.admitWindowOutbound()
 	if permit != outboundNative {
 		return
@@ -721,6 +725,7 @@ func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 	if !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtVisibility)
 	// VisibilityChanged ONLY updates the platform confirmation phase platVisible;
 	// it never writes back to Window.hidden (H2 single source of truth).
 	wh.platVisible = visible
@@ -737,6 +742,7 @@ func (wh *realWindowHost) handleFocusChanged(focused bool) {
 	if !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtFocus)
 	wh.runTx(func() {
 		wh.win.setActive(focused)
 	})
@@ -754,9 +760,11 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
 	}
+	idleProbeRecordPlatformFrameCallback()
 	h := wh.appHost
 	wh.frameRequested = false
 	if info.ContentLost {
+		idleProbeRecordExternal(idleExtContentLost)
 		wh.presentDirty |= presentDirtyFrame
 	}
 	if !wh.canStartFrameNow() {
@@ -770,11 +778,11 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	defer func() {
 		wh.finishFrameTx(completed)
 	}()
-	wh.runFrameBody(h)
+	wh.runFrameBody(h, info)
 	completed = true
 }
 
-func (wh *realWindowHost) runFrameBody(h *realAppHost) {
+func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) {
 	w := wh.win
 	p := w.pipeline
 
@@ -785,6 +793,9 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost) {
 
 	wh.framePhase = realFrameActive
 	h.enterAgentBusy()
+
+	w.metricManagedFrameBegin(info.Signal, info.Interval)
+	defer func() { w.metricManagedFrameEnd() }()
 
 	p.runFrame()
 	if p.counters.Paints != wh.seenPaints {
@@ -893,13 +904,6 @@ func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {
 	}
 }
 
-func (wh *realWindowHost) noteInputTime(t time.Time) {
-	if wh == nil {
-		return
-	}
-	wh.lastInputTime = t
-}
-
 // realWindowHandler adapts platform.Handler to realWindowHost.
 type realWindowHandler struct {
 	win  *Window
@@ -911,12 +915,6 @@ var (
 	_ platform.PresentationHandler = (*realWindowHandler)(nil)
 )
 
-func (h *realWindowHandler) NoteInputTime(t time.Time) {
-	if h != nil && h.host != nil {
-		h.host.noteInputTime(t)
-	}
-}
-
 func (h *realWindowHandler) Frame(info platform.FrameInfo) {
 	h.host.handleFrame(info)
 }
@@ -925,9 +923,21 @@ func (h *realWindowHandler) Resized(width, height, scale float32) {
 	h.host.handleResized(width, height, scale)
 }
 
-func (h *realWindowHandler) StateChanged() {}
+func (h *realWindowHandler) canDispatchExternalEvent() bool {
+	return h != nil && h.host != nil && h.host.canDispatchEvent()
+}
 
-func (h *realWindowHandler) Moved() {}
+func (h *realWindowHandler) StateChanged() {
+	if h.canDispatchExternalEvent() {
+		idleProbeRecordExternal(idleExtResizeMove)
+	}
+}
+
+func (h *realWindowHandler) Moved() {
+	if h.canDispatchExternalEvent() {
+		idleProbeRecordExternal(idleExtResizeMove)
+	}
+}
 
 func (h *realWindowHandler) TitleBarChanged() {}
 
@@ -980,10 +990,16 @@ func (h *realWindowHandler) VisibilityChanged(visible bool) {
 }
 
 func (h *realWindowHandler) CloseRequested() bool {
+	if h.canDispatchExternalEvent() {
+		idleProbeRecordExternal(idleExtAppLifecycle)
+	}
 	return h.host.handleCloseRequested()
 }
 
 func (h *realWindowHandler) Closed() {
+	if h != nil && h.host != nil && h.host.isOpen() {
+		idleProbeRecordExternal(idleExtAppLifecycle)
+	}
 	h.host.handleClosed()
 }
 
@@ -991,4 +1007,9 @@ func (h *realWindowHandler) AXAction(string, string) {}
 
 func (h *realWindowHandler) HostEvent(string, any) {}
 
-func (h *realWindowHandler) Presented(platform.PresentationFeedback) {}
+func (h *realWindowHandler) Presented(fb platform.PresentationFeedback) {
+	if h == nil || h.win == nil {
+		return
+	}
+	h.win.metricPresentationFeedback(fb)
+}

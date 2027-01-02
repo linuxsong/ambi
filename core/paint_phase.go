@@ -298,6 +298,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	if !p.verifyOnly {
 		p.frameGen++
 		gen = p.frameGen
+		if p.win != nil {
+			idleProbeRecordProduceFrame()
+			savedMetric := p.win.metricFrameBegin(false)
+			defer func() { p.win.metricFrameEndRestore(false, savedMetric) }()
+		}
 		p.producingFrame = true
 		defer func() {
 			p.finishFrameSemantics(semSaved, gen, prevSem)
@@ -370,6 +375,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.counters.Renders++
 		presentSt.phase1Ran = true
 		presentSt.hadPhase1 = true
+		if !p.verifyOnly && p.win != nil {
+			p.win.metricLap(metricPhaseBuild)
+		}
 	}
 	root = p.runPresentStagesStaged(&presentSt)
 	p.beforePublishStep(1)
@@ -381,12 +389,20 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		activeRefs = p.publishScratch.stagedRefs
 	}
 	p.stageSemanticsExportPhaseWithSelection(root, width, height, false, activeRefs, activeIDs, &p.publishScratch.idScratch, &p.publishScratch.semScratch, presentSt.resolvedTextSel)
+	if !p.verifyOnly && p.win != nil {
+		p.win.metricLap(metricPhaseSemantics)
+	}
 	p.beforePublishStep(3)
 	p.beforePublishStep(4)
 	prevSem, semSaved = p.beginFrameSemantics(gen)
+	paintsBefore := p.counters.Paints
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
 	normalReturn = true
+	if !p.verifyOnly && p.win != nil {
+		p.win.metricLap(metricPhaseCommit)
+		p.win.metricFrameCommit(p.counters.Paints != paintsBefore)
+	}
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {
@@ -463,6 +479,9 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			baseCx.now = p.now
 		}
 		p.commitAndDrain(root, baseCx, false)
+	}
+	if !p.verifyOnly && p.win != nil {
+		p.win.metricFrameHandoff()
 	}
 	completed = true
 }

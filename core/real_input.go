@@ -112,28 +112,31 @@ func (wh *realWindowHost) handlePointer(e platform.PointerEvent) {
 	if !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtPointer)
 	ev, ok := mapPlatformPointerEvent(e)
 	if !ok {
 		return
 	}
-	if !e.Time.IsZero() {
-		wh.noteInputTime(e.Time)
-	}
+	saved := wh.win.metricPointerInputBegin(e)
+	completed := false
+	defer func() { wh.win.metricInputEnd(saved, completed) }()
 	wh.runTx(func() {
 		wh.win.sendPointer(ev)
 	})
+	completed = true
 }
 
 func (wh *realWindowHost) handleScroll(e platform.ScrollEvent) {
 	if !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtScroll)
 	if e.Pinch || (e.DX == 0 && e.DY == 0) {
 		return
 	}
-	if !e.Time.IsZero() {
-		wh.noteInputTime(e.Time)
-	}
+	saved := wh.win.metricScrollInputBegin(e)
+	completed := false
+	defer func() { wh.win.metricInputEnd(saved, completed) }()
 	wh.runTx(func() {
 		wh.win.sendWheel(WheelEvent{
 			Position:  Point{X: e.X, Y: e.Y},
@@ -141,18 +144,20 @@ func (wh *realWindowHost) handleScroll(e platform.ScrollEvent) {
 			Modifiers: mapPlatformModifiers(e.Mods),
 		})
 	})
+	completed = true
 }
 
 func (wh *realWindowHost) handleKey(e platform.KeyEvent) bool {
 	if !wh.canDispatchEvent() {
 		return false
 	}
+	idleProbeRecordExternal(idleExtKey)
 	if !e.Down {
 		return false
 	}
-	if !e.Time.IsZero() {
-		wh.noteInputTime(e.Time)
-	}
+	saved := wh.win.metricKeyInputBegin(e)
+	completed := false
+	defer func() { wh.win.metricInputEnd(saved, completed) }()
 	var handled bool
 	wh.runTx(func() {
 		ke := KeyEvent{
@@ -167,6 +172,7 @@ func (wh *realWindowHost) handleKey(e platform.KeyEvent) bool {
 		}
 		handled = wh.win.sendKeyWithFallback(ke, e.Text, true)
 	})
+	completed = true
 	return handled
 }
 
@@ -174,7 +180,12 @@ func (wh *realWindowHost) handleText(s string) {
 	if s == "" || !wh.canDispatchEvent() {
 		return
 	}
+	idleProbeRecordExternal(idleExtKey)
+	saved := wh.win.metricTextInputBegin()
+	completed := false
+	defer func() { wh.win.metricInputEnd(saved, completed) }()
 	wh.runTx(func() {
 		wh.win.sendText(s)
 	})
+	completed = true
 }

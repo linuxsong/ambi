@@ -22,6 +22,7 @@ const (
 	internalTimerCaretBlink
 	internalTimerTextSelect
 	internalTimerAnimSettle
+	internalTimerMetricsFeedback
 )
 
 const (
@@ -214,11 +215,12 @@ type timerQueue struct {
 	lastWallHitLimitMask timerLimitMask
 
 	// Wall-clock driver guarded by mu; never nested with App.postMu.
-	mu        sync.Mutex
-	wallTimer *time.Timer
-	wallAt    time.Time
-	wallEpoch uint64
-	closed    bool
+	mu           sync.Mutex
+	wallTimer    *time.Timer
+	wallAt       time.Time
+	wallEpoch    uint64
+	wallInFlight wallInFlightState //nolint:unused // populated under ambi_metrics build tag.
+	closed       bool
 }
 
 func (q *timerQueue) peekNextAt() (time.Time, bool) {
@@ -742,14 +744,15 @@ func (q *timerQueue) onWallTimerFired(w *Window, epoch uint64) {
 	q.wallTimer = nil
 	q.wallAt = time.Time{}
 	app := w.app
+	if app != nil {
+		q.claimWallCallbackLocked()
+	}
 	q.mu.Unlock()
 
 	if app == nil {
 		return
 	}
-	app.postExternalForWindow(w, func() {
-		w.runWallTimerCallback(epoch)
-	}, nil)
+	q.dispatchClaimedWallCallback(app, w, epoch)
 }
 
 func (w *Window) currentNow() time.Time {

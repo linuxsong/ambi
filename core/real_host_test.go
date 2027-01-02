@@ -3788,3 +3788,74 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 		_ = plat
 	})
 }
+
+func TestRealHostProcessGlobalSubmitIDs(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var wins []*fakeRealWindow
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		fw := &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+		wins = append(wins, fw)
+		return fw, nil
+	}
+
+	app := NewApp()
+	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		w1, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div().Style(NewStyle().Width(200).Height(120).Build()))
+		if err != nil {
+			return err
+		}
+		w2, err := a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div().Style(NewStyle().Width(200).Height(120).Build()))
+		if err != nil {
+			return err
+		}
+		if len(wins) != 2 || len(gpuBE.surfaces) != 2 {
+			t.Fatalf("expected 2 windows/surfaces, got %d/%d", len(wins), len(gpuBE.surfaces))
+		}
+		s1, s2 := gpuBE.surfaces[0], gpuBE.surfaces[1]
+
+		// Interleaved presentations across two windows get strictly unique increasing IDs.
+		wins[0].h.Frame(platform.FrameInfo{})
+		id1 := w1.host.nextSubID
+		wins[1].h.Frame(platform.FrameInfo{})
+		id2 := w2.host.nextSubID
+		wins[0].h.Frame(platform.FrameInfo{ContentLost: true})
+		id3 := w1.host.nextSubID
+		if id1 == 0 || id2 <= id1 || id3 <= id2 {
+			t.Fatalf("non-global increasing submit IDs: id1=%d id2=%d id3=%d", id1, id2, id3)
+		}
+		if s1.lastSubID != id3 || s2.lastSubID != id2 {
+			t.Fatalf("surface lastSubID mismatch: s1=%d s2=%d, want %d/%d", s1.lastSubID, s2.lastSubID, id3, id2)
+		}
+
+		// Configure error must not advance nextSubID mirror.
+		w1.host.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+		s1.onConfigure = func(int, int) error { return errors.New("cfg-fail") }
+		wins[0].h.Frame(platform.FrameInfo{})
+		if w1.host.nextSubID != id3 {
+			t.Fatalf("Configure error advanced nextSubID from %d to %d", id3, w1.host.nextSubID)
+		}
+		s1.onConfigure = nil
+
+		// Render error must not advance nextSubID mirror.
+		s1.onRender = func(*scene.Scene, scene.GlyphRasterizer) error { return errors.New("render-fail") }
+		wins[0].h.Frame(platform.FrameInfo{ContentLost: true})
+		if w1.host.nextSubID != id3 {
+			t.Fatalf("Render error advanced nextSubID from %d to %d", id3, w1.host.nextSubID)
+		}
+
+		// Synchronous close during Render must not advance nextSubID mirror.
+		s2.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+			wins[1].h.Closed()
+			return nil
+		}
+		wins[1].h.Frame(platform.FrameInfo{ContentLost: true})
+		if w2.host.nextSubID != id2 {
+			t.Fatalf("synchronous close during Render advanced nextSubID from %d to %d", id2, w2.host.nextSubID)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}

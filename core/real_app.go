@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/gpu"
@@ -112,6 +113,8 @@ type inlineRenderExecutor struct{}
 func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	var cfgErr error
 	var renderErr error
+	var subID uint64
+	var presentReturned time.Time
 	presented := false
 	aborted := false
 	skippedNoPres := false
@@ -169,8 +172,16 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 			wh.presentDirty &^= presentDirtySurfaceConfig
 		}
 
-		wh.nextSubID++
-		subID := wh.nextSubID
+		p := wh.win.pipeline
+		wh.win.metricResubmitStart(p.frameGen)
+		wh.win.metricPreparePresentHandoff(p.render.visualStale)
+		defer func() {
+			if !presented {
+				wh.win.metricSubmissionRejected()
+			}
+		}()
+
+		subID = nextPresentationSubmitID()
 		surf.SetNextPresentation(pf)
 		surf.SetNextFrame(subID)
 		// Consume presentDirtyFrame before Render so synchronous Resized or
@@ -183,9 +194,10 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 				wh.presentDirty |= presentDirtyFrame
 			}
 		}()
-		renderErr = surf.Render(sc, raster)
+		presentReturned, renderErr = wh.renderSurfaceWithMetrics(surf, sc, raster)
 		if renderErr == nil {
 			presented = true
+			wh.win.metricSurfaceSucceeded(subID, presentReturned)
 		}
 	})
 
@@ -210,8 +222,14 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		wh.handleRenderError(renderErr, false)
 		return
 	}
+	wh.nextSubID = subID
 	wh.presentedFrames++
 	wh.skipStreak = 0
+	idleProbeRecordWSIPresent()
+	wh.win.profileFirstSubmit(wh.win.pipeline.frameGen, presentReturned)
+	if wh.isOpen() && !wh.win.hidden && wh.platVisible {
+		idleProbeNotePresent(wh.win.app)
+	}
 }
 
 type pumpDispatch struct {
@@ -226,6 +244,7 @@ type realAppHost struct {
 	gpu     gpuBackend
 	raster  *text.GlyphRasterizer
 	exec    inlineRenderExecutor
+	startup startupTimeline
 
 	stopPhase         atomic.Uint32
 	fatalShown        atomic.Bool
@@ -256,19 +275,29 @@ type realAppHost struct {
 // runs setup once the platform event loop is ready, and blocks until the
 // application quits.
 func Run(opts AppOptions, setup func(app *App) error) error {
+	tl := noteRunEnter()
 	a := NewApp()
 	if opts.Identity != (AppIdentity{}) {
 		a.ensureSysOps().identity = opts.Identity
 	}
+	tl.notePlatformStart()
 	plat, err := openDefaultPlatform()
 	if err != nil {
 		a.closeApp()
 		return err
 	}
-	return a.runWithPlatform(plat, openDefaultGPUBackend, setup)
+	tl.notePlatformEnd()
+	return a.runWithPlatformStartup(plat, openDefaultGPUBackend, setup, tl)
 }
 
 func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory, setup func(app *App) error) error {
+	tl := noteRunEnter()
+	tl.notePlatformStart()
+	tl.notePlatformEnd()
+	return a.runWithPlatformStartup(plat, openGPU, setup, tl)
+}
+
+func (a *App) runWithPlatformStartup(plat platform.Platform, openGPU gpuBackendFactory, setup func(app *App) error, tl startupTimeline) error {
 	if a == nil {
 		return errAppClosed
 	}
@@ -289,15 +318,18 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	h := &realAppHost{
 		app:      a,
 		openGPU:  openGPU,
+		startup:  tl,
 		pumpOpen: true,
 	}
 	h.pumpCond = sync.NewCond(&h.pumpMu)
 	a.postMu.Lock()
 	a.host.Store(h)
 	a.postMu.Unlock()
+	idleProbeRegisterApp(a)
 
 	normalExit := false
 	defer func() {
+		idleProbeUnregisterApp(a)
 		a.postMu.Lock()
 		h.closePumpGateLocked()
 		if !normalExit {
@@ -310,6 +342,14 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	}()
 
 	a.attachPlatform(plat)
+	if shouldPreinitFontsForProfile() {
+		_, _ = a.ensureFontsWithLocale(true, fontLocaleRequest{})
+		h.startup.noteFontEnd()
+	}
+	a.startProfile()
+	a.profileAttachStartup(h.startup)
+	defer func() { a.stopProfile() }()
+
 	plat.SetAppHandler(&realAppHandler{app: a, host: h})
 	if sc, ok := plat.(platform.ShutdownCoordinator); ok {
 		sc.SetShutdownHook(h.onPlatformShutdownHook)
@@ -318,6 +358,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 
 	var setupErr error
 	runErr := plat.Run(func() {
+		a.profileReady()
 		// Drain posts enqueued before plat.Run attached.
 		h.drainUIPump()
 		if setup != nil {
@@ -336,6 +377,7 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	if h.stopPhaseValue() < hostStopping {
 		h.shutdownSync()
 	}
+	a.stopProfile()
 	h.closePumpGate()
 	normalExit = true
 	if setupErr != nil {
@@ -611,6 +653,7 @@ func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint6
 			h.retryPumpWakeOnce()
 		}
 	}()
+	idleProbeRecordPostWakeup()
 	plat.Post(h.drainUIPump)
 	completed = true
 }
@@ -975,6 +1018,7 @@ func (ah *realAppHandler) QuitRequested() {
 	if ah == nil || ah.app == nil {
 		return
 	}
+	idleProbeRecordExternal(idleExtAppLifecycle)
 	ah.app.Quit()
 }
 
@@ -1001,6 +1045,7 @@ func (ah *realAppHandler) Terminate() {
 }
 
 func (ah *realAppHandler) Reopen(bool) bool {
+	idleProbeRecordExternal(idleExtAppLifecycle)
 	return false
 }
 

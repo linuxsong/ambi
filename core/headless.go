@@ -61,6 +61,7 @@ type Window struct {
 	scroll                scrollWindowState
 	ime                   windowIMEState
 	textSel               readOnlyTextSelectionState
+	metrics               metricsState //nolint:unused // populated under ambi_metrics build tag.
 	lastSemRev            uint64
 	lastCommitSeq         uint64
 	lastNotifiedCommitSeq uint64
@@ -957,6 +958,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	var closePanic any
 	closePanic = mergePanic(closePanic, callRecover(win.closeCanvasResources))
 	closePanic = mergePanic(closePanic, callRecover(win.closeScreenshot))
+	closePanic = mergePanic(closePanic, callRecover(func() { win.metricFlushPending() }))
 	closePanic = mergePanic(closePanic, callRecover(win.timers.closeAll))
 	if app != nil {
 		closePanic = mergePanic(closePanic, callRecover(func() {

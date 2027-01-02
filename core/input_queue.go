@@ -43,6 +43,7 @@ type pendingAsyncPaste struct {
 
 type pendingInput struct {
 	kind         pendingInputKind
+	metric       pendingInputMetric
 	pointer      PointerEvent
 	key          KeyEvent
 	fallbackText string
@@ -376,6 +377,11 @@ func (w *Window) sendKeyWithFallback(ev KeyEvent, fallbackText string, textInput
 
 func (r *inputRouter) clearPendingInputsSlice() {
 	if len(r.queue.events) > 0 {
+		if r.win != nil {
+			for i := r.queue.head; i < len(r.queue.events); i++ {
+				r.win.metricDiscardQueuedInput(r.queue.events[i].metric)
+			}
+		}
 		clear(r.queue.events)
 		r.queue.events = r.queue.events[:0]
 	}
@@ -404,12 +410,19 @@ func (r *inputRouter) tryCoalesceTrailingPointerMove(ev pendingInput) bool {
 	if a.PointerID != b.PointerID || a.Type != b.Type || a.Modifiers != b.Modifiers || a.Eraser != b.Eraser {
 		return false
 	}
+	ev.metric = mergePendingInputMetric(tail.metric, ev.metric)
 	*tail = ev
 	return true
 }
 
 func (r *inputRouter) enqueuePendingInput(ev pendingInput) bool {
+	if r.win != nil {
+		ev.metric = r.win.metricTakeCurForQueue(ev.kind, ev.metric)
+	}
 	if r.queue.overflow {
+		if r.win != nil {
+			r.win.metricDiscardQueuedInput(ev.metric)
+		}
 		return false
 	}
 	if r.tryCoalesceTrailingPointerMove(ev) {
@@ -417,6 +430,9 @@ func (r *inputRouter) enqueuePendingInput(ev pendingInput) bool {
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
+		if r.win != nil {
+			r.win.metricDiscardQueuedInput(ev.metric)
+		}
 		return false
 	}
 	r.queue.events = append(r.queue.events, ev)
@@ -425,11 +441,20 @@ func (r *inputRouter) enqueuePendingInput(ev pendingInput) bool {
 }
 
 func (r *inputRouter) pushFrontPendingInput(ev pendingInput) bool {
+	if r.win != nil {
+		ev.metric = r.win.metricTakeCurForQueue(ev.kind, ev.metric)
+	}
 	if r.queue.overflow {
+		if r.win != nil {
+			r.win.metricDiscardQueuedInput(ev.metric)
+		}
 		return false
 	}
 	if len(r.queue.events)-r.queue.head >= maxPendingInputsCap {
 		r.triggerPendingOverflow()
+		if r.win != nil {
+			r.win.metricDiscardQueuedInput(ev.metric)
+		}
 		return false
 	}
 	if r.queue.head > 0 {
@@ -513,30 +538,15 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 				r.consumeRetainedRelease(ev.pointer)
 				drained++
 			}
+			w.metricDiscardQueuedInput(ev.metric)
 			continue
 		}
 		if !w.canAcceptInputKind(ev.kind) {
+			w.metricDiscardQueuedInput(ev.metric)
 			continue
 		}
-		var deferred bool
-		switch ev.kind {
-		case inputKindPointer:
-			deferred = w.dispatchPointerSync(ev.pointer)
-		case inputKindKey:
-			_, deferred, _ = w.dispatchKeySync(ev.key, ev.fallbackText, ev.fallbackText != "", true)
-		case inputKindText:
-			deferred = w.dispatchTextSync(ev.text)
-		case inputKindSemantic:
-			_, deferred = w.dispatchSemanticSync(ev.semantic)
-		case inputKindWheel:
-			deferred = w.dispatchWheelSync(ev.wheel)
-		case inputKindPaste:
-			deferred = w.dispatchPasteSync(ev.paste)
-		case inputKindAsyncPaste:
-			deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
-		case inputKindIME:
-			deferred = w.dispatchPendingIMEInput(ev.ime)
-		default:
+		deferred, valid := w.dispatchQueuedPendingInput(ev)
+		if !valid {
 			continue
 		}
 		if deferred {
@@ -550,6 +560,35 @@ func (w *Window) drainPendingInputsAtSafeExit() {
 	completed = true
 }
 
+func (w *Window) dispatchQueuedPendingInput(ev pendingInput) (deferred bool, valid bool) {
+	saved := w.metricResumeQueuedInput(ev.kind, ev.metric)
+	completed := false
+	defer func() { w.metricInputEnd(saved, completed) }()
+	switch ev.kind {
+	case inputKindPointer:
+		deferred = w.dispatchPointerSync(ev.pointer)
+	case inputKindKey:
+		_, deferred, _ = w.dispatchKeySync(ev.key, ev.fallbackText, ev.fallbackText != "", true)
+	case inputKindText:
+		deferred = w.dispatchTextSync(ev.text)
+	case inputKindSemantic:
+		_, deferred = w.dispatchSemanticSync(ev.semantic)
+	case inputKindWheel:
+		deferred = w.dispatchWheelSync(ev.wheel)
+	case inputKindPaste:
+		deferred = w.dispatchPasteSync(ev.paste)
+	case inputKindAsyncPaste:
+		deferred = w.dispatchAsyncPasteSync(ev.asyncPaste)
+	case inputKindIME:
+		deferred = w.dispatchPendingIMEInput(ev.ime)
+	default:
+		completed = true
+		return false, false
+	}
+	completed = true
+	return deferred, true
+}
+
 func (w *Window) prepareDiscreteInput(in pendingInput) bool {
 	return w.prepareLogicalFlush(in, true)
 }
@@ -561,7 +600,9 @@ func (w *Window) shouldDeferDiscreteInput() bool {
 	return w.pipeline.lifecycle.hasPostEvents() || w.hasPendingFocusSettlement()
 }
 
-func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
+func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) (ready bool) {
+	tok := w.metricSuspendPendingInputForPreflush()
+	defer func() { w.metricFinishPreflushInput(tok, ready) }()
 	r := &w.input
 	r.flush = discreteFlushState{
 		phase:       flushDraining,

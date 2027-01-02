@@ -38,6 +38,8 @@ type win32GeometryPhase uint8
 const (
 	win32PhaseIdle win32GeometryPhase = iota
 	win32PhaseInitializing
+	win32PhaseInitializingPendingMaximized
+	win32PhaseInitializingPendingFullScreen
 	win32PhasePendingMaximized
 	win32PhasePendingFullScreen
 	win32PhaseEnteringFullScreen
@@ -47,6 +49,11 @@ const (
 	win32PhasePendingReenterFullScreen
 )
 
+func (p win32GeometryPhase) isInitializing() bool {
+	return p == win32PhaseInitializing ||
+		p == win32PhaseInitializingPendingMaximized ||
+		p == win32PhaseInitializingPendingFullScreen
+}
 func (p win32GeometryPhase) isFullScreen() bool { return p == win32PhaseFullScreen }
 func (p win32GeometryPhase) fullScreenStyleActive() bool {
 	return p == win32PhaseEnteringFullScreen || p == win32PhaseFullScreen
@@ -55,10 +62,74 @@ func (p win32GeometryPhase) exitingFullScreen() bool {
 	return p == win32PhaseExitingFullScreen || p == win32PhaseExitingReenterFullScreen
 }
 func (p win32GeometryPhase) suppressingCallbacks() bool {
-	return p == win32PhaseInitializing || p == win32PhaseEnteringFullScreen || p.exitingFullScreen()
+	return p.isInitializing() || p == win32PhaseEnteringFullScreen || p.exitingFullScreen()
 }
 func (p win32GeometryPhase) isPending() bool {
 	return p == win32PhasePendingMaximized || p == win32PhasePendingFullScreen || p == win32PhasePendingReenterFullScreen
+}
+
+func win32BeginFirstShowPhase(prev win32GeometryPhase) win32GeometryPhase {
+	switch prev {
+	case win32PhaseFullScreen:
+		return win32PhaseFullScreen
+	case win32PhasePendingMaximized:
+		return win32PhaseInitializingPendingMaximized
+	case win32PhasePendingFullScreen:
+		return win32PhaseInitializingPendingFullScreen
+	default:
+		return win32PhaseInitializing
+	}
+}
+
+func win32RestoreFirstShowPhase(cur, prev win32GeometryPhase) win32GeometryPhase {
+	switch cur {
+	case win32PhaseInitializingPendingMaximized:
+		return win32PhasePendingMaximized
+	case win32PhaseInitializingPendingFullScreen:
+		return win32PhasePendingFullScreen
+	case win32PhaseInitializing:
+		if prev == win32PhasePendingMaximized || prev == win32PhasePendingFullScreen {
+			return win32PhaseIdle
+		}
+		return prev
+	default:
+		return cur
+	}
+}
+
+func win32CancelPendingOnUnmaximize(phase win32GeometryPhase) win32GeometryPhase {
+	switch phase {
+	case win32PhasePendingReenterFullScreen, win32PhasePendingMaximized:
+		return win32PhaseIdle
+	case win32PhaseInitializingPendingMaximized:
+		return win32PhaseInitializing
+	default:
+		return phase
+	}
+}
+
+func win32CancelPendingOnMaximize(phase win32GeometryPhase) win32GeometryPhase {
+	switch phase {
+	case win32PhasePendingReenterFullScreen, win32PhasePendingMaximized, win32PhasePendingFullScreen:
+		return win32PhaseIdle
+	case win32PhaseInitializingPendingMaximized, win32PhaseInitializingPendingFullScreen:
+		return win32PhaseInitializing
+	default:
+		return phase
+	}
+}
+
+func win32CancelPendingOnExitFullScreen(phase win32GeometryPhase) (next win32GeometryPhase, handled bool) {
+	switch phase {
+	case win32PhaseExitingReenterFullScreen:
+		return win32PhaseExitingFullScreen, true
+	case win32PhasePendingReenterFullScreen, win32PhasePendingFullScreen:
+		return win32PhaseIdle, true
+	case win32PhaseInitializingPendingFullScreen:
+		return win32PhaseInitializing, true
+	default:
+		return phase, false
+	}
 }
 
 func win32InitialPendingPhase(st platform.WindowState) win32GeometryPhase {

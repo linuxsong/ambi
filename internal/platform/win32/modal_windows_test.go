@@ -350,19 +350,22 @@ func TestWin32ModalPredicatesDialogOwnershipAndEmptyFlush(t *testing.T) {
 	}
 }
 
+type win32PanicPointerEvent struct {
+	id    int
+	phase platform.PointerPhase
+}
+
 type win32PanicPointerHandler struct {
 	recorder
 	panicOnce bool
-	cancels   int
+	events    []win32PanicPointerEvent
 }
 
 func (h *win32PanicPointerHandler) Pointer(e platform.PointerEvent) {
-	if e.Phase == platform.PointerCancel {
-		h.cancels++
-		if h.panicOnce {
-			h.panicOnce = false
-			panic("win32_pointer_cancel_boom")
-		}
+	h.events = append(h.events, win32PanicPointerEvent{id: e.PointerID, phase: e.Phase})
+	if e.Phase == platform.PointerCancel && h.panicOnce {
+		h.panicOnce = false
+		panic("win32_pointer_cancel_boom")
 	}
 }
 
@@ -412,15 +415,22 @@ func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
 		t.Fatal("win32PhasePendingFullScreen must report pending initial state")
 	}
 
-	// SetModalBlocked panic rollback: if pointer cancel panics mid-call, modalBlocked rolls back
-	// so retry reliably executes; unblocking with nil p does not panic.
+	// SetModalBlocked panic rollback: with two active contact pointers, panicking on
+	// the first PointerCancel rolls back modalBlocked while keeping remaining terminal
+	// events queued in pointers.entries; retrying SetModalBlocked(true) directly (with
+	// no manual refill) never duplicates pointer 1's Cancel and finishes emitting
+	// pointer 1's Leave plus pointer 2's Cancel and Leave.
 	h := &win32PanicPointerHandler{panicOnce: true}
 	pw := &window{
 		p:         p,
 		h:         h,
 		geomPhase: win32PhasePendingMaximized,
 	}
-	pw.pointers.entries = []win32PointerEntry{{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true}}
+	pw.pointers.touchPrimaryActive = true
+	pw.pointers.entries = []win32PointerEntry{
+		{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true, buttons: platform.PointerButtonsPrimary},
+		{osID: 2, pointerID: 2, typ: platform.PointerTouch, primary: false, inContact: true, buttons: platform.PointerButtonsPrimary},
+	}
 	var pv any
 	func() {
 		defer func() { pv = recover() }()
@@ -432,10 +442,19 @@ func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
 	if pw.modalBlocked {
 		t.Fatal("SetModalBlocked failed to roll back modalBlocked on panic")
 	}
-	pw.pointers.entries = []win32PointerEntry{{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true}}
+	if len(pw.pointers.entries) != 2 || pw.pointers.entries[0].isContact() || !pw.pointers.entries[1].isContact() {
+		t.Fatalf("entries after mid-cancel panic mismatch: %+v", pw.pointers.entries)
+	}
 	pw.SetModalBlocked(true)
-	if !pw.modalBlocked || h.cancels != 2 {
-		t.Fatalf("SetModalBlocked retry mismatch: blocked=%v cancels=%d", pw.modalBlocked, h.cancels)
+	wantEvents := []win32PanicPointerEvent{
+		{id: 1, phase: platform.PointerCancel},
+		{id: 1, phase: platform.PointerLeave},
+		{id: 2, phase: platform.PointerCancel},
+		{id: 2, phase: platform.PointerLeave},
+	}
+	if !pw.modalBlocked || len(pw.pointers.entries) != 0 || !slices.Equal(h.events, wantEvents) {
+		t.Fatalf("SetModalBlocked retry mismatch: blocked=%v remaining=%d events=%+v want=%+v",
+			pw.modalBlocked, len(pw.pointers.entries), h.events, wantEvents)
 	}
 	// Unblocking with w.p == nil and pending initial state must not panic.
 	pwNil := &window{
@@ -518,5 +537,52 @@ func TestWin32DeferredInitialStateModalAndGeometryGuards(t *testing.T) {
 	p.mu.Unlock()
 	if queued == 0 {
 		t.Fatal("handleActivate(WA_ACTIVE) did not post applyPendingInitialStateIfSafe for PendingFullScreen")
+	}
+
+	// First-show callback cancellation/override preserves cancellation across restorePhase.
+	wInitMax := &window{style: wsMaximizeBox, geomPhase: win32BeginFirstShowPhase(win32PhasePendingMaximized)}
+	wInitMax.SetMaximized(false)
+	if got := win32RestoreFirstShowPhase(wInitMax.geomPhase, win32PhasePendingMaximized); got != win32PhaseIdle {
+		t.Fatalf("first-show SetMaximized(false) restored to %v, want win32PhaseIdle", got)
+	}
+	wInitFS := &window{style: wsMaximizeBox, geomPhase: win32BeginFirstShowPhase(win32PhasePendingFullScreen)}
+	wInitFS.SetFullScreen(false)
+	if got := win32RestoreFirstShowPhase(wInitFS.geomPhase, win32PhasePendingFullScreen); got != win32PhaseIdle {
+		t.Fatalf("first-show SetFullScreen(false) restored to %v, want win32PhaseIdle", got)
+	}
+	wInitOverride := &window{style: wsMaximizeBox, geomPhase: win32BeginFirstShowPhase(win32PhasePendingFullScreen)}
+	wInitOverride.SetMaximized(true)
+	if got := win32RestoreFirstShowPhase(wInitOverride.geomPhase, win32PhasePendingFullScreen); got != win32PhaseIdle {
+		t.Fatalf("first-show SetMaximized(true) override restored to %v, want win32PhaseIdle", got)
+	}
+
+	// SetMaximized(false) and SetFullScreen(false) cancel pending phases even when hidden, modal-blocked, or minimized.
+	cancelGuards := []struct {
+		name         string
+		hidden       bool
+		modalBlocked bool
+		minimized    bool
+	}{
+		{"hidden", true, false, false},
+		{"modal_blocked", false, true, false},
+		{"minimized", false, false, true},
+	}
+	for _, g := range cancelGuards {
+		wUnmax := &window{
+			style: wsMaximizeBox, hidden: g.hidden, modalBlocked: g.modalBlocked, minimized: g.minimized,
+			geomPhase: win32PhasePendingMaximized,
+		}
+		wUnmax.SetMaximized(false)
+		if wUnmax.geomPhase != win32PhaseIdle {
+			t.Fatalf("%s SetMaximized(false) left geomPhase=%v, want win32PhaseIdle", g.name, wUnmax.geomPhase)
+		}
+		wExitFS := &window{
+			style: wsMaximizeBox, hidden: g.hidden, modalBlocked: g.modalBlocked, minimized: g.minimized,
+			geomPhase: win32PhasePendingFullScreen,
+		}
+		wExitFS.SetFullScreen(false)
+		if wExitFS.geomPhase != win32PhaseIdle {
+			t.Fatalf("%s SetFullScreen(false) left geomPhase=%v, want win32PhaseIdle", g.name, wExitFS.geomPhase)
+		}
 	}
 }

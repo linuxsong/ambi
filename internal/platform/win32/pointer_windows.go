@@ -264,22 +264,26 @@ func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 	}
 }
 
-// cancelAllPointers retires every active touch and pen session before invoking
-// any callback. When called from retire (closing == true), all drained events
-// are still delivered before Handler.Closed runs; otherwise dispatch stops if
-// a callback closes the window reentrantly.
+// cancelAllPointers retires every active touch and pen session one terminal
+// event at a time, mutating entry state before each callback so a reentrant or
+// panicking handler never duplicates an already-delivered event and a retry
+// continues cleanly from the remaining terminal events. When called from retire
+// (closing == true), all pending events are still delivered before Handler.Closed
+// runs; otherwise dispatch stops if a callback closes the window reentrantly.
 func (w *window) cancelAllPointers(closing bool) {
 	if len(w.pointers.entries) == 0 {
 		return
 	}
-	var buf [16]platform.PointerEvent
-	events := w.pointers.drainAll(buf[:0], w.mods())
-	for i := range events {
+	for {
 		if !closing && w.closed {
 			return
 		}
+		ev, ok := w.pointers.popNextTerminalEvent(w.mods())
+		if !ok {
+			return
+		}
 		w.p.enterUI()
-		w.h.Pointer(events[i])
+		w.h.Pointer(ev)
 		w.p.leaveUI()
 	}
 }

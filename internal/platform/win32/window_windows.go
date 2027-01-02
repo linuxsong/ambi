@@ -772,7 +772,7 @@ func (w *window) handleDPIChanged(wParam, lParam uintptr) {
 		w.panel.handleDPIChanged()
 		return
 	}
-	if w.geomPhase == win32PhaseInitializing {
+	if w.geomPhase.isInitializing() {
 		return
 	}
 	pending, outermost := w.applyDPIChanged(lParam)
@@ -1507,12 +1507,12 @@ func (w *window) showWindow(activate bool) {
 	wasHidden := w.hidden
 	firstShow := wasHidden && w.savedPlacement == ""
 	prevPhase := w.geomPhase
-	if firstShow && prevPhase != win32PhaseFullScreen {
-		w.geomPhase = win32PhaseInitializing
+	if firstShow {
+		w.geomPhase = win32BeginFirstShowPhase(prevPhase)
 	}
 	restorePhase := func() {
-		if firstShow && w.geomPhase == win32PhaseInitializing {
-			w.geomPhase = prevPhase
+		if firstShow {
+			w.geomPhase = win32RestoreFirstShowPhase(w.geomPhase, prevPhase)
 		}
 	}
 	showAborted := func() bool {
@@ -1592,7 +1592,7 @@ func (w *window) Hide() {
 	if w.closed || w.hidden {
 		return
 	}
-	initializing := w.geomPhase == win32PhaseInitializing
+	initializing := w.geomPhase.isInitializing()
 	if w.geomPhase.isPending() {
 		w.geomPhase = win32PhaseIdle
 	}
@@ -1623,7 +1623,7 @@ func (w *window) Hide() {
 	}
 	w.hidden = true
 	w.clearAccessibilityAnnouncements()
-	if initializing && w.geomPhase == win32PhaseInitializing {
+	if initializing && w.geomPhase.isInitializing() {
 		w.geomPhase = win32PhaseIdle
 	}
 	w.cancelAllPointers(false)

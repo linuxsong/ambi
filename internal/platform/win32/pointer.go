@@ -778,6 +778,38 @@ func (s *win32PointerState) cancelByOSID(osID uint32, mods platform.Modifiers, a
 	return s.retireAt(idx, mods, at)
 }
 
+func (s *win32PointerState) hasActiveTouchContact() bool {
+	for i := range s.entries {
+		if s.entries[i].typ == platform.PointerTouch && s.entries[i].isContact() {
+			return true
+		}
+	}
+	return false
+}
+
+// popNextTerminalEvent retires one terminal event from the oldest active
+// touch/pen entry, mutating state before returning the event so reentrant or
+// panicking callbacks never duplicate an already-emitted event and retries
+// resume cleanly at the next pending terminal event.
+func (s *win32PointerState) popNextTerminalEvent(mods platform.Modifiers) (platform.PointerEvent, bool) {
+	if len(s.entries) == 0 {
+		return platform.PointerEvent{}, false
+	}
+	entry := &s.entries[0]
+	if entry.isContact() {
+		ev := cancelEventForEntry(*entry, mods, time.Time{})
+		entry.inContact = false
+		entry.buttons = 0
+		s.resetClicksFor(entry.typ)
+		if entry.typ == platform.PointerTouch && !s.hasActiveTouchContact() {
+			s.touchPrimaryActive = false
+		}
+		return ev, true
+	}
+	old := s.removeAt(0)
+	return leaveEventForEntry(old, mods, time.Time{}), true
+}
+
 // drainAll retires every active touch and pen entry before any user callback
 // runs and appends their terminal events ([PointerCancel, PointerLeave] for
 // contacts, [PointerLeave] for hovering pens) to dst.

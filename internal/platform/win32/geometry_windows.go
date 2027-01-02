@@ -98,65 +98,59 @@ func (w *window) State() platform.WindowState {
 
 // SetMaximized implements platform.GeometryWindow.
 func (w *window) SetMaximized(maximized bool) {
-	if w.closed || w.panel != nil || w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized {
+	if w.closed || w.panel != nil {
 		return
 	}
-	if maximized {
-		if !w.canMaximize() {
+	if !maximized {
+		w.geomPhase = win32CancelPendingOnUnmaximize(w.geomPhase)
+		if w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized {
 			return
 		}
-		if w.geomPhase == win32PhasePendingReenterFullScreen ||
-			w.geomPhase == win32PhasePendingMaximized ||
-			w.geomPhase == win32PhasePendingFullScreen {
-			w.geomPhase = win32PhaseIdle
-		}
-		if w.geomPhase.isFullScreen() {
-			w.exitFullScreen(true)
+		if w.geomPhase.isFullScreen() || call(procIsZoomed, w.hwnd) == 0 {
 			return
 		}
-		if call(procIsZoomed, w.hwnd) != 0 {
-			return
-		}
-		call(procShowWindow, w.hwnd, swShowMaximized)
+		call(procShowWindow, w.hwnd, swRestore)
 		return
 	}
-	if w.geomPhase == win32PhasePendingReenterFullScreen || w.geomPhase == win32PhasePendingMaximized {
-		w.geomPhase = win32PhaseIdle
-	}
-	if w.geomPhase.isFullScreen() || call(procIsZoomed, w.hwnd) == 0 {
+	if w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized || !w.canMaximize() {
 		return
 	}
-	call(procShowWindow, w.hwnd, swRestore)
+	w.geomPhase = win32CancelPendingOnMaximize(w.geomPhase)
+	if w.geomPhase.isFullScreen() {
+		w.exitFullScreen(true)
+		return
+	}
+	if call(procIsZoomed, w.hwnd) != 0 {
+		return
+	}
+	call(procShowWindow, w.hwnd, swShowMaximized)
 }
 
 // SetFullScreen implements platform.GeometryWindow.
 func (w *window) SetFullScreen(fullScreen bool) {
-	if w.closed || w.panel != nil || w.hidden || w.currentState() == platform.WindowStateMinimized {
+	if w.closed || w.panel != nil {
 		return
 	}
-	if fullScreen {
-		if w.modalBlocked || !w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
+	if !fullScreen {
+		if next, handled := win32CancelPendingOnExitFullScreen(w.geomPhase); handled {
+			w.geomPhase = next
 			return
 		}
-		if w.geomPhase.exitingFullScreen() {
-			w.geomPhase = win32PhaseExitingReenterFullScreen
+		if w.hidden || w.currentState() == platform.WindowStateMinimized || !w.geomPhase.isFullScreen() {
 			return
 		}
-		w.enterFullScreen(true)
+		w.exitFullScreen(w.savedRestore.wasMaximized())
 		return
 	}
-	switch w.geomPhase {
-	case win32PhaseExitingReenterFullScreen:
-		w.geomPhase = win32PhaseExitingFullScreen
-		return
-	case win32PhasePendingReenterFullScreen, win32PhasePendingFullScreen:
-		w.geomPhase = win32PhaseIdle
+	if w.hidden || w.modalBlocked || w.currentState() == platform.WindowStateMinimized ||
+		!w.canFullScreen() || w.geomPhase.fullScreenStyleActive() {
 		return
 	}
-	if !w.geomPhase.isFullScreen() {
+	if w.geomPhase.exitingFullScreen() {
+		w.geomPhase = win32PhaseExitingReenterFullScreen
 		return
 	}
-	w.exitFullScreen(w.savedRestore.wasMaximized())
+	w.enterFullScreen(true)
 }
 
 // Placement implements platform.GeometryWindow.
@@ -356,7 +350,7 @@ func (w *window) applyRestorePlacementBeforeShow(placementStr string, keepExisti
 }
 
 func (w *window) refreshPlacement() {
-	if w.closed || w.panel != nil || w.hwnd == 0 || w.geomPhase == win32PhaseInitializing {
+	if w.closed || w.panel != nil || w.hwnd == 0 || w.geomPhase.isInitializing() {
 		return
 	}
 	if w.hidden {

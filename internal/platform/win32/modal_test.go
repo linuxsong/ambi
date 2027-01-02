@@ -314,6 +314,8 @@ func TestWin32ShouldApplyDeferredInitialState(t *testing.T) {
 		{"idle_phase", win32PhaseIdle, true, true, false, false, false},
 		{"fullscreen_active_phase", win32PhaseFullScreen, true, true, false, false, false},
 		{"initializing_phase", win32PhaseInitializing, true, true, false, false, false},
+		{"initializing_pending_max_phase", win32PhaseInitializingPendingMaximized, true, true, false, false, false},
+		{"initializing_pending_fs_phase", win32PhaseInitializingPendingFullScreen, true, true, false, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -322,5 +324,164 @@ func TestWin32ShouldApplyDeferredInitialState(t *testing.T) {
 					tc.phase, tc.isForeground, tc.canMax, tc.iconic, tc.inSizeMove, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestWin32FirstShowAndPendingCancelStates(t *testing.T) {
+	// isInitializing and suppressingCallbacks cover all three initializing variants.
+	for _, p := range []win32GeometryPhase{
+		win32PhaseInitializing,
+		win32PhaseInitializingPendingMaximized,
+		win32PhaseInitializingPendingFullScreen,
+	} {
+		if !p.isInitializing() || !p.suppressingCallbacks() {
+			t.Fatalf("state %v must report isInitializing=true and suppressingCallbacks=true", p)
+		}
+	}
+	if win32PhaseIdle.isInitializing() || win32PhasePendingMaximized.isInitializing() || win32PhaseFullScreen.isInitializing() {
+		t.Fatal("non-initializing state unexpectedly reported isInitializing=true")
+	}
+
+	// Begin/restore round-trips with and without callback cancellation/override.
+	beginCases := []struct {
+		prev, want win32GeometryPhase
+	}{
+		{win32PhaseFullScreen, win32PhaseFullScreen},
+		{win32PhasePendingMaximized, win32PhaseInitializingPendingMaximized},
+		{win32PhasePendingFullScreen, win32PhaseInitializingPendingFullScreen},
+		{win32PhaseIdle, win32PhaseInitializing},
+		{win32PhasePendingReenterFullScreen, win32PhaseInitializing},
+	}
+	for _, tc := range beginCases {
+		if got := win32BeginFirstShowPhase(tc.prev); got != tc.want {
+			t.Fatalf("win32BeginFirstShowPhase(%v) = %v, want %v", tc.prev, got, tc.want)
+		}
+	}
+
+	restoreCases := []struct {
+		name            string
+		cur, prev, want win32GeometryPhase
+	}{
+		{"keep_pending_max", win32PhaseInitializingPendingMaximized, win32PhasePendingMaximized, win32PhasePendingMaximized},
+		{"keep_pending_fs", win32PhaseInitializingPendingFullScreen, win32PhasePendingFullScreen, win32PhasePendingFullScreen},
+		{"canceled_pending_max", win32PhaseInitializing, win32PhasePendingMaximized, win32PhaseIdle},
+		{"canceled_pending_fs", win32PhaseInitializing, win32PhasePendingFullScreen, win32PhaseIdle},
+		{"unchanged_idle", win32PhaseInitializing, win32PhaseIdle, win32PhaseIdle},
+		{"unchanged_pending_reenter", win32PhaseInitializing, win32PhasePendingReenterFullScreen, win32PhasePendingReenterFullScreen},
+		{"entered_fullscreen_during_show", win32PhaseFullScreen, win32PhasePendingMaximized, win32PhaseFullScreen},
+	}
+	for _, tc := range restoreCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := win32RestoreFirstShowPhase(tc.cur, tc.prev); got != tc.want {
+				t.Fatalf("win32RestoreFirstShowPhase(%v, %v) = %v, want %v", tc.cur, tc.prev, got, tc.want)
+			}
+		})
+	}
+
+	// Pure pending cancel transitions for SetMaximized(false), SetMaximized(true), SetFullScreen(false).
+	if got := win32CancelPendingOnUnmaximize(win32PhasePendingMaximized); got != win32PhaseIdle {
+		t.Fatalf("unmaximize PendingMaximized = %v, want Idle", got)
+	}
+	if got := win32CancelPendingOnUnmaximize(win32PhasePendingReenterFullScreen); got != win32PhaseIdle {
+		t.Fatalf("unmaximize PendingReenterFullScreen = %v, want Idle", got)
+	}
+	if got := win32CancelPendingOnUnmaximize(win32PhaseInitializingPendingMaximized); got != win32PhaseInitializing {
+		t.Fatalf("unmaximize InitializingPendingMaximized = %v, want Initializing", got)
+	}
+	if got := win32CancelPendingOnUnmaximize(win32PhasePendingFullScreen); got != win32PhasePendingFullScreen {
+		t.Fatalf("unmaximize must preserve PendingFullScreen, got %v", got)
+	}
+
+	for _, p := range []win32GeometryPhase{win32PhasePendingReenterFullScreen, win32PhasePendingMaximized, win32PhasePendingFullScreen} {
+		if got := win32CancelPendingOnMaximize(p); got != win32PhaseIdle {
+			t.Fatalf("maximize %v = %v, want Idle", p, got)
+		}
+	}
+	for _, p := range []win32GeometryPhase{win32PhaseInitializingPendingMaximized, win32PhaseInitializingPendingFullScreen} {
+		if got := win32CancelPendingOnMaximize(p); got != win32PhaseInitializing {
+			t.Fatalf("maximize %v = %v, want Initializing", p, got)
+		}
+	}
+	if got := win32CancelPendingOnMaximize(win32PhaseFullScreen); got != win32PhaseFullScreen {
+		t.Fatalf("maximize FullScreen = %v, want FullScreen", got)
+	}
+
+	if next, ok := win32CancelPendingOnExitFullScreen(win32PhaseExitingReenterFullScreen); !ok || next != win32PhaseExitingFullScreen {
+		t.Fatalf("exitFS ExitingReenterFullScreen = (%v, %v), want (ExitingFullScreen, true)", next, ok)
+	}
+	if next, ok := win32CancelPendingOnExitFullScreen(win32PhasePendingFullScreen); !ok || next != win32PhaseIdle {
+		t.Fatalf("exitFS PendingFullScreen = (%v, %v), want (Idle, true)", next, ok)
+	}
+	if next, ok := win32CancelPendingOnExitFullScreen(win32PhasePendingReenterFullScreen); !ok || next != win32PhaseIdle {
+		t.Fatalf("exitFS PendingReenterFullScreen = (%v, %v), want (Idle, true)", next, ok)
+	}
+	if next, ok := win32CancelPendingOnExitFullScreen(win32PhaseInitializingPendingFullScreen); !ok || next != win32PhaseInitializing {
+		t.Fatalf("exitFS InitializingPendingFullScreen = (%v, %v), want (Initializing, true)", next, ok)
+	}
+	if next, ok := win32CancelPendingOnExitFullScreen(win32PhaseFullScreen); ok || next != win32PhaseFullScreen {
+		t.Fatalf("exitFS FullScreen = (%v, %v), want (FullScreen, false)", next, ok)
+	}
+}
+
+func TestWin32PointerPopNextTerminalEventResumeAndZeroAlloc(t *testing.T) {
+	var s win32PointerState
+	s.touchPrimaryActive = true
+	s.entries = []win32PointerEntry{
+		{osID: 1, pointerID: 11, typ: platform.PointerTouch, primary: true, inContact: true, buttons: platform.PointerButtonsPrimary},
+		{osID: 2, pointerID: 12, typ: platform.PointerTouch, primary: false, inContact: true, buttons: platform.PointerButtonsPrimary},
+		{osID: 3, pointerID: 13, typ: platform.PointerPen, primary: true, inContact: false},
+	}
+
+	// Step 1: pop first contact's Cancel; entry stays in entries[0] with contact cleared so retry emits Leave next.
+	ev1, ok := s.popNextTerminalEvent(platform.ModShift)
+	if !ok || ev1.PointerID != 11 || ev1.Phase != platform.PointerCancel || ev1.Mods != platform.ModShift {
+		t.Fatalf("step 1 = (%+v, %v), want pointer 11 Cancel", ev1, ok)
+	}
+	if len(s.entries) != 3 || s.entries[0].isContact() || !s.touchPrimaryActive {
+		t.Fatalf("state after step 1 mismatch: len=%d contact0=%v touchPrimary=%v",
+			len(s.entries), s.entries[0].isContact(), s.touchPrimaryActive)
+	}
+
+	// Step 2 (simulating retry after panic in step 1 callback): emits Leave for pointer 11, never re-emits Cancel.
+	ev2, ok := s.popNextTerminalEvent(platform.ModShift)
+	if !ok || ev2.PointerID != 11 || ev2.Phase != platform.PointerLeave {
+		t.Fatalf("step 2 = (%+v, %v), want pointer 11 Leave", ev2, ok)
+	}
+	// Step 3: Cancel for pointer 12 clears touchPrimaryActive (no remaining touch contact).
+	ev3, ok := s.popNextTerminalEvent(0)
+	if !ok || ev3.PointerID != 12 || ev3.Phase != platform.PointerCancel || s.touchPrimaryActive {
+		t.Fatalf("step 3 = (%+v, %v, touchPrimary=%v), want pointer 12 Cancel and touchPrimary=false",
+			ev3, ok, s.touchPrimaryActive)
+	}
+	// Step 4: Leave for pointer 12.
+	ev4, ok := s.popNextTerminalEvent(0)
+	if !ok || ev4.PointerID != 12 || ev4.Phase != platform.PointerLeave {
+		t.Fatalf("step 4 = (%+v, %v), want pointer 12 Leave", ev4, ok)
+	}
+	// Step 5: Hovering pen emits only Leave.
+	ev5, ok := s.popNextTerminalEvent(0)
+	if !ok || ev5.PointerID != 13 || ev5.Phase != platform.PointerLeave {
+		t.Fatalf("step 5 = (%+v, %v), want pointer 13 Leave", ev5, ok)
+	}
+	// Step 6: Empty returns false.
+	if _, ok := s.popNextTerminalEvent(0); ok || len(s.entries) != 0 {
+		t.Fatalf("step 6 expected empty state: ok=%v len=%d", ok, len(s.entries))
+	}
+
+	// Zero-allocation invariant for popNextTerminalEvent.
+	s.entries = make([]win32PointerEntry, 0, 2)
+	allocs := testing.AllocsPerRun(20, func() {
+		s.entries = append(s.entries[:0],
+			win32PointerEntry{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true},
+		)
+		s.touchPrimaryActive = true
+		for {
+			if _, ok := s.popNextTerminalEvent(0); !ok {
+				break
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("popNextTerminalEvent allocated %v times, want 0", allocs)
 	}
 }

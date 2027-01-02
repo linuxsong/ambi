@@ -223,6 +223,7 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 	t.Run("controller_commands_pending_priority_and_scroll_chain", func(t *testing.T) {
 		st := NewTextFieldState(makeNumberedLines(40))
 		ctrl := NewScrollController()
+		deadState := NewTextFieldState("x\ny\nz\nw\nu\nv")
 		deadCtrl := NewScrollController()
 		outerCtrl := NewScrollController()
 		chainMode := NewState(ScrollChainPropagate)
@@ -254,7 +255,7 @@ func TestEditableMultiLineScrollContainerAndController(t *testing.T) {
 			)
 			if mountDead.Get(cx) {
 				kids = append(kids, EditableText(EditableTextSpec{
-					State:            NewTextFieldState("x\ny\nz\nw\nu\nv"),
+					State:            deadState,
 					LineLimits:       MultiLine(2, 2),
 					ScrollController: deadCtrl,
 				}).ID("dead_ed").Style(NewStyle().Width(100).Height(40).Build()))

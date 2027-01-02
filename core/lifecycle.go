@@ -392,6 +392,16 @@ func (p *framePipeline) recordVerifyErr(err error) {
 	}
 }
 
+func (p *framePipeline) verifyErr() error {
+	if p == nil {
+		return nil
+	}
+	if p.firstVerifyErr != nil {
+		return p.firstVerifyErr
+	}
+	return p.lastVerifyErr
+}
+
 func (p *framePipeline) runIdleOracleCheck() {
 	preTree := clonePreFrameTree(p.tree)
 	now := p.oracleNow()

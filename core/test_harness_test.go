@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"math"
 	"testing"
 
@@ -180,13 +181,10 @@ func buildTestCore(tb testing.TB, spec testCoreSpec) *headlessCore {
 }
 
 func lastVerifyErrOf(hc *headlessCore) error {
-	if hc == nil || hc.win == nil || hc.win.pipeline == nil {
+	if hc == nil || hc.win == nil {
 		return nil
 	}
-	if hc.win.pipeline.firstVerifyErr != nil {
-		return hc.win.pipeline.firstVerifyErr
-	}
-	return hc.win.pipeline.lastVerifyErr
+	return hc.win.pipeline.verifyErr()
 }
 
 // assertLastVerifyClean fails immediately if any verified frame recorded an
@@ -386,14 +384,33 @@ func TestTestCoreHarnessStratificationAndOptions(t *testing.T) {
 		}
 
 		// Restore external variable so Frame 3's single-frame lastVerifyErr clears,
-		// while sticky firstVerifyErr / lastVerifyErrOf still reports the earlier failure.
+		// while sticky firstVerifyErr remains visible across lastVerifyErrOf,
+		// VerifyIncremental, and Errors() before and after Close().
+		firstErr := hc.win.pipeline.firstVerifyErr
 		extWidth = 20
 		hc.Frame()
 		if hc.win.pipeline.lastVerifyErr != nil {
 			t.Fatalf("expected clean frame to clear single-frame lastVerifyErr, got %v", hc.win.pipeline.lastVerifyErr)
 		}
-		if lastVerifyErrOf(hc) == nil {
-			t.Fatal("sticky firstVerifyErr was lost after subsequent clean frame")
+		if got := lastVerifyErrOf(hc); !errors.Is(got, firstErr) {
+			t.Fatalf("lastVerifyErrOf = %v, want sticky %v", got, firstErr)
+		}
+		if got := hc.VerifyIncremental(); !errors.Is(got, firstErr) {
+			t.Fatalf("VerifyIncremental after clean frame = %v, want sticky %v", got, firstErr)
+		}
+		if errs := hc.Errors(); len(errs) != 1 || !errors.Is(errs[0], firstErr) {
+			t.Fatalf("live Errors() after clean frame = %v, want [%v]", errs, firstErr)
+		}
+		hc.Close()
+		if errs := hc.Errors(); len(errs) != 1 || !errors.Is(errs[0], firstErr) {
+			t.Fatalf("closed Errors() after clean frame = %v, want [%v]", errs, firstErr)
+		}
+		if (*framePipeline)(nil).verifyErr() != nil {
+			t.Fatal("nil framePipeline.verifyErr() must return nil")
+		}
+		lastOnlyErr := errors.New("last-only verify error")
+		if got := (&framePipeline{lastVerifyErr: lastOnlyErr}).verifyErr(); !errors.Is(got, lastOnlyErr) {
+			t.Fatalf("verifyErr fallback to lastVerifyErr = %v, want %v", got, lastOnlyErr)
 		}
 	})
 }

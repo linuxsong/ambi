@@ -12,6 +12,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 // publishAXNow stages root and synchronously activates/flushes the built-in
@@ -29,8 +30,29 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 	t.Helper()
 	seen := map[axKey]bool{}
 	expectedRegistry := 0
-	var walk func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID) []objc.ID
-	walk = func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID) []objc.ID {
+	var expandTableKids func(nodes []*platform.AXNode, tp *axplan.TablePlan, visiting map[*platform.AXNode]struct{}, depth int, out *[]*platform.AXNode)
+	expandTableKids = func(nodes []*platform.AXNode, tp *axplan.TablePlan, visiting map[*platform.AXNode]struct{}, depth int, out *[]*platform.AXNode) {
+		if depth > axplan.MaxTableWalkDepth {
+			return
+		}
+		for _, c := range nodes {
+			if c == nil {
+				continue
+			}
+			if _, dup := visiting[c]; dup {
+				continue
+			}
+			if c == tp.DataList || tp.IsNeutralWrapper(c) {
+				visiting[c] = struct{}{}
+				expandTableKids(c.Children, tp, visiting, depth+1, out)
+				delete(visiting, c)
+				continue
+			}
+			*out = append(*out, c)
+		}
+	}
+	var walk func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID, tp *axplan.TablePlan, visiting map[*platform.AXNode]struct{}, depth int) []objc.ID
+	walk = func(nodes []*platform.AXNode, parentKey axKey, parent objc.ID, tp *axplan.TablePlan, visiting map[*platform.AXNode]struct{}, depth int) []objc.ID {
 		var els []objc.ID
 		for i, n := range nodes {
 			key := nodeKey(n, parentKey, i)
@@ -71,21 +93,33 @@ func checkAXElements(t *testing.T, w *window, root *platform.AXNode) {
 				t.Errorf("%v: parent %#x, want %#x", key, got, parent)
 			}
 			kids := n.Children
-			if isTableContainerRole(n.Role) {
-				plan := buildAXTablePlan(n, 0, 0, axClip{})
-				kids = make([]*platform.AXNode, len(plan.children))
-				for j, tc := range plan.children {
-					kids[j] = tc.node
-				}
+			var childTP *axplan.TablePlan
+			var childVisiting map[*platform.AXNode]struct{}
+			childDepth := 0
+			switch {
+			case isDarwinTableContainer(n):
+				plan := axplan.PlanTable(n)
+				childTP = &plan
+				childVisiting = map[*platform.AXNode]struct{}{n: {}}
+				kids = nil
+				expandTableKids(n.Children, childTP, childVisiting, 0, &kids)
+			case tp != nil && tp.IsRetainedWrapper(n):
+				childTP = tp
+				childVisiting = visiting
+				childDepth = depth + 1
+				visiting[n] = struct{}{}
+				kids = nil
+				expandTableKids(n.Children, tp, visiting, childDepth, &kids)
+				delete(visiting, n)
 			}
-			want := walk(kids, key, el)
+			want := walk(kids, key, el, childTP, childVisiting, childDepth)
 			if got := axArray(send(el, "accessibilityChildren")); !slices.Equal(got, want) {
 				t.Errorf("%v: children %v, want %v", key, got, want)
 			}
 		}
 		return els
 	}
-	want := walk(root.Children, axKey{}, w.view)
+	want := walk(root.Children, axKey{}, w.view, nil, nil, 0)
 	if got := axArray(send(w.view, "accessibilityChildren")); !slices.Equal(got, want) {
 		t.Errorf("content view children %v, want %v", got, want)
 	}

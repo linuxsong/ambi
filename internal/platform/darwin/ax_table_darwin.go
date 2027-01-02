@@ -8,13 +8,8 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
-
-// axTablePos holds table-resolved row and column coordinates for rows and cells.
-type axTablePos struct {
-	hasRow, hasCol bool
-	rowIdx, colIdx int
-}
 
 // axTableState stores published table counts and selected row keys for change
 // notifications without retaining Objective-C element pointers across publishes.
@@ -24,82 +19,25 @@ type axTableState struct {
 	selectedKeys       []axKey
 }
 
-// axTableChild is a flattened direct child of a table or treegrid after
-// unwrapping layout containers, carrying the effective scroll offset, clip,
-// and resolved row position from its original container chain.
-type axTableChild struct {
+type axTableRowEntry struct {
 	node     *platform.AXNode
-	dx, dy   float32
-	clip     axClip
-	rowPos   axTablePos
+	key      axKey
+	el       objc.ID
 	isHeader bool
 }
 
-// axTablePlan holds the flattened children, counts, and delegated focus state
-// derived from a table or treegrid node.
-type axTablePlan struct {
-	children      []axTableChild
-	rowCount      int
-	colCount      int
-	focused       bool
-	focusActiveID string
+// axTableCtx holds stack-scoped state while publishing a table container and
+// its retained semantic wrappers, keeping axInfo free of table-walk fields.
+type axTableCtx struct {
+	plan       axplan.TablePlan
+	ctx        axCollectionCtx
+	headerRows map[*platform.AXNode]bool
+	rows       []axTableRowEntry
+	visiting   map[*platform.AXNode]struct{}
 }
 
-type axTablePlanBuilder struct {
-	children      []axTableChild
-	dataList      *platform.AXNode
-	headerCount   int
-	headerCols    int
-	realizedCols  int
-	focused       bool
-	focusActiveID string
-	trackSel      bool
-	selectedCount int
-	singleSelID   string
-}
-
-func isTableContainerRole(role string) bool {
-	return role == "table" || role == "treegrid"
-}
-
-func isTableCellRole(role string) bool {
-	return role == "cell" || role == "gridcell" || role == "columnheader"
-}
-
-func hasTableContent(n *platform.AXNode, allowList bool) bool {
-	for _, c := range n.Children {
-		if c == nil {
-			continue
-		}
-		switch c.Role {
-		case "row":
-			return true
-		case "list":
-			if allowList {
-				return true
-			}
-		case "group", "scrollarea":
-			if hasTableContent(c, allowList) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func axTableCellCounts(row *platform.AXNode) (headings, cells int) {
-	for _, part := range row.Children {
-		if part == nil {
-			continue
-		}
-		switch part.Role {
-		case "columnheader":
-			headings++
-		case "cell", "gridcell":
-			cells++
-		}
-	}
-	return headings, cells
+func isDarwinTableContainer(n *platform.AXNode) bool {
+	return n != nil && axplan.IsTableContainerRole(n.Role) && !(n.Role == "grid" && n.GridView)
 }
 
 func advanceTableSpace(c *platform.AXNode, dx, dy float32, clip axClip) (float32, float32, axClip) {
@@ -109,182 +47,109 @@ func advanceTableSpace(c *platform.AXNode, dx, dy float32, clip axClip) (float32
 	return dx + c.ShiftX, dy + c.ShiftY, clip.childClipFor(c)
 }
 
-func (b *axTablePlanBuilder) scan(nodes []*platform.AXNode, dx, dy float32, clip axClip, inDataList bool) {
+func newAXTableCtx(table *platform.AXNode, ctx axCollectionCtx) axTableCtx {
+	plan := axplan.PlanTable(table)
+	var headers map[*platform.AXNode]bool
+	if plan.HeaderCount > 0 {
+		headers = make(map[*platform.AXNode]bool, plan.HeaderCount)
+		for i := range plan.Children {
+			if tc := &plan.Children[i]; tc.IsHeader && tc.Node != nil {
+				headers[tc.Node] = true
+			}
+		}
+	}
+	return axTableCtx{
+		plan:       plan,
+		ctx:        ctx,
+		headerRows: headers,
+		visiting:   map[*platform.AXNode]struct{}{table: {}},
+	}
+}
+
+func (w *window) axTableChildren(nodes []*platform.AXNode, prevKids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, tctx *axTableCtx, depth int, pub *axPublish) ([]axKid, bool) {
+	clearPlacedStandIns(&w.ax, prevKids, parentKey)
+	var out []axKid
+	w.appendAXTableKids(nodes, parentKey, parent, dx, dy, clip, tctx, depth, &out, pub)
+	return out, w.diffAXKids(out, prevKids, parentKey, pub)
+}
+
+func (w *window) appendAXTableKids(nodes []*platform.AXNode, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, tctx *axTableCtx, depth int, out *[]axKid, pub *axPublish) {
+	if depth > axplan.MaxTableWalkDepth {
+		return
+	}
 	for _, c := range nodes {
 		if c == nil {
 			continue
 		}
-		switch c.Role {
-		case "list":
-			if b.dataList != nil {
-				b.children = append(b.children, axTableChild{node: c, dx: dx, dy: dy, clip: clip})
-				continue
-			}
-			b.dataList = c
-			if !b.focused && c.Focused {
-				b.focused = true
-				b.focusActiveID = c.ActiveDescendantID
-				b.trackSel = c.ActiveDescendantID == "" && !c.Multiselectable
-			}
-			cdx, cdy, cclip := advanceTableSpace(c, dx, dy, clip)
-			b.scan(c.Children, cdx, cdy, cclip, true)
-		case "group", "scrollarea":
-			if !hasTableContent(c, b.dataList == nil) {
-				b.children = append(b.children, axTableChild{node: c, dx: dx, dy: dy, clip: clip})
-				continue
-			}
-			cdx, cdy, cclip := advanceTableSpace(c, dx, dy, clip)
-			b.scan(c.Children, cdx, cdy, cclip, inDataList)
-		case "row":
-			b.addRow(c, dx, dy, clip, inDataList)
-		default:
-			b.children = append(b.children, axTableChild{node: c, dx: dx, dy: dy, clip: clip})
-		}
-	}
-}
-
-func (b *axTablePlanBuilder) addRow(row *platform.AXNode, dx, dy float32, clip axClip, inDataList bool) {
-	headings, cells := axTableCellCounts(row)
-	isHeader := b.dataList == nil && headings > 0
-	var pos axTablePos
-	if isHeader {
-		pos = axTablePos{hasRow: true, rowIdx: b.headerCount}
-		b.headerCount++
-		b.headerCols = max(b.headerCols, headings)
-	} else {
-		b.realizedCols = max(b.realizedCols, cells)
-		if inDataList && b.trackSel && row.Selected && row.ID != "" {
-			b.selectedCount++
-			b.singleSelID = row.ID
-		}
-	}
-	b.children = append(b.children, axTableChild{
-		node:     row,
-		dx:       dx,
-		dy:       dy,
-		clip:     clip,
-		rowPos:   pos,
-		isHeader: isHeader,
-	})
-}
-
-func (b *axTablePlanBuilder) finalize(table *platform.AXNode) axTablePlan {
-	dataSeq := 0
-	for i := range b.children {
-		tc := &b.children[i]
-		if tc.node == nil || tc.node.Role != "row" || tc.isHeader {
+		if _, seen := tctx.visiting[c]; seen {
 			continue
 		}
-		rowIdx := b.headerCount + dataSeq
-		if tc.node.RowIndex != nil && *tc.node.RowIndex >= 0 {
-			rowIdx = *tc.node.RowIndex
-		} else if tc.node.Index != nil && *tc.node.Index >= 0 {
-			rowIdx = b.headerCount + *tc.node.Index
-		}
-		tc.rowPos = axTablePos{hasRow: true, rowIdx: rowIdx}
-		dataSeq++
+		w.appendAXTableChild(c, parentKey, parent, dx, dy, clip, tctx, depth, out, pub)
 	}
-	plan := axTablePlan{
-		children: b.children,
-		colCount: b.resolveColCount(table),
-		rowCount: b.resolveRowCount(table, b.headerCount+dataSeq),
-	}
-	switch {
-	case table.Focused:
-		plan.focused = true
-		plan.focusActiveID = table.ActiveDescendantID
-	case b.focused:
-		plan.focused = true
-		plan.focusActiveID = b.focusActiveID
-		if plan.focusActiveID == "" && b.trackSel && b.selectedCount == 1 {
-			plan.focusActiveID = b.singleSelID
-		}
-	}
-	return plan
 }
 
-func (b *axTablePlanBuilder) resolveColCount(table *platform.AXNode) int {
-	if table.ColumnCount != nil && *table.ColumnCount >= 0 {
-		return *table.ColumnCount
+func (w *window) appendAXTableChild(c *platform.AXNode, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, tctx *axTableCtx, depth int, out *[]axKid, pub *axPublish) {
+	if c == tctx.plan.DataList || tctx.plan.IsNeutralWrapper(c) {
+		tctx.visiting[c] = struct{}{}
+		cdx, cdy, cclip := advanceTableSpace(c, dx, dy, clip)
+		w.appendAXTableKids(c.Children, parentKey, parent, cdx, cdy, cclip, tctx, depth+1, out, pub)
+		delete(tctx.visiting, c)
+		return
 	}
-	if b.headerCols > 0 {
-		return b.headerCols
+	key := nodeKey(c, parentKey, len(*out))
+	if v := pub.standIn(c); v != 0 {
+		*out = append(*out, axKid{key: key, el: v, standIn: true})
+		recordPlacedStandIn(&w.ax, c.ID, parentKey)
+		return
 	}
-	return b.realizedCols
+	if tctx.plan.IsRetainedWrapper(c) {
+		tctx.visiting[c] = struct{}{}
+		el := w.axElement(c, key, parentKey, parent, dx, dy, clip, axCtxNone, axplan.CellPos{}, tctx, depth+1, pub)
+		delete(tctx.visiting, c)
+		if el != 0 {
+			*out = append(*out, axKid{key: key, el: el})
+		}
+		return
+	}
+	childCtx := axCtxNone
+	var rowPos axplan.CellPos
+	if c.Role == "row" {
+		childCtx = tctx.ctx
+		rowPos = tctx.plan.RowPos[c]
+	}
+	el := w.axElement(c, key, parentKey, parent, dx, dy, clip, childCtx, rowPos, nil, 0, pub)
+	if el == 0 {
+		return
+	}
+	*out = append(*out, axKid{key: key, el: el})
+	if c.Role == "row" {
+		tctx.rows = append(tctx.rows, axTableRowEntry{
+			node:     c,
+			key:      key,
+			el:       el,
+			isHeader: tctx.headerRows[c],
+		})
+	}
 }
 
-func (b *axTablePlanBuilder) resolveRowCount(table *platform.AXNode, totalRows int) int {
-	if table.RowCount != nil && *table.RowCount >= 0 {
-		return *table.RowCount
-	}
-	if table.Count != nil && *table.Count >= 0 {
-		return *table.Count
-	}
-	if b.dataList != nil && b.dataList.Count != nil && *b.dataList.Count >= 0 {
-		return b.headerCount + *b.dataList.Count
-	}
-	return totalRows
-}
-
-func buildAXTablePlan(table *platform.AXNode, dx, dy float32, clip axClip) axTablePlan {
-	var b axTablePlanBuilder
-	b.scan(table.Children, dx, dy, clip, false)
-	return b.finalize(table)
-}
-
-func (w *window) axTableChildren(plan axTablePlan, prevKids []axKid, parentKey axKey, parent objc.ID, ctx axCollectionCtx, pub *axPublish) ([]axKid, bool) {
-	ax := &w.ax
-	clearPlacedStandIns(ax, prevKids, parentKey)
-	var out []axKid
-	if len(plan.children) > 0 {
-		out = make([]axKid, len(plan.children))
-	}
-	for i, tc := range plan.children {
-		if tc.node == nil {
-			continue
-		}
-		key := nodeKey(tc.node, parentKey, i)
-		if v := pub.standIn(tc.node); v != 0 {
-			out[i] = axKid{key: key, el: v, standIn: true}
-			recordPlacedStandIn(ax, tc.node.ID, parentKey)
-			continue
-		}
-		childCtx := axCtxNone
-		if tc.node.Role == "row" {
-			childCtx = ctx
-		}
-		if el := w.axElement(tc.node, key, parentKey, parent, tc.dx, tc.dy, tc.clip, childCtx, tc.rowPos, pub); el != 0 {
-			out[i] = axKid{key: key, el: el}
-		}
-	}
-	return out, w.diffAXKids(out, prevKids, parentKey, pub)
-}
-
-func (w *window) syncAXTableAttrs(el objc.ID, plan axTablePlan, kids []axKid, prev *axTableState, existed bool, pub *axPublish) *axTableState {
+func (w *window) syncAXTableAttrs(el objc.ID, tctx *axTableCtx, prev *axTableState, existed bool, pub *axPublish) *axTableState {
 	rows := send(class("NSMutableArray"), "array")
 	visibleRows := send(class("NSMutableArray"), "array")
 	selectedRows := send(class("NSMutableArray"), "array")
 	colHeaders := send(class("NSMutableArray"), "array")
 	var selectedKeys []axKey
 
-	for i, tc := range plan.children {
-		if tc.node == nil || tc.node.Role != "row" {
-			continue
-		}
-		k := kids[i]
-		if k.el == 0 || k.standIn {
-			continue
-		}
-		send(rows, "addObject:", k.el)
-		rowInfo := w.ax.nodes[k.key]
+	for _, r := range tctx.rows {
+		send(rows, "addObject:", r.el)
+		rowInfo := w.ax.nodes[r.key]
 		if rowInfo != nil && rowInfo.w > 0 && rowInfo.h > 0 {
-			send(visibleRows, "addObject:", k.el)
+			send(visibleRows, "addObject:", r.el)
 		}
-		if tc.node.Selected {
-			send(selectedRows, "addObject:", k.el)
-			selectedKeys = append(selectedKeys, k.key)
+		if r.node.Selected {
+			send(selectedRows, "addObject:", r.el)
+			selectedKeys = append(selectedKeys, r.key)
 		}
-		if tc.isHeader && rowInfo != nil {
+		if r.isHeader && rowInfo != nil {
 			w.appendColumnHeaders(colHeaders, rowInfo)
 		}
 	}
@@ -293,11 +158,11 @@ func (w *window) syncAXTableAttrs(el objc.ID, plan axTablePlan, kids []axKid, pr
 	send(el, "setAccessibilityVisibleRows:", visibleRows)
 	send(el, "setAccessibilitySelectedRows:", selectedRows)
 	send(el, "setAccessibilityColumnHeaderUIElements:", colHeaders)
-	if !existed || prev == nil || !prev.hasCounts || prev.rowCount != plan.rowCount {
-		send(el, "setAccessibilityRowCount:", int64(plan.rowCount))
+	if !existed || prev == nil || !prev.hasCounts || prev.rowCount != tctx.plan.RowCount {
+		send(el, "setAccessibilityRowCount:", int64(tctx.plan.RowCount))
 	}
-	if !existed || prev == nil || !prev.hasCounts || prev.colCount != plan.colCount {
-		send(el, "setAccessibilityColumnCount:", int64(plan.colCount))
+	if !existed || prev == nil || !prev.hasCounts || prev.colCount != tctx.plan.ColumnCount {
+		send(el, "setAccessibilityColumnCount:", int64(tctx.plan.ColumnCount))
 	}
 	var prevSel []axKey
 	if existed && prev != nil {
@@ -307,8 +172,8 @@ func (w *window) syncAXTableAttrs(el objc.ID, plan axTablePlan, kids []axKid, pr
 		pub.notes = append(pub.notes, axNote{el, "AXSelectedRowsChanged"})
 	}
 	return &axTableState{
-		rowCount:     plan.rowCount,
-		colCount:     plan.colCount,
+		rowCount:     tctx.plan.RowCount,
+		colCount:     tctx.plan.ColumnCount,
 		hasCounts:    true,
 		selectedKeys: selectedKeys,
 	}
@@ -326,39 +191,21 @@ func (w *window) appendColumnHeaders(dst objc.ID, rowInfo *axInfo) {
 	}
 }
 
-func tableChildPos(isTableRow bool, parentRowPos axTablePos, c *platform.AXNode, colSeq *int) axTablePos {
-	if !isTableRow || !isTableCellRole(c.Role) {
-		return axTablePos{}
-	}
-	rowIdx := parentRowPos.rowIdx
-	hasRow := parentRowPos.hasRow
-	if c.RowIndex != nil && *c.RowIndex >= 0 {
-		rowIdx = *c.RowIndex
-		hasRow = true
-	}
-	colIdx := *colSeq
-	if c.ColumnIndex != nil && *c.ColumnIndex >= 0 {
-		colIdx = *c.ColumnIndex
-	}
-	*colSeq = colIdx + 1
-	return axTablePos{hasRow: hasRow, hasCol: true, rowIdx: rowIdx, colIdx: colIdx}
-}
-
-func syncAXTablePosAttrs(el objc.ID, n *platform.AXNode, ctx axCollectionCtx, cur, prev axTablePos, existed bool) {
+func syncAXTablePosAttrs(el objc.ID, n *platform.AXNode, ctx axCollectionCtx, cur, prev axplan.CellPos, existed bool) {
 	if existed && cur == prev {
 		return
 	}
-	if n.Role == "row" && ctx != axCtxNone && cur.hasRow {
-		send(el, "setAccessibilityIndex:", int64(cur.rowIdx))
+	if n.Role == "row" && ctx != axCtxNone && cur.HasRow {
+		send(el, "setAccessibilityIndex:", int64(cur.Row))
 		return
 	}
-	if !isTableCellRole(n.Role) {
+	if !axplan.IsTableCellRole(n.Role) {
 		return
 	}
-	if cur.hasRow {
-		msgSetRange(el, sel("setAccessibilityRowIndexRange:"), nsRange{Location: uint64(cur.rowIdx), Length: 1})
+	if cur.HasRow {
+		msgSetRange(el, sel("setAccessibilityRowIndexRange:"), nsRange{Location: uint64(cur.Row), Length: 1})
 	}
-	if cur.hasCol {
-		msgSetRange(el, sel("setAccessibilityColumnIndexRange:"), nsRange{Location: uint64(cur.colIdx), Length: 1})
+	if cur.HasCol {
+		msgSetRange(el, sel("setAccessibilityColumnIndexRange:"), nsRange{Location: uint64(cur.Col), Length: 1})
 	}
 }

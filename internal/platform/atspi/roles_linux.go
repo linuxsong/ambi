@@ -32,50 +32,20 @@ type liveContext struct {
 }
 
 // shouldFlattenGroup reports whether a non-root anonymous group may be elided
-// from the AT-SPI2 tree. All six semantic preservation guards must be clear.
+// from the AT-SPI2 tree.
 func shouldFlattenGroup(n *platform.AXNode, isRoot bool) bool {
-	if isRoot || n == nil || n.Role != "group" || n.Label != "" || n.Count != nil {
-		return false
-	}
-	if n.Focused || n.ActiveDescendantID != "" {
-		return false
-	}
-	if n.Live != "" || n.LiveAtomic {
-		return false
-	}
-	if n.Scroller || n.Description != "" {
-		return false
-	}
-	if (!n.Disabled && len(n.Actions) > 0) || axplan.HasAction(n, "focus") {
-		return false
-	}
-	if n.Modal || n.Busy || n.Invalid {
-		return false
-	}
-	return true
+	return !isRoot && axplan.IsAnonymousLayoutGroup(n)
 }
 
 func isTablePassthrough(tp *axplan.TablePlan, n *platform.AXNode) bool {
 	if tp == nil || n == nil {
 		return false
 	}
-	if n == tp.DataList {
-		return true
-	}
-	if _, ok := tp.Wrappers[n]; !ok {
-		return false
-	}
-	return n.Role != "group" || shouldFlattenGroup(n, false)
+	return n == tp.DataList || tp.IsNeutralWrapper(n)
 }
 
 func isRetainedTableWrapper(tp *axplan.TablePlan, n *platform.AXNode) bool {
-	if tp == nil || n == nil || n.Role != "group" {
-		return false
-	}
-	if _, ok := tp.Wrappers[n]; !ok {
-		return false
-	}
-	return !shouldFlattenGroup(n, false)
+	return tp.IsRetainedWrapper(n)
 }
 
 func planTablePtr(n *platform.AXNode) *axplan.TablePlan {
@@ -92,6 +62,7 @@ var staticRoleMap = map[string]struct {
 }{
 	"window":           {role: RoleFrame},
 	"group":            {role: RolePanel},
+	"rowgroup":         {role: RolePanel, xmlRole: "rowgroup"},
 	"scrollarea":       {role: RoleScrollPane},
 	"tablist":          {role: RolePageTabList},
 	"tab":              {role: RolePageTab},

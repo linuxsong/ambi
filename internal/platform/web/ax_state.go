@@ -45,7 +45,7 @@ type axClip struct {
 
 type axTablePlan struct {
 	dataList                 *platform.AXNode
-	wrappers                 map[*platform.AXNode]struct{}
+	wrappers                 map[*platform.AXNode]axplan.TableWrapperKind
 	rowPos                   map[*platform.AXNode]axplan.CellPos
 	rowCount                 int
 	colCount                 int
@@ -121,7 +121,7 @@ type axEntry struct {
 	collection           axCtx
 	tablePos             axplan.CellPos
 	isDataList           bool
-	isWrapper            bool
+	tableWrap            axplan.TableWrapperKind
 	tableElevated        bool
 	depth                int
 	winX, winY, w, h     float32
@@ -452,8 +452,8 @@ func rowHasInteractiveCells(row *platform.AXNode) bool {
 
 func buildWebTablePlan(table *platform.AXNode) axTablePlan {
 	tp := axplan.PlanTable(table)
-	interactive := table.Multiselectable || axplan.HasAction(table, "focus")
-	if tp.DataList != nil && (tp.DataList.Multiselectable || axplan.HasAction(tp.DataList, "focus")) {
+	interactive := table.Multiselectable || tp.DataListMultiselectable || axplan.HasAction(table, "focus")
+	if tp.DataList != nil && axplan.HasAction(tp.DataList, "focus") {
 		interactive = true
 	}
 	if !interactive {
@@ -503,6 +503,7 @@ var webARIARoles = map[string]string{
 	"table":            "table",
 	"treegrid":         "treegrid",
 	"grid":             "grid",
+	"rowgroup":         "rowgroup",
 	"gridcell":         "gridcell",
 	"cell":             "cell",
 	"columnheader":     "columnheader",
@@ -553,9 +554,12 @@ func dateColorRoleDesc(role string) string {
 	}
 }
 
-func resolveWebARIARole(n *platform.AXNode, ctx axCtx, isDataList, isWrapper bool, tableElevated bool) (role string, roleDesc string, listElevated bool, elevatedTable bool) {
-	if isDataList || isWrapper {
+func resolveWebARIARole(n *platform.AXNode, ctx axCtx, isDataList bool, tableWrap axplan.TableWrapperKind, tableElevated bool) (role string, roleDesc string, listElevated bool, elevatedTable bool) {
+	if isDataList || tableWrap == axplan.TableWrapperNeutral {
 		return "none", "", false, false
+	}
+	if tableWrap == axplan.TableWrapperRetained {
+		return "rowgroup", "", false, false
 	}
 	switch n.Role {
 	case "list":
@@ -765,7 +769,7 @@ func resolveRangeSpec(n *platform.AXNode, role string, hasChildren bool, readOnl
 type axNodeContext struct {
 	ctx                  axCtx
 	isDataList           bool
-	isWrapper            bool
+	tableWrap            axplan.TableWrapperKind
 	tableElevated        bool
 	tablePos             axplan.CellPos
 	tableRowCount        int
@@ -825,7 +829,7 @@ func makeActionFP(n *platform.AXNode, role string, tableElevated, listElevated, 
 }
 
 func buildAXRenderSpec(n *platform.AXNode, nc axNodeContext) axRenderSpec {
-	role, roleDesc, listElevated, tableElevated := resolveWebARIARole(n, nc.ctx, nc.isDataList, nc.isWrapper, nc.tableElevated)
+	role, roleDesc, listElevated, tableElevated := resolveWebARIARole(n, nc.ctx, nc.isDataList, nc.tableWrap, nc.tableElevated)
 	readOnly := axplan.IsDerivedReadOnly(n)
 	spec := axRenderSpec{
 		role:               role,
@@ -1098,7 +1102,7 @@ type axWalkFrame struct {
 	depth         int
 	idx           int
 	isDataList    bool
-	isWrapper     bool
+	tableWrap     axplan.TableWrapperKind
 }
 
 func (s *webAXState) emitEmptyReset(fullReset bool) (axPatch, bool, bool) {
@@ -1280,12 +1284,12 @@ func (s *webAXState) canSkipSubtree(e *axEntry, n *platform.AXNode, frame axWalk
 	if e == nil || ws.fullReset || !e.subtreeComplete || e.source != n || isEntryClaimed(e, ws) {
 		return false
 	}
-	if frame.tablePlan != nil && (frame.isDataList || frame.isWrapper) {
+	if frame.tablePlan != nil && (frame.isDataList || frame.tableWrap != axplan.TableWrapperNone) {
 		return false
 	}
 	if e.parentID != frame.parentID || e.dx != frame.dx || e.dy != frame.dy ||
 		e.clip != frame.clip || e.collection != frame.ctx || e.tablePos != frame.tablePos ||
-		e.isDataList != frame.isDataList || e.isWrapper != frame.isWrapper ||
+		e.isDataList != frame.isDataList || e.tableWrap != frame.tableWrap ||
 		e.tableElevated != frame.tableElevated || e.depth != frame.depth {
 		return false
 	}
@@ -1398,7 +1402,7 @@ func (s *webAXState) resolveChildContext(n *platform.AXNode, frame axWalkFrame) 
 		}
 		return ctx, &plan, plan.elevated
 	}
-	if frame.isDataList || frame.isWrapper {
+	if frame.isDataList || frame.tableWrap != axplan.TableWrapperNone {
 		return frame.ctx, frame.tablePlan, frame.tableElevated
 	}
 	if n.Role == "row" && isTableCtx(frame.ctx) {
@@ -1456,8 +1460,8 @@ func (s *webAXState) walkChildren(
 		if tablePlan != nil {
 			if c == tablePlan.dataList {
 				cf.isDataList = true
-			} else if _, ok := tablePlan.wrappers[c]; ok {
-				cf.isWrapper = true
+			} else if kind := tablePlan.wrappers[c]; kind != axplan.TableWrapperNone {
+				cf.tableWrap = kind
 			} else if pos, ok := tablePlan.rowPos[c]; ok {
 				cf.tablePos = pos
 			}
@@ -1500,7 +1504,7 @@ func (s *webAXState) buildNodeContext(
 	nc := axNodeContext{
 		ctx:           frame.ctx,
 		isDataList:    frame.isDataList,
-		isWrapper:     frame.isWrapper,
+		tableWrap:     frame.tableWrap,
 		tableElevated: tableElevated,
 		tablePos:      frame.tablePos,
 		hasChildren:   hasChildren,
@@ -1569,7 +1573,7 @@ func (s *webAXState) applyEntrySpec(
 	e.collection = frame.ctx
 	e.tablePos = frame.tablePos
 	e.isDataList = frame.isDataList
-	e.isWrapper = frame.isWrapper
+	e.tableWrap = frame.tableWrap
 	e.tableElevated = frame.tableElevated
 	e.depth = frame.depth
 	e.winX = spec.winX

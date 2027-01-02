@@ -98,20 +98,22 @@ func TestPlanTableWrappersHeadersVirtualizedAndFocusProjection(t *testing.T) {
 	nestedList := &platform.AXNode{ID: "extra-list", Role: "list"}
 	plainGroup := &platform.AXNode{ID: "plain-group", Role: "group", Children: []*platform.AXNode{{ID: "btn", Role: "button"}}}
 	otherNode := &platform.AXNode{ID: "note", Role: "statictext"}
-	rowGroup := &platform.AXNode{ID: "rg", Role: "rowgroup", Children: []*platform.AXNode{rowA, nil, rowB, rowC, nestedList}}
+	rowGroup := &platform.AXNode{ID: "rg", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{rowA, nil, rowB, rowC, nestedList}}
 	dataList := &platform.AXNode{
 		ID:       "data",
 		Role:     "list",
 		Focused:  true,
 		Count:    new(50),
+		Checked:  -1,
 		Children: []*platform.AXNode{rowGroup},
 	}
-	scroll := &platform.AXNode{ID: "sc", Role: "scrollarea", Children: []*platform.AXNode{nil, dataList}}
-	headerWrap := &platform.AXNode{ID: "hw", Role: "group", Children: []*platform.AXNode{headerRow}}
+	scroll := &platform.AXNode{ID: "sc", Role: "scrollarea", Scroller: true, Checked: -1, Children: []*platform.AXNode{nil, dataList}}
+	headerWrap := &platform.AXNode{ID: "hw", Role: "group", Checked: -1, Children: []*platform.AXNode{headerRow}}
 	table := &platform.AXNode{
 		ID:       "tbl",
 		Role:     "table",
 		GridView: true,
+		Checked:  -1,
 		Children: []*platform.AXNode{nil, headerWrap, plainGroup, scroll, otherNode},
 	}
 
@@ -131,17 +133,16 @@ func TestPlanTableWrappersHeadersVirtualizedAndFocusProjection(t *testing.T) {
 	if len(plan.ColumnHeaders) != 2 || plan.ColumnHeaderIndices[h1] != 0 || plan.ColumnHeaderIndices[h2] != 2 {
 		t.Fatalf("unexpected column headers: %+v indices=%+v", plan.ColumnHeaders, plan.ColumnHeaderIndices)
 	}
-	if _, ok := plan.Wrappers[headerWrap]; !ok {
-		t.Fatal("expected headerWrap in Wrappers")
+	for _, w := range []*platform.AXNode{headerWrap, scroll, rowGroup} {
+		if !plan.IsNeutralWrapper(w) || plan.IsRetainedWrapper(w) || !plan.ForwardsTableContext(w) {
+			t.Fatalf("wrapper %s kind=%v, want TableWrapperNeutral", w.ID, plan.WrapperKind(w))
+		}
 	}
-	if _, ok := plan.Wrappers[scroll]; !ok {
-		t.Fatal("expected scroll in Wrappers")
-	}
-	if _, ok := plan.Wrappers[rowGroup]; !ok {
-		t.Fatal("expected rowGroup in Wrappers")
-	}
-	if _, ok := plan.Wrappers[plainGroup]; ok {
+	if plan.WrapperKind(plainGroup) != axplan.TableWrapperNone || plan.ForwardsTableContext(plainGroup) {
 		t.Fatal("plainGroup without table content must not be unwrapped")
+	}
+	if plan.WrapperKind(dataList) != axplan.TableWrapperNone || !plan.ForwardsTableContext(dataList) {
+		t.Fatal("dataList must forward table context with WrapperKind == None")
 	}
 	if plan.DataList != dataList || !plan.DataListFocused || plan.DataListMultiselectable || !plan.TrackSelection {
 		t.Fatalf("unexpected dataList aggregation: %+v", plan)
@@ -684,5 +685,240 @@ func TestSameFocusTargetMatrix(t *testing.T) {
 	}
 	if axplan.SameFocusTarget(nil, base()) || axplan.SameFocusTarget(base(), nil) {
 		t.Fatal("nil nodes must be rejected")
+	}
+}
+
+func TestContainerSemanticsAndTableWrapperPredicates(t *testing.T) {
+	if axplan.IsAnonymousLayoutGroup(nil) || axplan.IsNeutralTableWrapper(nil) {
+		t.Fatal("nil node must return false for wrapper predicates")
+	}
+	var nilPlan *axplan.TablePlan
+	sample := &platform.AXNode{Role: "group", Checked: -1}
+	if nilPlan.WrapperKind(sample) != axplan.TableWrapperNone ||
+		nilPlan.IsNeutralWrapper(sample) ||
+		nilPlan.IsRetainedWrapper(sample) ||
+		nilPlan.ForwardsTableContext(sample) {
+		t.Fatal("nil TablePlan must fail closed")
+	}
+	var emptyPlan axplan.TablePlan
+	if emptyPlan.WrapperKind(nil) != axplan.TableWrapperNone || emptyPlan.ForwardsTableContext(nil) {
+		t.Fatal("nil node queries on TablePlan must fail closed")
+	}
+
+	// Base roles and Scroller differentiation (only scrollarea exempts Scroller).
+	baseCases := []struct {
+		name        string
+		node        *platform.AXNode
+		wantAnonGrp bool
+		wantNeutral bool
+	}{
+		{"anon_group", &platform.AXNode{Role: "group", Checked: -1}, true, true},
+		{"anon_rowgroup", &platform.AXNode{Role: "rowgroup", Checked: -1}, false, true},
+		{"anon_scrollarea", &platform.AXNode{Role: "scrollarea", Checked: -1}, false, true},
+		{"scrolling_scrollarea", &platform.AXNode{Role: "scrollarea", Scroller: true, Checked: -1}, false, true},
+		{"scrolling_group", &platform.AXNode{Role: "group", Scroller: true, Checked: -1}, false, false},
+		{"scrolling_rowgroup", &platform.AXNode{Role: "rowgroup", Scroller: true, Checked: -1}, false, false},
+		{"non_wrapper_list", &platform.AXNode{Role: "list", Checked: -1}, false, false},
+		{"non_wrapper_button", &platform.AXNode{Role: "button", Checked: -1}, false, false},
+		{"multiselectable_group", &platform.AXNode{Role: "group", Multiselectable: true, Checked: -1}, true, true},
+		{"multiselectable_rowgroup", &platform.AXNode{Role: "rowgroup", Multiselectable: true, Checked: -1}, false, true},
+		{"multiselectable_scrollarea", &platform.AXNode{Role: "scrollarea", Scroller: true, Multiselectable: true, Checked: -1}, false, true},
+		{"disabled_non_focus_actions", &platform.AXNode{Role: "group", Disabled: true, Actions: []string{"press"}, Checked: -1}, true, true},
+		{"empty_label_rel_ids", &platform.AXNode{Role: "group", LabelFromRelation: true, Checked: -1}, true, true},
+		{"empty_desc_rel_ids", &platform.AXNode{Role: "group", DescFromRelation: true, Checked: -1}, true, true},
+		{"non_derived_label_ids", &platform.AXNode{Role: "group", LabelledByIDs: []string{"x"}, Checked: -1}, true, true},
+		{"non_derived_desc_ids", &platform.AXNode{Role: "group", DescribedByIDs: []string{"x"}, Checked: -1}, true, true},
+		{"out_of_range_checked", &platform.AXNode{Role: "group", Checked: 5}, true, true},
+	}
+	for _, tc := range baseCases {
+		if got := axplan.IsAnonymousLayoutGroup(tc.node); got != tc.wantAnonGrp {
+			t.Errorf("%s: IsAnonymousLayoutGroup = %v, want %v", tc.name, got, tc.wantAnonGrp)
+		}
+		if got := axplan.IsNeutralTableWrapper(tc.node); got != tc.wantNeutral {
+			t.Errorf("%s: IsNeutralTableWrapper = %v, want %v", tc.name, got, tc.wantNeutral)
+		}
+	}
+
+	// Full explicit container semantics matrix forces retention across all three wrapper roles.
+	semanticMutations := []struct {
+		name   string
+		mutate func(*platform.AXNode)
+	}{
+		{"label", func(n *platform.AXNode) { n.Label = "Section" }},
+		{"description", func(n *platform.AXNode) { n.Description = "Details" }},
+		{"count", func(n *platform.AXNode) { n.Count = new(3) }},
+		{"label_relation", func(n *platform.AXNode) { n.LabelFromRelation = true; n.LabelledByIDs = []string{"lbl"} }},
+		{"desc_relation", func(n *platform.AXNode) { n.DescFromRelation = true; n.DescribedByIDs = []string{"dsc"} }},
+		{"focused", func(n *platform.AXNode) { n.Focused = true }},
+		{"active_descendant", func(n *platform.AXNode) { n.ActiveDescendantID = "r1" }},
+		{"live_polite", func(n *platform.AXNode) { n.Live = "polite" }},
+		{"live_off", func(n *platform.AXNode) { n.Live = "off" }},
+		{"live_atomic", func(n *platform.AXNode) { n.LiveAtomic = true }},
+		{"enabled_action", func(n *platform.AXNode) { n.Actions = []string{"press"} }},
+		{"disabled_focus_action", func(n *platform.AXNode) { n.Disabled = true; n.Actions = []string{"focus"} }},
+		{"modal", func(n *platform.AXNode) { n.Modal = true }},
+		{"busy", func(n *platform.AXNode) { n.Busy = true }},
+		{"invalid", func(n *platform.AXNode) { n.Invalid = true }},
+		{"expanded_false", func(n *platform.AXNode) { n.Expanded = new(false) }},
+		{"expanded_true", func(n *platform.AXNode) { n.Expanded = new(true) }},
+		{"has_popup", func(n *platform.AXNode) { n.HasPopup = "menu" }},
+		{"selected", func(n *platform.AXNode) { n.Selected = true }},
+		{"checked_0", func(n *platform.AXNode) { n.Checked = 0 }},
+		{"checked_1", func(n *platform.AXNode) { n.Checked = 1 }},
+		{"checked_2", func(n *platform.AXNode) { n.Checked = 2 }},
+	}
+	for _, role := range []string{"group", "rowgroup", "scrollarea"} {
+		for _, mut := range semanticMutations {
+			n := &platform.AXNode{Role: role, Scroller: role == "scrollarea", Checked: -1}
+			mut.mutate(n)
+			if axplan.IsAnonymousLayoutGroup(n) {
+				t.Errorf("%s/%s: IsAnonymousLayoutGroup = true, want false", role, mut.name)
+			}
+			if axplan.IsNeutralTableWrapper(n) {
+				t.Errorf("%s/%s: IsNeutralTableWrapper = true, want false", role, mut.name)
+			}
+		}
+	}
+}
+
+func TestPlanTableRetainedAndNestedWrappers(t *testing.T) {
+	h0 := &platform.AXNode{ID: "h0", Role: "columnheader", Label: "Name", Checked: -1}
+	h1 := &platform.AXNode{ID: "h1", Role: "columnheader", Label: "Kind", Checked: -1}
+	hdrRow := &platform.AXNode{ID: "hr", Role: "row", Checked: -1, Children: []*platform.AXNode{h0, h1}}
+	hdrRetained := &platform.AXNode{ID: "hdr-rg", Role: "rowgroup", Label: "Headers", Checked: -1, Children: []*platform.AXNode{hdrRow}}
+
+	row0 := &platform.AXNode{
+		ID: "r0", Role: "row", Index: new(0), Selected: true, Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "c00", Role: "cell", Checked: -1},
+			{ID: "c01", Role: "cell", Checked: -1},
+		},
+	}
+	row1 := &platform.AXNode{
+		ID: "r1", Role: "row", Index: new(1), Checked: -1,
+		Children: []*platform.AXNode{
+			{ID: "c10", Role: "cell", Checked: -1},
+			{ID: "c11", Role: "cell", Checked: -1},
+		},
+	}
+	innerRetained := &platform.AXNode{ID: "inner-ret", Role: "group", Busy: true, Checked: -1, Children: []*platform.AXNode{row1}}
+	dataList := &platform.AXNode{
+		ID: "dl", Role: "list", Focused: true, Count: new(25), Checked: -1,
+		Children: []*platform.AXNode{row0, innerRetained},
+	}
+	innerNeutral := &platform.AXNode{ID: "inner-sc", Role: "scrollarea", Scroller: true, Checked: -1, Children: []*platform.AXNode{dataList}}
+	midRetained := &platform.AXNode{ID: "mid-rg", Role: "rowgroup", Label: "Body", Count: new(99), Checked: -1, Children: []*platform.AXNode{innerNeutral}}
+	outerNeutral := &platform.AXNode{ID: "outer-grp", Role: "group", Checked: -1, Children: []*platform.AXNode{midRetained}}
+	table := &platform.AXNode{
+		ID: "tbl", Role: "table", Checked: -1,
+		Children: []*platform.AXNode{hdrRetained, outerNeutral},
+	}
+
+	plan := axplan.PlanTable(table)
+	if plan.HeaderCount != 1 || plan.RowCount != 26 || plan.ColumnCount != 2 {
+		t.Fatalf("counts = (hdr=%d, rows=%d, cols=%d), want (1, 26, 2)", plan.HeaderCount, plan.RowCount, plan.ColumnCount)
+	}
+	if len(plan.ColumnHeaders) != 2 || plan.ColumnHeaderIndices[h0] != 0 || plan.ColumnHeaderIndices[h1] != 1 {
+		t.Fatalf("column headers under retained wrapper = %+v indices=%+v", plan.ColumnHeaders, plan.ColumnHeaderIndices)
+	}
+	if plan.DataList != dataList || !plan.Focused || plan.FocusActiveID != "r0" {
+		t.Fatalf("nested dataList focus projection = (dl=%v focused=%v active=%q)", plan.DataList == dataList, plan.Focused, plan.FocusActiveID)
+	}
+	if plan.RowPos[hdrRow] != (axplan.CellPos{HasRow: true, Row: 0}) ||
+		plan.RowPos[row0] != (axplan.CellPos{HasRow: true, Row: 1}) ||
+		plan.RowPos[row1] != (axplan.CellPos{HasRow: true, Row: 2}) {
+		t.Fatalf("unexpected row positions: %+v", plan.RowPos)
+	}
+	for _, w := range []*platform.AXNode{outerNeutral, innerNeutral} {
+		if !plan.IsNeutralWrapper(w) || plan.IsRetainedWrapper(w) || !plan.ForwardsTableContext(w) {
+			t.Errorf("wrapper %s kind = %v, want Neutral", w.ID, plan.WrapperKind(w))
+		}
+	}
+	for _, w := range []*platform.AXNode{hdrRetained, midRetained, innerRetained} {
+		if !plan.IsRetainedWrapper(w) || plan.IsNeutralWrapper(w) || !plan.ForwardsTableContext(w) {
+			t.Errorf("wrapper %s kind = %v, want Retained", w.ID, plan.WrapperKind(w))
+		}
+	}
+
+	// Alternating Neutral/Retained chain at MaxTableWalkDepth (256) succeeds; 257 stops cleanly.
+	buildChain := func(depth int) (*platform.AXNode, *platform.AXNode, []*platform.AXNode) {
+		leaf := &platform.AXNode{ID: "leaf-row", Role: "row", Checked: -1}
+		cur := leaf
+		wrappers := make([]*platform.AXNode, 0, depth)
+		for i := range depth {
+			w := &platform.AXNode{Role: "group", Checked: -1, Children: []*platform.AXNode{cur}}
+			if i%2 == 0 {
+				w.Role = "rowgroup"
+				w.Label = "S"
+			}
+			wrappers = append(wrappers, w)
+			cur = w
+		}
+		return &platform.AXNode{Role: "table", Checked: -1, Children: []*platform.AXNode{cur}}, leaf, wrappers
+	}
+	okTbl, okLeaf, okWrappers := buildChain(axplan.MaxTableWalkDepth)
+	okPlan := axplan.PlanTable(okTbl)
+	if okPlan.RowCount != 1 || okPlan.RowPos[okLeaf] != (axplan.CellPos{HasRow: true, Row: 0}) {
+		t.Fatalf("depth=%d alternating chain failed: rowCount=%d", axplan.MaxTableWalkDepth, okPlan.RowCount)
+	}
+	if !okPlan.IsRetainedWrapper(okWrappers[0]) || !okPlan.IsNeutralWrapper(okWrappers[1]) {
+		t.Fatalf("alternating chain wrapper kinds = (%v, %v)", okPlan.WrapperKind(okWrappers[0]), okPlan.WrapperKind(okWrappers[1]))
+	}
+	overTbl, _, _ := buildChain(axplan.MaxTableWalkDepth + 1)
+	if overPlan := axplan.PlanTable(overTbl); overPlan.RowCount != 0 {
+		t.Fatalf("depth=%d alternating chain expected RowCount=0, got %d", axplan.MaxTableWalkDepth+1, overPlan.RowCount)
+	}
+
+	// Cycle involving a retained semantic wrapper terminates cleanly.
+	cycRet := &platform.AXNode{ID: "cyc-ret", Role: "rowgroup", Label: "Loop", Checked: -1}
+	cycRow := &platform.AXNode{ID: "cyc-row", Role: "row", Checked: -1}
+	cycTbl := &platform.AXNode{ID: "cyc-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{cycRet}}
+	cycRet.Children = []*platform.AXNode{cycTbl, cycRow}
+	cycPlan := axplan.PlanTable(cycTbl)
+	if cycPlan.RowCount != 1 || !cycPlan.IsRetainedWrapper(cycRet) {
+		t.Fatalf("retained wrapper cycle plan = rowCount=%d kind=%v", cycPlan.RowCount, cycPlan.WrapperKind(cycRet))
+	}
+
+	// Multiselectable on a Neutral or Retained wrapper propagates to DataListMultiselectable
+	// and suppresses single-row TrackSelection focus projection regardless of wrapper order.
+	preWrap := &platform.AXNode{
+		ID: "pre-m", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "pre-dl", Role: "list", Focused: true, Checked: -1,
+				Children: []*platform.AXNode{{ID: "pre-r0", Role: "row", Selected: true, Checked: -1}},
+			},
+		},
+	}
+	prePlan := axplan.PlanTable(&platform.AXNode{ID: "pre-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{preWrap}})
+	if !prePlan.IsNeutralWrapper(preWrap) || !prePlan.DataListMultiselectable || prePlan.TrackSelection || prePlan.FocusActiveID != "" {
+		t.Fatalf("ancestor multiselectable wrapper plan = (kind=%v multi=%v track=%v active=%q)",
+			prePlan.WrapperKind(preWrap), prePlan.DataListMultiselectable, prePlan.TrackSelection, prePlan.FocusActiveID)
+	}
+	postWrap := &platform.AXNode{
+		ID: "post-m", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "post-r1", Role: "row", Checked: -1}},
+	}
+	postPlan := axplan.PlanTable(&platform.AXNode{
+		ID: "post-tbl", Role: "table", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "post-dl", Role: "list", Focused: true, Checked: -1,
+				Children: []*platform.AXNode{{ID: "post-r0", Role: "row", Selected: true, Checked: -1}},
+			},
+			postWrap,
+		},
+	})
+	if !postPlan.IsNeutralWrapper(postWrap) || !postPlan.DataListMultiselectable || postPlan.TrackSelection || postPlan.FocusActiveID != "" {
+		t.Fatalf("trailing multiselectable wrapper plan = (kind=%v multi=%v track=%v active=%q)",
+			postPlan.WrapperKind(postWrap), postPlan.DataListMultiselectable, postPlan.TrackSelection, postPlan.FocusActiveID)
+	}
+	retMultiWrap := &platform.AXNode{
+		ID: "ret-m", Role: "rowgroup", Label: "MultiSec", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "ret-r0", Role: "row", Checked: -1}},
+	}
+	retMultiPlan := axplan.PlanTable(&platform.AXNode{ID: "ret-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{retMultiWrap}})
+	if !retMultiPlan.IsRetainedWrapper(retMultiWrap) || !retMultiPlan.DataListMultiselectable {
+		t.Fatalf("retained multiselectable wrapper plan = (kind=%v multi=%v)", retMultiPlan.WrapperKind(retMultiWrap), retMultiPlan.DataListMultiselectable)
 	}
 }

@@ -1002,12 +1002,16 @@ func TestTableSelectionEdgeAndErrorPaths(t *testing.T) {
 	if got := collectDirectSelectableChildren(lb, nil); len(got) != 1 || got[0] != opt {
 		t.Fatalf("collectDirectSelectableChildren(flat+cycle) = %v", got)
 	}
-	// Table passed with tp==nil auto-plans and skips retained wrapper + header rows while passing through DataList.
+	// Table passed with tp==nil auto-plans and skips retained wrappers (group/rowgroup/scrollarea)
+	// plus header rows while passing through neutral wrappers and DataList.
 	dataRow := &platform.AXNode{ID: "dr", Role: "row", Checked: -1}
 	hdrRow := &platform.AXNode{ID: "hr", Role: "row", Checked: -1, Children: []*platform.AXNode{{Role: "columnheader", Checked: -1}}}
-	retWrap := &platform.AXNode{ID: "rw", Role: "group", Label: "Wrap", Checked: -1, Children: []*platform.AXNode{{ID: "wr", Role: "row", Checked: -1}}}
+	retGrp := &platform.AXNode{ID: "rw", Role: "group", Label: "Wrap", Checked: -1, Children: []*platform.AXNode{{ID: "wr", Role: "row", Checked: -1}}}
+	retRG := &platform.AXNode{ID: "rrg", Role: "rowgroup", Label: "Section", Checked: -1, Children: []*platform.AXNode{{ID: "wrg", Role: "row", Checked: -1}}}
+	retSc := &platform.AXNode{ID: "rsc", Role: "scrollarea", Label: "Viewport", Scroller: true, Checked: -1, Children: []*platform.AXNode{{ID: "wsc", Role: "row", Checked: -1}}}
 	dataList := &platform.AXNode{ID: "dl", Role: "list", Checked: -1, Children: []*platform.AXNode{dataRow}}
-	tbl := &platform.AXNode{ID: "t", Role: "table", Checked: -1, Children: []*platform.AXNode{hdrRow, dataList, retWrap}}
+	neutralSc := &platform.AXNode{ID: "nsc", Role: "scrollarea", Scroller: true, Checked: -1, Children: []*platform.AXNode{dataList}}
+	tbl := &platform.AXNode{ID: "t", Role: "table", Checked: -1, Children: []*platform.AXNode{hdrRow, neutralSc, retGrp, retRG, retSc}}
 	if got := collectDirectSelectableChildren(tbl, nil); len(got) != 1 || got[0] != dataRow {
 		t.Fatalf("collectDirectSelectableChildren(table) = %v, want [dataRow]", got)
 	}
@@ -1333,6 +1337,41 @@ func TestTableAndSelectionBatchErrorBranches(t *testing.T) {
 	// Test non-zero index/row lookup on table flat index valid path for completeness.
 	if idx, ok := tableFlatIndex(1, 2, 3, 4); !ok || idx != 6 {
 		t.Fatalf("tableFlatIndex(1,2,3,4) = (%d,%v)", idx, ok)
+	}
+
+	// Neutral table wrapper with Multiselectable:true propagates StateMultiselectable
+	// to the table container and unlocks SelectAll while eliding the neutral wrapper.
+	mwTbl := &platform.AXNode{
+		ID: "mw-tbl", Role: "table", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "mw-grp", Role: "group", Multiselectable: true, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "mw-r0", Role: "row", Checked: -1, Actions: []string{"select"}},
+					{ID: "mw-r1", Role: "row", Checked: -1, Actions: []string{"select"}},
+				},
+			},
+		},
+	}
+	mwRoot := &platform.AXNode{ID: "mw-win", Role: "window", Checked: -1, Children: []*platform.AXNode{mwTbl}}
+	a.root = mwRoot
+	rec.actions = nil
+	mwSnap, mwKeys, _ := buildWindowSnapshot(1, 1, 2, 1, mwRoot, true, 1, false, image.Rectangle{}, nil, &mgr.nextID, &mgr.nextIncarnation)
+	a.byKey = mwKeys
+	a.pubEpoch = 2
+	if findPubByID(mwSnap, "mw-grp") != nil {
+		t.Fatal("neutral multiselectable table wrapper was not elided")
+	}
+	mwTblPub := findPubByID(mwSnap, "mw-tbl")
+	if mwTblPub == nil || !hasStateBit(mwTblPub.states, StateMultiselectable) {
+		t.Fatalf("table did not inherit StateMultiselectable from neutral wrapper: %+v", mwTblPub)
+	}
+	mwTblEntry := a.byKey[nodeKey{hasRawID: true, rawID: "mw-tbl"}]
+	if res := run(writeRequest{kind: writeSelectAll, pubEpoch: 2, winEpoch: 1, nodeID: mwTblEntry.id, incarnation: mwTblEntry.incarnation, actionNodeID: "mw-tbl", fp: captureFingerprint(mwTbl)}); res.status != outcomeTrue {
+		t.Fatalf("table SelectAll via neutral wrapper multiselectable = %+v, want outcomeTrue", res)
+	}
+	if !reflect.DeepEqual(rec.actions, []string{"mw-r0:select", "mw-r1:select"}) {
+		t.Fatalf("table SelectAll actions = %v, want [mw-r0:select mw-r1:select]", rec.actions)
 	}
 }
 

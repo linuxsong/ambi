@@ -764,6 +764,7 @@ const RESERVED_CLIPBOARD_KEYS = new Set([
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_RESUME = 2;
 const LIFECYCLE_UNLOAD = 3;
+const LIFECYCLE_PAYLOAD_SIZE = 8;
 
 const PTR_MOVE = 1;
 const PTR_DOWN = 2;
@@ -1732,12 +1733,14 @@ function pickPasteImageFile(cd) {
   return best;
 }
 
-function encodePageLifecycle(phase, docVisible) {
-  const buf = new ArrayBuffer(3);
+function encodePageLifecycle(phase, docVisible, recoveryEpoch = 0) {
+  const buf = new ArrayBuffer(LIFECYCLE_PAYLOAD_SIZE);
   const dv = new DataView(buf);
   dv.setUint8(0, MSG_PAGE_LIFECYCLE);
   dv.setUint8(1, phase);
   dv.setUint8(2, docVisible ? 1 : 0);
+  dv.setUint8(3, 0);
+  dv.setUint32(4, recoveryEpoch >>> 0, true);
   return buf;
 }
 
@@ -1805,6 +1808,10 @@ function isPositiveSafeInt(v) {
 
 function isNonNegSafeInt(v) {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isValidRecoveryEpoch(v) {
+  return isNonNegSafeInt(v) && v <= 0xffffffff;
 }
 
 function removeElementSafe(el) {
@@ -2203,10 +2210,12 @@ function createFocusArbiter(deps) {
   }
 
   function flushDeferred(txn) {
-    if (!txn || txn.afterBarrier.length === 0) return;
-    const tasks = txn.afterBarrier.splice(0, txn.afterBarrier.length);
-    for (let i = 0; i < tasks.length; i += 1) {
-      tasks[i]();
+    if (!txn) return;
+    while (txn.afterBarrier.length > 0) {
+      const tasks = txn.afterBarrier.splice(0, txn.afterBarrier.length);
+      for (let i = 0; i < tasks.length; i += 1) {
+        tasks[i]();
+      }
     }
   }
 
@@ -3756,6 +3765,7 @@ function createHostWebViewBridge(deps) {
     isPageUnloading,
     isCanvasVisible,
     isPageSuspended,
+    getRecoveryEpoch = () => 0,
     focusArbiter,
     postToWorker,
     onChildDocFocus,
@@ -4137,10 +4147,18 @@ function createHostWebViewBridge(deps) {
   function applySync(patch) {
     if (disposed || isStopped() || isPageUnloading() || !patch || typeof patch !== "object") return;
     if (!isPositiveSafeInt(patch.syncSeq) || patch.syncSeq <= appliedSyncSeq) return;
+    if (patch.recoveryEpoch !== undefined && !isValidRecoveryEpoch(patch.recoveryEpoch)) return;
+    const patchEpoch = patch.recoveryEpoch === undefined ? 0 : patch.recoveryEpoch;
+    const curEpoch = getRecoveryEpoch();
     appliedSyncSeq = patch.syncSeq;
     const prevHostWinVis = hostWindowVisible;
-    if (!patch.clearAll && typeof patch.windowVisible === "boolean") {
+    if (!patch.clearAll && typeof patch.windowVisible === "boolean" && patchEpoch === curEpoch) {
       hostWindowVisible = patch.windowVisible;
+    }
+    const removes = Array.isArray(patch.removes) ? patch.removes : [];
+    const upserts = Array.isArray(patch.upserts) ? patch.upserts : [];
+    if (!patch.clearAll && removes.length === 0 && upserts.length === 0 && prevHostWinVis === hostWindowVisible) {
+      return;
     }
     focusArbiter.refreshOSWindowFocus();
     focusArbiter.runFocusTxn("syncHosts", (txn) => {
@@ -4148,7 +4166,6 @@ function createHostWebViewBridge(deps) {
         clearAllEntries(txn);
         return;
       }
-      const removes = Array.isArray(patch.removes) ? patch.removes : [];
       for (let i = 0; i < removes.length; i += 1) {
         const rid = removes[i];
         const entry = typeof rid === "string" ? webHosts.get(rid) : undefined;
@@ -4157,7 +4174,6 @@ function createHostWebViewBridge(deps) {
         retireEntry(entry, txn);
       }
       let lastFocusReq = null;
-      const upserts = Array.isArray(patch.upserts) ? patch.upserts : [];
       for (let i = 0; i < upserts.length; i += 1) {
         const candidate = upsertEntry(upserts[i], txn);
         if (candidate) {
@@ -4991,6 +5007,7 @@ export function createHostController(env = {}) {
   let internalFocusTransfer = 0;
   let pageSuspended = false;
   let pageUnloading = false;
+  let recoveryEpoch = 0;
   let syncPolicyBits = 0;
   let appliedPolicyGen = 0;
   let nextKeySeq = 0;
@@ -6173,6 +6190,7 @@ export function createHostController(env = {}) {
     canvasVisible = false;
     osWindowFocused = false;
     pageSuspended = false;
+    recoveryEpoch = 0;
     syncPolicyBits = 0;
     if (inputAbortCtrl) {
       inputAbortCtrl.abort();
@@ -7243,8 +7261,8 @@ export function createHostController(env = {}) {
         clearPendingKey();
         clearFocusSettle();
         if (persisted) {
+          pageSuspended = true;
           const commitSuspend = () => {
-            pageSuspended = true;
             textBridge?.deactivate(false);
             focusArbiter?.noteSuspended();
             ariaBridge?.suspendClear();
@@ -7262,7 +7280,7 @@ export function createHostController(env = {}) {
           } else {
             commitSuspend();
           }
-          sendControl(encodePageLifecycle(LIFECYCLE_SUSPEND, false));
+          sendControl(encodePageLifecycle(LIFECYCLE_SUSPEND, false, recoveryEpoch));
           return;
         }
         // Synchronous main-thread release; Worker/Go cleanup is best-effort on hard kill (D2929).
@@ -7270,7 +7288,7 @@ export function createHostController(env = {}) {
         // and dispose hosts before ARIA so clearing modal state never flashes a blocked iframe visible.
         pageUnloading = true;
         textBridge?.deactivate(false);
-        sendControl(encodePageLifecycle(LIFECYCLE_UNLOAD, false));
+        sendControl(encodePageLifecycle(LIFECYCLE_UNLOAD, false, recoveryEpoch));
         hostBridge?.dispose();
         ariaBridge?.destroy(false);
         agentBridge?.dispose();
@@ -7283,6 +7301,9 @@ export function createHostController(env = {}) {
       (ev) => {
         if (!ev || !ev.persisted) return;
         pageSuspended = false;
+        if (recoveryEpoch < 0xffffffff) {
+          recoveryEpoch += 1;
+        }
         osWindowFocused = Boolean(doc && (typeof doc.hasFocus === "function" ? doc.hasFocus() : true));
         const visible = Boolean(doc && doc.visibilityState === "visible");
         ariaBridge?.applyVisible(canvasVisible);
@@ -7290,7 +7311,7 @@ export function createHostController(env = {}) {
         hostBridge?.setHostWindowVisible(canvasVisible && visible);
         hostBridge?.syncLayerGeom();
         agentBridge?.resume();
-        sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
+        sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible, recoveryEpoch));
         focusArbiter?.runFocusTxn("pageshow", (txn) => {
           hostBridge?.prepareVisibilityChange(txn);
           txn.observePageshow();
@@ -7689,6 +7710,7 @@ export function createHostController(env = {}) {
       isPageUnloading: () => pageUnloading,
       isCanvasVisible: () => canvasVisible,
       isPageSuspended: () => pageSuspended,
+      getRecoveryEpoch: () => recoveryEpoch,
       focusArbiter,
       postToWorker: (msg) => {
         if (worker && !finalized && !fatalShown) {
@@ -7872,6 +7894,7 @@ export function createHostController(env = {}) {
         windowFocused: isWindowFocused(),
         focusClaimState: focusArbiter ? focusArbiter.getClaimState() : "APP",
         pageSuspended,
+        recoveryEpoch,
         capturedCount: activeCapturedPointers.size,
         fallbackCount: fallbackActivePointers.size,
         textBridgeBackend: textBridge ? textBridge.backend : "",

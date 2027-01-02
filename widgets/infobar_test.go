@@ -3,6 +3,7 @@ package widgets_test
 import (
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -28,25 +29,31 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 		defer h.Close()
 
 		// Rasterize all four severity glyphs offscreen so vector paint callbacks execute cleanly.
-		if _, err := h.Screenshot(); err != nil {
+		shot, err := h.Screenshot()
+		if err != nil {
 			t.Fatalf("Screenshot severities: %v", err)
 		}
 
 		th := core.LightTheme()
+		surfaceBg := th.Surface.Resolve(th)
 		cases := []struct {
+			name       string
 			path       string
 			stripePath string
+			glyphPath  string
 			wantRole   core.SemanticRole
 			wantLive   core.LivePoliteness
 			wantColor  core.ResolvedColor
 		}{
-			{"s-info/ib-info", "s-info/~div[0]", core.RoleStatus, core.LivePolite, th.Accent.Resolve(th)},
-			{"s-ok/ib-ok", "s-ok/~div[0]", core.RoleStatus, core.LivePolite, th.Success.Resolve(th)},
-			{"s-warn/ib-warn", "s-warn/~div[0]", core.RoleStatus, core.LivePolite, th.Warning.Resolve(th)},
-			{"s-err/ib-err", "s-err/~div[0]", core.RoleAlert, core.LiveAssertive, th.Danger.Resolve(th)},
-			{"s-unk/ib-unk", "s-unk/~div[0]", core.RoleStatus, core.LivePolite, th.Accent.Resolve(th)},
+			{"info", "s-info/ib-info", "s-info/~div[0]", "s-info/ib-info/~canvas[0]", core.RoleStatus, core.LivePolite, th.Accent.Resolve(th)},
+			{"success", "s-ok/ib-ok", "s-ok/~div[0]", "s-ok/ib-ok/~canvas[0]", core.RoleStatus, core.LivePolite, th.Success.Resolve(th)},
+			{"warning", "s-warn/ib-warn", "s-warn/~div[0]", "s-warn/ib-warn/~canvas[0]", core.RoleStatus, core.LivePolite, th.Warning.Resolve(th)},
+			{"error", "s-err/ib-err", "s-err/~div[0]", "s-err/ib-err/~canvas[0]", core.RoleAlert, core.LiveAssertive, th.Danger.Resolve(th)},
+			{"unknown", "s-unk/ib-unk", "s-unk/~div[0]", "s-unk/ib-unk/~canvas[0]", core.RoleStatus, core.LivePolite, th.Accent.Resolve(th)},
 		}
-		for _, tc := range cases {
+		masks := make([][]bool, len(cases))
+		peaks := make([]core.ResolvedColor, len(cases))
+		for i, tc := range cases {
 			sem, ok := h.SemanticTree().Find(tc.path)
 			if !ok {
 				t.Fatalf("missing InfoBar %s in SemanticTree", tc.path)
@@ -61,6 +68,33 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 			if stripeInfo.Style.Background != tc.wantColor {
 				t.Fatalf("%s stripe color = %+v, want %+v", tc.path, stripeInfo.Style.Background, tc.wantColor)
 			}
+			glyphInfo, err := dev.InspectPath(h, tc.glyphPath)
+			if err != nil {
+				t.Fatalf("InspectPath(%s): %v", tc.glyphPath, err)
+			}
+			mask, peak, ink := cropInkMaskAndPeakColor(shot, glyphInfo.Bounds, surfaceBg)
+			if ink == 0 {
+				t.Fatalf("%s severity glyph drew zero ink pixels", tc.name)
+			}
+			if d := colorDistance(peak, tc.wantColor); d > 0.35 {
+				t.Fatalf("%s glyph foreground color %+v diverges from theme accent %+v (dist=%.3f)", tc.name, peak, tc.wantColor, d)
+			}
+			masks[i] = mask
+			peaks[i] = peak
+		}
+		// Distinct pixel signatures across the 4 primary severities; unknown normalizes identically to info.
+		for i := range 4 {
+			for j := i + 1; j < 4; j++ {
+				if diff := inkMaskDiffCount(masks[i], masks[j]); diff < 6 {
+					t.Fatalf("severity glyphs %s and %s lack distinct shapes: pixel mask diff=%d", cases[i].name, cases[j].name, diff)
+				}
+				if colorDistance(peaks[i], peaks[j]) < 0.2 {
+					t.Fatalf("severity glyphs %s and %s colors too similar: %+v vs %+v", cases[i].name, cases[j].name, peaks[i], peaks[j])
+				}
+			}
+		}
+		if diff := inkMaskDiffCount(masks[0], masks[4]); diff != 0 {
+			t.Fatalf("unknown severity glyph diverged from informational: mask diff=%d", diff)
 		}
 		checkNoHeadlessErrors(t, h)
 	})
@@ -145,7 +179,7 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 					OnClose(func(*core.Cx) { disabledClicks++ }).Element(),
 				// Ancestor physical Disabled(true): single-pass 0.5 opacity (no 0.25).
 				core.Div(
-					widgets.InfoBar(widgets.InfoBarInformational).ID("ib-anc").
+					widgets.InfoBar(widgets.InfoBarInformational).ID("ib-anc").ScopeID("s-anc").
 						Title("Anc Notice").Message("Anc detail").
 						Button("AncAct", func(*core.Cx) { ancDisabledClicks++ }).
 						OnClose(func(*core.Cx) { ancDisabledClicks++ }).Element(),
@@ -206,14 +240,30 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 			t.Fatalf("closeClicks = %d, want 1", closeClicks)
 		}
 
-		// Self-disabled and ancestor-disabled InfoBar: all interactive controls disabled,
-		// excluded from FocusOrder, CursorDefault, and single-pass 0.5 opacity (no 0.25 compounding).
+		// Self-disabled and ancestor-disabled InfoBar: all interactive controls AND static
+		// decorative wrappers (stripe, iconWrap, textBox) resolve single-pass 0.5 opacity (no 0.25).
+		for _, staticPath := range []string{
+			"s-dis/~div[0]",
+			"s-dis/ib-dis/~div[1]",
+			"s-dis/ib-dis/~div[2]",
+			"s-anc/~div[0]",
+			"s-anc/ib-anc/~div[1]",
+			"s-anc/ib-anc/~div[2]",
+		} {
+			sInfo, err := dev.InspectPath(h, staticPath)
+			if err != nil {
+				t.Fatalf("InspectPath(%s): %v", staticPath, err)
+			}
+			if math.Abs(float64(sInfo.Style.EffectiveOpacity-0.5)) > 0.01 {
+				t.Fatalf("static disabled node %s EffectiveOpacity = %v, want 0.5", staticPath, sInfo.Style.EffectiveOpacity)
+			}
+		}
 		for _, path := range []string{
 			"s-dis/ib-dis/action",
 			"s-dis/ib-dis/close",
-			"s-dis/ib-dis/cbtn",
-			"ib-anc/action",
-			"ib-anc/close",
+			"s-dis/ib-dis/content/cbtn",
+			"s-anc/ib-anc/action",
+			"s-anc/ib-anc/close",
 		} {
 			sem, ok := h.SemanticTree().Find(path)
 			if !ok || !sem.Disabled() {
@@ -320,6 +370,9 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 		t.Parallel()
 		// 1. Empty title & message still reserve Grow(1) alignment slot (with or without Content),
 		// keeping action/close buttons anchored at the trailing edge rather than hugging the icon.
+		// Content sits in <id>/content/... sub-scope so user IDs "action" / "close" never collide
+		// with InfoBar's own action and close buttons.
+		var collisionClicks []string
 		hAlign := dev.NewHeadless(
 			core.Div(
 				core.Column(
@@ -332,14 +385,21 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 					widgets.InfoBar(widgets.InfoBarInformational).ID("slot-cleared").
 						Content(core.When(false, core.Text("Hidden"))).
 						Button("Action", func(*core.Cx) {}).Element(),
-					// Anonymous InfoBars coexist without duplicate ID errors.
+					widgets.InfoBar(widgets.InfoBarInformational).ID("bar").Title("With Action").
+						Content(widgets.Button("InnerAct").ID("action").OnClick(func(*core.Cx) { collisionClicks = append(collisionClicks, "content:action") }).Element()).
+						Button("Go", func(*core.Cx) { collisionClicks = append(collisionClicks, "bar:action") }).Element(),
+					widgets.InfoBar(widgets.InfoBarInformational).ID("bar2").
+						Content(widgets.Button("InnerClose").ID("close").OnClick(func(*core.Cx) { collisionClicks = append(collisionClicks, "content:close") }).Element()).
+						OnClose(func(*core.Cx) { collisionClicks = append(collisionClicks, "bar2:close") }).Element(),
+					// Anonymous InfoBars coexist without duplicate ID errors and preserve Content child IDs.
 					widgets.InfoBar(widgets.InfoBarInformational).Title("Anon 1").
+						Content(core.Text("Anon Content").ID("anon-content")).
 						Button("Ok", func(*core.Cx) {}).OnClose(func(*core.Cx) {}).Element(),
 					widgets.InfoBar(widgets.InfoBarSuccess).Title("Anon 2").
 						Button("Ok", func(*core.Cx) {}).OnClose(func(*core.Cx) {}).Element(),
 				),
 			).Style(core.NewStyle().Column().Width(380).Build()),
-			dev.WithSize(420, 320),
+			dev.WithSize(420, 440),
 		)
 		defer hAlign.Close()
 
@@ -356,8 +416,20 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 				t.Fatalf("%s action button collapsed toward icon: bar=%+v act=%+v", id, barInfo.Bounds, actInfo.Bounds)
 			}
 		}
-		if _, err := dev.InspectPath(hAlign, "slot-content/custom"); err != nil {
-			t.Fatalf("InspectPath(slot-content/custom): %v", err)
+		if _, err := dev.InspectPath(hAlign, "slot-content/content/custom"); err != nil {
+			t.Fatalf("InspectPath(slot-content/content/custom): %v", err)
+		}
+		if _, err := dev.InspectPath(hAlign, "anon-content"); err != nil {
+			t.Fatalf("anonymous InfoBar Content child lost its ID: %v", err)
+		}
+		for _, path := range []string{"bar/action", "bar/content/action", "bar2/close", "bar2/content/close"} {
+			if err := hAlign.ClickPath(path); err != nil {
+				t.Fatalf("ClickPath(%s): %v", path, err)
+			}
+		}
+		wantCol := []string{"bar:action", "content:action", "bar2:close", "content:close"}
+		if !slices.Equal(collisionClicks, wantCol) {
+			t.Fatalf("InfoBar content sub-scope isolation clicks = %v, want %v", collisionClicks, wantCol)
 		}
 		checkNoHeadlessErrors(t, hAlign)
 
@@ -401,9 +473,10 @@ func TestInfoBarSeveritiesActionsSemanticsAndLayout(t *testing.T) {
 			dev.WithSize(200, 100),
 		)
 		defer hFrag.Close()
-		if caught == nil {
-			t.Fatal("Fragment in InfoBar.Content must fail via SingleSlot ErrorBoundary")
+		if caught == nil || !strings.Contains(caught.Error(), "multi-element control flow") {
+			t.Fatalf("Fragment in InfoBar.Content caught=%v, want multi-element control flow error", caught)
 		}
+		checkNoHeadlessErrors(t, hFrag)
 
 		// 4. Nil safety + full shell identity methods + builder freeze isolation.
 		var nilIB *widgets.InfoBarElement

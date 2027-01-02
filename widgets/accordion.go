@@ -124,7 +124,7 @@ type AccordionElement struct {
 	expanded        []string
 	onChange        func(cx *core.Cx, keys []string)
 	multiple        bool
-	collapsible     bool
+	nonCollapsible  bool
 	keepMounted     bool
 	headingLevel    int
 	hasHeadingLevel bool
@@ -152,7 +152,7 @@ type accordionProps struct {
 // Accordion returns an accordion builder populated with items in order,
 // skipping nil entries and freezing each item's snapshot immediately on insertion.
 func Accordion(items ...*AccordionItemElement) *AccordionElement {
-	e := &AccordionElement{collapsible: true}
+	e := &AccordionElement{}
 	return e.Items(items...)
 }
 
@@ -213,7 +213,7 @@ func (e *AccordionElement) Collapsible(collapsible bool) *AccordionElement {
 	if e == nil {
 		return nil
 	}
-	e.collapsible = collapsible
+	e.nonCollapsible = !collapsible
 	return e
 }
 
@@ -378,22 +378,21 @@ func resolveAccordionOpenSet(items []accordionItemProps, expanded []string, mult
 	return openMask, openCount
 }
 
+func isAccordionItemLockedOpen(open, collapsible bool, openCount int) bool {
+	return open && !collapsible && openCount <= 1
+}
+
 func computeAccordionNextKeys(
 	items []accordionItemProps,
 	openMask []bool,
-	openCount int,
 	targetIdx int,
 	multiple bool,
-	collapsible bool,
-) ([]string, bool) {
-	if openMask[targetIdx] && !collapsible && openCount <= 1 {
-		return nil, false
-	}
+) []string {
 	if !multiple {
 		if openMask[targetIdx] {
-			return nil, true
+			return nil
 		}
-		return []string{items[targetIdx].key}, true
+		return []string{items[targetIdx].key}
 	}
 	var next []string
 	for i := range items {
@@ -405,7 +404,7 @@ func computeAccordionNextKeys(
 			next = append(next, items[i].key)
 		}
 	}
-	return next, true
+	return next
 }
 
 func accordionNextHeaderIndex(enabled []int, pos int, key core.KeyName) int {
@@ -541,11 +540,11 @@ func (c *accordionComp) toggleItem(cx *core.Cx, key string) {
 		return
 	}
 	openMask, openCount := resolveAccordionOpenSet(p.items, p.expanded, p.multiple)
-	nextKeys, changed := computeAccordionNextKeys(p.items, openMask, openCount, idx, p.multiple, p.collapsible)
-	if !changed {
+	if isAccordionItemLockedOpen(openMask[idx], p.collapsible, openCount) {
 		// D3612-EXEMPT-DEFENSIVE: guards against stale click callbacks when item became locked-open.
 		return
 	}
+	nextKeys := computeAccordionNextKeys(p.items, openMask, idx, p.multiple)
 	p.onChange(cx, nextKeys)
 }
 
@@ -655,7 +654,11 @@ func (c *accordionComp) buildItemHeader(
 	rowChildren := make([]core.Element, 1, 2)
 	rowChildren[0] = core.WithSemantics(headingSem.Build(), headingDiv)
 	if item.hasTrailing {
-		trailingWrap := core.Div(item.trailing).Style(
+		trailingEl := item.trailing
+		if itemSeg != "" {
+			trailingEl = core.WithScopeID("trailing", item.trailing)
+		}
+		trailingWrap := core.Div(trailingEl).Style(
 			core.NewStyle().Row().AlignItems(core.Center).Shrink(0).Build(),
 		)
 		rowChildren = append(rowChildren, trailingWrap)
@@ -687,11 +690,7 @@ func (c *accordionComp) Build(cx *core.Cx) core.Element {
 	for i := range p.items {
 		item := &p.items[i]
 		open := openMask[i]
-		lockedOpen := false
-		if open && !p.collapsible {
-			_, canToggle := computeAccordionNextKeys(p.items, openMask, openCount, i, p.multiple, p.collapsible)
-			lockedOpen = !canToggle
-		}
+		lockedOpen := isAccordionItemLockedOpen(open, p.collapsible, openCount)
 		itemSeg := ""
 		if accID != "" && item.key != "" {
 			itemSeg = item.key
@@ -756,7 +755,7 @@ func (e *AccordionElement) Element() core.Element {
 		expanded:       slices.Clone(e.expanded),
 		onChange:       e.onChange,
 		multiple:       e.multiple,
-		collapsible:    e.collapsible,
+		collapsible:    !e.nonCollapsible,
 		keepMounted:    e.keepMounted,
 		headingLevel:   effLevel,
 		panelRegion:    e.panelRegion,

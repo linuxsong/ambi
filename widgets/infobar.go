@@ -232,6 +232,11 @@ func buildInfoBarBody(cx *core.Cx, p *infoBarProps, accent core.Color, glyph cor
 	children := make([]core.Element, 0, 5)
 	children = append(children, iconWrap)
 
+	contentEl := p.content
+	if p.hasContent && idScope != "" {
+		contentEl = core.WithScopeID("content", p.content)
+	}
+
 	if p.title != "" || p.message != "" {
 		textChildren := make([]core.Element, 0, 2)
 		if p.title != "" {
@@ -251,14 +256,14 @@ func buildInfoBarBody(cx *core.Cx, p *infoBarProps, accent core.Color, glyph cor
 		)
 		children = append(children, textBox)
 		if p.hasContent {
-			children = append(children, p.content)
+			children = append(children, contentEl)
 		}
 	} else {
 		slot := core.Div().Style(
 			core.NewStyle().Row().AlignItems(core.Center).Grow(1).Shrink(1).MinWidth(0).Build(),
 		)
 		if p.hasContent {
-			slot.Child(p.content)
+			slot.Child(contentEl)
 		}
 		children = append(children, slot)
 	}

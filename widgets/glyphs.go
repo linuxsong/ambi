@@ -76,13 +76,13 @@ func warningGlyphCanvas(size float32) core.Element {
 			Join:  core.JoinRound,
 		}
 		path := core.NewPath().
-			MoveTo(w*0.50, h*0.14).
-			LineTo(w*0.88, h*0.82).
-			LineTo(w*0.12, h*0.82).
+			MoveTo(w*0.50, h*0.12).
+			LineTo(w*0.88, h*0.86).
+			LineTo(w*0.12, h*0.86).
 			Close()
 		p.StrokePath(path, stroke, col)
-		p.StrokeLine(w*0.50, h*0.40, w*0.50, h*0.59, stroke, col)
-		p.FillCircle(w*0.50, h*0.71, max(float32(0.9), d*0.065), col)
+		p.StrokeLine(w*0.50, h*0.38, w*0.50, h*0.56, stroke, col)
+		p.FillCircle(w*0.50, h*0.70, max(float32(0.9), d*0.065), col)
 	}).Style(st)
 	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
 }

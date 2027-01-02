@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -94,11 +95,42 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			t.Fatalf("collapsible close changes = %v, want [nil]", changes)
 		}
 
-		// Click B -> opens B exclusively; click A -> mutex replaces B with A.
+		// Click B -> opens B exclusively; verify B's chevron pixels actually switch from collapsed to expanded.
+		bgColor := core.LightTheme().Background.Resolve(core.LightTheme())
+		bChevBefore, err := dev.InspectPath(h, "acc/b/~canvas[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(acc/b/~canvas[0]) collapsed: %v", err)
+		}
+		shotBefore, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot accordion collapsed B: %v", err)
+		}
+		maskBefore, _, inkBefore := cropInkMaskAndPeakColor(shotBefore, bChevBefore.Bounds, bgColor)
+		if inkBefore == 0 {
+			t.Fatal("collapsed accordion chevron drew zero ink pixels")
+		}
+
 		changes = nil
 		if err := h.ClickPath("acc/b/header"); err != nil {
 			t.Fatalf("ClickPath(acc/b/header): %v", err)
 		}
+		bChevAfter, err := dev.InspectPath(h, "acc/b/~canvas[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(acc/b/~canvas[0]) expanded: %v", err)
+		}
+		shotAfter, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot accordion expanded B: %v", err)
+		}
+		maskAfter, _, inkAfter := cropInkMaskAndPeakColor(shotAfter, bChevAfter.Bounds, bgColor)
+		if inkAfter == 0 {
+			t.Fatal("expanded accordion chevron drew zero ink pixels")
+		}
+		if diff := inkMaskDiffCount(maskBefore, maskAfter); diff < 4 {
+			t.Fatalf("accordion chevron pixels did not switch on expand: diff=%d before=%d after=%d", diff, inkBefore, inkAfter)
+		}
+
+		// Click A -> mutex replaces B with A.
 		if err := h.ClickPath("acc/a/header"); err != nil {
 			t.Fatalf("ClickPath(acc/a/header): %v", err)
 		}
@@ -183,6 +215,86 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			t.Fatalf("switching from locked A to B changes = %v, want [[b]]", changes)
 		}
 		checkNoHeadlessErrors(t, h)
+
+		// Zero-value AccordionElement matches Accordion() constructor defaults (collapsible == true)
+		// and supports explicit Collapsible(false) locking and Collapsible(true) restoring.
+		zExpanded := core.NewCustomState([]string{"a"}, slices.Equal)
+		zMode := core.NewState(0) // 0=default zero-value, 1=Collapsible(false), 2=Collapsible(true)
+		var zChanges [][]string
+		hZero := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				var z widgets.AccordionElement
+				z.ID("zero").
+					Items(
+						widgets.AccordionItem("a", "Zero A", core.Text("Body A")),
+						widgets.AccordionItem("b", "Zero B", core.Text("Body B")),
+					).
+					Expanded(zExpanded.Get(cx)...).
+					OnChange(func(_ *core.Cx, keys []string) {
+						zChanges = append(zChanges, slices.Clone(keys))
+						zExpanded.Set(slices.Clone(keys))
+					})
+				switch zMode.Get(cx) {
+				case 1:
+					z.Collapsible(false)
+				case 2:
+					z.Collapsible(true)
+				}
+				return z.Element()
+			}),
+			dev.WithSize(320, 200),
+		)
+		defer hZero.Close()
+
+		// Default zero-value allows collapsing sole open item via click AND semantic collapse.
+		if err := hZero.ClickPath("zero/a/header"); err != nil {
+			t.Fatalf("zero-value ClickPath(zero/a/header): %v", err)
+		}
+		if len(zChanges) != 1 || zChanges[0] != nil {
+			t.Fatalf("zero-value click collapse changes = %v, want [nil]", zChanges)
+		}
+		zExpanded.Set([]string{"a"})
+		hZero.Frame()
+		zChanges = nil
+		if !hZero.PerformAction("zero/a/header", "collapse", "") || len(zChanges) != 1 || zChanges[0] != nil {
+			t.Fatalf("zero-value semantic collapse failed: changes=%v", zChanges)
+		}
+		// Explicit Collapsible(false) locks sole open item; Collapsible(true) restores collapse.
+		zExpanded.Set([]string{"a"})
+		zMode.Set(1)
+		hZero.Frame()
+		zChanges = nil
+		_ = hZero.ClickPath("zero/a/header")
+		if len(zChanges) != 0 || hZero.PerformAction("zero/a/header", "collapse", "") {
+			t.Fatalf("zero-value Collapsible(false) failed to lock: changes=%v", zChanges)
+		}
+		zMode.Set(2)
+		hZero.Frame()
+		if err := hZero.ClickPath("zero/a/header"); err != nil {
+			t.Fatalf("zero-value Collapsible(true) ClickPath: %v", err)
+		}
+		if len(zChanges) != 1 || zChanges[0] != nil {
+			t.Fatalf("zero-value Collapsible(true) collapse changes = %v, want [nil]", zChanges)
+		}
+		checkNoHeadlessErrors(t, hZero)
+
+		// Without OnChange, normal header exposes only focus (no activate/expand/collapse) and clicking is a no-op.
+		hNoCB := dev.NewHeadless(
+			widgets.Accordion(
+				widgets.AccordionItem("a", "Static A", core.Text("Body A")),
+			).ID("nocb").Element(),
+			dev.WithSize(240, 120),
+		)
+		defer hNoCB.Close()
+		noCBSem, ok := hNoCB.SemanticTree().Find("nocb/a/header")
+		if !ok || !noCBSem.HasAction("focus") || noCBSem.HasAction("activate") || noCBSem.HasAction("expand") || noCBSem.HasAction("collapse") {
+			t.Fatalf("no-OnChange header actions mismatch: ok=%v focus=%v act=%v exp=%v col=%v",
+				ok, noCBSem.HasAction("focus"), noCBSem.HasAction("activate"), noCBSem.HasAction("expand"), noCBSem.HasAction("collapse"))
+		}
+		if err := hNoCB.ClickPath("nocb/a/header"); err != nil {
+			t.Fatalf("ClickPath(nocb/a/header): %v", err)
+		}
+		checkNoHeadlessErrors(t, hNoCB)
 	})
 
 	t.Run("multiple_open_ordering_and_non_collapsible_last_item", func(t *testing.T) {
@@ -327,9 +439,9 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 					key, hd.Label(), btnSem.Label(), panelSem.Label(), wantLabels[i])
 			}
 		}
-		// Trailing sits under <acc>/<key>/<trailingID> and outside RoleHeading.
-		if _, ok := h.SemanticTree().Find("apg/norm/tr-edit"); !ok {
-			t.Fatal("trailing button apg/norm/tr-edit missing")
+		// Trailing sits under <acc>/<key>/trailing/<trailingID> and outside RoleHeading.
+		if _, ok := h.SemanticTree().Find("apg/norm/trailing/tr-edit"); !ok {
+			t.Fatal("trailing button apg/norm/trailing/tr-edit missing")
 		}
 		checkNoHeadlessErrors(t, h)
 
@@ -500,7 +612,11 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			}
 		}
 
-		// Increment stateful panel button, collapse with KeepMounted(true), verify hidden & unfocusable,
+		// Increment stateful panel button, focus it, record panel geometry & next header Y,
+		// collapse with KeepMounted(true), verify:
+		// 1) focus cleared (does not linger on hidden node),
+		// 2) subsequent header shifts up (hidden panel occupies zero layout space),
+		// 3) old panel area is neither hit-testable nor painted with the button,
 		// then expand again and verify state preserved with mounts==1, unmounts==0.
 		if err := h.ClickPath("km/live/panel/inc-btn"); err != nil {
 			t.Fatalf("ClickPath(km/live/panel/inc-btn): %v", err)
@@ -508,14 +624,86 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 		if sem, ok := h.SemanticTree().Find("km/live/panel/inc-btn"); !ok || sem.Label() != "Count:1" {
 			t.Fatalf("stateful button label = (%q, %v), want Count:1", sem.Label(), ok)
 		}
+		incBtnInfo, err := dev.InspectPath(h, "km/live/panel/inc-btn")
+		if err != nil {
+			t.Fatalf("InspectPath(km/live/panel/inc-btn): %v", err)
+		}
+		panelBefore, err := dev.InspectPath(h, "km/live/panel")
+		if err != nil {
+			t.Fatalf("InspectPath(km/live/panel) before collapse: %v", err)
+		}
+		accBefore, err := dev.InspectPath(h, "km")
+		if err != nil {
+			t.Fatalf("InspectPath(km) before collapse: %v", err)
+		}
+		nextHdrBefore, err := dev.InspectPath(h, "km/empty-nil/header")
+		if err != nil {
+			t.Fatalf("InspectPath(km/empty-nil/header) before collapse: %v", err)
+		}
+		h.Focus(incBtnInfo.NodeID)
+		h.Frame()
+		if h.FocusedNode() != incBtnInfo.NodeID {
+			t.Fatalf("failed to focus km/live/panel/inc-btn before collapse: focused=%d want=%d", h.FocusedNode(), incBtnInfo.NodeID)
+		}
+		openPanelShot, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot before KeepMounted collapse: %v", err)
+		}
+		bgColor := core.LightTheme().Background.Resolve(core.LightTheme())
+		openBtnMask, _, openBtnInk := cropInkMaskAndPeakColor(openPanelShot, incBtnInfo.Bounds, bgColor)
+		if openBtnInk == 0 {
+			t.Fatal("expanded KeepMounted panel button drew zero ink pixels")
+		}
 
 		expanded.Set(nil)
 		h.Frame()
 		if _, ok := h.SemanticTree().Find("km/live/panel/inc-btn"); ok {
 			t.Fatal("KeepMounted collapsed panel button must be pruned from SemanticTree")
 		}
+		if h.FocusedNode() == incBtnInfo.NodeID {
+			t.Fatal("focus must not linger on hidden KeepMounted panel button after collapse")
+		}
 		if info, err := dev.InspectPath(h, "km/live/panel/inc-btn"); err == nil && slices.Contains(h.FocusOrder(), info.NodeID) {
 			t.Fatal("KeepMounted collapsed panel button must not appear in FocusOrder")
+		}
+		nextHdrAfter, err := dev.InspectPath(h, "km/empty-nil/header")
+		if err != nil {
+			t.Fatalf("InspectPath(km/empty-nil/header) after collapse: %v", err)
+		}
+		if !(nextHdrAfter.Bounds.Y <= nextHdrBefore.Bounds.Y-panelBefore.Bounds.Height+0.5) {
+			t.Fatalf("subsequent header did not shift up by hidden panel height: before=%v after=%v panelH=%v",
+				nextHdrBefore.Bounds.Y, nextHdrAfter.Bounds.Y, panelBefore.Bounds.Height)
+		}
+		accAfter, err := dev.InspectPath(h, "km")
+		if err != nil {
+			t.Fatalf("InspectPath(km) after collapse: %v", err)
+		}
+		if !(accAfter.Bounds.Height <= accBefore.Bounds.Height-panelBefore.Bounds.Height+0.5) {
+			t.Fatalf("accordion height did not shrink when KeepMounted panel hid: before=%v after=%v panelH=%v",
+				accBefore.Bounds.Height, accAfter.Bounds.Height, panelBefore.Bounds.Height)
+		}
+		if hitID, hitOK := h.HitTest(incBtnInfo.Bounds.Center()); hitOK && hitID == incBtnInfo.NodeID {
+			t.Fatal("hidden KeepMounted panel button must not be hit-testable")
+		}
+		// Clicking the former panel button position must not invoke the hidden button's OnClick.
+		h.ClickAt(incBtnInfo.Bounds.Center())
+		collapsedPanelShot, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot after KeepMounted collapse: %v", err)
+		}
+		collapsedBtnMask, _, _ := cropInkMaskAndPeakColor(collapsedPanelShot, incBtnInfo.Bounds, bgColor)
+		if diff := inkMaskDiffCount(openBtnMask, collapsedBtnMask); diff == 0 {
+			t.Fatal("hidden KeepMounted panel button remained painted at its previous bounds")
+		}
+		// Area freed below the collapsed accordion must have zero leftover panel ink.
+		freedRect := core.Rect{
+			X:      accAfter.Bounds.X,
+			Y:      accAfter.Bounds.Y + accAfter.Bounds.Height + 2,
+			Width:  accAfter.Bounds.Width,
+			Height: max(float32(0), accBefore.Bounds.Height-accAfter.Bounds.Height-4),
+		}
+		if _, _, freedInk := cropInkMaskAndPeakColor(collapsedPanelShot, freedRect, bgColor); freedInk != 0 {
+			t.Fatalf("freed area below collapsed KeepMounted accordion still painted %d ink pixels", freedInk)
 		}
 		if mounts != 1 || unmounts != 0 {
 			t.Fatalf("KeepMounted collapse lifecycle = mounts:%d unmounts:%d, want 1/0", mounts, unmounts)
@@ -571,9 +759,10 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 				dev.WithSize(200, 100),
 			)
 			hFrag.Close()
-			if caught == nil {
-				t.Fatalf("%s must fail via SingleSlot ErrorBoundary", tc.name)
+			if caught == nil || !strings.Contains(caught.Error(), "multi-element control flow") {
+				t.Fatalf("%s caught=%v, want multi-element control flow error", tc.name, caught)
 			}
+			checkNoHeadlessErrors(t, hFrag)
 		}
 	})
 
@@ -653,10 +842,13 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			core.Column(
 				frozenAcc,
 				widgets.Accordion().Element(), // empty accordion exercises pruneHeaderRefs empty fast path
-				widgets.Accordion(widgets.AccordionItem("k1", "Anon 1", core.Text("1"))).Expanded("k1").Element(),
+				widgets.Accordion(
+					widgets.AccordionItem("k1", "Anon 1", core.Text("1")).
+						Trailing(widgets.Button("AnonTrail").ID("anon-trail").Element()),
+				).Expanded("k1").Element(),
 				widgets.Accordion(widgets.AccordionItem("k1", "Anon 2", core.Text("2"))).Expanded("k1").Element(),
 			),
-			dev.WithSize(420, 400),
+			dev.WithSize(420, 440),
 		)
 		defer hIso.Close()
 
@@ -675,6 +867,9 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 		if _, ok := hIso.SemanticTree().Find("sc/faq/a/header"); !ok {
 			t.Fatal("sc/faq/a/header missing")
 		}
+		if _, ok := hIso.SemanticTree().Find("anon-trail"); !ok {
+			t.Fatal("anonymous Accordion Trailing child lost its original ID")
+		}
 		// Decorative Icon is hidden from SemanticTree and excluded from FocusOrder.
 		if _, ok := hIso.SemanticTree().Find("sc/faq/x/deco-icon"); ok {
 			t.Fatal("decorative AccordionItem.Icon must be hidden from SemanticTree")
@@ -683,6 +878,42 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			t.Fatal("decorative AccordionItem.Icon must be excluded from FocusOrder")
 		}
 		checkNoHeadlessErrors(t, hIso)
+
+		// 3. Trailing sub-scope (<acc>/<key>/trailing/<childID>) prevents collisions with
+		// fixed sibling IDs "header" and "panel" without cross-triggering.
+		var trailCollisionEvents []string
+		hTrailCol := dev.NewHeadless(
+			widgets.Accordion(
+				widgets.AccordionItem("k", "Title K", core.Text("Body K").ID("body")).
+					Trailing(widgets.Button("TrailHdr").ID("header").OnClick(func(*core.Cx) {
+						trailCollisionEvents = append(trailCollisionEvents, "trailing:header")
+					}).Element()),
+				widgets.AccordionItem("k2", "Title K2", core.Text("Body K2").ID("body")).
+					Trailing(widgets.Button("TrailPanel").ID("panel").OnClick(func(*core.Cx) {
+						trailCollisionEvents = append(trailCollisionEvents, "trailing:panel")
+					}).Element()),
+			).
+				ID("acc").
+				Expanded("k2").
+				OnChange(func(_ *core.Cx, keys []string) {
+					trailCollisionEvents = append(trailCollisionEvents, "change:"+strings.Join(keys, ","))
+				}).Element(),
+			dev.WithSize(360, 220),
+		)
+		defer hTrailCol.Close()
+		if _, err := dev.InspectPath(hTrailCol, "acc/k2/panel"); err != nil {
+			t.Fatalf("InspectPath(acc/k2/panel): %v", err)
+		}
+		for _, path := range []string{"acc/k/header", "acc/k/trailing/header", "acc/k2/trailing/panel"} {
+			if err := hTrailCol.ClickPath(path); err != nil {
+				t.Fatalf("ClickPath(%s): %v", path, err)
+			}
+		}
+		wantTrailCol := []string{"change:k", "trailing:header", "trailing:panel"}
+		if !slices.Equal(trailCollisionEvents, wantTrailCol) {
+			t.Fatalf("trailing sub-scope isolation events = %v, want %v", trailCollisionEvents, wantTrailCol)
+		}
+		checkNoHeadlessErrors(t, hTrailCol)
 	})
 
 	t.Run("disabled_trigger_isolation_vs_ancestor_physical_disabled", func(t *testing.T) {
@@ -690,6 +921,7 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 		itemPanelClicks, itemTrailingClicks, itemHeaderClicks := 0, 0, 0
 		grpPanelClicks, grpTrailingClicks, grpHeaderClicks := 0, 0, 0
 		ancPanelClicks, ancTrailingClicks, ancHeaderClicks := 0, 0, 0
+		grpPanelNavKeys, grpOuterNavKeys := 0, 0
 
 		h := dev.NewHeadless(
 			core.Column(
@@ -702,12 +934,26 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 				).ID("item-dis").Expanded("d").OnChange(func(*core.Cx, []string) { itemHeaderClicks++ }).Element(),
 
 				// 2. Accordion-level Disabled(true): ALL item headers & arrow nav disabled; panel & Trailing stay enabled + opacity 1.0.
-				widgets.Accordion(
-					widgets.AccordionItem("g1", "Group Item 1",
-						widgets.Button("Group Panel Btn").ID("panel-btn").OnClick(func(*core.Cx) { grpPanelClicks++ }).Element()).
-						Trailing(widgets.Button("Group Trail").ID("trail-btn").OnClick(func(*core.Cx) { grpTrailingClicks++ }).Element()),
-					widgets.AccordionItem("g2", "Group Item 2", core.Text("G2")),
-				).ID("grp-dis").Disabled(true).Expanded("g1").OnChange(func(*core.Cx, []string) { grpHeaderClicks++ }).Element(),
+				core.Div(
+					widgets.Accordion(
+						widgets.AccordionItem("g1", "Group Item 1",
+							core.Div(
+								widgets.Button("Group Panel Btn").ID("panel-btn").OnClick(func(*core.Cx) { grpPanelClicks++ }).Element(),
+							).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+								if ev.Key == core.KeyDown {
+									grpPanelNavKeys++
+								}
+								return false
+							}),
+						).Trailing(widgets.Button("Group Trail").ID("trail-btn").OnClick(func(*core.Cx) { grpTrailingClicks++ }).Element()),
+						widgets.AccordionItem("g2", "Group Item 2", core.Text("G2")),
+					).ID("grp-dis").Disabled(true).Expanded("g1").OnChange(func(*core.Cx, []string) { grpHeaderClicks++ }).Element(),
+				).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					if ev.Key == core.KeyDown {
+						grpOuterNavKeys++
+					}
+					return false
+				}),
 
 				// 3. Ancestor physical Disabled(true): header, Trailing, and panel Button ALL physically disabled,
 				// CursorDefault, excluded from FocusOrder, and single-pass 0.5 opacity (no 0.25 compounding).
@@ -732,8 +978,8 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 			trail    string
 			panelBtn string
 		}{
-			{"item_disabled", "item-dis/d/header", "item-dis/d/trail-btn", "item-dis/d/panel/panel-btn"},
-			{"group_disabled", "grp-dis/g1/header", "grp-dis/g1/trail-btn", "grp-dis/g1/panel/panel-btn"},
+			{"item_disabled", "item-dis/d/header", "item-dis/d/trailing/trail-btn", "item-dis/d/panel/panel-btn"},
+			{"group_disabled", "grp-dis/g1/header", "grp-dis/g1/trailing/trail-btn", "grp-dis/g1/panel/panel-btn"},
 		} {
 			hSem, ok := h.SemanticTree().Find(tc.header)
 			if !ok || !hSem.Disabled() {
@@ -781,17 +1027,19 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 				grpHeaderClicks, grpTrailingClicks, grpPanelClicks)
 		}
 
-		// Pressing ArrowDown while focused inside group-disabled Accordion's panel hits p.disabled early return cleanly.
+		// Pressing ArrowDown while focused inside group-disabled Accordion's panel hits p.disabled early return
+		// and lets the event bubble cleanly to both inner panel and outer OnKeyDown without swallowing it.
 		grpPanelInfo, _ := dev.InspectPath(h, "grp-dis/g1/panel/panel-btn")
 		h.Focus(grpPanelInfo.NodeID)
 		h.Frame()
 		h.Press(core.KeyDown)
-		if h.FocusedNode() != grpPanelInfo.NodeID {
-			t.Fatalf("group-disabled accordion moved focus on ArrowDown: got %d, want %d", h.FocusedNode(), grpPanelInfo.NodeID)
+		if h.FocusedNode() != grpPanelInfo.NodeID || grpPanelNavKeys != 1 || grpOuterNavKeys != 1 {
+			t.Fatalf("group-disabled accordion ArrowDown mismatch: focused=%d want=%d panelNav=%d outerNav=%d",
+				h.FocusedNode(), grpPanelInfo.NodeID, grpPanelNavKeys, grpOuterNavKeys)
 		}
 
 		// Verify 3 (Ancestor physical Disabled): all three are disabled, unfocusable, CursorDefault, 0.5 opacity (no 0.25).
-		for _, path := range []string{"anc-dis/a1/header", "anc-dis/a1/trail-btn", "anc-dis/a1/panel/panel-btn"} {
+		for _, path := range []string{"anc-dis/a1/header", "anc-dis/a1/trailing/trail-btn", "anc-dis/a1/panel/panel-btn"} {
 			sem, ok := h.SemanticTree().Find(path)
 			if !ok || !sem.Disabled() {
 				t.Fatalf("%s must be disabled under disabled ancestor: ok=%v dis=%v", path, ok, sem.Disabled())
@@ -838,9 +1086,9 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 		if err != nil {
 			t.Fatalf("InspectPath(narrow/k1/header): %v", err)
 		}
-		trailInfo, err := dev.InspectPath(h, "narrow/k1/act")
+		trailInfo, err := dev.InspectPath(h, "narrow/k1/trailing/act")
 		if err != nil {
-			t.Fatalf("InspectPath(narrow/k1/act): %v", err)
+			t.Fatalf("InspectPath(narrow/k1/trailing/act): %v", err)
 		}
 		if trailInfo.Bounds.Width <= 0 || trailInfo.Bounds.X+trailInfo.Bounds.Width > maxW+0.5 {
 			t.Fatalf("trailing button overflows container: trail=%+v maxW=%v", trailInfo.Bounds, maxW)
@@ -855,8 +1103,8 @@ func TestAccordionSingleMultiCollapsibleAndSemantics(t *testing.T) {
 		if textInfo.Text == nil || textInfo.Text.Lines != 1 || !textInfo.Text.Truncated {
 			t.Fatalf("accordion header text truncation mismatch: %+v, want Lines==1 && Truncated", textInfo.Text)
 		}
-		if err := h.ClickPath("narrow/k1/act"); err != nil {
-			t.Fatalf("ClickPath(narrow/k1/act): %v", err)
+		if err := h.ClickPath("narrow/k1/trailing/act"); err != nil {
+			t.Fatalf("ClickPath(narrow/k1/trailing/act): %v", err)
 		}
 		if trailClicks != 1 {
 			t.Fatalf("trailClicks = %d, want 1", trailClicks)
@@ -999,7 +1247,7 @@ func TestAccordionKeyboardNavigationAndPanelIsolation(t *testing.T) {
 			t.Fatalf("panel keys hijacked: focused=%d want=%d keys=%v", h.FocusedNode(), panelInfo.NodeID, panelKeys)
 		}
 
-		trailInfo, _ := dev.InspectPath(h, "iso/a/trail-input")
+		trailInfo, _ := dev.InspectPath(h, "iso/a/trailing/trail-input")
 		h.Focus(trailInfo.NodeID)
 		h.Frame()
 		for _, k := range []core.KeyName{core.KeyDown, core.KeyUp, core.KeyHome, core.KeyEnd} {

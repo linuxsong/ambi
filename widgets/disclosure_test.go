@@ -4,6 +4,7 @@ import (
 	"image"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/core"
@@ -80,6 +81,71 @@ func weightedMidbandCenterX(img *image.RGBA, r core.Rect) float64 {
 	return sumX / sumW
 }
 
+func cropInkMaskAndPeakColor(img *image.RGBA, r core.Rect, bg core.ResolvedColor) ([]bool, core.ResolvedColor, int) {
+	x0 := max(img.Bounds().Min.X, int(math.Floor(float64(r.X))))
+	y0 := max(img.Bounds().Min.Y, int(math.Floor(float64(r.Y))))
+	x1 := min(img.Bounds().Max.X, int(math.Ceil(float64(r.X+r.Width))))
+	y1 := min(img.Bounds().Max.Y, int(math.Ceil(float64(r.Y+r.Height))))
+	bgR := int(math.Round(float64(bg.R) * 255))
+	bgG := int(math.Round(float64(bg.G) * 255))
+	bgB := int(math.Round(float64(bg.B) * 255))
+	mask := make([]bool, 0, max(0, (x1-x0)*(y1-y0)))
+	bestDist := 0
+	var peak core.ResolvedColor
+	inkCount := 0
+	for y := y0; y < y1; y++ {
+		for x := x0; x < x1; x++ {
+			c := img.RGBAAt(x, y)
+			dr := int(c.R) - bgR
+			if dr < 0 {
+				dr = -dr
+			}
+			dg := int(c.G) - bgG
+			if dg < 0 {
+				dg = -dg
+			}
+			db := int(c.B) - bgB
+			if db < 0 {
+				db = -db
+			}
+			dist := dr + dg + db
+			isInk := dist > 30
+			mask = append(mask, isInk)
+			if isInk {
+				inkCount++
+				if dist > bestDist {
+					bestDist = dist
+					peak = core.ResolvedColor{
+						R: float32(c.R) / 255,
+						G: float32(c.G) / 255,
+						B: float32(c.B) / 255,
+						A: float32(c.A) / 255,
+					}
+				}
+			}
+		}
+	}
+	return mask, peak, inkCount
+}
+
+func inkMaskDiffCount(a, b []bool) int {
+	n := min(len(a), len(b))
+	diff := len(a) - len(b)
+	if diff < 0 {
+		diff = -diff
+	}
+	for i := range n {
+		if a[i] != b[i] {
+			diff++
+		}
+	}
+	return diff
+}
+
+func colorDistance(a, b core.ResolvedColor) float64 {
+	return math.Abs(float64(a.R-b.R)) + math.Abs(float64(a.G-b.G)) + math.Abs(float64(a.B-b.B))
+}
+
 func TestDisclosureControlledToggleAndSemantics(t *testing.T) {
 	t.Parallel()
 
@@ -142,6 +208,21 @@ func TestDisclosureControlledToggleAndSemantics(t *testing.T) {
 			t.Fatalf("focus bounds jitter: before=%+v after=%+v", boundsBefore, focusedInfo.Bounds)
 		}
 
+		// Capture collapsed chevron pixels before expanding so chevron switch is verified.
+		chevCollapsedInfo, err := dev.InspectPath(h, "adv/~canvas[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(adv/~canvas[0]) collapsed: %v", err)
+		}
+		collapsedShot, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("Screenshot collapsed: %v", err)
+		}
+		bgColor := core.LightTheme().Background.Resolve(core.LightTheme())
+		collapsedMask, _, collapsedInk := cropInkMaskAndPeakColor(collapsedShot, chevCollapsedInfo.Bounds, bgColor)
+		if collapsedInk == 0 {
+			t.Fatal("collapsed disclosure chevron drew zero ink pixels")
+		}
+
 		// Enter and Space each request !expanded; once app updates, state flips cleanly.
 		applyToggle = true
 		requests = nil
@@ -154,9 +235,22 @@ func TestDisclosureControlledToggleAndSemantics(t *testing.T) {
 		} else if exp, hasExp := sem.Expanded(); !hasExp || !exp {
 			t.Fatalf("expanded state = (%v, %v), want (true, true)", exp, hasExp)
 		}
-		// Paint expanded chevron (menuChevronDownCanvas).
-		if _, err := h.Screenshot(); err != nil {
+		// Paint expanded chevron (menuChevronDownCanvas) and confirm local pixels actually switched.
+		chevExpandedInfo, err := dev.InspectPath(h, "adv/~canvas[0]")
+		if err != nil {
+			t.Fatalf("InspectPath(adv/~canvas[0]) expanded: %v", err)
+		}
+		expandedShot, err := h.Screenshot()
+		if err != nil {
 			t.Fatalf("Screenshot expanded: %v", err)
+		}
+		expandedMask, _, expandedInk := cropInkMaskAndPeakColor(expandedShot, chevExpandedInfo.Bounds, bgColor)
+		if expandedInk == 0 {
+			t.Fatal("expanded disclosure chevron drew zero ink pixels")
+		}
+		if diff := inkMaskDiffCount(collapsedMask, expandedMask); diff < 4 {
+			t.Fatalf("disclosure chevron pixels did not switch on expand: diff=%d collapsedInk=%d expandedInk=%d",
+				diff, collapsedInk, expandedInk)
 		}
 
 		h.Press(core.KeySpace)
@@ -243,9 +337,10 @@ func TestDisclosureControlledToggleAndSemantics(t *testing.T) {
 			dev.WithSize(200, 100),
 		)
 		defer hErr.Close()
-		if caught == nil {
-			t.Fatal("multi-element Fragment in Disclosure.Content must fail via ErrorBoundary")
+		if caught == nil || !strings.Contains(caught.Error(), "multi-element control flow") {
+			t.Fatalf("multi-element Fragment in Disclosure.Content caught=%v, want multi-element control flow error", caught)
 		}
+		checkNoHeadlessErrors(t, hErr)
 	})
 
 	t.Run("semantic_expand_collapse_label_empty_and_disabled_scope", func(t *testing.T) {
@@ -385,6 +480,11 @@ func TestDisclosureControlledToggleAndSemantics(t *testing.T) {
 
 		// Ancestor physical Disabled(true): both title and expanded Content are disabled,
 		// excluded from FocusOrder, non-clickable, CursorDefault, and single-pass 0.5 opacity (no 0.25).
+		if ancTitleSem, ok := h.SemanticTree().Find("anc-dis/title"); !ok ||
+			ancTitleSem.HasAction("activate") || ancTitleSem.HasAction("expand") || ancTitleSem.HasAction("collapse") {
+			t.Fatalf("ancestor-disabled disclosure title leaked actions: ok=%v act=%v exp=%v col=%v",
+				ok, ancTitleSem.HasAction("activate"), ancTitleSem.HasAction("expand"), ancTitleSem.HasAction("collapse"))
+		}
 		for _, path := range []string{"anc-dis/title", "anc-dis/content/inner-btn"} {
 			sem, ok := h.SemanticTree().Find(path)
 			if !ok || !sem.Disabled() {

@@ -5909,9 +5909,6 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 			var wins []*threadedFakeWindow
 			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
 				fw := newThreadedTestWindow(plat, opts, h)
-				if len(wins) == 1 {
-					fw.requiresInline = true
-				}
 				wins = append(wins, fw)
 				return fw, nil
 			}
@@ -5931,7 +5928,8 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 				sig := plat.lastSignal()
 
 				// Simulate an active outer wait on oldExec so finalizeStopped takes the uiWaitDepth > 0
-				// signalWake() branch and isolates a NativeSignal.Signal() panic during fallbackToInline.
+				// signalWake() branch and isolates a secondary NativeSignal.Signal() panic without
+				// overwriting the primary cancelAllPendingShots panic.
 				oldExec.mu.Lock()
 				oldExec.runState = rtStopping
 				oldExec.cond.Broadcast()
@@ -5942,11 +5940,22 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 					t.Fatal("render thread did not reach rtStopped")
 				}
 
+				oldExec.mu.Lock()
+				oldExec.pendingShots = append(oldExec.pendingShots, &pendingScreenshot{
+					sceneSlot: -1,
+					done: func(*image.RGBA, *corebridge.AgentError) {
+						panic("finalize-shot-cancel-first-boom")
+					},
+				})
+				oldExec.mu.Unlock()
+
 				oldExec.uiWaitDepth = 1
 				var wokeW1 atomic.Bool
+				var wakePanicked atomic.Bool
 				wins[0].onRequestFrame = func() { wokeW1.Store(true) }
 				sig.setSignalHooks(func() {
 					if a.isSameGoroutineAsCreator() {
+						wakePanicked.Store(true)
 						panic("finalize-signal-wake-boom")
 					}
 				}, nil)
@@ -5961,8 +5970,11 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 				oldExec.uiWaitDepth = 0
 				oldExec.closeSignalOnce()
 
-				if recovered != "finalize-signal-wake-boom" {
-					t.Fatalf("fallbackToInline lost finalizeStopped signalWake panic: got %v", recovered)
+				if !wakePanicked.Load() {
+					t.Fatal("finalizeStopped did not invoke signalWake() hook")
+				}
+				if recovered != "finalize-shot-cancel-first-boom" {
+					t.Fatalf("fallbackToInline primary panic overwritten or lost: got %v, want finalize-shot-cancel-first-boom", recovered)
 				}
 				if h.executor().isThreadedActive() || !wokeW1.Load() {
 					t.Fatalf("finalizeStopped signalWake panic broke fallback completion: threadedActive=%v wokeW1=%v",
@@ -6031,9 +6043,17 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 				default:
 					t.Fatal("render thread done channel was not closed after exit defer panics")
 				}
-				oldExec.mu.Lock()
-				loopDone := oldExec.signalLoopDone
-				oldExec.mu.Unlock()
+				deadline := time.Now().Add(time.Second)
+				loopDone := false
+				for time.Now().Before(deadline) {
+					oldExec.mu.Lock()
+					loopDone = oldExec.signalLoopDone
+					oldExec.mu.Unlock()
+					if loopDone {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
 				if !loopDone {
 					t.Fatal("render thread signalLoopDone was not set after exit defer panics")
 				}

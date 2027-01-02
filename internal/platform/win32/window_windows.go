@@ -422,6 +422,9 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 	case wmExitSizeMove:
 		w.inSizeMove = false
 		w.syncAccessibilityFocus()
+		if w.isLiveVisible() && w.hasPendingInitialState() && !w.effectiveModalBlocked() && w.p != nil {
+			w.p.Post(w.applyPendingInitialStateIfSafe)
+		}
 		return 0
 	case wmEnterMenuLoop:
 		w.setAccessibilityMenuLoop(true)
@@ -863,7 +866,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 	if !w.ready || w.geomPhase.suppressingCallbacks() {
 		return
 	}
-	if wParam == sizeMaximized && w.geomPhase == win32PhasePendingMaximized {
+	if wParam == sizeMaximized && w.hasPendingInitialState() {
 		w.geomPhase = win32PhaseIdle
 	}
 	if w.panel == nil && !w.geomPhase.isFullScreen() && wParam == sizeRestored && call(procIsZoomed, w.hwnd) == 0 && w.width > 0 && w.height > 0 {
@@ -1097,7 +1100,7 @@ func (w *window) handleActivate(wParam, lParam uintptr) bool {
 	}
 	w.webActivation(active)
 	if active && !w.closed && w.activateGen == gen && w.panel == nil && !w.hidden &&
-		w.geomPhase == win32PhasePendingMaximized && !w.effectiveModalBlocked() && w.p != nil {
+		w.hasPendingInitialState() && !w.effectiveModalBlocked() && w.p != nil {
 		w.p.Post(w.applyPendingInitialStateIfSafe)
 	}
 	return !w.closed && w.activateGen == gen
@@ -1567,12 +1570,15 @@ func (w *window) showWindow(activate bool) {
 		w.h.VisibilityChanged(true)
 		w.p.leaveUI()
 	}
-	if allowActivate && !w.closed && !w.hidden && w.hasPendingInitialState() &&
-		call(procIsIconic, w.hwnd) == 0 &&
-		(w.geomPhase == win32PhasePendingFullScreen || (w.canMaximize() && !w.inSizeMove)) {
-		w.applyPendingInitialState()
-		if !w.closed && !w.hidden {
-			w.refreshPlacement()
+	if !w.closed && !w.hidden && w.hasPendingInitialState() && w.canApplyPendingInitialStateNow() {
+		if allowActivate && call(procIsIconic, w.hwnd) == 0 &&
+			(w.geomPhase == win32PhasePendingFullScreen || (w.canMaximize() && !w.inSizeMove)) {
+			w.applyPendingInitialState()
+			if !w.closed && !w.hidden {
+				w.refreshPlacement()
+			}
+		} else if !allowActivate && w.geomPhase == win32PhasePendingFullScreen {
+			w.applyPendingInitialStateIfSafe()
 		}
 	}
 }

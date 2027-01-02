@@ -852,7 +852,8 @@ func (a *app) beginNativeFilePanel(
 		a.Post(func() { deliverErr(err) })
 		return
 	}
-	if a.hasConflictingFilePanel(ownerID) {
+	pw, _ := parent.(*window)
+	if a.hasConflictingFilePanel(ownerID) || (pw != nil && pw.isBlockedForNewFilePanel()) {
 		a.Post(func() { deliverErr(errFilePanelShown) })
 		return
 	}

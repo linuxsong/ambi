@@ -381,6 +381,9 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		w.registerPresentation()
 	}
 	a.trackWindow(w)
+	if panel == nil && !w.hidden && w.modality == platform.WindowModalityApplication {
+		a.reconcileAppModalUtilityLevels()
+	}
 	return w, nil
 }
 
@@ -734,6 +737,9 @@ func (w *window) showWindow(activate bool) {
 	if firstShow {
 		w.firstShow.end(showToken)
 	}
+	if w.modality == platform.WindowModalityApplication && !w.closed && !w.hidden {
+		withPool(func() { w.app.reconcileAppModalUtilityLevels() })
+	}
 	if wasHidden {
 		if firstShow {
 			w.pendingPlacement = ""
@@ -840,9 +846,7 @@ func (w *window) finishHide() {
 		send(w.nsWindow, "orderOut:", objc.ID(0))
 	}
 	w.syncOcclusion()
-	if w.modality == platform.WindowModalityApplication && w.app != nil && w.app.running && !w.app.shuttingDown {
-		w.app.Post(w.app.reconcileQueuedSheets)
-	}
+	w.notifyAppModalVisibilityOrCloseEnded()
 	if !w.live() {
 		return
 	}
@@ -1050,9 +1054,7 @@ func (w *window) teardownWithNativeClose(closeNative bool) {
 	// top-level safepoint once all DeferredDestroy holds have cleared.
 	w.destroyPending = true
 	w.app.trackWindow(w)
-	if w.modality == platform.WindowModalityApplication && w.app != nil && w.app.running && !w.app.shuttingDown {
-		w.app.Post(w.app.reconcileQueuedSheets)
-	}
+	w.notifyAppModalVisibilityOrCloseEnded()
 	if w.destroyHolds.Load() == 0 {
 		w.app.scheduleReclaim()
 	}

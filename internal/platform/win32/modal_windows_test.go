@@ -447,3 +447,76 @@ func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
 		t.Fatal("SetModalBlocked(false) with nil plat did not clear modalBlocked")
 	}
 }
+
+func TestWin32DeferredInitialStateModalAndGeometryGuards(t *testing.T) {
+	p := &plat{running: true, windows: make(map[uintptr]*window)}
+	appModal := &window{
+		p: p, hwnd: 0x4001, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication,
+	}
+	target := &window{
+		p: p, hwnd: 0x4002, style: wsMaximizeBox, geomPhase: win32PhasePendingMaximized,
+	}
+	p.order = []*window{target, appModal}
+
+	// applyPendingInitialState must preserve geomPhase when modalBlocked or blocked by an active AppModal.
+	target.applyPendingInitialState()
+	if target.geomPhase != win32PhasePendingMaximized {
+		t.Fatalf("applyPendingInitialState cleared PendingMaximized under active AppModal: %v", target.geomPhase)
+	}
+	target.geomPhase = win32PhasePendingFullScreen
+	target.applyPendingInitialState()
+	if target.geomPhase != win32PhasePendingFullScreen {
+		t.Fatalf("applyPendingInitialState cleared PendingFullScreen under active AppModal: %v", target.geomPhase)
+	}
+	p.order = []*window{target}
+	target.modalBlocked = true
+	target.applyPendingInitialState()
+	if target.geomPhase != win32PhasePendingFullScreen {
+		t.Fatalf("applyPendingInitialState cleared PendingFullScreen while modalBlocked: %v", target.geomPhase)
+	}
+	target.modalBlocked = false
+
+	// SetFullScreen(false) clears win32PhasePendingFullScreen back to win32PhaseIdle.
+	wFS := &window{style: wsMaximizeBox, geomPhase: win32PhasePendingFullScreen}
+	wFS.SetFullScreen(false)
+	if wFS.geomPhase != win32PhaseIdle {
+		t.Fatalf("SetFullScreen(false) geomPhase = %v, want win32PhaseIdle", wFS.geomPhase)
+	}
+
+	// SetMaximized(true) preserves PendingFullScreen when !canMaximize(), clears when canMaximize().
+	wNoMax := &window{style: 0, geomPhase: win32PhasePendingFullScreen}
+	wNoMax.SetMaximized(true)
+	if wNoMax.geomPhase != win32PhasePendingFullScreen {
+		t.Fatalf("SetMaximized(true) on non-maximizable cleared PendingFullScreen: %v", wNoMax.geomPhase)
+	}
+	wMax := &window{style: wsMaximizeBox, geomPhase: win32PhasePendingFullScreen}
+	wMax.SetMaximized(true)
+	if wMax.geomPhase != win32PhaseIdle {
+		t.Fatalf("SetMaximized(true) did not clear PendingFullScreen: %v", wMax.geomPhase)
+	}
+
+	// resized(sizeMaximized, ...) invalidates both PendingMaximized and PendingFullScreen.
+	for _, initPhase := range []win32GeometryPhase{win32PhasePendingMaximized, win32PhasePendingFullScreen} {
+		wSz := &window{
+			p: p, h: &recorder{}, ready: true, reportedState: platform.WindowStateNormal,
+			geomPhase: initPhase,
+		}
+		wSz.resized(sizeMaximized, 0)
+		if wSz.geomPhase != win32PhaseIdle {
+			t.Fatalf("resized(sizeMaximized) did not clear %v: got %v", initPhase, wSz.geomPhase)
+		}
+	}
+
+	// handleActivate posts deferred initial-state check for PendingFullScreen as well as PendingMaximized.
+	wAct := &window{p: p, h: &recorder{}, geomPhase: win32PhasePendingFullScreen}
+	if !wAct.handleActivate(1, 0) {
+		t.Fatal("handleActivate(WA_ACTIVE) returned false unexpectedly")
+	}
+	p.mu.Lock()
+	queued := len(p.queue)
+	p.queue = nil
+	p.mu.Unlock()
+	if queued == 0 {
+		t.Fatal("handleActivate(WA_ACTIVE) did not post applyPendingInitialStateIfSafe for PendingFullScreen")
+	}
+}

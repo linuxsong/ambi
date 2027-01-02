@@ -105,7 +105,9 @@ func (w *window) SetMaximized(maximized bool) {
 		if !w.canMaximize() {
 			return
 		}
-		if w.geomPhase == win32PhasePendingReenterFullScreen || w.geomPhase == win32PhasePendingMaximized {
+		if w.geomPhase == win32PhasePendingReenterFullScreen ||
+			w.geomPhase == win32PhasePendingMaximized ||
+			w.geomPhase == win32PhasePendingFullScreen {
 			w.geomPhase = win32PhaseIdle
 		}
 		if w.geomPhase.isFullScreen() {
@@ -147,7 +149,7 @@ func (w *window) SetFullScreen(fullScreen bool) {
 	case win32PhaseExitingReenterFullScreen:
 		w.geomPhase = win32PhaseExitingFullScreen
 		return
-	case win32PhasePendingReenterFullScreen:
+	case win32PhasePendingReenterFullScreen, win32PhasePendingFullScreen:
 		w.geomPhase = win32PhaseIdle
 		return
 	}
@@ -408,7 +410,7 @@ func (w *window) captureNormalPlacementNow() {
 }
 
 func (w *window) applyPendingInitialState() {
-	if w.closed || w.panel != nil || w.hidden {
+	if w.closed || w.panel != nil || w.hidden || !w.canApplyPendingInitialStateNow() {
 		return
 	}
 	phase := w.geomPhase

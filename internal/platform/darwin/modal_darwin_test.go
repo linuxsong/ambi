@@ -1606,7 +1606,33 @@ var (
 	testSheetSpyOnce sync.Once
 	testSheetSpyCls  objc.Class
 	testBeginSheets  int
+
+	testLevelSpyOnce       sync.Once
+	testLevelSpyCls        objc.Class
+	testLevelSpyLevels     = map[objc.ID]int64{}
+	testLevelSpyWinNums    = map[objc.ID]int64{}
+	testLevelSpyOrderBelow = map[objc.ID][]int64{}
 )
+
+func registerTestLevelWindowSpy() objc.Class {
+	testLevelSpyOnce.Do(func() {
+		var err error
+		testLevelSpyCls, err = objc.RegisterClass("AmbiTestLevelSpyWindow", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("level"), Fn: func(self objc.ID, _ objc.SEL) int64 { return testLevelSpyLevels[self] }},
+			{Cmd: sel("setLevel:"), Fn: func(self objc.ID, _ objc.SEL, lvl int64) { testLevelSpyLevels[self] = lvl }},
+			{Cmd: sel("windowNumber"), Fn: func(self objc.ID, _ objc.SEL) int64 { return testLevelSpyWinNums[self] }},
+			{Cmd: sel("orderWindow:relativeTo:"), Fn: func(self objc.ID, _ objc.SEL, _ int64, rel int64) {
+				testLevelSpyOrderBelow[self] = append(testLevelSpyOrderBelow[self], rel)
+			}},
+			{Cmd: sel("orderFront:"), Fn: func(objc.ID, objc.SEL, objc.ID) {}},
+			{Cmd: sel("standardWindowButton:"), Fn: func(objc.ID, objc.SEL, uint64) objc.ID { return 0 }},
+		})
+		if err != nil {
+			panic(err)
+		}
+	})
+	return testLevelSpyCls
+}
 
 func registerTestSheetWindowSpy() objc.Class {
 	testSheetSpyOnce.Do(func() {
@@ -1877,5 +1903,185 @@ func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
 		if leakedNSWindow {
 			t.Fatal("finalize() leaked nsWindows entry when renderAbandoned=true")
 		}
+	})
+
+	t.Run("utility_level_pre_sync_recovery_and_bidirectional_app_modal_switch", func(t *testing.T) {
+		if err := loadRuntime(); err != nil {
+			t.Fatal(err)
+		}
+		spyCls := registerTestLevelWindowSpy()
+
+		var (
+			preSyncDemotedLvl, preSyncRecoveredLvl int64
+			preSyncDemotedFlagAfter                bool
+			uLvlUnderQ1, uLvlUnderQ2               int64
+			q1LvlUnderQ2, q1LvlRestored            int64
+			uLvlRestoredToQ1, uLvlRestoredFinal    int64
+			uHighLvlL0, uHighLvlL3, uHighLvlFinal  int64
+			uOrderBelowQ2, uOrderBelowQ1           bool
+		)
+
+		onAnyMain(t, func() {
+			withPool(func() {
+				clear(testLevelSpyLevels)
+				clear(testLevelSpyWinNums)
+				clear(testLevelSpyOrderBelow)
+				mkWin := func(lvl, winNum int64) objc.ID {
+					id := send(send(objc.ID(spyCls), "alloc"), "init")
+					testLevelSpyLevels[id] = lvl
+					testLevelSpyWinNums[id] = winNum
+					return id
+				}
+				uPreID := mkWin(3, 101)
+				qPreID := mkWin(0, 102)
+				uID := mkWin(3, 201)
+				uHighID := mkWin(5, 202)
+				q1ID := mkWin(3, 203)
+				q2ID := mkWin(0, 204)
+				defer func() {
+					for _, id := range []objc.ID{q2ID, q1ID, uHighID, uID, qPreID, uPreID} {
+						send(id, "release")
+					}
+				}()
+
+				// (a) Pre-sync demotion without SetModalBlockScope recovers when Q closes/hides.
+				aPre := &app{running: true}
+				qPre := &window{app: aPre, nsWindow: qPreID, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+				uPre := &window{app: aPre, nsWindow: uPreID, kind: platform.WindowKindUtility}
+				aPre.windows = []*window{qPre, uPre}
+				// Simulate initWindow pre-sync demotion before core ever calls SetModalBlockScope.
+				uPre.syncUtilityLevelForModalScope(platform.ModalBlockAppExternal)
+				preSyncDemotedLvl = testLevelSpyLevels[uPreID]
+				// Q hides/closes before core calls SetModalBlockScope on U.
+				qPre.closed = true
+				qPre.notifyAppModalVisibilityOrCloseEnded()
+				preSyncRecoveredLvl = testLevelSpyLevels[uPreID]
+				preSyncDemotedFlagAfter = uPre.windowLevelDemoted
+
+				// (b) Bidirectional AppModal identity switch: Q1(Utility L3) -> Q2(Dialog L0) -> close Q2 -> Q1(L3) -> close Q1.
+				a := &app{running: true}
+				u := &window{app: a, nsWindow: uID, kind: platform.WindowKindUtility}
+				uHigh := &window{app: a, nsWindow: uHighID, kind: platform.WindowKindUtility}
+				q1 := &window{app: a, nsWindow: q1ID, kind: platform.WindowKindUtility, modality: platform.WindowModalityApplication}
+				q2 := &window{app: a, nsWindow: q2ID, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+				a.windows = []*window{u, uHigh, q1}
+				u.SetModalBlockScope(platform.ModalBlockAppExternal)
+				uHigh.SetModalBlockScope(platform.ModalBlockAppExternal)
+				uLvlUnderQ1 = testLevelSpyLevels[uID]
+
+				// Open Q2(L0): both Q1(L3), U(L3), and UHigh(L5) must demote to L0 and U orders below Q2.
+				a.windows = append(a.windows, q2)
+				a.reconcileAppModalUtilityLevels()
+				q1.SetModalBlockScope(platform.ModalBlockAppExternal)
+				uLvlUnderQ2 = testLevelSpyLevels[uID]
+				q1LvlUnderQ2 = testLevelSpyLevels[q1ID]
+				uHighLvlL0 = testLevelSpyLevels[uHighID]
+				uOrderBelowQ2 = slices.Contains(testLevelSpyOrderBelow[uID], 204)
+
+				// Hide Q2(L0) and unblock Q1(L3): Q1 recovers to L3, U recovers to L3 (below Q1), UHigh adjusts L0 -> L3.
+				testLevelSpyOrderBelow[uID] = nil
+				q2.hidden = true
+				q2.notifyAppModalVisibilityOrCloseEnded()
+				q1.SetModalBlockScope(platform.ModalBlockNone)
+				q1LvlRestored = testLevelSpyLevels[q1ID]
+				uLvlRestoredToQ1 = testLevelSpyLevels[uID]
+				uHighLvlL3 = testLevelSpyLevels[uHighID]
+				uOrderBelowQ1 = slices.Contains(testLevelSpyOrderBelow[uID], 203)
+
+				// Close Q1(L3) and unblock U / UHigh: both restore to original L3 and L5.
+				q1.closed = true
+				u.SetModalBlockScope(platform.ModalBlockNone)
+				uHigh.SetModalBlockScope(platform.ModalBlockNone)
+				uLvlRestoredFinal = testLevelSpyLevels[uID]
+				uHighLvlFinal = testLevelSpyLevels[uHighID]
+			})
+		})
+
+		if preSyncDemotedLvl != 0 || preSyncRecoveredLvl != 3 || preSyncDemotedFlagAfter {
+			t.Fatalf("pre-sync recovery failed: demoted=%d recovered=%d stillDemoted=%v",
+				preSyncDemotedLvl, preSyncRecoveredLvl, preSyncDemotedFlagAfter)
+		}
+		if uLvlUnderQ1 != 3 || uLvlUnderQ2 != 0 || q1LvlUnderQ2 != 0 || uHighLvlL0 != 0 || !uOrderBelowQ2 {
+			t.Fatalf("Q1->Q2 switch failed: uQ1=%d uQ2=%d q1Q2=%d uHighL0=%d belowQ2=%v",
+				uLvlUnderQ1, uLvlUnderQ2, q1LvlUnderQ2, uHighLvlL0, uOrderBelowQ2)
+		}
+		if q1LvlRestored != 3 || uLvlRestoredToQ1 != 3 || uHighLvlL3 != 3 || !uOrderBelowQ1 {
+			t.Fatalf("Q2->Q1 reverse switch failed: q1=%d u=%d uHigh=%d belowQ1=%v",
+				q1LvlRestored, uLvlRestoredToQ1, uHighLvlL3, uOrderBelowQ1)
+		}
+		if uLvlRestoredFinal != 3 || uHighLvlFinal != 5 {
+			t.Fatalf("final restore failed: u=%d uHigh=%d, want 3 and 5", uLvlRestoredFinal, uHighLvlFinal)
+		}
+	})
+
+	t.Run("file_panel_parent_modal_block_guard", func(t *testing.T) {
+		if err := loadRuntime(); err != nil {
+			t.Fatal(err)
+		}
+		panelCls := registerTestFilePanelSpy()
+		onAnyMain(t, func() {
+			resetTestFilePanelSpyState()
+			defer resetTestFilePanelSpyState()
+
+			a := &app{running: true, filePanels: make(map[objc.ID]*filePanelSlot)}
+			p := &window{app: a, nsWindow: 500}
+			c := &window{app: a, parent: p, nsWindow: 501}
+			s := &window{app: a, parent: p, nsWindow: 502, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+			q := &window{app: a, nsWindow: 503, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+			a.windows = []*window{p, c}
+
+			makePanel := func() objc.ID {
+				var id objc.ID
+				withPool(func() { id = send(send(objc.ID(panelCls), "alloc"), "init") })
+				return id
+			}
+			tryOpen := func(parent *window) error {
+				var got error
+				a.beginNativeFilePanel(context.Background(), parent, 0, makePanel, nil, nil, nil, func(err error) {
+					got = err
+				})
+				a.drainPostedBatch(func() {})
+				return got
+			}
+
+			// 1. Blocked by AppExternal scope -> rejected.
+			p.modalBlockScope = platform.ModalBlockAppExternal
+			if err := tryOpen(p); !errors.Is(err, errFilePanelShown) {
+				t.Errorf("AppExternal parent err = %v, want errFilePanelShown", err)
+			}
+			// 2. Blocked by DescendantNonSheet scope -> rejected.
+			p.modalBlockScope = platform.ModalBlockDescendantNonSheet
+			if err := tryOpen(p); !errors.Is(err, errFilePanelShown) {
+				t.Errorf("DescendantNonSheet parent err = %v, want errFilePanelShown", err)
+			}
+			// 3. Blocked by local active AppModal -> rejected even if scope is None.
+			p.modalBlockScope = platform.ModalBlockNone
+			a.windows = append(a.windows, q)
+			if err := tryOpen(p); !errors.Is(err, errFilePanelShown) {
+				t.Errorf("local AppModal parent err = %v, want errFilePanelShown", err)
+			}
+			a.windows = []*window{p, c}
+			// 4. Blocked by active WindowModal descendant -> rejected.
+			a.windows = append(a.windows, s)
+			if err := tryOpen(p); !errors.Is(err, errFilePanelShown) {
+				t.Errorf("active WindowModal child parent err = %v, want errFilePanelShown", err)
+			}
+			a.windows = []*window{p, c}
+			// 5. Blocked by descendant file panel -> rejected.
+			a.filePanels[c.nsWindow] = &filePanelSlot{panel: 999, sheetParentID: c.nsWindow}
+			if err := tryOpen(p); !errors.Is(err, errFilePanelShown) {
+				t.Errorf("descendant file panel parent err = %v, want errFilePanelShown", err)
+			}
+			delete(a.filePanels, c.nsWindow)
+			// 6. Core pre-synced DirectSheetHost with no competing modal/panel -> allowed!
+			p.modalBlocked = true
+			p.modalBlockScope = platform.ModalBlockDirectSheetHost
+			if err := tryOpen(p); err != nil {
+				t.Errorf("core pre-synced DirectSheetHost parent err = %v, want nil", err)
+			}
+			if panel := a.activeFilePanel(p.nsWindow); panel != 0 {
+				invokeTestFilePanelCompletion(panel, 0, true)
+			}
+		})
 	})
 }

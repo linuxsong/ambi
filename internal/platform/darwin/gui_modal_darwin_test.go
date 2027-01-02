@@ -1859,4 +1859,86 @@ func TestGUIMacOSModalCanBecomeKeyWindow(t *testing.T) {
 				restoredLevel, origLevel, restoredCanKey, restoredCanMain)
 		}
 	})
+
+	t.Run("utility_level_pre_sync_and_app_modal_switch", func(t *testing.T) {
+		// (a) Pre-sync demotion when U opens under active AppModal Q(L0), then Q closes without
+		// SetModalBlockScope ever being called on U: U must automatically recover to its floating level.
+		winQPre := openWindow(t, platform.WindowOptions{
+			Title: "pre-sync app modal Q", Width: 360, Height: 240,
+			Kind: platform.WindowKindDialog, Modal: platform.WindowModalityApplication,
+		}, &recorder{})
+		waitFor(t, "pre-sync Q visible", 3*time.Second, func() bool { return stateOf(t, winQPre).visible })
+
+		winUPre := openWindow(t, platform.WindowOptions{
+			Title: "pre-sync utility U", Width: 240, Height: 160,
+			Kind: platform.WindowKindUtility,
+		}, &recorder{})
+		waitState(t, winUPre, "pre-sync U visible", 3*time.Second, func(s windowState) bool { return s.visible })
+
+		var preDemoted, preRecovered int64
+		onMain(t, func() {
+			preDemoted = int64(send(winUPre.nsWindow, "level"))
+			winQPre.Close()
+			preRecovered = int64(send(winUPre.nsWindow, "level"))
+		})
+		if preDemoted != windowLevelNormal || preRecovered <= windowLevelNormal {
+			t.Fatalf("pre-sync utility level recovery mismatch: demoted=%d recovered=%d", preDemoted, preRecovered)
+		}
+		onMain(t, winUPre.Close)
+
+		// (b) AppModal identity switch: Q1(Utility AppModal, L3) -> Q2(Dialog AppModal, L0) -> close Q2 -> Q1(L3).
+		winU := openWindow(t, platform.WindowOptions{
+			Title: "switch utility U", Width: 240, Height: 160,
+			Kind: platform.WindowKindUtility,
+		}, &recorder{})
+		waitState(t, winU, "switch U visible", 3*time.Second, func(s windowState) bool { return s.visible })
+		winQ1 := openWindow(t, platform.WindowOptions{
+			Title: "switch app modal Q1 utility", Width: 320, Height: 200,
+			Kind: platform.WindowKindUtility, Modal: platform.WindowModalityApplication,
+		}, &recorder{})
+		waitFor(t, "Q1 visible", 3*time.Second, func() bool { return stateOf(t, winQ1).visible })
+		onMain(t, func() {
+			winU.SetModalBlockScope(platform.ModalBlockAppExternal)
+		})
+
+		winQ2 := openWindow(t, platform.WindowOptions{
+			Title: "switch app modal Q2 dialog", Width: 360, Height: 240,
+			Kind: platform.WindowKindDialog, Modal: platform.WindowModalityApplication,
+		}, &recorder{})
+		waitFor(t, "Q2 visible", 3*time.Second, func() bool { return stateOf(t, winQ2).visible })
+
+		var uUnderQ2, q1UnderQ2, q2Lvl int64
+		var idxQ2, idxU2 int
+		onMain(t, func() {
+			winQ1.SetModalBlockScope(platform.ModalBlockAppExternal)
+			q2Lvl = int64(send(winQ2.nsWindow, "level"))
+			uUnderQ2 = int64(send(winU.nsWindow, "level"))
+			q1UnderQ2 = int64(send(winQ1.nsWindow, "level"))
+			idxQ2 = orderedWindowIndex(winQ2.nsWindow)
+			idxU2 = orderedWindowIndex(winU.nsWindow)
+		})
+		if uUnderQ2 != q2Lvl || q1UnderQ2 != q2Lvl {
+			t.Fatalf("Q2(L0) must demote both U and Q1: q2=%d u=%d q1=%d", q2Lvl, uUnderQ2, q1UnderQ2)
+		}
+		if idxQ2 < 0 || idxU2 < 0 || idxQ2 > idxU2 {
+			t.Fatalf("U must order below Q2: idxQ2=%d idxU=%d", idxQ2, idxU2)
+		}
+
+		var q1Restored, uRestoredToQ1 int64
+		var idxQ1, idxU1 int
+		onMain(t, func() {
+			winQ1.SetModalBlockScope(platform.ModalBlockNone)
+			winQ2.Close()
+			q1Restored = int64(send(winQ1.nsWindow, "level"))
+			uRestoredToQ1 = int64(send(winU.nsWindow, "level"))
+			idxQ1 = orderedWindowIndex(winQ1.nsWindow)
+			idxU1 = orderedWindowIndex(winU.nsWindow)
+		})
+		if q1Restored <= windowLevelNormal || uRestoredToQ1 != q1Restored {
+			t.Fatalf("closing Q2 must restore Q1 and U bidirectionally to Q1 level: q1=%d u=%d", q1Restored, uRestoredToQ1)
+		}
+		if idxQ1 < 0 || idxU1 < 0 || idxQ1 > idxU1 {
+			t.Fatalf("restored U must stay ordered below Q1: idxQ1=%d idxU=%d", idxQ1, idxU1)
+		}
+	})
 }

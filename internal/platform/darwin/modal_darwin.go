@@ -714,12 +714,16 @@ func (w *window) isSelfOrDescendantOf(anc *window) bool {
 	return w != nil && anc != nil && (w == anc || w.isDescendantOf(anc))
 }
 
+func (w *window) isLiveRegularVisible() bool {
+	return w != nil && !w.closed && !w.destroyed && w.panel == nil && !w.hidden
+}
+
 func (a *app) activeAppModal() *window {
 	if a == nil {
 		return nil
 	}
 	for _, w := range slices.Backward(a.windows) {
-		if w == nil || w.closed || w.destroyed || w.panel != nil || w.hidden {
+		if !w.isLiveRegularVisible() {
 			continue
 		}
 		if w.modality == platform.WindowModalityApplication && !w.hasHiddenModalAncestor() {
@@ -727,6 +731,53 @@ func (a *app) activeAppModal() *window {
 		}
 	}
 	return nil
+}
+
+func (a *app) hasActiveWindowModalDescendant(w *window) bool {
+	if a == nil || w == nil {
+		return false
+	}
+	for _, cand := range a.windows {
+		if cand == w || !cand.isLiveRegularVisible() {
+			continue
+		}
+		if cand.modality == platform.WindowModalityWindow && !cand.hasHiddenModalAncestor() && cand.isDescendantOf(w) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *app) hasActiveDescendantFilePanel(w *window) bool {
+	if a == nil || w == nil || len(a.filePanels) == 0 {
+		return false
+	}
+	for _, cand := range a.windows {
+		if cand == w || !cand.isLiveRegularVisible() || cand.nsWindow == 0 {
+			continue
+		}
+		if a.filePanels[cand.nsWindow] != nil && !cand.hasHiddenModalAncestor() && cand.isDescendantOf(w) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBlockedForNewFilePanel reports whether parent w is already blocked by
+// another modal window or file panel. It allows ModalBlockDirectSheetHost when
+// no competing modal child or descendant file panel exists, because core
+// pre-syncs parent to DirectSheetHost right before launching this file panel.
+func (w *window) isBlockedForNewFilePanel() bool {
+	if w == nil || w.app == nil {
+		return false
+	}
+	if w.modalBlockScope == platform.ModalBlockAppExternal ||
+		w.modalBlockScope == platform.ModalBlockDescendantNonSheet {
+		return true
+	}
+	return w.app.higherPriorityModalBlockerFor(w) != nil ||
+		w.app.hasActiveWindowModalDescendant(w) ||
+		w.app.hasActiveDescendantFilePanel(w)
 }
 
 func (a *app) higherPriorityModalBlockerFor(w *window) *window {
@@ -813,14 +864,25 @@ func (w *window) syncUtilityLevelForModalScope(scope platform.ModalBlockScope) {
 			targetLevel = int64(send(blocker.nsWindow, "level"))
 		}
 		curLevel := int64(send(w.nsWindow, "level"))
-		if !w.windowLevelDemoted {
-			if newLevel, demote := darwinDemoteLevelForBlocker(curLevel, targetLevel); demote {
-				w.savedWindowLevel = int32(curLevel)
+		origLevel := curLevel
+		if w.windowLevelDemoted {
+			origLevel = int64(w.savedWindowLevel)
+		}
+		goal, demote := darwinDemoteLevelForBlocker(origLevel, targetLevel)
+		if demote {
+			if !w.windowLevelDemoted {
+				w.savedWindowLevel = int32(origLevel)
 				w.windowLevelDemoted = true
-				send(w.nsWindow, "setLevel:", newLevel)
 			}
-		} else if curLevel > targetLevel {
-			send(w.nsWindow, "setLevel:", targetLevel)
+			if curLevel != goal {
+				send(w.nsWindow, "setLevel:", goal)
+			}
+		} else if w.windowLevelDemoted {
+			if curLevel != origLevel {
+				send(w.nsWindow, "setLevel:", origLevel)
+			}
+			w.windowLevelDemoted = false
+			w.savedWindowLevel = 0
 		}
 		if !w.hidden && blocker != nil {
 			w.orderNonActivatingBelow(blocker)
@@ -831,6 +893,53 @@ func (w *window) syncUtilityLevelForModalScope(scope platform.ModalBlockScope) {
 		send(w.nsWindow, "setLevel:", int64(w.savedWindowLevel))
 		w.windowLevelDemoted = false
 		w.savedWindowLevel = 0
+	}
+}
+
+// reconcileAppModalUtilityLevels refreshes floating utility window levels
+// against the live topmost AppModal (or unowned file panel) so pre-sync
+// demotions recover if the blocker closes/hides before core syncs, and level
+// transitions between AppModal windows of different levels (e.g. L3 <-> L0)
+// adjust bidirectionally.
+func (a *app) reconcileAppModalUtilityLevels() {
+	if a == nil || a.shuttingDown {
+		return
+	}
+	reconcileOne := func(w *window) {
+		if w == nil || w.closed || w.destroyed || w.panel != nil || w.nsWindow == 0 ||
+			w.kind != platform.WindowKindUtility {
+			return
+		}
+		scope := w.modalBlockScope
+		if scope != platform.ModalBlockAppExternal &&
+			(a.higherPriorityModalBlockerFor(w) != nil || a.filePanels[0] != nil) {
+			scope = platform.ModalBlockAppExternal
+		}
+		w.syncUtilityLevelForModalScope(scope)
+	}
+	// Reconcile the live topmost AppModal first so other utility windows observe
+	// its restored level rather than a stale demoted level.
+	active := a.activeAppModal()
+	if active != nil {
+		reconcileOne(active)
+	}
+	for _, w := range a.windows {
+		if w == active {
+			continue
+		}
+		reconcileOne(w)
+	}
+}
+
+func (w *window) notifyAppModalVisibilityOrCloseEnded() {
+	if w == nil || w.modality != platform.WindowModalityApplication || w.app == nil || w.app.shuttingDown {
+		return
+	}
+	withPool(func() {
+		w.app.reconcileAppModalUtilityLevels()
+	})
+	if w.app.running {
+		w.app.Post(w.app.reconcileQueuedSheets)
 	}
 }
 
@@ -927,6 +1036,9 @@ func (w *window) SetModalBlockScope(scope platform.ModalBlockScope) {
 	}
 	withPool(func() {
 		w.syncUtilityLevelForModalScope(scope)
+		if w.modality == platform.WindowModalityApplication && w.app != nil && !w.closed && !w.hidden {
+			w.app.reconcileAppModalUtilityLevels()
+		}
 		// Sole authoritative AppExternal-unblock edge for queued native sheets:
 		// covers AppExternal -> None, DirectSheetHost (nested sheets), and
 		// DescendantNonSheet (P -> S1(Sheet) -> U(Utility, WindowModal)).

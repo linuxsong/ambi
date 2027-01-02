@@ -200,10 +200,12 @@ func (w *window) hasPendingInitialState() bool {
 	return w != nil && (w.geomPhase == win32PhasePendingMaximized || w.geomPhase == win32PhasePendingFullScreen)
 }
 
+func (w *window) canApplyPendingInitialStateNow() bool {
+	return !w.effectiveModalBlocked() && (w.p == nil || w.p.higherPriorityModalBlockerFor(w) == nil)
+}
+
 func (w *window) applyPendingInitialStateIfSafe() {
-	if !w.isLiveVisible() || w.hwnd == 0 || w.effectiveModalBlocked() ||
-		(w.p != nil && w.p.higherPriorityModalBlockerFor(w) != nil) ||
-		!w.hasPendingInitialState() {
+	if !w.isLiveVisible() || w.hwnd == 0 || !w.canApplyPendingInitialStateNow() || !w.hasPendingInitialState() {
 		return
 	}
 	isFg := call(procGetForegroundWindow) == w.hwnd

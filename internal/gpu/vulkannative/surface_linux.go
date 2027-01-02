@@ -50,6 +50,7 @@ type swapchainBundle struct {
 	width, height  uint32
 	format         webgpu.TextureFormat
 	vkFormat       uint32
+	bpp            uint64
 	colorSpace     webgpu.SurfaceColorSpace
 	vkColorSpace   uint32
 	usage          webgpu.TextureUsage
@@ -386,18 +387,29 @@ func (d *Device) allowDisplayP3(s *surfaceRes) bool {
 	return s != nil && s.kind == platform.SurfaceWayland && d.wsiCaps.hasSwapchainColorspace
 }
 
-func toVKSurfaceFormat(format webgpu.TextureFormat) (uint32, bool) {
+func (d *Device) allowExtendedLinearSRGBLocked(s *surfaceRes) bool {
+	return d.allowDisplayP3(s) &&
+		d.supportsRGBA16Float &&
+		d.renderPasses[renderPassKey{
+			format:      vkFormatR16G16B16A16Sfloat,
+			finalLayout: vkImageLayoutPresentSrcKHR,
+		}] != 0
+}
+
+func toVKSurfaceFormat(format webgpu.TextureFormat) (vkFmt uint32, bpp uint64, ok bool) {
 	switch format {
 	case webgpu.TextureFormatBGRA8Unorm:
-		return vkFormatB8G8R8A8Unorm, true
+		return vkFormatB8G8R8A8Unorm, 4, true
 	case webgpu.TextureFormatRGBA8Unorm:
-		return vkFormatR8G8B8A8Unorm, true
+		return vkFormatR8G8B8A8Unorm, 4, true
+	case webgpu.TextureFormatRGBA16Float:
+		return vkFormatR16G16B16A16Sfloat, 8, true
 	default:
-		return 0, false
+		return 0, 0, false
 	}
 }
 
-func toVKSurfaceColorSpace(cs webgpu.SurfaceColorSpace, allowP3 bool) (uint32, bool) {
+func toVKSurfaceColorSpace(cs webgpu.SurfaceColorSpace, allowP3, allowHDR bool) (uint32, bool) {
 	switch cs {
 	case webgpu.SurfaceColorSpaceSRGB:
 		return vkColorSpaceSRGBNonlinearKHR, true
@@ -406,13 +418,18 @@ func toVKSurfaceColorSpace(cs webgpu.SurfaceColorSpace, allowP3 bool) (uint32, b
 			return 0, false
 		}
 		return vkColorSpaceDisplayP3NonlinearEXT, true
+	case webgpu.SurfaceColorSpaceExtendedLinearSRGB:
+		if !allowHDR {
+			return 0, false
+		}
+		return vkColorSpaceExtendedSRGBLinearEXT, true
 	default:
 		return 0, false
 	}
 }
 
 func surfaceFormatSupportsPair(raw []vkSurfaceFormatKHR, format webgpu.TextureFormat, vkCS uint32) bool {
-	wantFmt, ok := toVKSurfaceFormat(format)
+	wantFmt, _, ok := toVKSurfaceFormat(format)
 	if !ok {
 		return false
 	}
@@ -430,8 +447,9 @@ func surfaceFormatSupportsPair(raw []vkSurfaceFormatKHR, format webgpu.TextureFo
 	return false
 }
 
-func filterSurfaceFormatsAndColorSpaces(raw []vkSurfaceFormatKHR, allowP3 bool) ([]webgpu.TextureFormat, []webgpu.SurfaceColorSpace) {
+func filterSurfaceFormatsAndColorSpaces(raw []vkSurfaceFormatKHR, allowP3, allowHDR bool) ([]webgpu.TextureFormat, []webgpu.SurfaceColorSpace) {
 	var srgbFormats, p3Formats []webgpu.TextureFormat
+	hasHDR16F := false
 	appendUnique := func(dst []webgpu.TextureFormat, f webgpu.TextureFormat) []webgpu.TextureFormat {
 		if !slices.Contains(dst, f) {
 			dst = append(dst, f)
@@ -457,21 +475,32 @@ func filterSurfaceFormatsAndColorSpaces(raw []vkSurfaceFormatKHR, allowP3 bool) 
 			case vkFormatR8G8B8A8Unorm:
 				p3Formats = appendUnique(p3Formats, webgpu.TextureFormatRGBA8Unorm)
 			}
+		case vkColorSpaceExtendedSRGBLinearEXT:
+			if allowHDR && sf.format == vkFormatR16G16B16A16Sfloat {
+				hasHDR16F = true
+			}
 		}
 	}
-	var bothFormats []webgpu.TextureFormat
+	if len(srgbFormats) == 0 {
+		return nil, nil
+	}
+	var formats []webgpu.TextureFormat
 	for _, f := range srgbFormats {
 		if slices.Contains(p3Formats, f) {
-			bothFormats = append(bothFormats, f)
+			formats = append(formats, f)
 		}
 	}
-	if len(bothFormats) > 0 {
-		return bothFormats, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}
+	colorSpaces := []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	if len(formats) > 0 {
+		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceDisplayP3)
+	} else {
+		formats = srgbFormats
 	}
-	if len(srgbFormats) > 0 {
-		return srgbFormats, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	if hasHDR16F {
+		formats = append(formats, webgpu.TextureFormatRGBA16Float)
+		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
 	}
-	return nil, nil
+	return formats, colorSpaces
 }
 
 func surfaceAlphaModes(mask uint32) []webgpu.AlphaMode {
@@ -557,7 +586,7 @@ func (d *Device) SurfaceCapabilities(surface webgpu.Surface) webgpu.SurfaceCapab
 	if !slices.Contains(q.presentModes, vkPresentModeFIFOKHR) {
 		return webgpu.SurfaceCapabilities{}
 	}
-	formats, colorSpaces := filterSurfaceFormatsAndColorSpaces(q.formats, d.allowDisplayP3(s))
+	formats, colorSpaces := filterSurfaceFormatsAndColorSpaces(q.formats, d.allowDisplayP3(s), d.allowExtendedLinearSRGBLocked(s))
 	alphaModes := surfaceAlphaModes(q.caps.supportedCompositeAlpha)
 	if len(formats) == 0 || len(colorSpaces) == 0 || len(alphaModes) == 0 {
 		return webgpu.SurfaceCapabilities{}
@@ -589,18 +618,18 @@ func (d *Device) validateSurfaceHardConfigLocked(cfg webgpu.SurfaceConfiguration
 	return true
 }
 
-func (d *Device) resolveSurfaceColorPairLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration) (vkFmt, vkCS uint32, err error) {
+func (d *Device) resolveSurfaceColorPairLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration) (vkFmt, vkCS uint32, bpp uint64, err error) {
 	if !webgpu.IsValidSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
-		return 0, 0, fmt.Errorf("%w: vulkannative: invalid surface format/color space pair %v/%v",
+		return 0, 0, 0, fmt.Errorf("%w: vulkannative: invalid surface format/color space pair %v/%v",
 			webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
 	}
-	vkFmt, fmtOK := toVKSurfaceFormat(cfg.Format)
-	vkCS, csOK := toVKSurfaceColorSpace(cfg.ColorSpace, d.allowDisplayP3(s))
+	vkFmt, bpp, fmtOK := toVKSurfaceFormat(cfg.Format)
+	vkCS, csOK := toVKSurfaceColorSpace(cfg.ColorSpace, d.allowDisplayP3(s), d.allowExtendedLinearSRGBLocked(s))
 	if !fmtOK || !csOK {
-		return 0, 0, fmt.Errorf("%w: vulkannative: unsupported surface format/color space %v/%v",
+		return 0, 0, 0, fmt.Errorf("%w: vulkannative: unsupported surface format/color space %v/%v",
 			webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
 	}
-	return vkFmt, vkCS, nil
+	return vkFmt, vkCS, bpp, nil
 }
 
 func validateSurfaceNonColorCaps(
@@ -697,7 +726,7 @@ func (d *Device) configureSurfaceColorLocked(surface webgpu.Surface, cfg webgpu.
 	if !d.validateSurfaceHardConfigLocked(cfg) {
 		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
-	vkFmt, vkCS, rejErr := d.resolveSurfaceColorPairLocked(s, cfg)
+	vkFmt, vkCS, bpp, rejErr := d.resolveSurfaceColorPairLocked(s, cfg)
 	if rejErr != nil {
 		return s, rejErr
 	}
@@ -754,19 +783,20 @@ func (d *Device) configureSurfaceColorLocked(surface webgpu.Surface, cfg webgpu.
 		s.state = extentState
 		return s, nil
 	}
-	return s, d.installConfiguredBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, cfg, compAlpha, hadPrev, switching, prevCfg)
+	return s, d.installConfiguredBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, bpp, cfg, compAlpha, hadPrev, switching, prevCfg)
 }
 
 func (d *Device) installConfiguredBundleLocked(
 	s *surfaceRes,
 	caps vkSurfaceCapabilitiesKHR,
 	width, height, vkFmt, vkCS uint32,
+	bpp uint64,
 	cfg webgpu.SurfaceConfiguration,
 	compAlpha uint32,
 	hadPrev, switching bool,
 	prevCfg surfaceConfigSnapshot,
 ) error {
-	bundle, res, err := d.createSwapchainBundleLocked(s, caps, width, height, vkFmt, vkCS, cfg.Format, cfg.ColorSpace, cfg.Usage, compAlpha)
+	bundle, res, err := d.createSwapchainBundleLocked(s, caps, width, height, vkFmt, vkCS, bpp, cfg.Format, cfg.ColorSpace, cfg.Usage, compAlpha)
 	if err == nil {
 		s.activeBundle = bundle
 		s.state = surfaceReady
@@ -832,8 +862,8 @@ func (d *Device) rollbackSurfaceConfigLocked(
 		return fmt.Errorf("%w: %w (restore caps: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, failErr, qErr)
 	}
 
-	prevVKFmt, fmtOK := toVKSurfaceFormat(prevCfg.format)
-	prevVKCS, csOK := toVKSurfaceColorSpace(prevCfg.colorSpace, d.allowDisplayP3(s))
+	prevVKFmt, prevBPP, fmtOK := toVKSurfaceFormat(prevCfg.format)
+	prevVKCS, csOK := toVKSurfaceColorSpace(prevCfg.colorSpace, d.allowDisplayP3(s), d.allowExtendedLinearSRGBLocked(s))
 	compAlpha, reason, compatOK := validateSurfaceCapsCompatibility(q, prevCfg.format, prevVKCS, prevCfg.usage, prevCfg.alpha)
 	prevW, prevH, extentState := resolveSurfaceExtent(q.caps, prevCfg.width, prevCfg.height)
 	if !fmtOK || !csOK || !compatOK || extentState != surfaceReady {
@@ -849,7 +879,7 @@ func (d *Device) rollbackSurfaceConfigLocked(
 	}
 
 	bundle, restoreRes, restoreErr := d.createSwapchainBundleLocked(
-		s, q.caps, prevW, prevH, prevVKFmt, prevVKCS, prevCfg.format, prevCfg.colorSpace, prevCfg.usage, compAlpha,
+		s, q.caps, prevW, prevH, prevVKFmt, prevVKCS, prevBPP, prevCfg.format, prevCfg.colorSpace, prevCfg.usage, compAlpha,
 	)
 	if restoreErr == nil {
 		s.activeBundle = bundle
@@ -877,12 +907,13 @@ func (d *Device) buildAndInstallBundleLocked(
 	s *surfaceRes,
 	caps vkSurfaceCapabilitiesKHR,
 	width, height, vkFmt, vkCS uint32,
+	bpp uint64,
 	webFmt webgpu.TextureFormat,
 	webCS webgpu.SurfaceColorSpace,
 	usage webgpu.TextureUsage,
 	compAlpha uint32,
 ) webgpu.SurfaceStatus {
-	bundle, res, err := d.createSwapchainBundleLocked(s, caps, width, height, vkFmt, vkCS, webFmt, webCS, usage, compAlpha)
+	bundle, res, err := d.createSwapchainBundleLocked(s, caps, width, height, vkFmt, vkCS, bpp, webFmt, webCS, usage, compAlpha)
 	if err == nil {
 		s.activeBundle = bundle
 		s.state = surfaceReady
@@ -908,6 +939,7 @@ func (d *Device) createSwapchainBundleLocked(
 	s *surfaceRes,
 	caps vkSurfaceCapabilitiesKHR,
 	width, height, vkFmt, vkCS uint32,
+	bpp uint64,
 	webFmt webgpu.TextureFormat,
 	webCS webgpu.SurfaceColorSpace,
 	usage webgpu.TextureUsage,
@@ -940,6 +972,7 @@ func (d *Device) createSwapchainBundleLocked(
 		height:         height,
 		format:         webFmt,
 		vkFormat:       vkFmt,
+		bpp:            bpp,
 		colorSpace:     webCS,
 		vkColorSpace:   vkCS,
 		usage:          usage,
@@ -1194,8 +1227,8 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 		s.state = surfaceNeedRecreate
 		return webgpu.SurfaceStatusTimeout, false
 	}
-	vkFmt, ok := toVKSurfaceFormat(s.cfgFormat)
-	vkCS, csOK := toVKSurfaceColorSpace(s.cfgColorSpace, d.allowDisplayP3(s))
+	vkFmt, bpp, ok := toVKSurfaceFormat(s.cfgFormat)
+	vkCS, csOK := toVKSurfaceColorSpace(s.cfgColorSpace, d.allowDisplayP3(s), d.allowExtendedLinearSRGBLocked(s))
 	if !ok || !csOK {
 		d.retireActiveBundleLocked(s)
 		if d.unusableLocked() {
@@ -1218,7 +1251,7 @@ func (d *Device) tryRecoverSurfaceLocked(s *surfaceRes) (webgpu.SurfaceStatus, b
 	if d.unusableLocked() {
 		return webgpu.SurfaceStatusError, false
 	}
-	status := d.buildAndInstallBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, s.cfgFormat, s.cfgColorSpace, s.cfgUsage, compAlpha)
+	status := d.buildAndInstallBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, bpp, s.cfgFormat, s.cfgColorSpace, s.cfgUsage, compAlpha)
 	if status != webgpu.SurfaceStatusOptimal {
 		return status, false
 	}
@@ -1345,7 +1378,7 @@ func (d *Device) createAcquiredTextureLocked(s *surfaceRes, bundle *swapchainBun
 		height:          bundle.height,
 		format:          bundle.format,
 		vkFormat:        bundle.vkFormat,
-		bpp:             4,
+		bpp:             bundle.bpp,
 		usage:           bundle.usage,
 		steadyLayout:    swapchainSteadyLayout(bundle.usage),
 		execLayout:      vkImageLayoutUndefined,

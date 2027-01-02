@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
+	"testing"
+)
 
 func TestMatchProcessTestFilename(t *testing.T) {
 	blocked := []string{
@@ -214,5 +219,161 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		if reason, hit := matchProcessSubtestName(sub); hit {
 			t.Errorf("matchProcessSubtestName(%q) = (%q, true), want allowed", sub, reason)
 		}
+	}
+}
+
+func TestBuildConstraintsOverlap(t *testing.T) {
+	mustExpr := func(line string) constraint.Expr {
+		t.Helper()
+		if line == "" {
+			return nil
+		}
+		expr, err := constraint.Parse(line)
+		if err != nil {
+			t.Fatalf("constraint.Parse(%q): %v", line, err)
+		}
+		return expr
+	}
+
+	cases := []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "both unconstrained", a: "", b: "", want: true},
+		{name: "darwin vs linux disjoint", a: "//go:build darwin", b: "//go:build linux", want: false},
+		{name: "unix overlaps darwin", a: "//go:build unix", b: "//go:build darwin", want: true},
+		{name: "unix disjoint windows", a: "//go:build unix", b: "//go:build windows", want: false},
+		{name: "ios overlaps darwin", a: "//go:build ios", b: "//go:build darwin", want: true},
+		{name: "android overlaps linux", a: "//go:build android", b: "//go:build linux", want: true},
+		{name: "illumos overlaps solaris", a: "//go:build illumos", b: "//go:build solaris", want: true},
+		{name: "not js disjoint js", a: "//go:build !js", b: "//go:build js", want: false},
+		{name: "not js overlaps wasm via wasip1", a: "//go:build !js", b: "//go:build wasm", want: true},
+		{name: "race disjoint not race", a: "//go:build race", b: "//go:build !race", want: false},
+		{name: "custom tag overlaps unconstrained", a: "//go:build ambi_metrics", b: "", want: true},
+		{name: "ignore never overlaps", a: "//go:build ignore", b: "", want: false},
+		{name: "plus build fallback", a: "// +build darwin linux", b: "// +build linux", want: true},
+		{name: "too many extra tags conservatively overlaps", a: "//go:build t1 && t2 && t3 && t4 && t5 && t6", b: "//go:build t7 && t8 && t9 && t10 && t11", want: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := buildConstraintsOverlap(mustExpr(tc.a), mustExpr(tc.b))
+			if got != tc.want {
+				t.Fatalf("buildConstraintsOverlap(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+
+	fileCases := []struct {
+		name  string
+		pathA string
+		srcA  string
+		pathB string
+		srcB  string
+		want  bool
+	}{
+		{
+			name:  "os and arch suffixes disjoint",
+			pathA: "p/a_linux_amd64_test.go",
+			srcA:  "package p\n",
+			pathB: "p/b_linux_arm64_test.go",
+			srcB:  "package p_test\n",
+			want:  false,
+		},
+		{
+			name:  "single segment os filename is unconstrained",
+			pathA: "p/linux_test.go",
+			srcA:  "package p\n",
+			pathB: "p/other_windows_test.go",
+			srcB:  "package p_test\n",
+			want:  true,
+		},
+		{
+			name:  "go build overrides plus build",
+			pathA: "p/a_test.go",
+			srcA:  "//go:build darwin\n// +build linux\n\npackage p\n",
+			pathB: "p/b_test.go",
+			srcB:  "//go:build linux\n\npackage p_test\n",
+			want:  false,
+		},
+		{
+			name:  "plus build attached to package doc is ignored",
+			pathA: "p/a_test.go",
+			srcA:  "// +build darwin\npackage p\n",
+			pathB: "p/b_test.go",
+			srcB:  "//go:build linux\n\npackage p_test\n",
+			want:  true,
+		},
+	}
+	for _, tc := range fileCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fset := token.NewFileSet()
+			fa, err := parser.ParseFile(fset, tc.pathA, tc.srcA, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse A: %v", err)
+			}
+			fb, err := parser.ParseFile(fset, tc.pathB, tc.srcB, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse B: %v", err)
+			}
+			got := buildConstraintsOverlap(parseFileBuildConstraint(tc.pathA, fa), parseFileBuildConstraint(tc.pathB, fb))
+			if got != tc.want {
+				t.Fatalf("file constraint overlap = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseDupTestFileEntryClassification(t *testing.T) {
+	src := []byte(`package p
+
+import (
+	gt "testing"
+)
+
+func TestValid(t *gt.T) {}
+func Test(t *gt.T) {}
+func TestMain(m *gt.M) {}
+func BenchmarkValid(b *gt.B) {}
+func FuzzValid(f *gt.F) {}
+func ExampleValid() {}
+func Example() {}
+
+// Non-entry functions that must be ignored.
+func Testlower(t *gt.T) {}
+func TestHelper(a int) {}
+func TestTwoParams(t *gt.T, extra int) {}
+func TestWithResult(t *gt.T) int { return 0 }
+func TestGeneric[T any](t *gt.T) {}
+func BenchmarkBad(t *gt.T) {}
+func ExampleWithParam(x int) {}
+type s struct{}
+func (s) TestMethod(t *gt.T) {}
+`)
+	sites, err := parseDupTestFile("p/sample_test.go", src)
+	if err != nil {
+		t.Fatalf("parseDupTestFile: %v", err)
+	}
+	want := []string{"TestValid", "Test", "TestMain", "BenchmarkValid", "FuzzValid", "ExampleValid", "Example"}
+	if len(sites) != len(want) {
+		t.Fatalf("got %d sites (%+v), want %d (%v)", len(sites), sites, len(want), want)
+	}
+	for i, w := range want {
+		if sites[i].name != w {
+			t.Errorf("site[%d].name = %q, want %q", i, sites[i].name, w)
+		}
+	}
+
+	dotSrc := []byte(`package p
+import . "testing"
+func TestDotImport(t *T) {}
+`)
+	dotSites, err := parseDupTestFile("p/dot_test.go", dotSrc)
+	if err != nil {
+		t.Fatalf("parseDupTestFile dot import: %v", err)
+	}
+	if len(dotSites) != 1 || dotSites[0].name != "TestDotImport" {
+		t.Fatalf("dotSites = %+v, want [TestDotImport]", dotSites)
 	}
 }

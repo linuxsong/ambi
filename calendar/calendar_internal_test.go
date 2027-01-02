@@ -10,7 +10,7 @@ import (
 	"github.com/linuxsong/ambi/core"
 )
 
-func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
+func TestCalendarEntryDayAndYearBounds(t *testing.T) {
 	minimum := DateOf(2025, time.January, 10)
 	maximum := DateOf(2025, time.February, 20)
 	requested := DateOf(2025, time.January, 15)

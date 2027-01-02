@@ -4,8 +4,10 @@
 //  2. Function-level control-flow nesting depth and branch density ratcheting
 //     between a git base commit and the working tree (production Go files only).
 //  3. Incremental test hygiene on non-testdata *_test.go files (T1 process
-//     filenames, T2 added process-named Test/subtest identifiers, and T3
-//     advisory warnings for duplicated test harnesses or large fakes).
+//     filenames, T2 added process-named Test/subtest identifiers, T3 advisory
+//     warnings for duplicated test harnesses or large fakes, and T4 duplicate
+//     top-level Go test/benchmark/fuzz/example names across overlapping build
+//     constraints in the same directory).
 package main
 
 import (

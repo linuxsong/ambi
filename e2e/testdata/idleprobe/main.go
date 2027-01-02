@@ -197,6 +197,8 @@ func isRunDone(runDone <-chan struct{}) bool {
 	}
 }
 
+var quitAppFn = quitApp
+
 func quitApp(app *core.App, runDone <-chan struct{}) {
 	if app != nil {
 		app.Quit()
@@ -234,6 +236,13 @@ func measure(
 	case <-runDone:
 		return exitedEarlyReport(cfg, *runErrPtr, getStartupErr())
 	case <-time.After(time.Until(settleDeadline)):
+		go func() {
+			select {
+			case lateApp := <-appReady:
+				quitAppFn(lateApp, runDone)
+			case <-runDone:
+			}
+		}()
 		return newReport(cfg, exitFail, "startup_timeout", "core.Run setup did not complete")
 	}
 

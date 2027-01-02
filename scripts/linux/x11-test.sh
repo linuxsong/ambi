@@ -217,24 +217,73 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   fi
   has_run_filter=0
   has_verbose=0
-  check_test_flag() {
-    case "$1" in
-      -run|--run|-run=*|--run=*|-test.run|--test.run|-test.run=*|--test.run=*)
-        has_run_filter=1
-        ;;
-      -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
-        has_verbose=1
-        ;;
-    esac
+  strip_matching_quotes() {
+    local v=$1
+    if [[ ${#v} -ge 2 && $v == \"*\" ]]; then
+      v=${v#\"}
+      v=${v%\"}
+    elif [[ ${#v} -ge 2 && $v == \'*\' ]]; then
+      v=${v#\'}
+      v=${v%\'}
+    fi
+    printf '%s' "$v"
   }
-  for arg_tok in "$@"; do
-    check_test_flag "$arg_tok"
-  done
-  if [[ -n ${GOFLAGS:-} ]]; then
-    for gf_tok in $GOFLAGS; do
-      check_test_flag "$gf_tok"
+  scan_test_flags() {
+    local unquote=$1
+    shift
+    local expect_run_val=0 tok val
+    for tok in "$@"; do
+      if ((unquote)); then
+        tok=$(strip_matching_quotes "$tok")
+      fi
+      if ((expect_run_val)); then
+        val=$tok
+        if ((unquote)); then
+          val=$(strip_matching_quotes "$val")
+        fi
+        if [[ -n $val ]]; then
+          has_run_filter=1
+        else
+          has_run_filter=0
+        fi
+        expect_run_val=0
+        continue
+      fi
+      case "$tok" in
+        --)
+          break
+          ;;
+        -run|--run|-test.run|--test.run)
+          expect_run_val=1
+          ;;
+        -run=*|--run=*|-test.run=*|--test.run=*)
+          val=${tok#*=}
+          if ((unquote)); then
+            val=$(strip_matching_quotes "$val")
+          fi
+          if [[ -n $val ]]; then
+            has_run_filter=1
+          else
+            has_run_filter=0
+          fi
+          ;;
+        -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
+          has_verbose=1
+          ;;
+      esac
     done
+    if ((expect_run_val)); then
+      has_run_filter=0
+    fi
+  }
+  if [[ -n ${GOFLAGS:-} ]]; then
+    set -f
+    # shellcheck disable=SC2206
+    gf_tokens=($GOFLAGS)
+    set +f
+    scan_test_flags 1 ${gf_tokens[@]+"${gf_tokens[@]}"}
   fi
+  scan_test_flags 0 "$@"
   extra_pass1_args=()
   if ((pkgs_include_e2e && !has_run_filter && !has_verbose)); then
     extra_pass1_args=(-v)

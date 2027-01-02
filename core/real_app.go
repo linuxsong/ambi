@@ -204,9 +204,9 @@ type realAppHost struct {
 	activeWakeToken uint64
 	drainUIPumpFn   func()
 
-	// Optional test seam between drainUIPump pass completion and atomic
-	// pumpNeedsMore check for deterministic lost-wakeup barrier tests.
-	testAfterDrainPass func()
+	// Optional test seams.
+	testAfterDrainPass          func()
+	testForceWindowsSyncWndProc bool
 }
 
 // Run creates an application, attaches the default native platform backend,
@@ -247,8 +247,6 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	if openGPU == nil {
 		openGPU = openDefaultGPUBackend
 	}
-	_ = isDefaultGPU
-	_ = mode
 
 	h := &realAppHost{
 		app:         a,
@@ -258,6 +256,7 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	}
 	h.pumpCond = sync.NewCond(&h.pumpMu)
 	h.drainUIPumpFn = h.drainUIPump
+	h.exec = selectRenderExecutor(h, plat, openGPU, isDefaultGPU, mode)
 	a.postMu.Lock()
 	a.host.Store(h)
 	a.postMu.Unlock()
@@ -344,6 +343,245 @@ func (h *realAppHost) allRenderExecutorsStopped() bool {
 		}
 	}
 	return true
+}
+
+func (a *App) allRenderExecutorsStopped() bool {
+	if a == nil {
+		return true
+	}
+	if h := a.host.Load(); h != nil {
+		return h.allRenderExecutorsStopped()
+	}
+	return true
+}
+
+func (h *realAppHost) hasAbandonedExecutor() bool {
+	if h == nil {
+		return false
+	}
+	if h.executor().isDestroyAbandoned() {
+		return true
+	}
+	for _, ex := range h.orphanedExecutors {
+		if ex != nil && ex.isDestroyAbandoned() {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *realAppHost) isWindowsPlatform() bool {
+	return h != nil && (h.testForceWindowsSyncWndProc || isWindowsRuntimePlatform())
+}
+
+func (h *realAppHost) abandonExecutor(oldExec *threadedRenderExecutor) {
+	if h == nil || oldExec == nil {
+		return
+	}
+	oldExec.destroyAbandoned = true
+	if h.app != nil {
+		if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+			if ss, ok := plat.(platform.ShutdownSafety); ok {
+				ss.MarkRenderThreadAbandoned()
+			}
+		}
+	}
+}
+
+func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
+	if h == nil || oldExec == nil {
+		return
+	}
+	for _, ex := range h.orphanedExecutors {
+		if ex == oldExec {
+			return
+		}
+	}
+	h.orphanedExecutors = append(h.orphanedExecutors, oldExec)
+}
+
+// abandonThreadedExecutorCore performs the shared timeout abandonment sequence:
+// marks irreversible abandonment, wakes the stuck render loop to rtStopping,
+// abandons all tracked surfaces outside L3, safely unpins completed receipts,
+// handles symmetric NativeSignal close, cancels pending screenshots with
+// shotReleaseAbandon, and records oldExec in orphanedExecutors.
+func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecutor, reason string) any {
+	if h == nil || oldExec == nil {
+		return nil
+	}
+	h.abandonExecutor(oldExec)
+
+	var abandonedSurfs []renderSurface
+	var staleReceipts []renderReceipt
+	oldExec.mu.Lock()
+	if oldExec.runState == rtRunning {
+		oldExec.runState = rtStopping
+		oldExec.cond.Broadcast()
+	}
+	oldExec.waitTimedOut = true
+	oldExec.uiWaitAbandoned = true
+	loopDone := oldExec.signalLoopDone
+	for _, slot := range oldExec.slots {
+		if slot == nil {
+			continue
+		}
+		if slot.surf != nil {
+			abandonedSurfs = append(abandonedSurfs, slot.surf)
+			slot.surf = nil
+		}
+		slot.state = slotStateAbandoned
+	}
+	staleReceipts = oldExec.receipts
+	oldExec.receipts = nil
+	oldExec.mu.Unlock()
+
+	for _, surf := range abandonedSurfs {
+		surf.Abandon()
+	}
+	for i := range staleReceipts {
+		unpinReceiptScene(&staleReceipts[i])
+	}
+	if loopDone {
+		oldExec.closeSignalOnce()
+	}
+
+	firstPanic := oldExec.shutdownPhaseAPanic
+	oldExec.shutdownPhaseAPanic = nil
+	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
+	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
+	h.recordOrphanedExecutor(oldExec)
+	return firstPanic
+}
+
+func isOpenRealWindow(w *Window) bool {
+	return w != nil && w.host != nil && w.host.isOpen()
+}
+
+func unpinReceiptScene(r *renderReceipt) {
+	if r == nil || r.sceneSlot < 0 || r.leaseID == 0 || r.wh == nil || r.wh.win == nil {
+		return
+	}
+	r.wh.win.pipeline.render.unpin(r.sceneSlot, r.leaseID)
+	r.sceneSlot = -1
+	r.leaseID = 0
+	if r.kind == receiptScreenshotDone && r.shot != nil {
+		r.shot.sceneSlot = -1
+		r.shot.leaseID = 0
+	}
+}
+
+type abandonedSlotPin struct {
+	wh      *realWindowHost
+	slotIdx int
+}
+
+// orphanThreadedExecutor is the single runtime abandonment transaction shared
+// by stopWindowBounded timeout and fallbackToInline timeout.
+func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, reason string) {
+	if h == nil || oldExec == nil {
+		return
+	}
+	var pinned []abandonedSlotPin
+	oldExec.mu.Lock()
+	for _, slot := range oldExec.slots {
+		if slot == nil || slot.wh == nil {
+			continue
+		}
+		if slot.hasPending && slot.pending.sceneSlot >= 0 {
+			pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
+		}
+		if slot.inFlight && slot.inFlightSub.sceneSlot >= 0 {
+			pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
+		}
+	}
+	oldExec.mu.Unlock()
+
+	_ = h.abandonThreadedExecutorCore(oldExec, reason)
+
+	for _, p := range pinned {
+		if p.wh != nil && p.wh.win != nil {
+			p.wh.win.pipeline.render.markSlotAbandoned(p.slotIdx)
+		}
+	}
+	if h.app != nil {
+		for _, w := range h.app.windows {
+			if w == nil || w.host == nil || !w.host.isOpen() || w.host.surfaceState == realSurfaceNone {
+				continue
+			}
+			w.host.surfaceGen++
+			w.host.surfaceState = realSurfaceOrphaned
+			w.host.animBackpressured = false
+		}
+	}
+	h.deviceEpoch++
+	h.exec = renderExecutorHandle{}
+}
+
+func (h *realAppHost) fallbackToInline() {
+	if h == nil {
+		return
+	}
+	oldExec, ok := h.exec.impl.(*threadedRenderExecutor)
+	if !ok || oldExec == nil {
+		return
+	}
+	stopped := oldExec.shutdown(h, oldExec.getFallbackTimeout())
+	if !stopped {
+		h.orphanThreadedExecutor(oldExec, "render executor fallback timed out")
+		return
+	}
+	firstPanic := oldExec.finalizeStopped(h, "render executor switched to inline")
+	h.deviceEpoch++
+	h.resetOpenWindowsForInlineFallback()
+	h.exec = renderExecutorHandle{}
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
+	h.wakeVisibleOpenWindows()
+}
+
+func (h *realAppHost) resetOpenWindowsForInlineFallback() {
+	if h == nil || h.app == nil {
+		return
+	}
+	for _, w := range h.app.windows {
+		if !isOpenRealWindow(w) {
+			continue
+		}
+		wh := w.host
+		wh.clearOffThreadSurfaceOwner()
+		wh.surfaceGen++
+		wh.surfaceState = realSurfaceNone
+		wh.surface = nil
+		wh.animBackpressured = false
+		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+	}
+}
+
+func (h *realAppHost) wakeVisibleOpenWindows() {
+	if h == nil || h.app == nil {
+		return
+	}
+	for _, w := range h.app.windows {
+		if !isOpenRealWindow(w) {
+			continue
+		}
+		if w.host.platVisible && !w.host.isOccluded() {
+			w.host.onNeedsFrame()
+		}
+	}
+}
+
+func (wh *realWindowHost) clearOffThreadSurfaceOwner() {
+	if wh == nil || !wh.offThreadSurface {
+		return
+	}
+	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+		if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
+			oto.SetOffThreadSurface(false)
+		}
+	}
+	wh.offThreadSurface = false
 }
 
 func (h *realAppHost) stopPhaseValue() hostStopPhase {
@@ -630,7 +868,12 @@ func (h *realAppHost) flushDeferredZeroWindowSettle() {
 			h.maybeEnqueueUIPumpAtSafepointSafe()
 		}
 	}()
-	h.releaseGPUAndRaster()
+	if h.executor().isThreadedActive() {
+		h.deviceEpoch++
+		h.executor().resetDevice(h, h.deviceEpoch)
+	} else {
+		h.releaseGPUAndRaster()
+	}
 	if req.state == zeroWinSettleReleaseAndQuit &&
 		!h.isStopping() &&
 		len(a.windows) == 0 &&
@@ -1126,15 +1369,7 @@ func (h *realAppHost) settleReceiptPhaseA1(
 	platCallbacks *[]platCallbackItem,
 	wakes *[]*realWindowHost,
 ) {
-	if r.sceneSlot >= 0 && r.leaseID != 0 && r.wh != nil && r.wh.win != nil {
-		r.wh.win.pipeline.render.unpin(r.sceneSlot, r.leaseID)
-		r.sceneSlot = -1
-		r.leaseID = 0
-		if r.kind == receiptScreenshotDone && r.shot != nil {
-			r.shot.sceneSlot = -1
-			r.shot.leaseID = 0
-		}
-	}
+	unpinReceiptScene(r)
 	if r.wh != nil && r.submitGen > r.wh.lastAckedGen {
 		r.wh.lastAckedGen = r.submitGen
 	}
@@ -1420,6 +1655,7 @@ func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
 		h.stopPhaseValue() < hostStopping &&
 		h.syncWaitDepth == 0 &&
+		!(h.isWindowsPlatform() && h.executor().isThreadedActive()) &&
 		!h.zeroWinSettling &&
 		!h.isPumpDraining() &&
 		h.gpuOpDepth == 0 &&
@@ -1493,11 +1729,34 @@ func (h *realAppHost) shutdownSync() {
 	a.postHook = nil
 
 	firstPanic := h.closeAllWindowsForShutdown()
-	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
-	firstPanic = mergePanic(firstPanic, callRecover(h.releaseGPUAndRaster))
-	firstPanic = mergePanic(firstPanic, callRecover(func() {
-		a.closeAppInternal(true)
-	}))
+	if oldExec, ok := h.exec.impl.(*threadedRenderExecutor); ok && oldExec != nil {
+		if oldExec.shutdown(h, oldExec.getShutdownTimeout()) {
+			firstPanic = mergePanic(firstPanic, oldExec.finalizeStopped(h, "application shutting down"))
+			firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
+			if !h.hasAbandonedExecutor() {
+				if sc, ok := a.plat.(platform.ShutdownCoordinator); ok {
+					firstPanic = mergePanic(firstPanic, callRecover(sc.FlushPendingDestroys))
+				}
+			}
+		} else {
+			firstPanic = mergePanic(firstPanic, h.abandonThreadedExecutorCore(oldExec, "application shutting down"))
+			h.exec = renderExecutorHandle{}
+		}
+		firstPanic = mergePanic(firstPanic, callRecover(func() {
+			a.closeAppInternal(true)
+		}))
+	} else {
+		firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
+		if !h.hasAbandonedExecutor() {
+			if sc, ok := a.plat.(platform.ShutdownCoordinator); ok {
+				firstPanic = mergePanic(firstPanic, callRecover(sc.FlushPendingDestroys))
+			}
+		}
+		firstPanic = mergePanic(firstPanic, callRecover(h.releaseGPUAndRaster))
+		firstPanic = mergePanic(firstPanic, callRecover(func() {
+			a.closeAppInternal(true)
+		}))
+	}
 
 	h.setStopPhase(hostStopped)
 	if firstPanic != nil {

@@ -88,10 +88,7 @@ func (p *plat) OpenFile(ctx context.Context, path string, from platform.Window, 
 
 func (p *plat) launchShellTarget(ctx context.Context, target, kind string, from platform.Window, done func(error)) {
 	hwnd := p.shellOwnerWindow(from)
-	exec := p.shellExecHook
-	if exec == nil {
-		exec = execShellTarget
-	}
+	hook := p.shellExecHook
 	p.outbound.RunOperation(ctx, p.Post, done, func(opCtx context.Context) error {
 		if err := platform.ShellCanceled(opCtx); err != nil {
 			return err
@@ -99,7 +96,10 @@ func (p *plat) launchShellTarget(ctx context.Context, target, kind string, from 
 		if strings.TrimSpace(target) == "" || strings.ContainsRune(target, '\x00') {
 			return fmt.Errorf("win32: invalid %s", kind)
 		}
-		return exec(hwnd, target)
+		if hook != nil {
+			return hook(hwnd, target)
+		}
+		return execShellTarget(opCtx, hwnd, target)
 	})
 }
 
@@ -181,7 +181,7 @@ func withSTA(requireSTA bool, fn func() error) error {
 	return fn()
 }
 
-func execShellTarget(hwnd uintptr, target string) error {
+func execShellTarget(ctx context.Context, hwnd uintptr, target string) error {
 	if err := findProcs(launcherProcs); err != nil {
 		return err
 	}
@@ -200,6 +200,9 @@ func execShellTarget(hwnd uintptr, target string) error {
 			lpVerb: verb,
 			lpFile: file,
 			nShow:  swShowNormal,
+		}
+		if err := platform.ShellCanceled(ctx); err != nil {
+			return err
 		}
 		r, _, callErr := procShellExecuteExW.Call(uintptr(unsafe.Pointer(&sei)))
 		runtime.KeepAlive(verb)

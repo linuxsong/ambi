@@ -1509,6 +1509,12 @@ func TestOutboundOpenURLOffUIShellFileAndF03CancelRecheck(t *testing.T) {
 				platFileCalls.Add(1)
 				done(nil)
 			}
+			if l, ok := resolveNativeOpenFile(plat); l != nil || ok {
+				t.Fatalf("support=%v resolveNativeOpenFile = (%v, %v), want (nil, false)", support, l, ok)
+			}
+			if sf, ok := resolveNativeShellFiles(plat); sf != nil || ok {
+				t.Fatalf("support=%v resolveNativeShellFiles = (%v, %v), want (nil, false)", support, sf, ok)
+			}
 			hc.app.attachPlatform(plat)
 
 			var openErr, revealErr, trashErr, urlErr error
@@ -1606,6 +1612,20 @@ func TestOutboundOpenURLOffUIShellFileAndF03CancelRecheck(t *testing.T) {
 				attachHooks(&p.asyncTestPlatform)
 			case *asyncTestPlatform:
 				attachHooks(p)
+			}
+			l, openOK := resolveNativeOpenFile(tc.plat)
+			if tc.wantOpenUnsup && (l != nil || openOK) {
+				t.Fatalf("%s resolveNativeOpenFile = (%v, %v), want (nil, false)", tc.name, l, openOK)
+			}
+			if !tc.wantOpenUnsup && (l == nil || !openOK) {
+				t.Fatalf("%s resolveNativeOpenFile = (%v, %v), want (non-nil, true)", tc.name, l, openOK)
+			}
+			sf, shellOK := resolveNativeShellFiles(tc.plat)
+			if tc.wantShellUnsup && (sf != nil || shellOK) {
+				t.Fatalf("%s resolveNativeShellFiles = (%v, %v), want (nil, false)", tc.name, sf, shellOK)
+			}
+			if !tc.wantShellUnsup && (sf == nil || !shellOK) {
+				t.Fatalf("%s resolveNativeShellFiles = (%v, %v), want (non-nil, true)", tc.name, sf, shellOK)
 			}
 			hc.app.attachPlatform(tc.plat)
 

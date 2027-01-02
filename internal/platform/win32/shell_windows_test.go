@@ -1014,5 +1014,20 @@ func TestWin32ShellOwnerValidationAndStaleHWND(t *testing.T) {
 		if err := revealInExplorer(canceledCtx, revealTarget); !errors.Is(err, platform.ErrCanceled) {
 			t.Fatalf("revealInExplorer(canceled) = %v, want ErrCanceled", err)
 		}
+
+		// execShellTarget checks ShellCanceled after IsWindow and right before
+		// ShellExecuteExW, returning ErrCanceled rather than a missing-file error.
+		if err := execShellTarget(canceledCtx, deadHWND, missing); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("execShellTarget(canceled, deadHWND) = %v, want ErrCanceled", err)
+		}
+	})
+
+	t.Run("exec-shell-target-honors-pre-call-cancel", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		missing := filepath.Join(t.TempDir(), "nonexistent-canceled-shell-target.invalid")
+		if err := execShellTarget(canceledCtx, 0, missing); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("execShellTarget(canceled) = %v, want ErrCanceled", err)
+		}
 	})
 }

@@ -215,8 +215,8 @@ func resolveNativeOpenFile(plat platform.Platform) (platform.Launcher, bool) {
 	if !ok {
 		return nil, false
 	}
-	if probe, ok := plat.(platform.LauncherFileSupport); ok {
-		return l, probe.OpenFileSupport() == platform.CapabilitySupported
+	if probe, ok := plat.(platform.LauncherFileSupport); ok && probe.OpenFileSupport() != platform.CapabilitySupported {
+		return nil, false
 	}
 	return l, true
 }
@@ -226,8 +226,8 @@ func resolveNativeShellFiles(plat platform.Platform) (platform.ShellFiles, bool)
 	if !ok {
 		return nil, false
 	}
-	if probe, ok := plat.(platform.ShellFileSupport); ok {
-		return sf, probe.ShellFilesSupport() == platform.CapabilitySupported
+	if probe, ok := plat.(platform.ShellFileSupport); ok && probe.ShellFilesSupport() != platform.CapabilitySupported {
+		return nil, false
 	}
 	return sf, true
 }

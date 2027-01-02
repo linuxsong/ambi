@@ -6,8 +6,10 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/swrender"
 	"github.com/linuxsong/ambi/internal/text"
@@ -408,4 +410,263 @@ func TestSWRenderMatchesGPU(t *testing.T) {
 			}
 		})
 	}
+}
+
+func buildTestWavyTiles(thickness, amplitude float64, halfWave, halfHeight int) (*paint.Tiles, int) {
+	period := 2 * halfWave
+	stripW := period
+	if period <= paint.TileSize {
+		stripW = (paint.TileSize / period) * period
+	}
+	waves := stripW / halfWave
+	h := float64(halfWave)
+	cy := float64(halfHeight)
+	dy := 4.0 * amplitude / 3.0
+	path := paint.NewPathCap(waves+5, 2+(waves+4)*6)
+	path.MoveTo(float32(-2.0*h), float32(cy))
+	for m := -2; m < waves+2; m++ {
+		x0 := float64(m) * h
+		ctrlY := cy + dy
+		if m&1 != 0 {
+			ctrlY = cy - dy
+		}
+		path.CubicTo(
+			float32(x0+h/3.0), float32(ctrlY),
+			float32(x0+2.0*h/3.0), float32(ctrlY),
+			float32(x0+h), float32(cy),
+		)
+	}
+	op := paint.Operation{
+		Path:      &path,
+		Transform: paint.Transform{Scale: 1},
+		Stroke: &paint.StrokeStyle{
+			Width: thickness,
+			Cap:   paint.CapButt,
+			Join:  paint.JoinRound,
+		},
+		Tolerance: 0.25,
+	}
+	shape, ok := op.Shape()
+	if !ok {
+		panic("wavy shape build failed")
+	}
+	return paint.NewTilesClipped(shape, image.Rect(0, 0, stripW, 2*halfHeight), nil), stripW
+}
+
+func emitTestWavy(sc *scene.Scene, tiles *paint.Tiles, stripW, left, right, top0, halfHeight int, key uint64, col scene.Color) image.Rectangle {
+	top, bottom := top0, top0+2*halfHeight
+	clip := scene.Rect{X: float32(left), Y: float32(top), W: float32(right - left), H: float32(bottom - top)}
+	sc.PushClip(clip)
+	kStart := left / stripW
+	if left < 0 && left%stripW != 0 {
+		kStart--
+	}
+	kEnd := (right + stripW - 1) / stripW
+	for k := kStart; k < kEnd; k++ {
+		origin := k * stripW
+		localVis := image.Rect(max(left-origin, 0), 0, min(right-origin, stripW), 2*halfHeight)
+		tiles.Draw(localVis, func(i int, at image.Point, m *image.Alpha) {
+			sc.AddMask(scene.Mask{
+				X:     float32(origin + at.X),
+				Y:     float32(top0 + at.Y),
+				Src:   m,
+				Key:   paint.TileKey(key, i),
+				Color: col,
+			})
+		})
+	}
+	sc.PopClip()
+	return image.Rect(left, top, right, bottom)
+}
+
+// T28: Cross-backend GPU vs Software parity for WavyUnderline across single-tile,
+// multi-tile, translucent, clipped scenes, control diff bounds, and fresh GPU Context reload.
+func TestSWRenderMatchesGPUWavyUnderline(t *testing.T) {
+	gpuCtx := newCompareGPUContext(t)
+	sw := swrender.New()
+	fs, err := text.NewFontSystem(text.Options{})
+	if err != nil {
+		t.Fatalf("text.NewFontSystem: %v", err)
+	}
+	raster := fs.NewGlyphRasterizer()
+	defer raster.Close()
+
+	singleTiles, singleW := buildTestWavyTiles(2.0, 2.0, 4, 4)   // P=8, W=64, single tile
+	multiTiles, multiW := buildTestWavyTiles(24.0, 20.4, 48, 34) // P=96 > 64, multi-tile (2x2)
+
+	type wavyCase struct {
+		name      string
+		build     func(withWavy bool) (*scene.Scene, image.Rectangle)
+		wantTiles int
+	}
+	cases := []wavyCase{
+		{
+			name: "SingleTileOpaque",
+			build: func(withWavy bool) (*scene.Scene, image.Rectangle) {
+				var sc scene.Scene
+				sc.Reset(180, 60, scene.Color{R: 0.96, G: 0.96, B: 0.94, A: 1})
+				sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 8, Y: 8, W: 164, H: 14}, Fill: scene.Color{R: 0.2, G: 0.2, B: 0.25, A: 1}})
+				var dirty image.Rectangle
+				if withWavy {
+					dirty = emitTestWavy(&sc, singleTiles, singleW, 12, 168, 30, 4, 1<<62|0x101, scene.Color{R: 0.85, G: 0.12, B: 0.12, A: 1})
+				}
+				return &sc, dirty
+			},
+			wantTiles: 1,
+		},
+		{
+			name: "MultiTileTallStrip",
+			build: func(withWavy bool) (*scene.Scene, image.Rectangle) {
+				var sc scene.Scene
+				sc.Reset(240, 120, scene.Color{R: 0.95, G: 0.97, B: 1.0, A: 1})
+				var dirty image.Rectangle
+				if withWavy {
+					dirty = emitTestWavy(&sc, multiTiles, multiW, 16, 224, 24, 34, 1<<62|0x202, scene.Color{R: 0.1, G: 0.35, B: 0.85, A: 1})
+				}
+				return &sc, dirty
+			},
+			wantTiles: 2,
+		},
+		{
+			name: "TranslucentOverBackdrop",
+			build: func(withWavy bool) (*scene.Scene, image.Rectangle) {
+				var sc scene.Scene
+				sc.Reset(180, 72, scene.Color{R: 0.92, G: 0.94, B: 0.9, A: 1})
+				sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 10, Y: 20, W: 160, H: 36}, Fill: scene.Color{R: 0.25, G: 0.55, B: 0.35, A: 1}})
+				var dirty image.Rectangle
+				if withWavy {
+					dirty = emitTestWavy(&sc, singleTiles, singleW, 18, 162, 34, 4, 1<<62|0x303, scene.Color{R: 0.95, G: 0.15, B: 0.1, A: 0.55})
+				}
+				return &sc, dirty
+			},
+			wantTiles: 1,
+		},
+		{
+			name: "ClippedInsideRoundedAncestor",
+			build: func(withWavy bool) (*scene.Scene, image.Rectangle) {
+				var sc scene.Scene
+				sc.Reset(180, 72, scene.Color{R: 0.98, G: 0.98, B: 0.98, A: 1})
+				sc.PushRoundedClip(scene.Rect{X: 24, Y: 12, W: 120, H: 44}, scene.UniformRadii(14))
+				sc.AddQuad(scene.Quad{Bounds: scene.Rect{X: 24, Y: 12, W: 120, H: 44}, Fill: scene.Color{R: 0.9, G: 0.92, B: 0.96, A: 1}})
+				var dirty image.Rectangle
+				if withWavy {
+					dirty = emitTestWavy(&sc, singleTiles, singleW, 10, 170, 32, 4, 1<<62|0x404, scene.Color{R: 0.85, G: 0.2, B: 0.1, A: 0.9})
+					dirty = dirty.Intersect(image.Rect(24, 12, 144, 56))
+				}
+				sc.PopClip()
+				return &sc, dirty
+			},
+			wantTiles: 1,
+		},
+	}
+
+	var reloadScene *scene.Scene
+	var reloadRefGPU *image.RGBA
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sc, dirty := tc.build(true)
+			ctrlSc, _ := tc.build(false)
+
+			// Pre-render assertions: non-empty masks, valid finite coords, non-zero alpha coverage.
+			if len(sc.Masks) < tc.wantTiles {
+				t.Fatalf("%s: mask count = %d, want >= %d", tc.name, len(sc.Masks), tc.wantTiles)
+			}
+			for i, m := range sc.Masks {
+				if m.Src == nil || math.IsNaN(float64(m.X)) || math.IsNaN(float64(m.Y)) || !(m.Color.A > 0) {
+					t.Fatalf("%s: invalid mask[%d]: %+v", tc.name, i, m)
+				}
+				hasCoverage := false
+				for _, a := range m.Src.Pix {
+					if a > 0 {
+						hasCoverage = true
+						break
+					}
+				}
+				if !hasCoverage {
+					t.Fatalf("%s: mask[%d] has zero alpha coverage", tc.name, i)
+				}
+			}
+
+			gImg, err := gpuCtx.RenderImage(sc, raster)
+			if err != nil {
+				t.Fatalf("gpu RenderImage: %v", err)
+			}
+			sImg, err := sw.RenderImage(sc, raster)
+			if err != nil {
+				t.Fatalf("swrender RenderImage: %v", err)
+			}
+			if !gImg.Bounds().Eq(sImg.Bounds()) {
+				t.Fatalf("bounds mismatch: gpu=%v sw=%v", gImg.Bounds(), sImg.Bounds())
+			}
+
+			rmse, maxD, maxAt := imageDiffStats(gImg, sImg)
+			t.Logf("%s: masks=%d RMSE=%.3f maxDiff=%d at %v", tc.name, len(sc.Masks), rmse, maxD, maxAt)
+			if rmse >= 2.0 {
+				t.Fatalf("%s: RMSE %.3f >= 2.0 (maxDiff=%d at %v)", tc.name, rmse, maxD, maxAt)
+			}
+			if maxD > 2 {
+				t.Fatalf("%s: maxDiff %d > 2 at %v", tc.name, maxD, maxAt)
+			}
+
+			// Control image with wavy disabled: must differ inside dirty union and match byte-for-byte outside.
+			ctrlSW, err := sw.RenderImage(ctrlSc, raster)
+			if err != nil {
+				t.Fatalf("ctrl swrender RenderImage: %v", err)
+			}
+			ctrlGPU, err := gpuCtx.RenderImage(ctrlSc, raster)
+			if err != nil {
+				t.Fatalf("ctrl gpu RenderImage: %v", err)
+			}
+			diffInsideSW := 0
+			diffInsideGPU := 0
+			b := sImg.Bounds()
+			for y := b.Min.Y; y < b.Max.Y; y++ {
+				for x := b.Min.X; x < b.Max.X; x++ {
+					inDirty := image.Pt(x, y).In(dirty)
+					sp, cp := sImg.RGBAAt(x, y), ctrlSW.RGBAAt(x, y)
+					gp, cgp := gImg.RGBAAt(x, y), ctrlGPU.RGBAAt(x, y)
+					if inDirty {
+						if sp != cp {
+							diffInsideSW++
+						}
+						if gp != cgp {
+							diffInsideGPU++
+						}
+					} else {
+						if sp != cp {
+							t.Fatalf("%s: SW pixel(%d,%d) outside dirty %v changed: got=%+v ctrl=%+v", tc.name, x, y, dirty, sp, cp)
+						}
+						if gp != cgp {
+							t.Fatalf("%s: GPU pixel(%d,%d) outside dirty %v changed: got=%+v ctrl=%+v", tc.name, x, y, dirty, gp, cgp)
+						}
+					}
+				}
+			}
+			if diffInsideSW == 0 || diffInsideGPU == 0 {
+				t.Fatalf("%s: wavy produced no visible difference vs control (sw=%d gpu=%d)", tc.name, diffInsideSW, diffInsideGPU)
+			}
+
+			if tc.name == "MultiTileTallStrip" {
+				reloadScene = sc
+				reloadRefGPU = gImg
+			}
+		})
+	}
+
+	// Device-loss / Context rebuild parity: a brand-new GPU Context starts with an empty maskCache
+	// and must re-upload Mask.Src to match the original GPU and SW renders.
+	t.Run("FreshGPUContextReupload", func(t *testing.T) {
+		gpuCtx2 := newCompareGPUContext(t)
+		gImg2, err := gpuCtx2.RenderImage(reloadScene, raster)
+		if err != nil {
+			t.Fatalf("gpuCtx2 RenderImage: %v", err)
+		}
+		if !gImg2.Bounds().Eq(reloadRefGPU.Bounds()) {
+			t.Fatalf("fresh GPU context bounds mismatch: %v vs %v", gImg2.Bounds(), reloadRefGPU.Bounds())
+		}
+		if !slices.Equal(gImg2.Pix, reloadRefGPU.Pix) {
+			rmse, maxD, maxAt := imageDiffStats(gImg2, reloadRefGPU)
+			t.Fatalf("fresh GPU context render diverged from initial GPU context: RMSE=%.3f maxDiff=%d at %v", rmse, maxD, maxAt)
+		}
+	})
 }

@@ -119,6 +119,7 @@ func (c *ruleChecker) checkGeneralRules(p *pkgInfo) {
 			return matchesTree(imp, modPrefix+"/internal") && imp != modPrefix+"/internal/testexcl"
 		}, "examples tests use public packages and internal/testexcl only (D3410)")
 	}
+	c.checkExamplesHelloRules(p)
 	if ip == modPrefix+"/internal/testexcl" {
 		c.onlyAllowed(p, isStdlib, "testexcl uses the standard library only (D3410)")
 	} else {
@@ -164,6 +165,21 @@ func (c *ruleChecker) checkGeneralRules(p *pkgInfo) {
 	if matchesTree(ip, modPrefix+"/agent") {
 		c.onlyAllowed(p, isStdlib, "agent protocol uses the standard library only (ADR-128 §3.1)")
 	}
+}
+
+func (c *ruleChecker) checkExamplesHelloRules(p *pkgInfo) {
+	if p.ImportPath != modPrefix+"/examples/hello" {
+		return
+	}
+	c.forbidImports(p, func(imp string) bool {
+		return matchesAnyTree(imp, "encoding/json", modPrefix+"/core/webview")
+	}, "examples/hello must not directly import encoding/json or core/webview")
+	c.onlyAllowed(p, func(imp string) bool {
+		return imp == "fmt" || imp == "os" || imp == modPrefix+"/core"
+	}, "examples/hello production code may only import fmt, os and core")
+	c.forbidTestImports(p, func(imp string) bool {
+		return imp != "testing" && imp != modPrefix+"/dev"
+	}, "examples/hello tests may only import testing and dev")
 }
 
 func (c *ruleChecker) checkLowLevelInternalRules(p *pkgInfo) {
@@ -384,12 +400,13 @@ func (c *ruleChecker) checkCoreRules(p *pkgInfo) {
 		return
 	}
 
+	isCoreRoot := ip == modPrefix+"/core"
 	isDevBuild := c.spec.tags == "ambi_dev"
 	// Note: do not check transitive encoding/json on core because log/slog in
 	// internal/gpu pulls its source package; zero linked symbols are enforced
 	// via go tool nm in M1.8/M2.7.
 	c.forbidImports(p, func(imp string) bool {
-		return isCoreForbiddenDirectImport(imp, isDevBuild)
+		return isCoreForbiddenDirectImport(imp, isCoreRoot, isDevBuild)
 	}, coreDirectImportRuleMsg(isDevBuild))
 	c.forbidImports(p, func(imp string) bool {
 		return matchesTree(imp, puregoPkg)
@@ -428,13 +445,16 @@ func isUnicodeNormDep(path string) bool {
 		strings.Contains(path, "/unicode/norm/")
 }
 
-func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
+func isCoreForbiddenDirectImport(imp string, isCoreRoot, isDevBuild bool) bool {
 	if matchesAnyTree(imp,
-		"net/http", "crypto/tls", "regexp", "encoding/json",
+		"net/http", "crypto/tls", "regexp",
 		modPrefix+"/internal/cldr",
 		modPrefix+"/agent",
 		modPrefix+"/ui",
 	) || imp == "flag" || isUnicodeNormDep(imp) {
+		return true
+	}
+	if isCoreRoot && matchesAnyTree(imp, "encoding/json", modPrefix+"/core/webview") {
 		return true
 	}
 	if !isDevBuild && matchesTree(imp, modPrefix+"/internal/agentserver") {
@@ -450,9 +470,9 @@ func isCoreForbiddenDirectImport(imp string, isDevBuild bool) bool {
 
 func coreDirectImportRuleMsg(isDevBuild bool) string {
 	if isDevBuild {
-		return "core (-tags ambi_dev) must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, internal/cldr, agent or upper public layers"
+		return "core (-tags ambi_dev) must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, core/webview, internal/cldr, agent or upper public layers"
 	}
-	return "core default build must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, internal/cldr, internal/agentserver, agent or upper public layers"
+	return "core default build must not directly import net/http, crypto/tls, unicode/norm, regexp, flag, encoding/json, core/webview, internal/cldr, internal/agentserver, agent or upper public layers"
 }
 
 func coreTransitiveDepRuleMsg(isDevBuild bool) string {

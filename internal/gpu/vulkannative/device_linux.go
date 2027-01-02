@@ -12,17 +12,19 @@ import (
 )
 
 var (
-	_ webgpu.Device              = (*Device)(nil)
-	_ webgpu.RenderDevice        = (*Device)(nil)
-	_ webgpu.SurfaceDevice       = (*Device)(nil)
-	_ webgpu.SubmissionTracker   = (*Device)(nil)
-	_ webgpu.DeviceEpochProvider = (*Device)(nil)
+	_ webgpu.Device                   = (*Device)(nil)
+	_ webgpu.RenderDevice             = (*Device)(nil)
+	_ webgpu.SurfaceDevice            = (*Device)(nil)
+	_ webgpu.SurfaceColorConfigurator = (*Device)(nil)
+	_ webgpu.SubmissionTracker        = (*Device)(nil)
+	_ webgpu.DeviceEpochProvider      = (*Device)(nil)
 )
 
 type deviceWSICaps struct {
-	hasXlibWSI    bool
-	hasWaylandWSI bool
-	hasSwapchain  bool
+	hasXlibWSI             bool
+	hasWaylandWSI          bool
+	hasSwapchain           bool
+	hasSwapchainColorspace bool
 }
 
 var nextDeviceEpoch atomic.Uint64

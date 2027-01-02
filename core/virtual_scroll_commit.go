@@ -65,24 +65,19 @@ func (p *framePipeline) runVirtualScrollStep1(
 	localSt.baseCx = domainBaseCx
 	localSt.oracle = p.oracle
 	localSt.cascadeDepth = p.frameRecoveryRounds
-	var pendingOnError []pendingBoundaryError
 	if p.shouldTrackPhase() {
-		localSt.onBoundaryError = func(fn func(error), err error) {
-			if fn != nil {
-				pendingOnError = append(pendingOnError, pendingBoundaryError{fn: fn, err: err})
-			}
-		}
+		localSt.onBoundaryError = p.enqueueBoundaryError
 	}
 
 	nextRows := make([]virtualRowEntry, 0, len(plan.items))
 	contentChanged := false
 	caught := p.executeStep1RowsProtected(localSt, domainBaseCx, plan, &nextRows, &contentChanged)
 	if caught != nil {
-		p.teardownUncommittedStep1(st, pass, plan, localSt, nextRows, pendingOnError, caught)
+		p.teardownUncommittedStep1(st, pass, plan, localSt, nextRows, caught)
 		return virtualStep2Context{}, false, false
 	}
 
-	progressed = p.commitVirtualScrollStep1(st, pass.domainOverlayID, plan, localSt, nextRows, pendingOnError, contentChanged)
+	progressed = p.commitVirtualScrollStep1(st, pass.domainOverlayID, plan, localSt, nextRows, contentChanged)
 	// localSt goes out of scope immediately upon return, releasing it before Step 2.
 	return step2, progressed, true
 }
@@ -325,7 +320,6 @@ func (p *framePipeline) commitVirtualScrollStep1(
 	plan *virtualContainerPlan,
 	localSt *phase1State,
 	nextRows []virtualRowEntry,
-	pendingOnError []pendingBoundaryError,
 	contentChanged bool,
 ) bool {
 	t := p.tree
@@ -358,14 +352,7 @@ func (p *framePipeline) commitVirtualScrollStep1(
 		p.syncFocusWithinChainIfNeeded()
 	}
 
-	if len(pendingOnError) > 0 {
-		for _, cb := range pendingOnError {
-			p.postLayoutScratch.pendingOnErrors = append(p.postLayoutScratch.pendingOnErrors, pendingPostLayoutOnError{
-				nodeID: vsNode.id,
-				cb:     cb,
-			})
-		}
-	}
+	p.stageVirtualStep1BoundaryErrors(localSt, vsNode.id)
 
 	p.commitVirtualScrollExtentsAndConfig(vc, proj)
 	scrollChanged := p.commitVirtualScrollMetrics(vsNode, scNode, proj)
@@ -956,7 +943,7 @@ func (p *framePipeline) finalizeContainerEscapeRecovery(
 	p.handleIndex.openFrame()
 	if uncatchable {
 		p.tree.pruneDeadRefs()
-		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadNodeTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		panic(caught)
 	}
@@ -978,7 +965,6 @@ func (p *framePipeline) teardownUncommittedStep1(
 	plan *virtualContainerPlan,
 	localSt *phase1State,
 	nextRows []virtualRowEntry,
-	pendingOnError []pendingBoundaryError,
 	caught any,
 ) {
 	t := p.tree
@@ -986,9 +972,6 @@ func (p *framePipeline) teardownUncommittedStep1(
 	vc := plan.vc
 	uncatchable := isUncatchablePanic(caught)
 
-	if len(pendingOnError) > 0 {
-		clear(pendingOnError)
-	}
 	truncateFreeRowSubs(vc, plan.poolPopped)
 	seenSubs := make(map[*nodeSubscriber]struct{}, len(plan.items)+len(vc.mountedRows))
 	for i := range plan.items {
@@ -1009,6 +992,10 @@ func (p *framePipeline) teardownUncommittedStep1(
 	builtRoots := collectMountedRowRoots(t, nextRows)
 	var claimed, detached, pending []*RenderNode
 	if localSt != nil {
+		if len(localSt.pendingBoundaryErrors) > 0 {
+			clear(localSt.pendingBoundaryErrors)
+			localSt.pendingBoundaryErrors = localSt.pendingBoundaryErrors[:0]
+		}
 		if len(localSt.pendingMount) > 0 {
 			clear(localSt.pendingMount)
 			localSt.pendingMount = localSt.pendingMount[:0]
@@ -1228,6 +1215,32 @@ func (p *framePipeline) flushSurvivingPostLayoutDiagnostics() {
 		}
 		p.reportOverlayError(d.err)
 	}
+}
+
+func (p *framePipeline) stageVirtualStep1BoundaryErrors(localSt *phase1State, fallbackNodeID NodeID) {
+	if localSt == nil || len(localSt.pendingBoundaryErrors) == 0 {
+		return
+	}
+	if p.shouldTrackPhase() {
+		for _, entry := range localSt.pendingBoundaryErrors {
+			if entry.fn == nil {
+				continue
+			}
+			nodeID := entry.nodeID
+			if !nodeID.Valid() {
+				nodeID = fallbackNodeID
+			}
+			if n := p.tree.arena.resolve(nodeID); n == nil || n.flags&flagDead != 0 {
+				continue
+			}
+			p.postLayoutScratch.pendingOnErrors = append(p.postLayoutScratch.pendingOnErrors, pendingPostLayoutOnError{
+				nodeID: nodeID,
+				cb:     pendingBoundaryError{fn: entry.fn, err: entry.err},
+			})
+		}
+	}
+	clear(localSt.pendingBoundaryErrors)
+	localSt.pendingBoundaryErrors = localSt.pendingBoundaryErrors[:0]
 }
 
 func (p *framePipeline) flushSurvivingPostLayoutOnErrors() {

@@ -326,10 +326,10 @@ func TestWGPUBundlePolicyMatrix(t *testing.T) {
 		if _, err := wgpuSource("windows/arm64", "wgpu_native.dll"); err == nil || !strings.Contains(err.Error(), "not pinned") {
 			t.Fatalf("unpinned wgpuSource: got %v", err)
 		}
-		if got := appendBuildTagsArg([]string{"build"}, nil); !slices.Equal(got, []string{"build"}) {
+		if got := appendBuildTagsArg([]string{"build"}, ""); !slices.Equal(got, []string{"build"}) {
 			t.Fatalf("empty tags mutated args: %v", got)
 		}
-		if got := appendBuildTagsArg([]string{"build"}, []string{"a", "b"}); !slices.Equal(got, []string{"build", "-tags", "a,b"}) {
+		if got := appendBuildTagsArg([]string{"build"}, "a,b"); !slices.Equal(got, []string{"build", "-tags", "a,b"}) {
 			t.Fatalf("non-empty tags: %v", got)
 		}
 	})

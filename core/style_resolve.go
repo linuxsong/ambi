@@ -1135,7 +1135,7 @@ func (p *framePipeline) syncTextColdFromStyle(n *RenderNode, rs *resolvedStyle, 
 	if tc.color != prev.color || tc.underline != prev.underline || richPaintDirty {
 		dirty |= dirtyPaint
 	}
-	if richSummaryDirty {
+	if richSummaryDirty || (tc.rich == nil && (tc.underline == UnderlineWavy) != (prev.underline == UnderlineWavy)) {
 		dirty |= dirtySummary
 	}
 	if dirty != 0 {

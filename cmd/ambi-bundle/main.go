@@ -174,20 +174,23 @@ func buildBundle(s spec, pkg, ldflags, tmp string) ([]string, error) {
 	bin := filepath.Join(tmp, s.Exe)
 	goos, goarch, _ := strings.Cut(s.Target, "/")
 	env := append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
-	var err error
+	buildTagsArg, err := resolveBuildTagsArg(env, s.buildTags)
+	if err != nil {
+		return nil, err
+	}
 	if goos == "windows" {
-		err = buildWindows(s, pkg, bin, ldflags, env)
+		err = buildWindows(s, pkg, bin, ldflags, env, buildTagsArg)
 	} else {
 		var extra string
 		if s.WithoutAccessKit {
 			extra = accessKitDisabledLDFlag
 		}
-		err = goBuild(context.Background(), pkg, bin, env, s.buildTags, combineLDFlags(ldflags, extra)...)
+		err = goBuild(context.Background(), pkg, bin, env, buildTagsArg, combineLDFlags(ldflags, extra)...)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := collectNotices(&s, bin, pkg, env); err != nil {
+	if err := collectNotices(&s, bin, pkg, env, buildTagsArg); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(s.Out, 0o755); err != nil {
@@ -210,9 +213,9 @@ func buildBundle(s spec, pkg, ldflags, tmp string) ([]string, error) {
 	return packageLinux(s, bin)
 }
 
-func goBuild(ctx context.Context, pkg, bin string, env, buildTags []string, linkerFlags ...string) error {
+func goBuild(ctx context.Context, pkg, bin string, env []string, buildTagsArg string, linkerFlags ...string) error {
 	args := []string{"build", "-trimpath"}
-	args = appendBuildTagsArg(args, buildTags)
+	args = appendBuildTagsArg(args, buildTagsArg)
 	args = append(args, "-o", bin)
 	for _, flags := range linkerFlags {
 		args = append(args, "-ldflags", flags)

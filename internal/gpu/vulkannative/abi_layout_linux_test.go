@@ -1305,6 +1305,7 @@ func expectedVulkanABITables() (map[string]goStructLayout, map[string]uintptr, m
 		"VK_IMAGE_LAYOUT_PRESENT_SRC_KHR":                                     int64(vkImageLayoutPresentSrcKHR),
 		"VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT":                                int64(vkPipelineStageBottomOfPipeBit),
 		"VK_COLOR_SPACE_SRGB_NONLINEAR_KHR":                                   int64(vkColorSpaceSRGBNonlinearKHR),
+		"VK_COLOR_SPACE_DISPLAY_P3_NONLINEAR_EXT":                             int64(vkColorSpaceDisplayP3NonlinearEXT),
 		"VK_PRESENT_MODE_IMMEDIATE_KHR":                                       int64(vkPresentModeImmediateKHR),
 		"VK_PRESENT_MODE_MAILBOX_KHR":                                         int64(vkPresentModeMailboxKHR),
 		"VK_PRESENT_MODE_FIFO_KHR":                                            int64(vkPresentModeFIFOKHR),

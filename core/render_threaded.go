@@ -30,6 +30,7 @@ const (
 	rtIdle renderThreadState = iota
 	rtRunning
 	rtStopping
+	rtTeardown
 	rtStopped
 )
 
@@ -76,7 +77,6 @@ type renderCommand struct {
 	target      platform.SurfaceTarget
 	surfaceGen  uint64
 	deviceEpoch uint64
-	closeLease  *closeLease
 	abandon     bool
 	shot        *pendingScreenshot
 	shotSlot    int
@@ -131,10 +131,9 @@ type threadedRenderExecutor struct {
 	openGPU gpuBackendFactory
 
 	// UI-thread exclusive state.
-	asyncCloses         int
-	destroyAbandoned    bool
-	drainBuf            []renderReceipt
-	shutdownPhaseAPanic any
+	asyncCloses      int
+	destroyAbandoned bool
+	drainBuf         []renderReceipt
 
 	// L3-protected shared state.
 	mu              sync.Mutex
@@ -246,6 +245,19 @@ func (exec *threadedRenderExecutor) pendingAsyncCloses() int {
 
 func (exec *threadedRenderExecutor) isDestroyAbandoned() bool {
 	return exec != nil && exec.destroyAbandoned
+}
+
+func (exec *threadedRenderExecutor) isAbandonedOrTimedOut() bool {
+	if exec == nil {
+		return false
+	}
+	if exec.destroyAbandoned {
+		return true
+	}
+	exec.mu.Lock()
+	timedOut := exec.waitTimedOut
+	exec.mu.Unlock()
+	return timedOut
 }
 
 func (exec *threadedRenderExecutor) isShutdownStopped() bool {
@@ -575,14 +587,14 @@ func (exec *threadedRenderExecutor) endNestedSyncWait(h *realAppHost) {
 	if h == nil {
 		return
 	}
-	if h.syncWaitDepth > 1 {
+	if h.syncWaitDepth > 1 && !exec.isAbandonedOrTimedOut() {
 		exec.signalWake()
 	}
 	h.endSyncWait()
 }
 
 func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindowHost, targetGen uint64) {
-	if exec == nil || h == nil || wh == nil || exec.wakeSig == nil {
+	if exec == nil || h == nil || wh == nil || exec.wakeSig == nil || exec.isAbandonedOrTimedOut() {
 		return
 	}
 	budget := wh.displayInterval
@@ -594,9 +606,12 @@ func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindo
 	defer exec.endNestedSyncWait(h)
 
 	for {
+		if exec.isAbandonedOrTimedOut() {
+			return
+		}
 		exec.wakeSig.Reset()
 		exec.drainReceipts(h, true)
-		if wh.lastAckedGen >= targetGen || wh.shouldAbortFrame() || h.fatalBarrier || exec.isShutdownStopped() {
+		if exec.isAbandonedOrTimedOut() || wh.lastAckedGen >= targetGen || wh.shouldAbortFrame() || h.fatalBarrier || exec.isShutdownStopped() {
 			return
 		}
 		rem := time.Until(deadline)
@@ -625,7 +640,7 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 	hadPending := false
 	exec.mu.Lock()
 	slot := exec.slots[wh]
-	if exec.waitTimedOut {
+	if exec.destroyAbandoned || exec.waitTimedOut {
 		if slot != nil {
 			slot.state = slotStateAbandoned
 			slot.permitted = false
@@ -639,11 +654,6 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		}
 		return
 	}
-	cmd := renderCommand{
-		kind:    cmdCloseWindow,
-		wh:      wh,
-		abandon: abandon,
-	}
 	if slot != nil {
 		slot.state = slotStateClosing
 		slot.closeAbandon = abandon
@@ -651,12 +661,14 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		slot.permitGen++
 		slot.closeLease = lease
 		retired, hadPending = takePendingSubmissionLocked(slot)
-	} else {
-		cmd.closeLease = lease
 	}
-	active := exec.isLoopActiveLocked()
+	active := slot != nil && exec.isLoopActiveLocked()
 	if active {
-		exec.cmds = append(exec.cmds, cmd)
+		exec.cmds = append(exec.cmds, renderCommand{
+			kind:    cmdCloseWindow,
+			wh:      wh,
+			abandon: abandon,
+		})
 		exec.cond.Signal()
 		exec.mu.Unlock()
 		if lease != nil && lease.counted {
@@ -667,8 +679,9 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		}
 		return
 	}
-	// Render loop is guaranteed inactive (rtIdle or rtStopped, !waitTimedOut):
-	// synthesize the close receipt immediately so the lease settles on UI drain.
+	// Either wh has no tracked slot or the render loop has left active command
+	// consumption (rtIdle, rtTeardown, rtStopped with !waitTimedOut): synthesize
+	// the close receipt immediately so the lease settles on UI drain.
 	if slot != nil {
 		exec.retireSlotPendingLocked(slot)
 		slotLease := slot.takeCloseLeaseLocked()
@@ -701,7 +714,7 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	needWait := false
 	exec.mu.Lock()
 	slot := exec.slots[wh]
-	if exec.waitTimedOut {
+	if exec.destroyAbandoned || exec.waitTimedOut {
 		if slot != nil {
 			slot.state = slotStateAbandoned
 			slot.permitted = false
@@ -747,8 +760,14 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	defer exec.endNestedSyncWait(h)
 
 	for {
+		if exec.isAbandonedOrTimedOut() {
+			return false
+		}
 		exec.wakeSig.Reset()
 		exec.drainReceipts(h, true)
+		if exec.destroyAbandoned {
+			return false
+		}
 		exec.mu.Lock()
 		timedOut := exec.waitTimedOut
 		cur := exec.slots[wh]
@@ -972,9 +991,7 @@ func (exec *threadedRenderExecutor) drainTerminalPhaseA(h *realAppHost) any {
 }
 
 func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason string) any {
-	firstPanic := exec.shutdownPhaseAPanic
-	exec.shutdownPhaseAPanic = nil
-	firstPanic = mergePanic(firstPanic, exec.drainTerminalPhaseA(h))
+	firstPanic := exec.drainTerminalPhaseA(h)
 	firstPanic = mergePanic(firstPanic, exec.cancelAllPendingShots(shotReleaseUnpin, cancelReason))
 	exec.closeSignalOnce()
 	return firstPanic
@@ -984,7 +1001,14 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	if exec == nil {
 		return true
 	}
+	if exec.destroyAbandoned {
+		return false
+	}
 	exec.mu.Lock()
+	if exec.waitTimedOut {
+		exec.mu.Unlock()
+		return false
+	}
 	switch exec.runState {
 	case rtIdle:
 		exec.runState = rtStopped
@@ -1000,7 +1024,7 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	case rtRunning:
 		exec.runState = rtStopping
 		exec.cond.Broadcast()
-	case rtStopping:
+	case rtStopping, rtTeardown:
 		exec.cond.Broadcast()
 	}
 	done := exec.done
@@ -1012,15 +1036,19 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	}
 	deadline := time.Now().Add(timeout)
 	for {
+		if exec.isAbandonedOrTimedOut() {
+			return false
+		}
 		if exec.wakeSig != nil {
 			exec.wakeSig.Reset()
 		}
-		if h != nil {
-			exec.shutdownPhaseAPanic = mergePanic(exec.shutdownPhaseAPanic, exec.drainTerminalPhaseA(h))
-		}
 		exec.mu.Lock()
+		timedOut := exec.waitTimedOut
 		stopped := exec.runState == rtStopped
 		exec.mu.Unlock()
+		if timedOut || exec.destroyAbandoned {
+			return false
+		}
 		if stopped {
 			if done != nil {
 				<-done
@@ -1453,21 +1481,7 @@ func (exec *threadedRenderExecutor) handleCloseWindowCmd(cmd renderCommand) {
 		return
 	}
 	slot := exec.slots[cmd.wh]
-	if slot == nil {
-		if cmd.closeLease != nil {
-			exec.receipts = append(exec.receipts, renderReceipt{
-				kind:       receiptWindowClosed,
-				wh:         cmd.wh,
-				closeLease: cmd.closeLease,
-			})
-			exec.mu.Unlock()
-			exec.notifyUIAfterReceipt()
-			return
-		}
-		exec.mu.Unlock()
-		return
-	}
-	if slot.state == slotStateAbandoned {
+	if slot == nil || slot.state == slotStateAbandoned {
 		exec.mu.Unlock()
 		return
 	}
@@ -1696,38 +1710,77 @@ func (exec *threadedRenderExecutor) executeFrameBody(
 	return presented, acquireStalled, nil, renderErr
 }
 
+type stopTeardownAction uint8
+
+const (
+	stopTeardownDone stopTeardownAction = iota
+	stopTeardownWakeOnly
+	stopTeardownCloseCmd
+	stopTeardownDestroySlot
+)
+
 func (exec *threadedRenderExecutor) drainStopTeardown() {
 	for {
-		if exec.drainOneStopCommand() {
-			continue
-		}
-		if !exec.drainOneStopSlot() {
+		action, cmd, slot, surf, abandon := exec.nextStopTeardownStep()
+		switch action {
+		case stopTeardownDone:
 			return
+		case stopTeardownWakeOnly:
+			exec.signalWake()
+		case stopTeardownCloseCmd:
+			exec.handleCloseWindowCmd(cmd)
+		case stopTeardownDestroySlot:
+			exec.finishStopSlotTeardown(slot, surf, abandon)
 		}
 	}
 }
 
-func (exec *threadedRenderExecutor) drainOneStopCommand() bool {
+func (exec *threadedRenderExecutor) nextStopTeardownStep() (
+	action stopTeardownAction,
+	cmd renderCommand,
+	slot *renderWindowSlot,
+	surf renderSurface,
+	abandon bool,
+) {
 	exec.mu.Lock()
-	if exec.waitTimedOut || len(exec.cmds) == 0 {
-		exec.mu.Unlock()
-		return false
+	defer exec.mu.Unlock()
+
+	if exec.waitTimedOut {
+		return stopTeardownDone, renderCommand{}, nil, nil, false
 	}
-	cmd := exec.cmds[0]
-	copy(exec.cmds, exec.cmds[1:])
-	exec.cmds[len(exec.cmds)-1] = renderCommand{}
-	exec.cmds = exec.cmds[:len(exec.cmds)-1]
-	switch cmd.kind {
-	case cmdCloseWindow:
-		exec.mu.Unlock()
-		exec.handleCloseWindowCmd(cmd)
-	case cmdCreateSurface:
-		exec.retireCreateSurfaceOnStopLocked(cmd.wh)
-		exec.mu.Unlock()
-	case cmdResetDevice, cmdScreenshot:
-		exec.mu.Unlock()
+	for len(exec.cmds) > 0 {
+		cmd = exec.cmds[0]
+		copy(exec.cmds, exec.cmds[1:])
+		exec.cmds[len(exec.cmds)-1] = renderCommand{}
+		exec.cmds = exec.cmds[:len(exec.cmds)-1]
+		switch cmd.kind {
+		case cmdCloseWindow:
+			return stopTeardownCloseCmd, cmd, nil, nil, false
+		case cmdCreateSurface:
+			exec.retireCreateSurfaceOnStopLocked(cmd.wh)
+			return stopTeardownWakeOnly, renderCommand{}, nil, nil, false
+		case cmdResetDevice, cmdScreenshot:
+			continue
+		}
 	}
-	return true
+	for _, s := range exec.slots {
+		if s != nil {
+			slot = s
+			break
+		}
+	}
+	if slot == nil {
+		// Seal command admission under the same L3 critical section where both
+		// cmds and slots are empty so closeWindowAsync never enqueues into a
+		// loop that is already exiting to GPU/raster teardown.
+		exec.runState = rtTeardown
+		return stopTeardownDone, renderCommand{}, nil, nil, false
+	}
+	exec.retireSlotPendingLocked(slot)
+	surf = slot.surf
+	slot.surf = nil
+	abandon = slot.state == slotStateClosing && slot.closeAbandon
+	return stopTeardownDestroySlot, renderCommand{}, slot, surf, abandon
 }
 
 func (exec *threadedRenderExecutor) retireCreateSurfaceOnStopLocked(wh *realWindowHost) {
@@ -1743,50 +1796,27 @@ func (exec *threadedRenderExecutor) retireCreateSurfaceOnStopLocked(wh *realWind
 	delete(exec.slots, wh)
 }
 
-func (exec *threadedRenderExecutor) drainOneStopSlot() bool {
-	exec.mu.Lock()
-	if exec.waitTimedOut {
-		exec.mu.Unlock()
-		return false
-	}
-	var nextSlot *renderWindowSlot
-	for _, s := range exec.slots {
-		if s != nil {
-			nextSlot = s
-			break
-		}
-	}
-	if nextSlot == nil {
-		exec.mu.Unlock()
-		return false
-	}
-	exec.retireSlotPendingLocked(nextSlot)
-	surf := nextSlot.surf
-	nextSlot.surf = nil
-	abandon := nextSlot.state == slotStateClosing && nextSlot.closeAbandon
-	exec.mu.Unlock()
-
+func (exec *threadedRenderExecutor) finishStopSlotTeardown(slot *renderWindowSlot, surf renderSurface, abandon bool) {
 	destroySurfaceOutsideLock(surf, abandon)
 
 	exec.mu.Lock()
 	if exec.waitTimedOut {
 		exec.mu.Unlock()
-		return false
+		return
 	}
-	if cur := exec.slots[nextSlot.wh]; cur != nil {
+	if cur := exec.slots[slot.wh]; cur != nil {
 		exec.retireSlotPendingLocked(cur)
 		lease := cur.takeCloseLeaseLocked()
 		cur.state = slotStateClosed
-		delete(exec.slots, nextSlot.wh)
+		delete(exec.slots, slot.wh)
 		if lease != nil {
 			exec.receipts = append(exec.receipts, renderReceipt{
 				kind:       receiptWindowClosed,
-				wh:         nextSlot.wh,
+				wh:         slot.wh,
 				closeLease: lease,
 			})
 		}
 	}
 	exec.mu.Unlock()
 	exec.signalWake()
-	return true
 }

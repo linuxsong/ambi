@@ -164,6 +164,8 @@ func runVisiblePresentedSmoke() int {
 	var resizedSize Size
 	var shotW, shotH int
 	var shotNonZero bool
+	var shotSample [4]uint8
+	var shotColorMatched bool
 	var smokeErr error
 	wantResize := Size{Width: 360, Height: 240}
 	runDoneCh := make(chan struct{})
@@ -172,6 +174,7 @@ func runVisiblePresentedSmoke() int {
 		Identity: AppIdentity{ID: "dev.ambi.smoke.visible", Name: "AmbiSmokeVisible", Version: "0.1"},
 	}, func(app *App) error {
 		label := NewState("Initial")
+		bgColor := NewState(RGB(0x224466))
 		w, err := app.OpenWindow(WindowOptions{
 			Title:  "Visible GPU Smoke",
 			Width:  280,
@@ -181,7 +184,7 @@ func runVisiblePresentedSmoke() int {
 				onClosedCnt.Add(1)
 			},
 		}, Func(func(cx *Cx) Element {
-			return Div(Text(label.Get(cx))).Style(NewStyle().Width(280).Height(180).Background(RGB(0x224466)).Build())
+			return Div(Text(label.Get(cx))).Style(NewStyle().Width(360).Height(240).Background(bgColor.Get(cx)).Build())
 		}))
 		if err != nil {
 			return err
@@ -228,6 +231,7 @@ func runVisiblePresentedSmoke() int {
 							postHideBase = w.host.presentedFrames
 							w.Hide()
 							label.Set("Reactivated")
+							bgColor.Set(RGB(0xCC4422))
 							w.Activate()
 							step = 3
 						}
@@ -247,6 +251,20 @@ func runVisiblePresentedSmoke() int {
 												shotNonZero = true
 												break
 											}
+										}
+										if shotW > 0 && shotH > 0 {
+											px := img.RGBAAt(shotW/2, (shotH*3)/4)
+											shotSample = [4]uint8{px.R, px.G, px.B, px.A}
+											absDiff := func(a, b uint8) uint8 {
+												if a >= b {
+													return a - b
+												}
+												return b - a
+											}
+											shotColorMatched = absDiff(px.R, 0xCC) <= 8 &&
+												absDiff(px.G, 0x44) <= 8 &&
+												absDiff(px.B, 0x22) <= 8 &&
+												px.A == 0xFF
 										}
 									}
 									w.Close()
@@ -299,13 +317,13 @@ func runVisiblePresentedSmoke() int {
 		return 21
 	}
 	physChanged := resizedPhysW != firstPhysW || resizedPhysH != firstPhysH
-	if firstPresented == 0 || presentedAfterResize <= firstPresented || presentedAfterReactivate <= presentedAfterResize || resizedSize != wantResize || !physChanged || shotW <= 0 || shotH <= 0 || !shotNonZero || onClosedCnt.Load() != 1 {
-		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d afterReactivate=%d size=%+v phys=%dx%d->%dx%d shot=%dx%d(nonZero=%v) onClosed=%d\n",
-			firstPresented, presentedAfterResize, presentedAfterReactivate, resizedSize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH, shotNonZero, onClosedCnt.Load())
+	if firstPresented == 0 || presentedAfterResize <= firstPresented || presentedAfterReactivate <= presentedAfterResize || resizedSize != wantResize || !physChanged || shotW <= 0 || shotH <= 0 || !shotNonZero || !shotColorMatched || onClosedCnt.Load() != 1 {
+		fmt.Fprintf(os.Stderr, "visible_presented assertions failed: first=%d afterResize=%d afterReactivate=%d size=%+v phys=%dx%d->%dx%d shot=%dx%d(nonZero=%v sample=%v matched=%v) onClosed=%d\n",
+			firstPresented, presentedAfterResize, presentedAfterReactivate, resizedSize, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH, shotNonZero, shotSample, shotColorMatched, onClosedCnt.Load())
 		return 22
 	}
-	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d->%d phys=%dx%d->%dx%d shot=%dx%d\n",
-		firstPresented, presentedAfterResize, presentedAfterReactivate, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH)
+	fmt.Fprintf(os.Stderr, "VISIBLE_PRESENTED_OK:%d->%d->%d phys=%dx%d->%dx%d shot=%dx%d rgba=%v\n",
+		firstPresented, presentedAfterResize, presentedAfterReactivate, firstPhysW, firstPhysH, resizedPhysW, resizedPhysH, shotW, shotH, shotSample)
 	return 0
 }
 

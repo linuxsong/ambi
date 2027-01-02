@@ -30,6 +30,7 @@ type renderWatchdog struct {
 	timerArmed      bool
 	busy            bool
 	stopped         bool
+	tickSeq         uint64
 	lastReportedSeq uint64
 	threshold       time.Duration
 	windowID        uint64
@@ -41,12 +42,14 @@ type renderWatchdog struct {
 	warnFn     func(stage gpu.CallStage, elapsed time.Duration, windowID uint64, driver, presentMode string)
 }
 
+func defaultWatchdogAfterFunc(d time.Duration, fn func()) watchdogTimer {
+	return time.AfterFunc(d, fn)
+}
+
 func newRenderWatchdog() *renderWatchdog {
 	return &renderWatchdog{
 		threshold: defaultWatchdogThreshold,
-		afterFunc: func(d time.Duration, fn func()) watchdogTimer {
-			return time.AfterFunc(d, fn)
-		},
+		afterFunc: defaultWatchdogAfterFunc,
 	}
 }
 
@@ -79,20 +82,38 @@ func (w *renderWatchdog) markBusy(windowID uint64) {
 	}
 	w.busy = true
 	w.windowID = windowID
-	if !w.timerArmed {
-		wait := w.stallThreshold()
-		if w.timer == nil {
-			after := w.afterFunc
-			if after == nil {
-				after = func(d time.Duration, fn func()) watchdogTimer {
-					return time.AfterFunc(d, fn)
-				}
-			}
-			w.timer = after(wait, w.onTick)
-		} else {
-			w.timer.Reset(wait)
-		}
+	if w.timerArmed {
+		w.mu.Unlock()
+		return
+	}
+	wait := w.stallThreshold()
+	if w.timer != nil {
+		w.timer.Reset(wait)
 		w.timerArmed = true
+		w.mu.Unlock()
+		return
+	}
+	gen := w.tickSeq
+	after := w.afterFunc
+	if after == nil {
+		after = defaultWatchdogAfterFunc
+	}
+	w.mu.Unlock()
+
+	t := after(wait, w.onTick)
+
+	w.mu.Lock()
+	if w.stopped || !w.busy || w.timer != nil {
+		w.mu.Unlock()
+		if t != nil {
+			t.Stop()
+		}
+		return
+	}
+	w.timer = t
+	w.timerArmed = true
+	if w.tickSeq != gen && t != nil {
+		t.Reset(wait)
 	}
 	w.mu.Unlock()
 }
@@ -137,18 +158,25 @@ func (w *renderWatchdog) stop() {
 	w.mu.Unlock()
 }
 
+func (w *renderWatchdog) isInactiveLocked() bool {
+	return w.stopped || !w.busy || !w.busyFast.Load()
+}
+
 func (w *renderWatchdog) onTick() {
 	if w == nil {
 		return
 	}
 	w.mu.Lock()
-	if w.stopped || !w.busy || !w.busyFast.Load() {
+	w.tickSeq++
+	if w.isInactiveLocked() {
 		w.timerArmed = false
 		w.mu.Unlock()
 		return
 	}
 	threshold := w.stallThreshold()
 	snapshot := w.snapshotFn
+	w.mu.Unlock()
+
 	var stage gpu.CallStage
 	var elapsed time.Duration
 	var seq uint64
@@ -156,6 +184,13 @@ func (w *renderWatchdog) onTick() {
 		stage, elapsed, seq = snapshot()
 	} else {
 		stage, elapsed, seq = w.watch.Snapshot()
+	}
+
+	w.mu.Lock()
+	if w.isInactiveLocked() {
+		w.timerArmed = false
+		w.mu.Unlock()
+		return
 	}
 	shouldWarn := stage != gpu.CallIdle && elapsed >= threshold && seq != 0 && seq != w.lastReportedSeq
 	if shouldWarn {
@@ -165,12 +200,14 @@ func (w *renderWatchdog) onTick() {
 	driver := w.driver
 	presentMode := w.presentMode
 	warnFn := w.warnFn
-	if w.timer != nil && w.busy && !w.stopped {
+	if w.timer != nil {
 		nextWait := threshold
 		if stage != gpu.CallIdle && elapsed < threshold {
 			nextWait = threshold - elapsed
 		}
 		w.timer.Reset(nextWait)
+	} else {
+		w.timerArmed = false
 	}
 	w.mu.Unlock()
 

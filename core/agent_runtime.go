@@ -824,6 +824,9 @@ func (w *Window) runPumpFrameStep(app *App, pipe *framePipeline, needFrame bool)
 		if completed {
 			app.flushOverflowStateWakes()
 			w.wakeIfNeedsNextFrame()
+			if h := app.host.Load(); h != nil {
+				h.maybeEnqueueUIPumpAtSafepoint()
+			}
 			return
 		}
 		wakeOnUnwindSafe(w, app, false)

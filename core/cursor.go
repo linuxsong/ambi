@@ -757,6 +757,9 @@ func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Win
 			uncatchable = mergePanic(uncatchable, r)
 		}
 	}
+	if h := a.host.Load(); h != nil {
+		h.maybeEnqueueUIPumpAtSafepointSafe()
+	}
 	return uncatchable
 }
 

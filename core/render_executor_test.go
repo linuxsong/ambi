@@ -131,6 +131,94 @@ func TestRenderWatchdogReusesSingleTimerAndReportsStallOnce(t *testing.T) {
 	}
 }
 
+func TestRenderWatchdogExternalCallbacksRunOutsideLock(t *testing.T) {
+	t.Run("after_func_and_snapshot_acquire_watchdog_lock_without_deadlock", func(t *testing.T) {
+		w := newRenderWatchdog()
+		var ft *fakeWatchdogTimer
+		w.afterFunc = func(d time.Duration, fn func()) watchdogTimer {
+			// Must not deadlock: L4 (w.mu) is not held during afterFunc.
+			w.setBackendMeta("Metal / M5", "FIFO")
+			ft = &fakeWatchdogTimer{cb: fn, delay: d}
+			return ft
+		}
+		var warned bool
+		w.snapshotFn = func() (gpu.CallStage, time.Duration, uint64) {
+			// Must not deadlock: L4 (w.mu) is not held during snapshotFn.
+			w.setBackendMeta("Metal / M5", "Mailbox")
+			return gpu.CallPresent, 2 * time.Second, 11
+		}
+		w.warnFn = func(_ gpu.CallStage, _ time.Duration, _ uint64, _, mode string) {
+			if mode == "Mailbox" {
+				warned = true
+			}
+		}
+
+		w.markBusy(7)
+		if ft == nil {
+			t.Fatal("afterFunc did not create timer")
+		}
+		ft.fire()
+		if !warned {
+			t.Fatal("watchdog did not emit warning after lock-free snapshotFn")
+		}
+		w.stop()
+	})
+
+	t.Run("after_func_stopped_mid_creation_discards_timer", func(t *testing.T) {
+		w := newRenderWatchdog()
+		var created *fakeWatchdogTimer
+		w.afterFunc = func(d time.Duration, fn func()) watchdogTimer {
+			// Stop watchdog while afterFunc runs outside L4.
+			w.stop()
+			created = &fakeWatchdogTimer{cb: fn, delay: d}
+			return created
+		}
+
+		w.markBusy(3)
+		if created == nil {
+			t.Fatal("afterFunc was not invoked")
+		}
+		created.mu.Lock()
+		stopped := created.stopped
+		created.mu.Unlock()
+		if !stopped {
+			t.Fatal("timer returned after concurrent stop was not stopped and discarded")
+		}
+		w.mu.Lock()
+		hasTimer := w.timer != nil
+		w.mu.Unlock()
+		if hasTimer {
+			t.Fatal("stopped watchdog retained discarded timer")
+		}
+	})
+
+	t.Run("after_func_reentrant_tick_rearms_timer", func(t *testing.T) {
+		w := newRenderWatchdog()
+		var created *fakeWatchdogTimer
+		w.snapshotFn = func() (gpu.CallStage, time.Duration, uint64) {
+			return gpu.CallAcquire, 100 * time.Millisecond, 1
+		}
+		w.afterFunc = func(d time.Duration, fn func()) watchdogTimer {
+			// Simulate immediate tick firing before markBusy reacquires L4.
+			fn()
+			created = &fakeWatchdogTimer{cb: fn, delay: d}
+			return created
+		}
+
+		w.markBusy(5)
+		if created == nil {
+			t.Fatal("afterFunc was not invoked")
+		}
+		created.mu.Lock()
+		resets := created.resets
+		created.mu.Unlock()
+		if resets < 1 {
+			t.Fatalf("timer was not re-armed after early onTick race: resets=%d", resets)
+		}
+		w.stop()
+	})
+}
+
 func TestChanSignalManualResetSemantics(t *testing.T) {
 	sig := newChanSignal()
 	if sig.WaitOnUIThread(0) {
@@ -439,11 +527,10 @@ func (p *quitHookPlatform) Quit() {
 }
 
 func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *testing.T) {
-	t.Run("waits_for_in_flight_quit_and_blocks_subsequent_quits", func(t *testing.T) {
+	t.Run("ordinary_quit_before_fatal_skips_dialog_and_duplicate_quit", func(t *testing.T) {
 		base := newFakeRealPlatform()
 		quitEntered := make(chan struct{})
 		quitRelease := make(chan struct{})
-		var quitDone atomic.Bool
 		var firstQuitOnce sync.Once
 		plat := &quitHookPlatform{
 			fakeRealPlatform: base,
@@ -451,25 +538,18 @@ func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *test
 				firstQuitOnce.Do(func() {
 					close(quitEntered)
 					<-quitRelease
-					quitDone.Store(true)
 				})
 			},
 		}
-		var dialogSawPriorQuitDone bool
-		var appRef *App
-		base.onShowFatal = func(_, _ string) {
-			dialogSawPriorQuitDone = quitDone.Load()
-			// Concurrent Quit during modal dialog must be ignored.
-			var wg sync.WaitGroup
-			wg.Go(func() {
-				appRef.Quit()
-			})
-			wg.Wait()
-		}
 
+		var onErrorCalls atomic.Int32
+		var shotCanceled atomic.Bool
 		gpuBE := &fakeGPUBackend{}
 		app := NewApp()
-		appRef = app
+		app.OnError(func(error) {
+			onErrorCalls.Add(1)
+		})
+		startupErr := webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-after-ordinary-quit"))
 		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
 			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
 			if werr != nil {
@@ -480,43 +560,94 @@ func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *test
 			wg.Go(func() {
 				a.Quit()
 			})
-			<-quitEntered
+			select {
+			case <-quitEntered:
+			case <-time.After(time.Second):
+				t.Fatal("ordinary App.Quit() did not enter plat.Quit()")
+			}
 
-			// Release the in-flight Quit asynchronously once fatal is waiting on quitCond.
-			go func() {
-				deadline := time.Now().Add(time.Second)
-				for time.Now().Before(deadline) {
-					a.postMu.Lock()
-					claimed := a.host.Load().fatalOwnerClaimed
-					a.postMu.Unlock()
-					if claimed {
-						close(quitRelease)
-						return
-					}
-					time.Sleep(time.Millisecond)
-				}
-			}()
+			h := a.host.Load()
+			h.pendingEffects = append(h.pendingEffects, renderEffect{
+				kind: effectScreenshotDone,
+				ticket: &pendingScreenshot{
+					done: func(_ *image.RGBA, aerr *corebridge.AgentError) {
+						if aerr != nil {
+							shotCanceled.Store(true)
+						}
+					},
+				},
+			})
 
+			// Fatal must NOT block waiting on the in-flight ordinary Quit, must cancel
+			// screenshots and report OnError, and must skip ShowFatalMessage and a second Quit.
+			h.commitFatalEffect(renderEffect{
+				kind: effectSurfaceCreateFailed,
+				wh:   w.host,
+				err:  startupErr,
+			})
+			// Subsequent ordinary Quit and fatal calls after terminalQuitFatal must be suppressed.
+			a.Quit()
+			h.handleFatalGPUError(errors.New("duplicate-fatal"))
+
+			close(quitRelease)
+			wg.Wait()
+			return nil
+		})
+		if !errors.Is(err, startupErr) {
+			t.Fatalf("runWithPlatform err = %v, want %v", err, startupErr)
+		}
+		if !shotCanceled.Load() {
+			t.Fatal("pending screenshot was not canceled when fatal followed ordinary Quit")
+		}
+		if onErrorCalls.Load() != 1 || base.fatalCnt != 0 || base.quitCalls.Load() != 1 {
+			t.Fatalf("ordinary-then-fatal counts = onError:%d fatal:%d quit:%d, want 1/0/1",
+				onErrorCalls.Load(), base.fatalCnt, base.quitCalls.Load())
+		}
+	})
+
+	t.Run("fatal_before_ordinary_quit_blocks_concurrent_quit_and_exits_once", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		var appRef *App
+		var quitDuringDialogCalls int32
+		plat.onShowFatal = func(_, _ string) {
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				appRef.Quit()
+			})
+			wg.Wait()
+			quitDuringDialogCalls = plat.quitCalls.Load()
+		}
+
+		var onErrorCalls atomic.Int32
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		appRef = app
+		app.OnError(func(error) {
+			onErrorCalls.Add(1)
+		})
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
 			h := a.host.Load()
 			h.commitFatalEffect(renderEffect{
 				kind: effectFatalGPUError,
 				wh:   w.host,
-				err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-concurrent-quit")),
+				err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-before-quit")),
 			})
-			wg.Wait()
-			// Any subsequent App.Quit() after fatal owner finished must still be suppressed.
 			a.Quit()
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("runWithPlatform: %v", err)
 		}
-		if !dialogSawPriorQuitDone {
-			t.Fatal("ShowFatalMessage started before in-flight ordinary plat.Quit() returned")
+		if quitDuringDialogCalls != 0 {
+			t.Fatalf("plat.Quit() fired during modal fatal dialog: %d", quitDuringDialogCalls)
 		}
-		// Exactly 1 pre-fatal ordinary Quit + 1 fatal-owner Quit = 2 total (never 3+).
-		if base.fatalCnt != 1 || base.quitCalls.Load() != 2 {
-			t.Fatalf("fatal/quit counts = %d/%d, want 1/2", base.fatalCnt, base.quitCalls.Load())
+		if onErrorCalls.Load() != 1 || plat.fatalCnt != 1 || plat.quitCalls.Load() != 1 {
+			t.Fatalf("fatal-then-ordinary counts = onError:%d fatal:%d quit:%d, want 1/1/1",
+				onErrorCalls.Load(), plat.fatalCnt, plat.quitCalls.Load())
 		}
 	})
 
@@ -572,6 +703,135 @@ func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *test
 		}
 		if !trailingShotCanceled.Load() {
 			t.Fatal("trailing screenshot effect after fatal was not canceled")
+		}
+	})
+}
+
+func TestSafepointExitReenqueuesDeferredUIPump(t *testing.T) {
+	deferUIPumpWhileBusy := func(t *testing.T, plat *fakeRealPlatform, a *App, ran *atomic.Bool) {
+		t.Helper()
+		h := a.host.Load()
+		if !a.Post(func() { ran.Store(true) }) {
+			t.Fatal("App.Post rejected while busy")
+		}
+		// Run queued pump while non-safepoint: drainUIPump must defer and set pumpNeedsMore.
+		plat.drainPosts()
+		if ran.Load() {
+			t.Fatal("external post executed inside non-safepoint section")
+		}
+		h.pumpMu.Lock()
+		needsMore := h.pumpNeedsMore
+		tok := h.activeWakeToken
+		h.pumpMu.Unlock()
+		if !needsMore || tok != 0 {
+			t.Fatalf("deferred pump state = needsMore:%v activeWakeToken:%d, want true/0", needsMore, tok)
+		}
+	}
+
+	assertPumpReenqueued := func(t *testing.T, plat *fakeRealPlatform, ran *atomic.Bool, label string) {
+		t.Helper()
+		plat.drainPosts()
+		if !ran.Load() {
+			t.Fatalf("%s did not re-enqueue deferred UI pump at safepoint exit", label)
+		}
+	}
+
+	t.Run("run_pump_frame_step_normal_exit", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		var ran atomic.Bool
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var built atomic.Bool
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Func(func(*Cx) Element {
+				if built.CompareAndSwap(false, true) {
+					deferUIPumpWhileBusy(t, plat, a, &ran)
+				}
+				return Div()
+			}))
+			if werr != nil {
+				return werr
+			}
+			w.runPumpFrameStep(a, w.pipeline, true)
+			assertPumpReenqueued(t, plat, &ran, "runPumpFrameStep")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("with_verify_read_only_normal_and_panic_exit", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var ranNormal atomic.Bool
+			a.withVerifyReadOnly(nil, func() {
+				deferUIPumpWhileBusy(t, plat, a, &ranNormal)
+			})
+			assertPumpReenqueued(t, plat, &ranNormal, "withVerifyReadOnly normal exit")
+
+			var ranPanic atomic.Bool
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				a.withVerifyReadOnly(nil, func() {
+					deferUIPumpWhileBusy(t, plat, a, &ranPanic)
+					panic("verify-ro-boom")
+				})
+			}()
+			if recovered != "verify-ro-boom" {
+				t.Fatalf("withVerifyReadOnly panic = %v", recovered)
+			}
+			assertPumpReenqueued(t, plat, &ranPanic, "withVerifyReadOnly panic exit")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("schedule_post_unwind_depth_exit", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		var ran atomic.Bool
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			origHook := a.postHook
+			a.postHook = func() {
+				deferUIPumpWhileBusy(t, plat, a, &ran)
+				panic("unwind-hook-boom")
+			}
+			a.schedulePost(true)
+			a.postHook = origHook
+			assertPumpReenqueued(t, plat, &ran, "schedulePost(true) unwind exit")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("wake_on_unwind_safe_after_input_dispatch_panic", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		var ran atomic.Bool
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			w.input.enterInputDispatch(0, PointerMouse, PointerMove, 0)
+			deferUIPumpWhileBusy(t, plat, a, &ran)
+			// Abnormal input dispatch exit invokes wakeOnUnwindSafe -> wakeOtherWindowsWithPendingSideEffectsCollectUncatchable.
+			w.finishInputDispatch(false)
+			assertPumpReenqueued(t, plat, &ran, "wakeOnUnwindSafe")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
 		}
 	})
 }

@@ -1323,6 +1323,7 @@ func (c *tabsComp) buildOverflowOverlay(cx *core.Cx, p *tabsProps, selIdx int) c
 		DismissOnOutsideClick: true,
 		DismissOnEscape:       true,
 		DismissOnHidden:       true,
+		DismissOnDisabled:     true,
 		FocusOnOpen:           true,
 		RestoreFocus:          true,
 		OnDismiss: func(*core.Cx) {

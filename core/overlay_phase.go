@@ -63,8 +63,8 @@ type overlayCold struct {
 
 // overlayPriorityKey snapshots the single strict weak ordering shared across
 // LIFO dismiss dispatch, Escape target selection, overlay focus stack order,
-// and DismissOnHidden draining: layer desc, modalRank desc, attachedChild
-// first, openSeq desc, then declaration index desc.
+// and DismissOnHidden/DismissOnDisabled draining: layer desc, modalRank desc,
+// attachedChild first, openSeq desc, then declaration index desc.
 type overlayPriorityKey struct {
 	modalRank uint8
 	attached  bool
@@ -890,11 +890,11 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 	hasCrossLayerDep := false
 	for i, id := range p.tree.overlayPlacedOrder {
 		ovNode := p.tree.arena.resolve(id)
-		if ovNode == nil || ovNode.flags&flagHidden != 0 {
+		if ovNode == nil {
 			return false
 		}
 		ov := ovNode.overlayCold()
-		if ov == nil || ov.state != overlayActive || ov.faultActive || ov.faultCloseID.Valid() || ov.faultDismiss != faultDismissIdle {
+		if ov == nil || ov.state != overlayActive || overlayShouldDeactivateForHostState(ovNode, ov) || ov.faultActive || ov.faultCloseID.Valid() || ov.faultDismiss != faultDismissIdle {
 			return false
 		}
 		if ov.ovDirty&(ovDirtySpec|ovDirtyContent|ovDirtySubReconcile) != 0 || p.ovHostSubNeedsRun(ovNode) {
@@ -941,7 +941,7 @@ func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx,
 	for _, id := range p.tree.overlayPlacedOrder {
 		ovNode := p.tree.arena.resolve(id)
 		ov := ovNode.overlayCold()
-		if ovNode == nil || ov == nil || ov.state != overlayActive || ovNode.flags&flagHidden != 0 {
+		if ovNode == nil || ov == nil || ov.state != overlayActive || overlayShouldDeactivateForHostState(ovNode, ov) {
 			return false, overlayPhaseResult{}, nil
 		}
 		// Symmetric guard: an outer layer's paint-only inherited style update may populate a nested layer's pendingInhMask.
@@ -2485,7 +2485,8 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	if n.flags&flagPrivate != prevFlags&flagPrivate {
 		childInh |= inhPrivate
 	}
-	if n.flags&flagDisabled != prevFlags&flagDisabled {
+	disabledChanged := n.flags&flagDisabled != prevFlags&flagDisabled
+	if disabledChanged {
 		childInh |= inhDisabled
 	}
 	if n.flags&flagFocusExcluded != prevFlags&flagFocusExcluded {
@@ -2508,7 +2509,7 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	if childInh != 0 || ctxDiff != 0 || hiddenChanged || styleHiddenChanged {
 		ov.pendingInhMask |= childInh | ctxDiff
 		ov.ovDirty |= ovDirtyStyle
-		if hiddenChanged {
+		if hiddenChanged || (disabledChanged && ov.spec.dismissOnDisabled) {
 			ov.ovDirty |= ovDirtySpec
 		}
 		if ov.spec.modal && ov.spec.scrim && (childInh|ctxDiff)&inhTheme != 0 {
@@ -3296,13 +3297,23 @@ func (p *framePipeline) transferInactiveChildHiddenDismissals(ownerOv, childOv *
 	}
 }
 
-func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, tx *presentRestartState) {
+func overlayShouldDeactivateForHostState(ovNode *RenderNode, ov *overlayCold) bool {
+	return ovNode.flags&flagHidden != 0 ||
+		(ov.spec.dismissOnDisabled && ovNode.flags&flagDisabled != 0)
+}
+
+func overlayAutoDismissEnabledForHostState(ovNode *RenderNode, ov *overlayCold) bool {
+	return (ovNode.flags&flagHidden != 0 && ov.spec.dismissOnHidden) ||
+		(ovNode.flags&flagDisabled != 0 && ov.spec.dismissOnDisabled)
+}
+
+func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, nodes []*RenderNode, tx *presentRestartState, byHidden, byDisabled bool) {
 	for _, n := range nodes {
 		if n == nil || n.flags&flagDead != 0 {
 			continue
 		}
 		if !n.isOverlayHost() {
-			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, byDisabled)
 			continue
 		}
 		childOv := n.overlayCold()
@@ -3312,14 +3323,17 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 		if childOv.spec.content == nil {
 			continue
 		}
+		childByDisabled := byDisabled && !childOv.spec.modal
 		if childOv.state != overlayActive {
 			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
-			p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, childByDisabled)
 			continue
 		}
-		p.collectNestedHiddenDismissals(ownerOv, n.children, tx)
+		p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, childByDisabled)
+		shouldDismiss := (byHidden && childOv.spec.dismissOnHidden) ||
+			(childByDisabled && childOv.spec.dismissOnDisabled)
 		if childOv.hiddenDismiss == hiddenDismissIdle &&
-			childOv.spec.dismissOnHidden &&
+			shouldDismiss &&
 			childOv.spec.onDismiss != nil &&
 			childOv.canTriggerHiddenDismiss() {
 			key := snapshotOverlayPriorityKey(tx, p.tree, n, childOv)
@@ -3353,11 +3367,13 @@ func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overl
 		s.ovProcessed[ovNode.id] = struct{}{}
 		return true
 	}
-	if ovNode.flags&flagHidden != 0 {
-		p.collectNestedHiddenDismissals(ov, ovNode.children, tx)
+	if overlayShouldDeactivateForHostState(ovNode, ov) {
+		byHidden := ovNode.flags&flagHidden != 0
+		byDisabled := ovNode.flags&flagDisabled != 0
+		p.collectNestedHiddenDismissals(ov, ovNode.children, tx, byHidden, byDisabled)
 		trigger := ov.hiddenDismiss == hiddenDismissIdle &&
 			ov.state == overlayActive &&
-			ov.spec.dismissOnHidden &&
+			overlayAutoDismissEnabledForHostState(ovNode, ov) &&
 			ov.spec.onDismiss != nil &&
 			ov.canTriggerHiddenDismiss()
 		prevKey := snapshotOverlayPriorityKey(tx, p.tree, ovNode, ov)
@@ -3368,10 +3384,11 @@ func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overl
 		s.ovProcessed[ovNode.id] = struct{}{}
 		return true
 	}
-	// Host is leaving hidden state (re-show/rebuild): unconditionally invalidate
-	// any deferred nested hidden-dismiss snapshots captured under this host's prior
-	// hide BEFORE early-returning for a parent still frozen in Pending/Queued
-	// (preserves the parent's own ticket while cancelling stale unmounted children).
+	// Host is leaving hidden/disabled deactivation state: unconditionally
+	// invalidate any deferred nested hidden-dismiss snapshots captured under
+	// this host's prior deactivation BEFORE early-returning for a parent still
+	// frozen in Pending/Queued (preserves the parent's own ticket while
+	// cancelling stale unmounted children).
 	ov.invalidateNestedHiddenTickets()
 	if ov.hiddenDismiss != hiddenDismissIdle {
 		ov.ovDirty = 0
@@ -3383,7 +3400,7 @@ func (p *framePipeline) handleOverlayHiddenOrEmpty(ovNode *RenderNode, ov *overl
 }
 
 func (p *framePipeline) reviveHiddenDismissedOverlayIfVisible(ovNode *RenderNode, ov *overlayCold, allowWake bool) {
-	if ovNode.flags&flagHidden == 0 && ov.spec.content != nil {
+	if !overlayShouldDeactivateForHostState(ovNode, ov) && ov.spec.content != nil {
 		ov.ovDirty |= ovDirtySpec
 		p.tree.markDirty(ovNode, dirtyReconcile)
 		if allowWake && p.win != nil {

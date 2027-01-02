@@ -312,3 +312,70 @@ func TestSegmentEnginePeriodLocaleAndEnterRepeat(t *testing.T) {
 		t.Fatalf("settlePopupOpen evalCalls=%d reason=%v, want 1 and invalidIncomplete", evalCalls, btnEng.state.Peek().invalidReason)
 	}
 }
+
+func TestSegmentEngineReentrantSaveAndEnterRepeat(t *testing.T) {
+	t.Parallel()
+
+	en := cldr.DateLocale("en-US")
+	cfg := segmentConfig{
+		dates:    en,
+		tokens:   dateformat.ParseSegmentPattern(en.Pattern(cldr.Time24)),
+		external: "10:30:00",
+	}
+	var eng segmentEngine
+	var drafts []bool
+	reentered := false
+	eng = newSegmentEngine(segmentAdapter{
+		fromISO:    timeFromISO,
+		partBounds: timePartBounds,
+		resolveConfig: func(*core.Cx) segmentConfig {
+			return cfg
+		},
+		evaluate: func(c segmentConfig, s segmentFieldState, expose bool) evaluation {
+			sum := inspectVisibleDraft(c, s, timePartBounds)
+			if sum.setCount == 0 && !sum.anyUnresolved {
+				return evaluation{outcome: outcomeEmpty}
+			}
+			if sum.anyUnresolved || sum.setCount != sum.needed {
+				reason := invalidNone
+				if expose {
+					reason = invalidIncomplete
+				}
+				return evaluation{outcome: outcomeIncomplete, invalidReason: reason}
+			}
+			clock := draftTimeOfDay(s.draft, false, false)
+			return evaluation{outcome: outcomeValid, canonicalWire: clock.String()}
+		},
+		onCommit: func(cx *core.Cx, _ string) {
+			if !reentered {
+				reentered = true
+				// Same-stack reentrant non-Enter edit makes draft dirty again and must
+				// both invalidate enterRepeat and suppress outer stale OnDraftChange(false).
+				eng.erase(cx, cfg, cldr.Minute, true)
+			}
+		},
+		onDraftChange: func(_ *core.Cx, pending bool) {
+			drafts = append(drafts, pending)
+		},
+	}, cfg)
+
+	dummyCx := &core.Cx{}
+	// Make draft dirty (Hour="1" -> pending=true).
+	eng.typeText(dummyCx, cfg, cldr.Hour, "1")
+	if len(drafts) != 1 || !drafts[0] {
+		t.Fatalf("after dirty edit drafts=%v, want [true]", drafts)
+	}
+	// Plain Enter commits 01:30:00; onCommit synchronously reenters erase(Minute, clearAll):
+	// 1. enterRepeat written before settle is invalidated by reentrant erase and NOT overwritten back to valid=true.
+	// 2. publishPending re-reads final pending=true and suppresses stale false.
+	enterEv := core.KeyEvent{Key: core.KeyEnter}
+	if !eng.handleEnter(dummyCx, cfg, enterEv) {
+		t.Fatal("plain Enter on dirty draft must consume")
+	}
+	if eng.enterRepeat.valid {
+		t.Fatalf("reentrant non-Enter edit inside Enter onCommit must invalidate enterRepeat: %+v", eng.enterRepeat)
+	}
+	if len(drafts) != 1 || !drafts[0] || !eng.lastNotifiedPending {
+		t.Fatalf("same-stack reentrant dirty edit emitted stale false: drafts=%v cursor=%v", drafts, eng.lastNotifiedPending)
+	}
+}

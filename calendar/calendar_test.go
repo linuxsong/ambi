@@ -2810,3 +2810,28 @@ func TestCalendarTransitionInvariants(t *testing.T) {
 		})
 	})
 }
+
+func TestCalendarStandaloneNoAutoFocus(t *testing.T) {
+	t.Parallel()
+
+	h := dev.NewHeadless(
+		core.Column(
+			core.Div().ID("before").Focusable(true).Style(core.NewStyle().Width(24).Height(24).Build()),
+			calendar.Calendar(calendarTestDate(2025, time.May, 10)).ID("calendar").Element(),
+		),
+		dev.WithSize(420, 460),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	if h.FocusedNode() != 0 {
+		t.Fatalf("standalone Calendar unexpectedly stole focus on mount: focused=%v", h.FocusedNode())
+	}
+	before := calendarTestNode(t, h, "before")
+	h.Focus(before.NodeID())
+	h.Settle()
+	if h.FocusedNode() != before.NodeID() {
+		t.Fatalf("focus did not stay on sibling button: focused=%v want=%v", h.FocusedNode(), before.NodeID())
+	}
+}

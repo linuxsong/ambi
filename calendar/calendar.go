@@ -246,6 +246,7 @@ type calendarProps struct {
 	hasLabel             bool
 	readOnly             bool
 	disabled             bool
+	autoFocusOnMount     bool
 }
 
 // Element freezes the Calendar builder into an immutable core.Element.
@@ -269,6 +270,10 @@ func (element *CalendarElement) Element() core.Element {
 		readOnly:             element.readOnly,
 		disabled:             element.disabled,
 	}
+	return mountCalendar(props)
+}
+
+func mountCalendar(props calendarProps) core.Element {
 	return applyShellIdentity(core.Func(func(cx *core.Cx) core.Element {
 		environment := core.ReadEnvironment(cx, clockEnvKey)
 		firstWeekday := resolveFirstWeekday(cx, props)
@@ -655,6 +660,12 @@ func (component *calendarComp) transition(cx *core.Cx, next calendarView, force 
 	}
 }
 
+func (component *calendarComp) OnMount(cx *core.Cx) {
+	if component.props.Peek().autoFocusOnMount {
+		component.hostRef.Focus(cx)
+	}
+}
+
 func (component *calendarComp) synchronize(cx *core.Cx) func() {
 	props := component.props.Get(cx)
 	previous := component.view.Peek()
@@ -718,6 +729,9 @@ func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) 
 	props := component.props.Peek()
 	if !canSelectGridDay(previous, props, component.adoptedValue, renderedMonth, day) {
 		return false
+	}
+	if props.onAccept != nil {
+		return component.trySelect(cx, day)
 	}
 	component.boundaryKey = core.Keystroke{}
 	next := previous

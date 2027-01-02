@@ -148,6 +148,9 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	var initialModalFlags windowModalFlags
 	if inheritHidden {
 		initialModalFlags = winModalHiddenByParent
+	} else if !initialHidden && opts.Parent != nil && !opts.Parent.effectiveHidden() &&
+		opts.Parent.meta.modalFlags&winModalPendingParentHide != 0 {
+		initialModalFlags = winModalPendingParentHide
 	}
 
 	w := &Window{
@@ -303,13 +306,23 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		// Direction A: parent transitioned to hidden during opening callbacks.
 		w.hidden = true
 		wh.platVisible = false
+		w.meta.modalFlags &^= winModalPendingParentHide
 		w.meta.modalFlags |= winModalHiddenByParent
 		needPostCommitHide = true
 	} else if inheritHidden && opts.Parent != nil && !opts.Parent.effectiveHidden() {
 		// Direction B: parent started hidden and became visible during opening callbacks.
 		w.hidden = false
 		w.meta.modalFlags &^= winModalHiddenByParent
+		if opts.Parent.meta.modalFlags&winModalPendingParentHide != 0 {
+			w.meta.modalFlags |= winModalPendingParentHide
+		}
 		needPostCommitShow = true
+	} else if !w.effectiveHidden() && opts.Parent != nil && !opts.Parent.effectiveHidden() {
+		if opts.Parent.meta.modalFlags&winModalPendingParentHide != 0 {
+			w.meta.modalFlags |= winModalPendingParentHide
+		} else {
+			w.meta.modalFlags &^= winModalPendingParentHide
+		}
 	}
 
 	wh.state = realWinOpen

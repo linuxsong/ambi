@@ -662,16 +662,17 @@ func (a *App) reconcileWindowsAtSafepoint() {
 			if w == nil || w.closed {
 				continue
 			}
+			if w.meta.modalFlags&winModalPendingParentHide != 0 {
+				if !w.effectiveHidden() && w.hasPendingParentHideChain() {
+					w.hidePendingChildAtSafepoint()
+					changed = true
+					continue
+				}
+				w.meta.modalFlags &^= winModalPendingParentHide
+			}
 			if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
 				w.convergeHiddenByParentSubtree()
 				changed = true
-			} else if w.meta.modalFlags&winModalPendingParentHide != 0 {
-				if w.effectiveHidden() || !w.hasHiddenAncestor() {
-					w.meta.modalFlags &^= winModalPendingParentHide
-				} else {
-					w.hidePendingChildAtSafepoint()
-					changed = true
-				}
 			}
 		}
 		a.syncModalState()
@@ -1501,7 +1502,23 @@ func (w *Window) collectVisibleSubtreePostOrder() []*Window {
 	return out
 }
 
-func (w *Window) hasHiddenAncestor() bool {
+func (a *App) hasAnyPendingParentHide() bool {
+	if a == nil {
+		return false
+	}
+	for _, w := range a.windows {
+		if w != nil && !w.closed && w.meta.modalFlags&winModalPendingParentHide != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// hasPendingParentHideChain reports whether w has an unbroken chain of visible
+// winModalPendingParentHide ancestors reaching a hidden ancestor. Any closed
+// ancestor or visible ancestor without winModalPendingParentHide acts as an
+// escape firewall and terminates the chain.
+func (w *Window) hasPendingParentHideChain() bool {
 	if w == nil || w.closed {
 		return false
 	}
@@ -1513,6 +1530,9 @@ func (w *Window) hasHiddenAncestor() bool {
 		if slow.effectiveHidden() {
 			return true
 		}
+		if slow.meta.modalFlags&winModalPendingParentHide == 0 {
+			return false
+		}
 		slow = slow.meta.parent
 		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
 			break
@@ -1521,20 +1541,71 @@ func (w *Window) hasHiddenAncestor() bool {
 	return false
 }
 
-func (w *Window) hasPendingParentHideSubtree() bool {
+func (w *Window) isPendingParentHideTarget() bool {
+	return w != nil && !w.closed && !w.effectiveHidden() &&
+		w.meta.modalFlags&winModalPendingParentHide != 0 &&
+		w.hasPendingParentHideChain()
+}
+
+func (w *Window) clearPendingParentHideVisibleSubtree() {
+	if w == nil {
+		return
+	}
+	w.meta.modalFlags &^= winModalPendingParentHide
+	if w.closed || w.app == nil || !w.app.hasAnyPendingParentHide() {
+		return
+	}
+	visited := make(map[*Window]struct{}, len(w.app.windows))
+	visited[w] = struct{}{}
+	var walk func(parent *Window)
+	walk = func(parent *Window) {
+		for _, c := range parent.directChildren() {
+			if c == nil || c.closed || c.effectiveHidden() {
+				continue
+			}
+			if _, seen := visited[c]; seen {
+				continue
+			}
+			visited[c] = struct{}{}
+			c.meta.modalFlags &^= winModalPendingParentHide
+			walk(c)
+		}
+	}
+	walk(w)
+}
+
+func (w *Window) collectPendingParentHideSubtreePostOrder() []*Window {
 	if w == nil || w.closed || w.app == nil {
-		return false
+		return nil
 	}
-	if w.meta.modalFlags&winModalPendingParentHide != 0 {
-		return true
+	visited := make(map[*Window]struct{}, len(w.app.windows))
+	visited[w] = struct{}{}
+	var out []*Window
+	var walk func(parent *Window)
+	walk = func(parent *Window) {
+		for _, c := range parent.directChildren() {
+			if c == nil || c.closed || c.effectiveHidden() ||
+				c.meta.modalFlags&winModalPendingParentHide == 0 {
+				continue
+			}
+			if _, seen := visited[c]; seen {
+				continue
+			}
+			visited[c] = struct{}{}
+			walk(c)
+			out = append(out, c)
+		}
 	}
-	if !w.effectiveHidden() {
+	walk(w)
+	return out
+}
+
+func (w *Window) hasPendingParentHideSubtree() bool {
+	if w == nil || w.closed || w.app == nil || !w.effectiveHidden() {
 		return false
 	}
 	for _, c := range w.app.windows {
-		if c != nil && !c.closed && !c.effectiveHidden() &&
-			c.meta.modalFlags&winModalPendingParentHide != 0 &&
-			c.isDescendantOf(w) {
+		if c.isPendingParentHideTarget() && c.isDescendantOf(w) {
 			return true
 		}
 	}
@@ -1560,6 +1631,9 @@ func (c *Window) hideChildByParent() {
 			c.meta.modalFlags &^= winModalPendingParentHide
 		} else {
 			c.meta.modalFlags &^= winModalHiddenByParent
+			if !c.hasPendingParentHideChain() {
+				c.meta.modalFlags &^= winModalPendingParentHide
+			}
 		}
 		if completed {
 			c.flushNativeLifecycle()
@@ -1577,26 +1651,20 @@ func (c *Window) hideChildByParent() {
 
 func hidePendingDescendantTreeWithGuard(stillHidden func() bool, root *Window) {
 	for range maxIMELifecycleConvergeItr {
-		if !stillHidden() {
+		if !stillHidden() || !root.isPendingParentHideTarget() {
 			return
 		}
-		if root.closed || root.effectiveHidden() || root.meta.modalFlags&winModalPendingParentHide == 0 {
-			return
-		}
-		added := root.collectVisibleSubtreePostOrder()
-		if len(added) == 0 {
+		pending := root.collectPendingParentHideSubtreePostOrder()
+		if len(pending) == 0 {
 			root.meta.modalFlags |= winModalHiddenByParent
 			root.hideChildByParent()
 			return
 		}
-		for _, d := range added {
-			d.meta.modalFlags |= winModalPendingParentHide
-		}
-		for _, d := range added {
+		for _, d := range pending {
 			if !stillHidden() {
 				return
 			}
-			if d.closed || d.effectiveHidden() || d.meta.modalFlags&winModalPendingParentHide == 0 {
+			if !d.isPendingParentHideTarget() {
 				continue
 			}
 			hidePendingDescendantTreeWithGuard(stillHidden, d)
@@ -1605,7 +1673,7 @@ func hidePendingDescendantTreeWithGuard(stillHidden func() bool, root *Window) {
 }
 
 func (w *Window) hidePendingChildAtSafepoint() {
-	hidePendingDescendantTreeWithGuard(w.hasHiddenAncestor, w)
+	hidePendingDescendantTreeWithGuard(w.hasPendingParentHideChain, w)
 }
 
 func (w *Window) drainPendingParentHideSubtree() {
@@ -1617,9 +1685,7 @@ func (w *Window) drainPendingParentHideSubtree() {
 		if !stillHidden() {
 			return
 		}
-		if c == nil || c.closed || c.effectiveHidden() ||
-			c.meta.modalFlags&winModalPendingParentHide == 0 ||
-			!c.isDescendantOf(w) {
+		if !c.isPendingParentHideTarget() || !c.isDescendantOf(w) {
 			continue
 		}
 		hidePendingDescendantTreeWithGuard(stillHidden, c)
@@ -1633,11 +1699,7 @@ func (w *Window) hideSubtreeByParent() {
 	}
 	defer func() {
 		if w.closed || !w.effectiveHidden() {
-			for _, rem := range snap {
-				if !rem.closed && !rem.effectiveHidden() {
-					rem.meta.modalFlags &^= winModalPendingParentHide
-				}
-			}
+			w.clearPendingParentHideVisibleSubtree()
 		}
 	}()
 	stillHidden := func() bool { return !w.closed && w.effectiveHidden() }
@@ -1645,7 +1707,7 @@ func (w *Window) hideSubtreeByParent() {
 		if !stillHidden() {
 			return
 		}
-		if c.closed || c.effectiveHidden() || c.meta.modalFlags&winModalPendingParentHide == 0 {
+		if !c.isPendingParentHideTarget() {
 			continue
 		}
 		hidePendingDescendantTreeWithGuard(stillHidden, c)

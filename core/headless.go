@@ -886,6 +886,8 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	var initialModalFlags windowModalFlags
 	if inheritHidden {
 		initialModalFlags = winModalHiddenByParent
+	} else if parentWin != nil && parentWin.meta.modalFlags&winModalPendingParentHide != 0 {
+		initialModalFlags = winModalPendingParentHide
 	}
 
 	win := &Window{
@@ -1029,6 +1031,12 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 	deferredByChild := false
 	if win != nil && !win.closed {
 		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
+		if rollback {
+			win.ime.pendingActivate = false
+			win.meta.modalFlags &^= winModalPendingParentHide
+		} else {
+			win.prepareCloseLifecycleState()
+		}
 		win.meta.modalFlags |= winModalClosingTree
 		defer func() {
 			win.meta.modalFlags &^= winModalClosingTree

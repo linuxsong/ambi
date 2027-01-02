@@ -1708,7 +1708,7 @@ func (w *Window) setDesiredVisibility(hidden bool) {
 	if hidden {
 		w.ime.pendingActivate = false
 	} else {
-		w.meta.modalFlags &^= winModalPendingParentHide
+		w.clearPendingParentHideVisibleSubtree()
 	}
 	if w.ime.lifeDepth == 0 {
 		if w.hidden == hidden {
@@ -1946,6 +1946,7 @@ func (w *Window) onConvergencePanic() {
 	needReconcile := hadVis ||
 		w.needsNativeVisibilitySync() ||
 		(!w.effectiveHidden() && w.hasReachableChildHiddenByParent()) ||
+		(!w.effectiveHidden() && w.meta.modalFlags&winModalPendingParentHide != 0) ||
 		w.hasPendingParentHideSubtree()
 	if needReconcile {
 		w.app.modal.setReconcileDirty()

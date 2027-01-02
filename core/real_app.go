@@ -1180,7 +1180,8 @@ func (w *Window) Activate() {
 		}
 	}()
 	wasHidden := w.effectiveHidden() || w.isHiddenTarget()
-	w.meta.modalFlags &^= winModalHiddenByParent | winModalPendingParentHide
+	w.meta.modalFlags &^= winModalHiddenByParent
+	w.clearPendingParentHideVisibleSubtree()
 	if wasHidden {
 		w.ime.nativeVisDirty = true
 		w.show()

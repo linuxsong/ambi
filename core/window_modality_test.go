@@ -7163,8 +7163,8 @@ func TestModalOutboundBarrierCascadeAndSafepointBounds(t *testing.T) {
 			}
 
 			// Subcase (f): P.Hide() OnDismiss panic marks visible child C pendingParentHide,
-			// then P.Activate() makes P visible again before safepoint -> safepoint observes
-			// !C.hasHiddenAncestor() and clears the stale pendingParentHide without hiding C.
+			// then P.Activate() clears pendingParentHide across P's visible subtree immediately
+			// so safepoint leaves C visible with zero stale flags.
 			pRevOv := NewState(true)
 			pRevPanicked := false
 			pRev, err := a.OpenWindow(WindowOptions{Title: "PRev"}, Func(func(cx *Cx) Element {
@@ -7205,12 +7205,15 @@ func TestModalOutboundBarrierCascadeAndSafepointBounds(t *testing.T) {
 			if cRev.meta.modalFlags&winModalPendingParentHide == 0 {
 				t.Fatalf("expected CRev pendingParentHide after PRev.Hide panic, flags=%v", cRev.meta.modalFlags)
 			}
-			// Re-activate PRev before safepoint runs: CRev is still visible and now has no hidden ancestor.
+			// Re-activate PRev before safepoint runs: PRev.Activate clears CRev's pendingParentHide immediately.
 			pRev.Activate()
+			if cRev.meta.modalFlags&winModalPendingParentHide != 0 {
+				t.Fatalf("PRev.Activate did not clear CRev pendingParentHide immediately: flags=%v", cRev.meta.modalFlags)
+			}
 			fws2["CRev"].hideCnt = 0
 			plat2.drainPosts()
 			if !cRev.Visible() || cRev.ime.nativeHidden || fws2["CRev"].hideCnt != 0 || cRev.meta.modalFlags&winModalPendingParentHide != 0 {
-				t.Fatalf("safepoint failed to clear stale pendingParentHide on CRev under visible PRev: vis=%v nh=%v hideCnt=%d flags=%v",
+				t.Fatalf("safepoint wrongly hid CRev under visible PRev: vis=%v nh=%v hideCnt=%d flags=%v",
 					cRev.Visible(), cRev.ime.nativeHidden, fws2["CRev"].hideCnt, cRev.meta.modalFlags)
 			}
 
@@ -7556,6 +7559,992 @@ func TestModalOutboundBarrierCascadeAndSafepointBounds(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("escaped_grandchild_and_mid_parent_firewall_block_hide_cascade", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// (a) P -> C -> {GC1, GC2}: hiding GC1 explicitly activates GC2; hidePendingDescendantTreeWithGuard
+			// must NOT re-mark GC2 pendingParentHide or hide it while still hiding C and P cleanly.
+			p1, err := a.OpenWindow(WindowOptions{Title: "P1"}, Div())
+			if err != nil {
+				t.Fatalf("open P1: %v", err)
+			}
+			c1, err := a.OpenWindow(WindowOptions{Title: "C1", Parent: p1}, Div())
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			var gc2 *Window
+			gc1Ov := NewState(true)
+			gc1Dismissed := false
+			gc1, err := a.OpenWindow(WindowOptions{Title: "GC1", Parent: c1}, Func(func(cx *Cx) Element {
+				var ov Element
+				if gc1Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gc1Ov.Set(false)
+							if !gc1Dismissed {
+								gc1Dismissed = true
+								gc2.Activate()
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open GC1: %v", err)
+			}
+			fws["GC1"].h.Frame(platform.FrameInfo{})
+			fws["GC1"].h.FocusChanged(true)
+			gc2, err = a.OpenWindow(WindowOptions{Title: "GC2", Parent: c1}, Div())
+			if err != nil {
+				t.Fatalf("open GC2: %v", err)
+			}
+			fws["GC2"].hideCnt = 0
+			p1.Hide()
+			if !gc1Dismissed || p1.Visible() || c1.Visible() || gc1.Visible() {
+				t.Fatalf("P1/C1/GC1 did not hide: dismissed=%v p1=%v c1=%v gc1=%v",
+					gc1Dismissed, p1.Visible(), c1.Visible(), gc1.Visible())
+			}
+			if !gc2.Visible() || gc2.ime.nativeHidden || fws["GC2"].hideCnt != 0 ||
+				gc2.meta.modalFlags&(winModalHiddenByParent|winModalPendingParentHide) != 0 {
+				t.Fatalf("explicitly activated GC2 was wrongly re-marked/hidden: vis=%v nh=%v hideCnt=%d flags=%v",
+					gc2.Visible(), gc2.ime.nativeHidden, fws["GC2"].hideCnt, gc2.meta.modalFlags)
+			}
+
+			// (b) GP -> P -> {C0, C1} (zero panic): hiding C0's OnDismiss explicitly activates mid-parent P.
+			// P clears pendingParentHide across P's visible subtree, restores C0, and acts as an escape
+			// firewall so P, C0, and C1 all stay visible with zero stale pendingParentHide flags.
+			gp2, err := a.OpenWindow(WindowOptions{Title: "GP2"}, Div())
+			if err != nil {
+				t.Fatalf("open GP2: %v", err)
+			}
+			p2, err := a.OpenWindow(WindowOptions{Title: "P2", Parent: gp2}, Div())
+			if err != nil {
+				t.Fatalf("open P2: %v", err)
+			}
+			c0Ov := NewState(true)
+			c0Dismissed := false
+			c0, err := a.OpenWindow(WindowOptions{Title: "C0", Parent: p2}, Func(func(cx *Cx) Element {
+				var ov Element
+				if c0Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							c0Ov.Set(false)
+							if !c0Dismissed {
+								c0Dismissed = true
+								p2.Activate()
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open C0: %v", err)
+			}
+			fws["C0"].h.Frame(platform.FrameInfo{})
+			fws["C0"].h.FocusChanged(true)
+			c1b, err := a.OpenWindow(WindowOptions{Title: "C1b", Parent: p2}, Div())
+			if err != nil {
+				t.Fatalf("open C1b: %v", err)
+			}
+			fws["C1b"].hideCnt = 0
+			gp2.Hide()
+			if !c0Dismissed || gp2.Visible() {
+				t.Fatalf("GP2 hide setup mismatch: c0Dismissed=%v gp2Vis=%v", c0Dismissed, gp2.Visible())
+			}
+			for _, w := range []*Window{p2, c0, c1b} {
+				if !w.Visible() || w.ime.nativeHidden || w.meta.modalFlags&(winModalHiddenByParent|winModalPendingParentHide) != 0 {
+					t.Fatalf("mid-parent firewall failed for %q: vis=%v nh=%v flags=%v",
+						w.Title(), w.Visible(), w.ime.nativeHidden, w.meta.modalFlags)
+				}
+			}
+			if fws["C1b"].hideCnt != 0 {
+				t.Fatalf("C1b under escaped mid-parent P2 received native Hide x%d", fws["C1b"].hideCnt)
+			}
+
+			// (c) GP3 -> P3 -> C3: GP3.Hide() panics in OnDismiss, then P3.Activate() rescues P3
+			// before safepoint -> clears pendingParentHide on both P3 and C3 immediately; safepoint
+			// neither hides nor flashes C3.
+			gp3Ov := NewState(true)
+			gp3Panicked := false
+			gp3, err := a.OpenWindow(WindowOptions{Title: "GP3"}, Func(func(cx *Cx) Element {
+				var ov Element
+				if gp3Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gp3Ov.Set(false)
+							if !gp3Panicked {
+								gp3Panicked = true
+								panic("gp3_firewall_boom")
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open GP3: %v", err)
+			}
+			fws["GP3"].h.Frame(platform.FrameInfo{})
+			fws["GP3"].h.FocusChanged(true)
+			p3, err := a.OpenWindow(WindowOptions{Title: "P3", Parent: gp3}, Div())
+			if err != nil {
+				t.Fatalf("open P3: %v", err)
+			}
+			c3, err := a.OpenWindow(WindowOptions{Title: "C3", Parent: p3}, Div())
+			if err != nil {
+				t.Fatalf("open C3: %v", err)
+			}
+			var pv3 any
+			func() {
+				defer func() { pv3 = recover() }()
+				gp3.Hide()
+			}()
+			if pv3 != "gp3_firewall_boom" {
+				t.Fatalf("GP3.Hide panic = %v, want gp3_firewall_boom", pv3)
+			}
+			if p3.meta.modalFlags&winModalPendingParentHide == 0 || c3.meta.modalFlags&winModalPendingParentHide == 0 {
+				t.Fatalf("expected P3/C3 pendingParentHide after GP3 panic: p3=%v c3=%v", p3.meta.modalFlags, c3.meta.modalFlags)
+			}
+			fws["C3"].hideCnt = 0
+			fws["C3"].showNoActCnt = 0
+			p3.Activate()
+			if p3.meta.modalFlags&winModalPendingParentHide != 0 || c3.meta.modalFlags&winModalPendingParentHide != 0 {
+				t.Fatalf("P3.Activate did not clear P3/C3 pendingParentHide: p3=%v c3=%v", p3.meta.modalFlags, c3.meta.modalFlags)
+			}
+			plat.drainPosts()
+			if !p3.Visible() || !c3.Visible() || fws["C3"].hideCnt != 0 || fws["C3"].showNoActCnt != 0 {
+				t.Fatalf("safepoint hid or flashed C3 after P3.Activate: p3=%v c3=%v hide=%d showNoAct=%d",
+					p3.Visible(), c3.Visible(), fws["C3"].hideCnt, fws["C3"].showNoActCnt)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+
+		// (d) Headless birth inheritance of winModalPendingParentHide + mid-parent Activate clearing.
+		appH := NewApp()
+		defer appH.closeApp()
+		gpHOv := NewState(true)
+		gpHPanicked := false
+		gpH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "GPH", Width: 200, Height: 120,
+			VerifyIncremental: true, VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var ov Element
+				if gpHOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gpHOv.Set(false)
+							if !gpHPanicked {
+								gpHPanicked = true
+								panic("gph_birth_inherit_boom")
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}),
+		})
+		gpH.Frame()
+		pH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "PH", Parent: gpH.win,
+			VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+		})
+		var pvH any
+		func() {
+			defer func() { pvH = recover() }()
+			gpH.win.Hide()
+		}()
+		if pvH != "gph_birth_inherit_boom" {
+			t.Fatalf("gpH.Hide panic = %v, want gph_birth_inherit_boom", pvH)
+		}
+		if pH.win.meta.modalFlags&winModalPendingParentHide == 0 {
+			t.Fatalf("expected pH pendingParentHide after gpH panic, flags=%v", pH.win.meta.modalFlags)
+		}
+		// (d1) Observe birth inheritance of winModalPendingParentHide inside OnWindowAdded
+		// (before newHeadlessFromConfig's trailing Frame() drains the queued safepoint),
+		// then verify safepoint hides both pH and the newborn child.
+		var cNewHideBornPending bool
+		detachBirthHook, err := corebridge.AppBridge(appH).AttachAgentHook(&realTestAgentHook{
+			onAdded: func(w any) {
+				if aw, ok := w.(corebridge.AgentWindow); ok && aw.Info().Title == "CNewHideH" {
+					for _, cur := range appH.windows {
+						if cur != nil && cur.Title() == "CNewHideH" {
+							cNewHideBornPending = cur.Visible() && cur.meta.modalFlags&winModalPendingParentHide != 0
+							break
+						}
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook(CNewHideH): %v", err)
+		}
+		cNewHideH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "CNewHideH", Parent: pH.win,
+			VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+		})
+		detachBirthHook()
+		if !cNewHideBornPending {
+			t.Fatal("headless newborn child under pendingParentHide parent did not inherit flag at birth")
+		}
+		if pH.win.Visible() || cNewHideH.win.Visible() || cNewHideH.win.meta.modalFlags&winModalHiddenByParent == 0 {
+			t.Fatalf("safepoint did not hide pH and newborn child: pH=%v cNew=%v flags=%v",
+				pH.win.Visible(), cNewHideH.win.Visible(), cNewHideH.win.meta.modalFlags)
+		}
+
+		// (d2) Re-arm gpH panic, open CNewEscH whose OnWindowAdded activates pH before safepoint ->
+		// pH.Activate clears pendingParentHide on both pH and newborn CNewEscH so both survive Frame().
+		gpH.win.Activate()
+		gpHOv.Set(true)
+		gpHPanicked = false
+		gpH.Frame()
+		var pvH2 any
+		func() {
+			defer func() { pvH2 = recover() }()
+			gpH.win.Hide()
+		}()
+		if pvH2 != "gph_birth_inherit_boom" {
+			t.Fatalf("gpH second Hide panic = %v, want gph_birth_inherit_boom", pvH2)
+		}
+		var cNewEscBornPending, cNewEscClearedOnActivate bool
+		detachEscHook, err := corebridge.AppBridge(appH).AttachAgentHook(&realTestAgentHook{
+			onAdded: func(w any) {
+				if aw, ok := w.(corebridge.AgentWindow); ok && aw.Info().Title == "CNewEscH" {
+					for _, cur := range appH.windows {
+						if cur != nil && cur.Title() == "CNewEscH" {
+							cNewEscBornPending = cur.Visible() && cur.meta.modalFlags&winModalPendingParentHide != 0
+							pH.win.Activate()
+							cNewEscClearedOnActivate = pH.win.meta.modalFlags&winModalPendingParentHide == 0 &&
+								cur.meta.modalFlags&winModalPendingParentHide == 0
+							break
+						}
+					}
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook(CNewEscH): %v", err)
+		}
+		cNewEscH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "CNewEscH", Parent: pH.win,
+			VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+		})
+		detachEscHook()
+		if !cNewEscBornPending || !cNewEscClearedOnActivate {
+			t.Fatalf("headless birth/escape mismatch: born=%v cleared=%v", cNewEscBornPending, cNewEscClearedOnActivate)
+		}
+		if !pH.win.Visible() || !cNewEscH.win.Visible() || cNewEscH.win.meta.modalFlags&winModalPendingParentHide != 0 {
+			t.Fatalf("headless safepoint hid escaped subtree: pH=%v cNewEsc=%v flags=%v",
+				pH.win.Visible(), cNewEscH.win.Visible(), cNewEscH.win.meta.modalFlags)
+		}
+	})
+
+	t.Run("dynamic_grandchildren_inherit_pending_parent_hide_and_clear_on_parent_restore", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		var escParent *Window
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			if opts.Title == "GCEsc" && escParent != nil {
+				// Parent clears pendingParentHide while remaining visible during NewWindow callbacks.
+				escParent.Activate()
+			}
+			return fw, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// (a) P -> C -> GC1: hiding GC1 opens dynamic grandchildren GC2 and GC3 under C.
+			// Both inherit winModalPendingParentHide at birth and hide in post-order before C.
+			p1, err := a.OpenWindow(WindowOptions{Title: "P1"}, Div())
+			if err != nil {
+				t.Fatalf("open P1: %v", err)
+			}
+			c1, err := a.OpenWindow(WindowOptions{Title: "C1", Parent: p1}, Div())
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			var gc2, gc3 *Window
+			var gc2BornPending, gc3BornPending bool
+			var hideOrder []string
+			fws["C1"].onHide = func(_ *fakeModalScopeWindow) { hideOrder = append(hideOrder, "C1") }
+			gc1Ov := NewState(true)
+			gc1Dismissed := false
+			gc1, err := a.OpenWindow(WindowOptions{Title: "GC1", Parent: c1}, Func(func(cx *Cx) Element {
+				var ov Element
+				if gc1Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gc1Ov.Set(false)
+							if !gc1Dismissed {
+								gc1Dismissed = true
+								var oerr error
+								gc2, oerr = a.OpenWindow(WindowOptions{Title: "GC2", Parent: c1}, Div())
+								if oerr != nil {
+									t.Errorf("open GC2: %v", oerr)
+									return
+								}
+								gc2BornPending = gc2.meta.modalFlags&winModalPendingParentHide != 0
+								fws["GC2"].onHide = func(_ *fakeModalScopeWindow) { hideOrder = append(hideOrder, "GC2") }
+								gc3, oerr = a.OpenWindow(WindowOptions{Title: "GC3", Parent: c1}, Div())
+								if oerr != nil {
+									t.Errorf("open GC3: %v", oerr)
+									return
+								}
+								gc3BornPending = gc3.meta.modalFlags&winModalPendingParentHide != 0
+								fws["GC3"].onHide = func(_ *fakeModalScopeWindow) { hideOrder = append(hideOrder, "GC3") }
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open GC1: %v", err)
+			}
+			fws["GC1"].h.Frame(platform.FrameInfo{})
+			fws["GC1"].h.FocusChanged(true)
+			p1.Hide()
+			if !gc2BornPending || !gc3BornPending {
+				t.Fatalf("dynamic grandchildren did not inherit pendingParentHide at birth: gc2=%v gc3=%v",
+					gc2BornPending, gc3BornPending)
+			}
+			for _, w := range []*Window{p1, c1, gc1, gc2, gc3} {
+				if w == nil || w.Visible() || !w.ime.nativeHidden || w.meta.modalFlags&winModalPendingParentHide != 0 {
+					t.Fatalf("window %v did not hide cleanly: vis=%v nh=%v flags=%v",
+						w, w != nil && w.Visible(), w != nil && w.ime.nativeHidden, w.meta.modalFlags)
+				}
+			}
+			if want := []string{"GC2", "GC3", "C1"}; !slices.Equal(hideOrder, want) {
+				t.Fatalf("dynamic grandchild hide order = %v, want %v", hideOrder, want)
+			}
+
+			// (b) P2 -> C2 -> GC1b: hiding GC1b opens GC2b and GC3b under C2;
+			// hiding GC2b calls P2.Activate() to restore P2 -> hideSubtreeByParent defer clears
+			// pendingParentHide on dynamically opened GC3b too, leaving zero stale flags.
+			p2, err := a.OpenWindow(WindowOptions{Title: "P2"}, Div())
+			if err != nil {
+				t.Fatalf("open P2: %v", err)
+			}
+			c2, err := a.OpenWindow(WindowOptions{Title: "C2", Parent: p2}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			var gc2b, gc3b *Window
+			gc2bRestoredP2 := false
+			gc1bOv := NewState(true)
+			gc1bDismissed := false
+			gc1b, err := a.OpenWindow(WindowOptions{Title: "GC1b", Parent: c2}, Func(func(cx *Cx) Element {
+				var ov Element
+				if gc1bOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gc1bOv.Set(false)
+							if !gc1bDismissed {
+								gc1bDismissed = true
+								var oerr error
+								gc2b, oerr = a.OpenWindow(WindowOptions{Title: "GC2b", Parent: c2}, Div())
+								if oerr != nil {
+									t.Errorf("open GC2b: %v", oerr)
+									return
+								}
+								fws["GC2b"].onHide = func(_ *fakeModalScopeWindow) {
+									if !gc2bRestoredP2 {
+										gc2bRestoredP2 = true
+										p2.Activate()
+									}
+								}
+								gc3b, oerr = a.OpenWindow(WindowOptions{Title: "GC3b", Parent: c2}, Div())
+								if oerr != nil {
+									t.Errorf("open GC3b: %v", oerr)
+									return
+								}
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open GC1b: %v", err)
+			}
+			fws["GC1b"].h.Frame(platform.FrameInfo{})
+			fws["GC1b"].h.FocusChanged(true)
+			p2.Hide()
+			if !gc2bRestoredP2 || gc2b == nil || gc3b == nil {
+				t.Fatalf("GC2b restore callback did not fire: restored=%v gc2b=%v gc3b=%v", gc2bRestoredP2, gc2b, gc3b)
+			}
+			for _, w := range []*Window{p2, c2, gc1b, gc2b, gc3b} {
+				if !w.Visible() || w.ime.nativeHidden || w.meta.modalFlags&(winModalHiddenByParent|winModalPendingParentHide) != 0 {
+					t.Fatalf("window %q retained stale flags or stayed hidden after P2 restore: vis=%v nh=%v flags=%v",
+						w.Title(), w.Visible(), w.ime.nativeHidden, w.meta.modalFlags)
+				}
+			}
+
+			// (c) OpenWindow callback clears parent's pendingParentHide before commit:
+			// openWindowBody clears the newborn child's inherited pendingParentHide before appending.
+			p3Ov := NewState(true)
+			p3Panicked := false
+			p3, err := a.OpenWindow(WindowOptions{Title: "P3"}, Func(func(cx *Cx) Element {
+				var ov Element
+				if p3Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							p3Ov.Set(false)
+							if !p3Panicked {
+								p3Panicked = true
+								panic("p3_open_clear_boom")
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open P3: %v", err)
+			}
+			fws["P3"].h.Frame(platform.FrameInfo{})
+			fws["P3"].h.FocusChanged(true)
+			escParent, err = a.OpenWindow(WindowOptions{Title: "CEsc", Parent: p3}, Div())
+			if err != nil {
+				t.Fatalf("open CEsc: %v", err)
+			}
+			var pv3 any
+			func() {
+				defer func() { pv3 = recover() }()
+				p3.Hide()
+			}()
+			if pv3 != "p3_open_clear_boom" {
+				t.Fatalf("P3.Hide panic = %v, want p3_open_clear_boom", pv3)
+			}
+			if escParent.meta.modalFlags&winModalPendingParentHide == 0 {
+				t.Fatalf("expected CEsc pendingParentHide before GCEsc open, flags=%v", escParent.meta.modalFlags)
+			}
+			gcEsc, err := a.OpenWindow(WindowOptions{Title: "GCEsc", Parent: escParent}, Div())
+			if err != nil {
+				t.Fatalf("open GCEsc: %v", err)
+			}
+			if !gcEsc.Visible() || gcEsc.meta.modalFlags&winModalPendingParentHide != 0 {
+				t.Fatalf("GCEsc kept stale pendingParentHide after parent escaped in NewWindow: vis=%v flags=%v",
+					gcEsc.Visible(), gcEsc.meta.modalFlags)
+			}
+			plat.drainPosts()
+			if !escParent.Visible() || !gcEsc.Visible() {
+				t.Fatalf("safepoint hid escaped CEsc/GCEsc: cEsc=%v gcEsc=%v", escParent.Visible(), gcEsc.Visible())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("pending_sibling_blur_flush_does_not_spin_or_schedule_spurious_safepoint", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			var c2 *Window
+			var blurChecked bool
+			var c2HasPendingSubtree, recDirtyAfterBlur, schedAfterBlur bool
+			var postsDeltaAfterBlur int
+			c1Ov := NewState(true)
+			c1, err := a.OpenWindow(WindowOptions{Title: "C1", Parent: p}, Func(func(cx *Cx) Element {
+				var ov Element
+				if c1Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							c1Ov.Set(false)
+							if !blurChecked {
+								blurChecked = true
+								// C2 is still visible with winModalPendingParentHide set.
+								// Blurring C2 runs flushNativeLifecycle and must exit immediately
+								// without 16-step spin, reconcileDirty, or spurious safepoint post.
+								postsBefore := plat.postCalls
+								fws["C2"].h.FocusChanged(false)
+								c2HasPendingSubtree = c2.hasPendingParentHideSubtree()
+								recDirtyAfterBlur = a.modal.reconcileDirty()
+								schedAfterBlur = a.modal.safepointSched()
+								postsDeltaAfterBlur = plat.postCalls - postsBefore
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			fws["C1"].h.Frame(platform.FrameInfo{})
+			fws["C1"].h.FocusChanged(true)
+			c2, err = a.OpenWindow(WindowOptions{Title: "C2", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			fws["C2"].h.Frame(platform.FrameInfo{})
+			fws["C2"].h.FocusChanged(true)
+
+			p.Hide()
+			if !blurChecked {
+				t.Fatal("C1 OnDismiss blur check did not execute")
+			}
+			if c2HasPendingSubtree || recDirtyAfterBlur || schedAfterBlur || postsDeltaAfterBlur != 0 {
+				t.Fatalf("blurring visible pendingParentHide sibling spun or scheduled safepoint: hasSub=%v rec=%v sched=%v postsDelta=%d",
+					c2HasPendingSubtree, recDirtyAfterBlur, schedAfterBlur, postsDeltaAfterBlur)
+			}
+			if p.Visible() || c1.Visible() || c2.Visible() || a.modal.reconcileDirty() || a.modal.safepointSched() {
+				t.Fatalf("final hide state mismatch: p=%v c1=%v c2=%v rec=%v sched=%v",
+					p.Visible(), c1.Visible(), c2.Visible(), a.modal.reconcileDirty(), a.modal.safepointSched())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("safepoint_hides_pending_mid_parent_without_flashing_hidden_child", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// (a) GP -> P -> C: GP.Hide() hides C first, then panics inside P's settleIMEForExit
+			// (leaving P visible with winModalPendingParentHide and C hiddenByParent).
+			// Safepoint must hide P first without restoring/flashing C (showNoActCnt == 0).
+			gp, err := a.OpenWindow(WindowOptions{Title: "GP"}, Div())
+			if err != nil {
+				t.Fatalf("open GP: %v", err)
+			}
+			st := NewTextFieldState("")
+			panicOnChange := false
+			p, err := a.OpenWindow(WindowOptions{Title: "P", Parent: gp}, EditableText(EditableTextSpec{
+				State:      st,
+				LineLimits: SingleLine(),
+				OnChange: func(*Cx, string) {
+					if panicOnChange {
+						panicOnChange = false
+						panic("mid_parent_ime_settle_boom")
+					}
+				},
+			}).ID("ed").Style(NewStyle().Width(200).Height(32).Build()))
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{Title: "C", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			fws["P"].h.Frame(platform.FrameInfo{})
+			fws["P"].h.FocusChanged(true)
+			edID, err := p.pipeline.tree.lookupByID("ed")
+			if err != nil {
+				t.Fatalf("lookup ed on P: %v", err)
+			}
+			p.requestFocusNode(edID)
+			fws["P"].h.Frame(platform.FrameInfo{})
+			fws["P"].h.Frame(platform.FrameInfo{})
+			p.sendPreedit("ni", 2)
+			panicOnChange = true
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				gp.Hide()
+			}()
+			if pv != "mid_parent_ime_settle_boom" {
+				t.Fatalf("GP.Hide mid-parent IME panic = %v, want mid_parent_ime_settle_boom", pv)
+			}
+			if gp.Visible() || !p.Visible() || p.meta.modalFlags&winModalPendingParentHide == 0 ||
+				c.Visible() || c.meta.modalFlags&winModalHiddenByParent == 0 ||
+				!a.modal.reconcileDirty() || !a.modal.safepointSched() {
+				t.Fatalf("post-panic GP/P/C state mismatch: gp=%v p=%v(flags=%v) c=%v(flags=%v) rec=%v sched=%v",
+					gp.Visible(), p.Visible(), p.meta.modalFlags, c.Visible(), c.meta.modalFlags,
+					a.modal.reconcileDirty(), a.modal.safepointSched())
+			}
+			fws["C"].showNoActCnt = 0
+			fws["C"].activateCnt = 0
+			plat.drainPosts()
+			if fws["C"].showNoActCnt != 0 || fws["C"].activateCnt != 0 {
+				t.Fatalf("safepoint flashed already-hidden child C: showNoAct=%d act=%d",
+					fws["C"].showNoActCnt, fws["C"].activateCnt)
+			}
+			if p.Visible() || !p.ime.nativeHidden || p.meta.modalFlags&winModalHiddenByParent == 0 || p.meta.modalFlags&winModalPendingParentHide != 0 {
+				t.Fatalf("safepoint did not hide mid-parent P cleanly: vis=%v nh=%v flags=%v",
+					p.Visible(), p.ime.nativeHidden, p.meta.modalFlags)
+			}
+			if c.Visible() || !c.ime.nativeHidden || c.meta.modalFlags&winModalHiddenByParent == 0 || a.modal.reconcileDirty() || a.modal.syncDirty() {
+				t.Fatalf("post-safepoint C/modal state mismatch: cVis=%v cNH=%v cFlags=%v rec=%v sync=%v",
+					c.Visible(), c.ime.nativeHidden, c.meta.modalFlags, a.modal.reconcileDirty(), a.modal.syncDirty())
+			}
+
+			// (b) Broken chain at safepoint: GP2.Hide() OnDismiss panic marks P2 & C2 pendingParentHide;
+			// native Closed() destroys P2 directly (leaving C2 with closed parent) -> safepoint sees
+			// !C2.hasPendingParentHideChain() and clears stale pendingParentHide without hiding C2.
+			gp2Ov := NewState(true)
+			gp2Panicked := false
+			gp2, err := a.OpenWindow(WindowOptions{Title: "GP2"}, Func(func(cx *Cx) Element {
+				var ov Element
+				if gp2Ov.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							gp2Ov.Set(false)
+							if !gp2Panicked {
+								gp2Panicked = true
+								panic("gp2_closed_parent_chain_boom")
+							}
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open GP2: %v", err)
+			}
+			fws["GP2"].h.Frame(platform.FrameInfo{})
+			fws["GP2"].h.FocusChanged(true)
+			p2, err := a.OpenWindow(WindowOptions{Title: "P2", Parent: gp2}, Div())
+			if err != nil {
+				t.Fatalf("open P2: %v", err)
+			}
+			c2, err := a.OpenWindow(WindowOptions{Title: "C2", Parent: p2}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			var pv2 any
+			func() {
+				defer func() { pv2 = recover() }()
+				gp2.Hide()
+			}()
+			if pv2 != "gp2_closed_parent_chain_boom" {
+				t.Fatalf("GP2.Hide panic = %v, want gp2_closed_parent_chain_boom", pv2)
+			}
+			// Simulate P2 closing while C2 survives (stale parent pointer to closed P2).
+			p2.closed = true
+			c2.meta.modalFlags |= winModalPendingParentHide
+			fws["C2"].hideCnt = 0
+			plat.drainPosts()
+			if !c2.Visible() || fws["C2"].hideCnt != 0 || c2.meta.modalFlags&winModalPendingParentHide != 0 {
+				t.Fatalf("safepoint did not clear broken-chain pendingParentHide on C2: vis=%v hide=%d flags=%v",
+					c2.Visible(), fws["C2"].hideCnt, c2.meta.modalFlags)
+			}
+			p2.closed = false
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("headless_close_and_native_closed_reset_safepoint_circuit_breaker", func(t *testing.T) {
+		// (a) Shared App trips 4-panic circuit breaker -> headlessCore.Close() (dev.Headless.Close)
+		// resets circuit breaker budget, clears pendingActivate/pendingParentHide, and heals remaining window.
+		appH := NewApp()
+		defer appH.closeApp()
+		pOv := NewState(true)
+		boomH := false
+		pH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "PH", Width: 200, Height: 120,
+			VerifyIncremental: true, VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				var ov Element
+				if pOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							if boomH {
+								panic("headless_close_breaker_boom")
+							}
+							pOv.Set(false)
+						},
+						Content: func(*Cx) Element { return Div().Style(NewStyle().Width(40).Height(20).Build()) },
+					})
+				}
+				return Column(Div(), ov)
+			}),
+		})
+		pH.Frame()
+		mH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "MH", Parent: pH.win,
+			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow),
+			VerifyIncremental: true, VerifyIncrementalSet: true,
+			Root: Div(),
+		})
+		tripHeadless := func() {
+			mH.win.Hide()
+			pOv.Set(true)
+			pH.Frame()
+			boomH = true
+			var pvInit any
+			func() {
+				defer func() { pvInit = recover() }()
+				mH.win.Activate()
+			}()
+			if pvInit != "headless_close_breaker_boom" {
+				t.Fatalf("headless initial panic = %v, want headless_close_breaker_boom", pvInit)
+			}
+			for range maxModalSafepointPanicRetries {
+				var pv any
+				func() {
+					defer func() { pv = recover() }()
+					mH.Frame()
+				}()
+				if pv != "headless_close_breaker_boom" {
+					t.Fatalf("headless safepoint panic = %v, want headless_close_breaker_boom", pv)
+				}
+			}
+			if appH.modal.safepointConsecPanics != maxModalSafepointPanicRetries || appH.modal.safepointSched() {
+				t.Fatalf("headless breaker failed to trip: consec=%d sched=%v",
+					appH.modal.safepointConsecPanics, appH.modal.safepointSched())
+			}
+		}
+
+		// Open deferred-close pair before tripping the breaker so syncModalState during
+		// window creation does not trigger boomH prematurely.
+		pDefH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "PDefH", VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+		})
+		cDefH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "CDefH", Parent: pDefH.win,
+			VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+		})
+
+		// Subcase (a1): failed newHeadlessFromConfig rollback clears pendingActivate/pendingParentHide
+		// WITHOUT resetting the 4-panic circuit breaker budget.
+		tripHeadless()
+		failOpenOnce := true
+		detachFailHook, err := corebridge.AppBridge(appH).AttachAgentHook(&realTestAgentHook{
+			onAdded: func(w any) {
+				if aw, ok := w.(corebridge.AgentWindow); ok && aw.Info().Title == "RollbackWin" && failOpenOnce {
+					failOpenOnce = false
+					for _, cur := range appH.windows {
+						if cur != nil && cur.Title() == "RollbackWin" {
+							cur.ime.pendingActivate = true
+							cur.meta.modalFlags |= winModalPendingParentHide
+							break
+						}
+					}
+					panic("headless_open_rollback_boom")
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook(RollbackWin): %v", err)
+		}
+		var pvRollback any
+		func() {
+			defer func() { pvRollback = recover() }()
+			_ = newHeadlessCore(corebridge.HeadlessConfig{
+				App: appH, Title: "RollbackWin", VerifyIncremental: true, VerifyIncrementalSet: true, Root: Div(),
+			})
+		}()
+		detachFailHook()
+		if pvRollback != "headless_open_rollback_boom" {
+			t.Fatalf("rollback open panic = %v, want headless_open_rollback_boom", pvRollback)
+		}
+		if appH.modal.safepointConsecPanics != maxModalSafepointPanicRetries || appH.modal.safepointSched() {
+			t.Fatalf("rollback close wrongly reset safepoint circuit breaker: consec=%d sched=%v",
+				appH.modal.safepointConsecPanics, appH.modal.safepointSched())
+		}
+
+		// Subcase (a2): deferredClose via headlessCore.Close() on a parent whose closing child
+		// re-enters parent.Close() resets breaker budget and clears parent's pending flags.
+		var deferredCalled bool
+		detachDefHook, err := corebridge.AppBridge(appH).AttachAgentHook(&realTestAgentHook{
+			onRemoved: func(w any) {
+				if aw, ok := w.(corebridge.AgentWindow); ok && aw.Info().Title == "CDefH" && !deferredCalled {
+					deferredCalled = true
+					pDefH.win.ime.pendingActivate = true
+					pDefH.win.meta.modalFlags |= winModalPendingParentHide
+					// Re-enter pDefH.Close() while CDefH is in winModalClosingTree -> deferredClose.
+					pDefH.Close()
+				}
+			},
+		})
+		if err != nil {
+			t.Fatalf("AttachAgentHook(CDefH): %v", err)
+		}
+		boomH = false
+		cDefH.Close()
+		detachDefHook()
+		if !deferredCalled || !cDefH.closed || !pDefH.closed || pDefH.win.ime.pendingActivate ||
+			pDefH.win.meta.modalFlags&winModalPendingParentHide != 0 || appH.modal.safepointConsecPanics != 0 {
+			t.Fatalf("headless deferredClose did not reset breaker/clear flags: called=%v cClosed=%v pClosed=%v pendAct=%v flags=%v consec=%d",
+				deferredCalled, cDefH.closed, pDefH.closed, pDefH.win.ime.pendingActivate, pDefH.win.meta.modalFlags, appH.modal.safepointConsecPanics)
+		}
+		pH.Frame()
+		if !pH.Blocked() || appH.modal.syncDirty() || appH.modal.reconcileDirty() {
+			t.Fatalf("headless safepoint after deferredClose reset did not heal P: blocked=%v sync=%v rec=%v",
+				pH.Blocked(), appH.modal.syncDirty(), appH.modal.reconcileDirty())
+		}
+
+		// Subcase (a3): trip breaker again, then call headlessCore.Close() directly on mH.
+		tripHeadless()
+		boomH = false
+		mH.win.ime.pendingActivate = true
+		mH.win.meta.modalFlags |= winModalPendingParentHide
+		mH.Close()
+		if !mH.closed || mH.win.ime.pendingActivate || mH.win.meta.modalFlags&winModalPendingParentHide != 0 ||
+			appH.modal.safepointConsecPanics != 0 {
+			t.Fatalf("headlessCore.Close did not reset breaker/clear flags: closed=%v pendAct=%v flags=%v consec=%d",
+				mH.closed, mH.win.ime.pendingActivate, mH.win.meta.modalFlags, appH.modal.safepointConsecPanics)
+		}
+		pH.Frame()
+		if pH.Blocked() || pH.win.meta.modalFlags&winModalBlocked != 0 || appH.modal.syncDirty() || appH.modal.reconcileDirty() {
+			t.Fatalf("headless safepoint after headlessCore.Close did not unblock P: blocked=%v flags=%v sync=%v rec=%v",
+				pH.Blocked(), pH.win.meta.modalFlags, appH.modal.syncDirty(), appH.modal.reconcileDirty())
+		}
+		if err := pH.VerifyIncremental(); err != nil {
+			t.Fatalf("pH VerifyIncremental after headlessCore.Close: %v", err)
+		}
+
+		// (b) Real window direct native handleClosed() after 4-panic circuit breaker resets
+		// budget, clears pendingActivate/pendingParentHide, and heals remaining window.
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+		app := NewApp()
+		err = app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			m, err := a.OpenWindow(WindowOptions{
+				Title: "M", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+			}, Div())
+			if err != nil {
+				t.Fatalf("open M: %v", err)
+			}
+			boomEnabled := true
+			fws["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
+				if boomEnabled && scope == platform.ModalBlockNone {
+					panic("native_closed_breaker_boom")
+				}
+			}
+			var pvInit any
+			func() {
+				defer func() { pvInit = recover() }()
+				m.Hide()
+			}()
+			if pvInit != "native_closed_breaker_boom" {
+				t.Fatalf("initial hide panic = %v, want native_closed_breaker_boom", pvInit)
+			}
+			for range maxModalSafepointPanicRetries {
+				var pv any
+				func() {
+					defer func() { pv = recover() }()
+					plat.drainPosts()
+				}()
+				if pv != "native_closed_breaker_boom" {
+					t.Fatalf("safepoint panic = %v, want native_closed_breaker_boom", pv)
+				}
+			}
+			if a.modal.safepointConsecPanics != maxModalSafepointPanicRetries || a.modal.safepointSched() {
+				t.Fatalf("real breaker failed to trip: consec=%d sched=%v", a.modal.safepointConsecPanics, a.modal.safepointSched())
+			}
+			boomEnabled = false
+			m.ime.pendingActivate = true
+			m.meta.modalFlags |= winModalPendingParentHide
+			// Direct OS Closed() callback (bypassing Window.Close and CloseRequested).
+			fws["M"].h.Closed()
+			if !m.closed || m.ime.pendingActivate || m.meta.modalFlags&winModalPendingParentHide != 0 ||
+				a.modal.safepointConsecPanics != 0 {
+				t.Fatalf("direct handleClosed did not clear flags/reset breaker: closed=%v pendAct=%v flags=%v consec=%d",
+					m.closed, m.ime.pendingActivate, m.meta.modalFlags, a.modal.safepointConsecPanics)
+			}
+			plat.drainPosts()
+			if p.platModalBlockScope() != platform.ModalBlockNone || p.isModalBlocked() || a.modal.syncDirty() || a.modal.reconcileDirty() {
+				t.Fatalf("safepoint after direct handleClosed did not heal P: scope=%v blocked=%v sync=%v rec=%v",
+					p.platModalBlockScope(), p.isModalBlocked(), a.modal.syncDirty(), a.modal.reconcileDirty())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(direct handleClosed breaker reset): %v", err)
 		}
 	})
 }

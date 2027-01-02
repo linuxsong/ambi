@@ -731,6 +731,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlayPlacedOrder...)
 		p.tree.pruneDeadRefs()
 		p.clearEditableProjectionsOnUnwind()
+		p.tree.pruneDeadNodeTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		p.tree.sem.dirty = true

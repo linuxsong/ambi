@@ -125,6 +125,7 @@ const (
 	UnderlineSolid
 	UnderlineDotted
 	UnderlineDashed
+	UnderlineWavy
 )
 
 // LayoutDirection controls the inline writing direction of horizontal UI layout.

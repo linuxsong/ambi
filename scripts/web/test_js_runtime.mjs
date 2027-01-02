@@ -8486,6 +8486,203 @@ function testWorkerGlyph(mod) {
   noLangEngine.dispose();
 }
 
+async function testDisplayProtocolHostAndWorker(hostMod, workerMod) {
+  const { createHostController, encodeDisplay } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. Shared Go<->JS golden byte vector (mirrored in internal/platform/web/protocol_test.go).
+  assert.deepEqual(
+    Array.from(new Uint8Array(encodeDisplay(true, 1, 1440, 900))),
+    [16, 1, 1, 0, 0, 0, 180, 68, 0, 0, 97, 68],
+  );
+  // Gamut clamping, NaN/Inf/negative -> 0, and > MAX_LOGICAL clamp to 16384.
+  const normDV = new DataView(encodeDisplay(false, 99, Number.NaN, -10));
+  assert.equal(normDV.getUint8(0), 16);
+  assert.equal(normDV.getUint8(1), 0);
+  assert.equal(normDV.getUint8(2), 0);
+  assert.equal(normDV.getUint8(3), 0);
+  assert.equal(normDV.getFloat32(4, true), 0);
+  assert.equal(normDV.getFloat32(8, true), 0);
+  const clampDV = new DataView(encodeDisplay(true, 2, 99999, 20000));
+  assert.equal(clampDV.getUint8(2), 2);
+  assert.equal(clampDV.getFloat32(4, true), 16384);
+  assert.equal(clampDV.getFloat32(8, true), 16384);
+
+  // 2. Host controller: initState.displayPacket, 3 display media queries (rec2020 > p3 > srgb),
+  //    12B byte dedup, watchDPR resample, visibilitychange(visible) resample, pageshow(persisted)
+  //    resample, and AbortController cleanup on detachInputs().
+  const winTarget = makeFakeTarget();
+  const docTarget = makeFakeTarget();
+  const posted = [];
+  const mqlMap = new Map();
+  const getMql = (q) => {
+    if (!mqlMap.has(q)) {
+      const t = makeFakeTarget();
+      t.matches = false;
+      mqlMap.set(q, t);
+    }
+    return mqlMap.get(q);
+  };
+  getMql("(color-gamut: p3)").matches = true;
+  getMql("(color-gamut: rec2020)").matches = false;
+  getMql("(dynamic-range: high)").matches = true;
+
+  const screenState = { width: 1440, height: 900 };
+  const win = {
+    innerWidth: 800,
+    innerHeight: 600,
+    devicePixelRatio: 2,
+    screen: screenState,
+    navigator: { languages: ["en-US"] },
+    Intl: { DateTimeFormat: class { resolvedOptions() { return { locale: "en-US" }; } }, getCanonicalLocales: (t) => [t] },
+    matchMedia: getMql,
+    addEventListener: winTarget.addEventListener.bind(winTarget),
+  };
+  const body = makeFakeElement("body");
+  const doc = {
+    body,
+    title: "",
+    activeElement: null,
+    visibilityState: "visible",
+    hasFocus: () => true,
+    addEventListener: docTarget.addEventListener.bind(docTarget),
+    createElement: (tag) => makeFakeElement(tag),
+  };
+  let workerRef = null;
+  const ctrl = createHostController({
+    win,
+    doc,
+    container: body,
+    createResizeObserver: null,
+    createWorker: () => {
+      workerRef = {
+        onmessage: null,
+        onerror: null,
+        postMessage(data) { posted.push(data); },
+        terminate() {},
+      };
+      return workerRef;
+    },
+  });
+  ctrl.start();
+
+  // Initial state carries exact 12B displayPacket.
+  assert.ok(posted[0].state.displayPacket instanceof Uint8Array);
+  assert.deepEqual(
+    Array.from(posted[0].state.displayPacket),
+    [16, 1, 1, 0, 0, 0, 180, 68, 0, 0, 97, 68],
+  );
+  const displayMsgs = () => posted
+    .filter((m) => m instanceof ArrayBuffer && m.byteLength === 12 && new Uint8Array(m)[0] === 16)
+    .map((m) => new DataView(m));
+
+  // Unchanged media query event is deduplicated (0 sent).
+  getMql("(color-gamut: p3)").emit("change", {});
+  assert.equal(displayMsgs().length, 0);
+
+  // Switching rec2020=true takes precedence over p3=true.
+  getMql("(color-gamut: rec2020)").matches = true;
+  getMql("(color-gamut: rec2020)").emit("change", {});
+  assert.equal(displayMsgs().length, 1);
+  assert.equal(displayMsgs()[0].getUint8(2), 2); // Rec2020
+  assert.equal(displayMsgs()[0].getUint8(1), 1); // HDR
+
+  // Duplicate change after rec2020=true sends nothing.
+  getMql("(dynamic-range: high)").emit("change", {});
+  assert.equal(displayMsgs().length, 1);
+
+  // watchDPR change resamples screen dimensions and emits MsgDisplay.
+  win.devicePixelRatio = 1;
+  screenState.width = 1920;
+  screenState.height = 1080;
+  getMql("(resolution: 2dppx)").emit("change", {});
+  assert.equal(displayMsgs().length, 2);
+  assert.equal(displayMsgs()[1].getFloat32(4, true), 1920);
+  assert.equal(displayMsgs()[1].getFloat32(8, true), 1080);
+
+  // visibilitychange(visible) resamples display properties.
+  doc.visibilityState = "hidden";
+  docTarget.emit("visibilitychange", {});
+  getMql("(dynamic-range: high)").matches = false;
+  getMql("(color-gamut: rec2020)").matches = false;
+  getMql("(color-gamut: p3)").matches = false;
+  doc.visibilityState = "visible";
+  docTarget.emit("visibilitychange", {});
+  assert.equal(displayMsgs().length, 3);
+  assert.equal(displayMsgs()[2].getUint8(1), 0); // SDR
+  assert.equal(displayMsgs()[2].getUint8(2), 0); // SRGB
+
+  // pageshow(persisted=true) resamples display properties when changed (and dedups when unchanged).
+  const countBeforePageshow = displayMsgs().length;
+  winTarget.emit("pageshow", { persisted: true });
+  assert.equal(displayMsgs().length, countBeforePageshow);
+  screenState.width = 2560;
+  screenState.height = 1440;
+  winTarget.emit("pageshow", { persisted: true });
+  assert.equal(displayMsgs().length, countBeforePageshow + 1);
+  assert.equal(displayMsgs()[countBeforePageshow].getFloat32(4, true), 2560);
+
+  // Finalize/detachInputs aborts displayMediaQueries listeners cleanly.
+  const countBeforeStop = displayMsgs().length;
+  ctrl.finalize(0, "");
+  getMql("(dynamic-range: high)").matches = true;
+  getMql("(dynamic-range: high)").emit("change", {});
+  assert.equal(displayMsgs().length, countBeforeStop);
+
+  // 3. Worker runtime: isValidDisplayPacket validation, pendingDisplay overwrite slot
+  //    (zero edgeQueue quota), batch validation, drainInbox delivery, and clearInbox cleanup.
+  const delivered = [];
+  const rt = createWorkerRuntime({ postMessage() {} });
+  const valid1 = new Uint8Array(encodeDisplay(true, 1, 1440, 900));
+  const valid2 = new Uint8Array(encodeDisplay(false, 2, 3840, 2160));
+  rt.enqueueMessage(valid1.buffer.slice(0));
+  assert.equal(rt.getState().hasPendingDisplay, true);
+  assert.equal(rt.getState().edgeQueueBytes, 0); // does not consume edgeQueue quota
+
+  // Invalid 12B MsgDisplay packets must be rejected without overwriting valid pendingDisplay.
+  const badFlags = valid1.slice(); badFlags[1] = 0x02;
+  const badGamut = valid1.slice(); badGamut[2] = 3;
+  const badRes = valid1.slice(); badRes[3] = 1;
+  const badW = valid1.slice(); new DataView(badW.buffer).setFloat32(4, -1, true);
+  const badH = valid1.slice(); new DataView(badH.buffer).setFloat32(8, Number.NaN, true);
+  const badMax = valid1.slice(); new DataView(badMax.buffer).setFloat32(4, 20000, true);
+  const trunc = valid1.slice(0, 11);
+  for (const bad of [badFlags, badGamut, badRes, badW, badH, badMax, trunc]) {
+    rt.enqueueMessage(bad.buffer.slice(0));
+  }
+  assert.equal(rt.getState().hasPendingDisplay, true);
+  assert.equal(rt.getState().edgeQueueBytes, 0);
+
+  // Overwrite pendingDisplay with newer valid packet.
+  rt.enqueueMessage(valid2.buffer.slice(0));
+  rt.host.attach((u8) => delivered.push(Array.from(u8)), () => {});
+  await flushMicrotasks();
+  assert.equal(rt.getState().hasPendingDisplay, false);
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(delivered[0], Array.from(valid2));
+
+  // Combined control batch containing MsgDisplay (exercises validateOneMessageSize case MSG_DISPLAY).
+  const batch = new Uint8Array(2 + 12);
+  batch[0] = 5; batch[1] = 1; // MsgFocus(true)
+  batch.set(valid1, 2);
+  rt.enqueueMessage(batch.buffer);
+  // Truncated MsgDisplay inside batch rejected cleanly.
+  const badBatch = new Uint8Array(2 + 6);
+  badBatch[0] = 5; badBatch[1] = 1;
+  badBatch[2] = 16;
+  rt.enqueueMessage(badBatch.buffer);
+  await flushMicrotasks();
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered[1], Array.from(batch));
+
+  // clearInbox via localStop clears pendingDisplay.
+  const rtStop = createWorkerRuntime({ postMessage() {} });
+  rtStop.enqueueMessage(valid1.buffer.slice(0));
+  assert.equal(rtStop.getState().hasPendingDisplay, true);
+  rtStop.localStop();
+  assert.equal(rtStop.getState().hasPendingDisplay, false);
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -8522,6 +8719,7 @@ async function main() {
   await testAgentBridge4B1(hostMod, workerMod);
   await testHostWebView3C1(hostMod, workerMod);
   await testHostFocusResetR3(hostMod, workerMod);
+  await testDisplayProtocolHostAndWorker(hostMod, workerMod);
 
   if (useExternalV8Cov) {
     testRealTimerSubprocess();
@@ -8949,6 +9147,25 @@ async function main() {
     ["worker:glyph_runtime_state", workerCov, workerSource, "glyph: glyphEngine.getState(),", "    getState() {"],
     ["worker:glyph_host_capability", workerCov, workerSource, "return glyphEngine.capability();", "    webGlyphCapability() {"],
     ["worker:glyph_host_disposed", workerCov, workerSource, "if (hostDisposed || terminalSent) return glyphRejectedResult();", "    webGlyphRasterize(request) {"],
+
+    // Stage 4D-web DisplayManager & MsgDisplay checks (D3612 precise coverage).
+    ["host:display_normalize_zero", hostCov, hostSource, "return 0;", "function normalizeDisplayDim(raw) {"],
+    ["host:display_normalize_clamp", hostCov, hostSource, "return Math.fround(Math.min(raw, MAX_LOGICAL));", "function normalizeDisplayDim(raw) {"],
+    ["host:display_encode", hostCov, hostSource, "dv.setUint8(0, MSG_DISPLAY);", "export function encodeDisplay(hdr, colorGamut, screenW, screenH) {"],
+    ["host:display_sample_gamut", hostCov, hostSource, "const gamut = rec2020 ? COLOR_GAMUT_REC2020 : (p3 ? COLOR_GAMUT_DISPLAY_P3 : COLOR_GAMUT_SRGB);", "function sampleCurrentDisplayBuffer() {"],
+    ["host:display_send_dedup", hostCov, hostSource, "if (!force && lastSentDisplay && sameByteArrays(lastSentDisplay, u8)) {\n      return;", "function sendDisplayIfChanged(force = false) {", "return;"],
+    ["host:display_send_emit", hostCov, hostSource, "lastSentDisplay = u8.slice();\n    sendControl(buf);", "function sendDisplayIfChanged(force = false) {"],
+    ["host:display_mql_change", hostCov, hostSource, "const onDisplayChange = () => sendDisplayIfChanged();", "function bindInputs() {"],
+    ["host:display_dpr_resample", hostCov, hostSource, "sendDisplayIfChanged();\n        watchDPR(signal);", "function watchDPR(signal) {", "sendDisplayIfChanged();"],
+    ["host:display_pageshow_resample", hostCov, hostSource, "sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible, recoveryEpoch));\n        sendDisplayIfChanged();", "function bindWindowInputs(signal) {", "sendDisplayIfChanged();"],
+    ["host:display_visible_resample", hostCov, hostSource, "sendLocaleIfChanged();\n            sendDisplayIfChanged();", "function bindInputs() {", "sendDisplayIfChanged();"],
+    ["host:display_detach_clear", hostCov, hostSource, "displayMediaQueries = [];", "function detachInputs() {"],
+    ["worker:display_valid_header_fail", workerCov, workerSource, "if ((u8[1] & ~DISPLAY_FLAGS_VALID_MASK) !== 0 || u8[2] > MAX_COLOR_GAMUT || u8[3] !== 0) {\n    return false;", "function isValidDisplayPacket(u8) {", "return false;"],
+    ["worker:display_valid_dims", workerCov, workerSource, "return isFiniteRange(screenW, 0, MAX_LOGICAL) && isFiniteRange(screenH, 0, MAX_LOGICAL);", "function isValidDisplayPacket(u8) {"],
+    ["worker:display_batch_validate", workerCov, workerSource, "case MSG_DISPLAY:\n      return u8.byteLength - pos >= DISPLAY_PAYLOAD_SIZE &&", "function validateOneMessageSize(u8, pos) {"],
+    ["worker:display_enqueue_slot", workerCov, workerSource, "pendingDisplay = u8.slice();", "function enqueueMessage(buf) {"],
+    ["worker:display_drain_slot", workerCov, workerSource, "if (pendingDisplay !== null) {\n          const next = pendingDisplay;", "function drainInbox() {", "const next = pendingDisplay;"],
+    ["worker:display_clear_inbox", workerCov, workerSource, "pendingDisplay = null;", "function clearInbox() {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

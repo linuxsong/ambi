@@ -951,14 +951,18 @@ func (p *Painter) reportError(err error) {
 	}
 }
 
-func (p *Painter) ensurePathCache() *pathCache {
-	if p.pipe.paths == nil {
-		p.pipe.paths = newPathCache()
-		if !p.pipe.verifyOnly && p.pipe.canvasPaintTxActive {
-			p.pipe.paths.beginFrame()
+func (p *framePipeline) ensurePathCache() *pathCache {
+	if p.paths == nil {
+		p.paths = newPathCache()
+		if !p.verifyOnly && p.canvasPaintTxActive {
+			p.paths.beginFrame()
 		}
 	}
-	return p.pipe.paths
+	return p.paths
+}
+
+func (p *Painter) ensurePathCache() *pathCache {
+	return p.pipe.ensurePathCache()
 }
 
 func finite64(vs ...float64) bool {

@@ -862,6 +862,298 @@ func TestFormFocusFalsePreservesPendingFocus(t *testing.T) {
 	ffExpectMiss(t, hcEmpty, cxEmpty, emptyScope, "invalid compound without legal targets")
 }
 
+// --- focus delegate ---------------------------------------------------------
+
+func ffInvalidDelegateHost(ref, target *Ref, id string, children ...Element) *DivElement {
+	return Div(children...).Ref(ref).ID(id).FocusDelegate(target)
+}
+
+func TestFormFocusFocusDelegate(t *testing.T) {
+	t.Parallel()
+
+	t.Run("delegates over earlier plain child and multi-hop chain", func(t *testing.T) {
+		t.Parallel()
+		scope, host, mid, plainA, targetB := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "compound"),
+				ffInvalidDelegateHost(host, targetB, "host",
+					ffFocusable(plainA, "plain-a"),
+					ffFocusable(targetB, "target-b")))))
+		ffExpectHit(t, hc, cx, scope, targetB, "single-hop delegate beats earlier plain child")
+
+		scope2, host2, plainA2, targetB2 := NewRef(), NewRef(), NewRef(), NewRef()
+		hc2, cx2 := ffSetup(t, ffColumn(scope2, "s2",
+			WithSemantics(ffInvalidSem(RoleGroup, "compound2"),
+				ffInvalidDelegateHost(host2, mid, "host2",
+					ffFocusable(plainA2, "plain-a2"),
+					ffInvalidDelegateHost(mid, targetB2, "mid",
+						ffFocusable(targetB2, "target-b2"))))))
+		ffExpectHit(t, hc2, cx2, scope2, targetB2, "multi-hop delegate chain")
+	})
+
+	t.Run("self-focusable invalid host wins over delegate", func(t *testing.T) {
+		t.Parallel()
+		scope, host, targetB := NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "self-host"),
+				ffInvalidDelegateHost(host, targetB, "host",
+					ffFocusable(targetB, "target-b")).Focusable(true))))
+		ffExpectHit(t, hc, cx, scope, host, "self focusable host wins")
+	})
+
+	t.Run("pruned delegate host skips to next invalid sibling without falling back", func(t *testing.T) {
+		t.Parallel()
+		scope, host, plainA, targetB, sibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "pruned-host"),
+				ffInvalidDelegateHost(host, targetB, "host",
+					ffFocusable(plainA, "plain-a"),
+					ffFocusable(targetB, "target-b")).Disabled(true)),
+			ffInvalidLeaf(sibC, "sib-c")))
+		ffExpectHit(t, hc, cx, scope, sibC, "pruned delegate host skips to sibling")
+	})
+
+	t.Run("disabled or unmounted delegate target skips plain child to next invalid sibling or misses", func(t *testing.T) {
+		t.Parallel()
+		scope, holder, host, plainA, targetB, sibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		disableB := NewState(true)
+		mountB := NewState(true)
+		showC := NewState(true)
+		hc, cx := ffSetup(t, Func(func(c *Cx) Element {
+			hostKids := []Element{ffFocusable(plainA, "plain-a")}
+			if mountB.Get(c) {
+				hostKids = append(hostKids, ffFocusable(targetB, "target-b").Disabled(disableB.Get(c)))
+			}
+			kids := []Element{
+				ffFocusable(holder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(host, targetB, "host", hostKids...)),
+			}
+			if showC.Get(c) {
+				kids = append(kids, ffInvalidLeaf(sibC, "sib-c"))
+			}
+			return ffColumn(scope, "s", kids...)
+		}))
+		focusRefAndSettle(hc, holder)
+		ffExpectHit(t, hc, cx, scope, sibC, "disabled delegate target skips plain child A to sibling C")
+
+		focusRefAndSettle(hc, holder)
+		disableB.Set(false)
+		mountB.Set(false)
+		hc.Settle()
+		ffExpectHit(t, hc, cx, scope, sibC, "unmounted delegate target skips plain child A to sibling C")
+
+		focusRefAndSettle(hc, holder)
+		showC.Set(false)
+		hc.Settle()
+		ffExpectMiss(t, hc, cx, scope, "dangling delegate with no valid sibling returns false without side effects")
+	})
+
+	t.Run("nested invalid delegate host and nested RoleForm barrier reject without falling back to A", func(t *testing.T) {
+		t.Parallel()
+		scope, outer, outerPlain, inner, innerA, innerB, sibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		disableB := NewState(false)
+		showC := NewState(true)
+		hc, cx := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(outerPlain, "outer-plain"),
+				WithSemantics(ffInvalidSem(RoleGroup, "inner"),
+					ffInvalidDelegateHost(inner, innerB, "inner",
+						ffFocusable(innerA, "inner-a"),
+						ffFocusable(innerB, "inner-b").Disabled(disableB.Get(c)))),
+			}
+			if showC.Get(c) {
+				kids = append(kids, ffInvalidLeaf(sibC, "sib-c"))
+			}
+			return ffColumn(scope, "s", ffInvalidGroup(outer, "outer", kids...))
+		}))
+		ffExpectHit(t, hc, cx, scope, innerB, "nested invalid delegate target reachable")
+		disableB.Set(true)
+		hc.Settle()
+		ffExpectHit(t, hc, cx, scope, sibC, "failed nested delegate skips inner-a to sibling C")
+		showC.Set(false)
+		hc.Settle()
+		ffExpectHit(t, hc, cx, scope, outerPlain, "outer compound falls back to outer-plain, never inner-a")
+
+		// Nested RoleForm boundary: delegate target lives inside a nested RoleForm
+		// under the invalid delegate host. resolveFocusTargetUnblockedByModal resolves
+		// it as a same-layer descendant, and formFocusReachable must reject it without
+		// falling back to earlier plain child A.
+		fScope, fHolder, fHost, fPlainA, fNestedForm, fNestedTarget, fSibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		showFormSib := NewState(true)
+		hcForm, cxForm := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(fHolder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(fHost, fNestedTarget, "host",
+						ffFocusable(fPlainA, "plain-a"),
+						ffForm(fNestedForm, "nested-form", ffFocusable(fNestedTarget, "nested-target")))),
+			}
+			if showFormSib.Get(c) {
+				kids = append(kids, ffInvalidLeaf(fSibC, "sib-c"))
+			}
+			return ffColumn(fScope, "s", kids...)
+		}))
+		focusRefAndSettle(hcForm, fHolder)
+		ffExpectHit(t, hcForm, cxForm, fScope, fSibC, "delegate into nested RoleForm skips plain A to sibling C")
+		focusRefAndSettle(hcForm, fHolder)
+		showFormSib.Set(false)
+		hcForm.Settle()
+		ffExpectMiss(t, hcForm, cxForm, fScope, "delegate into nested RoleForm with no sibling returns false")
+	})
+
+	t.Run("roving group normalization respects invalid delegate root boundary", func(t *testing.T) {
+		t.Parallel()
+		// Inner roving group inside the invalid delegate host normalizes to current stop.
+		scope, host, plainA, item1, item2 := NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		hc, cx := ffSetup(t, ffColumn(scope, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "host"),
+				ffInvalidDelegateHost(host, item1, "host",
+					ffFocusable(plainA, "plain-a"),
+					RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: item2},
+						ffColumn(NewRef(), "inner-roving",
+							ffFocusable(item1, "item1"),
+							ffFocusable(item2, "item2")))))))
+		ffExpectHit(t, hc, cx, scope, item2, "delegated target normalizes to inner roving stop")
+
+		// Inner roving stop behind a nested RoleForm is rejected and keeps delegated item1.
+		scopeForm, hostForm, item1Form, hiddenStop := NewRef(), NewRef(), NewRef(), NewRef()
+		hcForm, cxForm := ffSetup(t, ffColumn(scopeForm, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "host"),
+				ffInvalidDelegateHost(hostForm, item1Form, "host",
+					RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: hiddenStop},
+						ffColumn(NewRef(), "inner-roving",
+							ffFocusable(item1Form, "item1"),
+							ffForm(NewRef(), "nested-form", ffFocusable(hiddenStop, "hidden-stop"))))))))
+		ffExpectHit(t, hcForm, cxForm, scopeForm, item1Form, "inner roving stop in nested RoleForm keeps delegated target")
+
+		// Outer roving group enclosing the invalid delegate host must not escape root.
+		scopeOut, hostOut, targetB, otherStop := NewRef(), NewRef(), NewRef(), NewRef()
+		hcOut, cxOut := ffSetup(t, ffColumn(scopeOut, "s",
+			RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: otherStop},
+				ffColumn(NewRef(), "outer-roving",
+					WithSemantics(ffInvalidSem(RoleGroup, "host"),
+						ffInvalidDelegateHost(hostOut, targetB, "host",
+							ffFocusable(targetB, "target-b"))),
+					ffFocusable(otherStop, "other-stop")))))
+		ffExpectHit(t, hcOut, cxOut, scopeOut, targetB, "outer roving group must not steal delegated target")
+
+		// Invalid delegated target inside an invalid roving host must not be
+		// hijacked by a valid (non-invalid) roving stop such as helpBtn.
+		scopeA, hostA, r1, helpBtn := NewRef(), NewRef(), NewRef(), NewRef()
+		hcA, cxA := ffSetup(t, ffColumn(scopeA, "s",
+			RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: helpBtn},
+				WithSemantics(ffInvalidSem(RoleRadioGroup, "radios"),
+					ffInvalidDelegateHost(hostA, r1, "radios",
+						ffRadio(r1, "r1"),
+						ffFocusable(helpBtn, "help"))))))
+		ffExpectHit(t, hcA, cxA, scopeA, r1, "invalid delegated target rejects valid stop in invalid roving host")
+
+		// Invalid delegated target inside a valid inner toolbar roving group must
+		// keep itself instead of jumping to a valid toolbar stop.
+		scopeB, hostB, cb, tbBtn := NewRef(), NewRef(), NewRef(), NewRef()
+		hcB, cxB := ffSetup(t, ffColumn(scopeB, "s",
+			WithSemantics(ffInvalidSem(RoleGroup, "compound"),
+				ffInvalidDelegateHost(hostB, cb, "compound",
+					RovingGroup(RovingOptions{Orientation: RovingBoth, ActiveRef: tbBtn},
+						ffColumn(NewRef(), "toolbar",
+							WithSemantics(ffInvalidSem(RoleCheckbox, "cb"), ffFocusable(cb, "cb")),
+							ffFocusable(tbBtn, "tb")))))))
+		ffExpectHit(t, hcB, cxB, scopeB, cb, "invalid delegated target rejects stop in valid inner roving toolbar")
+	})
+
+	t.Run("delegate into nested overlay or unfocusable roving group counts as miss without falling back", func(t *testing.T) {
+		t.Parallel()
+		// Delegate pointing into a nested overlay misses without falling back to A.
+		ovScope, ovHolder, ovHost, ovPlainA, ovTarget, ovSibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		showOvSib := NewState(true)
+		ovPos := Point{X: 10, Y: 10}
+		hcOv, cxOv := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(ovHolder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(ovHost, ovTarget, "host",
+						ffFocusable(ovPlainA, "plain-a"),
+						Overlay(OverlaySpec{Position: &ovPos, Content: func(*Cx) Element {
+							return ffFocusable(ovTarget, "ov-target")
+						}}))),
+			}
+			if showOvSib.Get(c) {
+				kids = append(kids, ffInvalidLeaf(ovSibC, "sib-c"))
+			}
+			return ffColumn(ovScope, "s", kids...)
+		}))
+		focusRefAndSettle(hcOv, ovHolder)
+		ffExpectHit(t, hcOv, cxOv, ovScope, ovSibC, "delegate into nested overlay skips plain A to sibling C")
+		focusRefAndSettle(hcOv, ovHolder)
+		showOvSib.Set(false)
+		hcOv.Settle()
+		ffExpectMiss(t, hcOv, cxOv, ovScope, "delegate into nested overlay with no sibling returns false")
+
+		// Delegate pointing directly at an unfocusable RovingGroup container itself
+		// misses without falling back to earlier plain child A.
+		rgScope, rgHolder, rgHost, rgPlainA, rgGroup, rgItem, rgSibC := NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef(), NewRef()
+		showRgSib := NewState(true)
+		hcRg, cxRg := ffSetup(t, Func(func(c *Cx) Element {
+			kids := []Element{
+				ffFocusable(rgHolder, "holder"),
+				WithSemantics(ffInvalidSem(RoleGroup, "host"),
+					ffInvalidDelegateHost(rgHost, rgGroup, "host",
+						ffFocusable(rgPlainA, "plain-a"),
+						RovingGroup(RovingOptions{Orientation: RovingBoth},
+							ffColumn(rgGroup, "roving-group", ffFocusable(rgItem, "rg-item"))))),
+			}
+			if showRgSib.Get(c) {
+				kids = append(kids, ffInvalidLeaf(rgSibC, "sib-c"))
+			}
+			return ffColumn(rgScope, "s", kids...)
+		}))
+		focusRefAndSettle(hcRg, rgHolder)
+		ffExpectHit(t, hcRg, cxRg, rgScope, rgSibC, "delegate to unfocusable roving group skips plain A to sibling C")
+		focusRefAndSettle(hcRg, rgHolder)
+		showRgSib.Set(false)
+		hcRg.Settle()
+		ffExpectMiss(t, hcRg, cxRg, rgScope, "delegate to unfocusable roving group with no sibling returns false")
+	})
+}
+
+func TestFormFocusFocusDelegateZeroAllocs(t *testing.T) {
+	if raceDetectorEnabled() {
+		t.Skip("allocation counts are not meaningful under the race detector")
+	}
+	hitScope, missScope, targetB, dangling := NewRef(), NewRef(), NewRef(), NewRef()
+	hc, cx := ffSetup(t, ffColumn(NewRef(), "root",
+		ffColumn(hitScope, "hit",
+			WithSemantics(ffInvalidSem(RoleGroup, "host-hit"),
+				ffInvalidDelegateHost(NewRef(), targetB, "host-hit",
+					ffFocusable(NewRef(), "plain-a"),
+					ffFocusable(targetB, "target-b")))),
+		ffColumn(missScope, "miss",
+			WithSemantics(ffInvalidSem(RoleGroup, "host-miss"),
+				ffInvalidDelegateHost(NewRef(), dangling, "host-miss",
+					ffFocusable(NewRef(), "plain-b"))))))
+	hc.win.requestFocusRef(targetB)
+	hc.Settle()
+	for range 3 {
+		hitScope.FocusFirstInvalid(cx)
+		missScope.FocusFirstInvalid(cx)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if !hitScope.FocusFirstInvalid(cx) {
+			t.Fatal("expected delegated hit")
+		}
+	}); allocs != 0 {
+		t.Fatalf("delegated FocusFirstInvalid hit allocs/op = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if missScope.FocusFirstInvalid(cx) {
+			t.Fatal("expected dangling delegate miss")
+		}
+	}); allocs != 0 {
+		t.Fatalf("dangling delegate FocusFirstInvalid miss allocs/op = %v, want 0", allocs)
+	}
+}
+
 // --- sizes and allocations --------------------------------------------------
 
 func fieldNames(t reflect.Type) []string {

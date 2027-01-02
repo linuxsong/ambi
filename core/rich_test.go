@@ -2040,3 +2040,337 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	}
 	flNode.cold.textLink.hits = savedHits
 }
+
+// T02: TextSpan.Underline accepts UnderlineWavy (4) and sanitizes values > 4 to explicit UnderlineNone.
+func TestRichWavyUnderlineSpanValidation(t *testing.T) {
+	t.Parallel()
+	if ul, set := Span("w").Underline(UnderlineWavy).underlineDecl(); !set || ul != UnderlineWavy {
+		t.Fatalf("Underline(UnderlineWavy) decoded (%v, %v), want (UnderlineWavy, true)", ul, set)
+	}
+	for _, bad := range []UnderlineStyle{5, 7, 99} {
+		if ul, set := Span("bad").Underline(bad).underlineDecl(); !set || ul != UnderlineNone {
+			t.Fatalf("Underline(%d) decoded (%v, %v), want (UnderlineNone, true)", bad, ul, set)
+		}
+	}
+	// Control: unset span returns set == false.
+	if ul, set := Span("unset").underlineDecl(); set || ul != UnderlineNone {
+		t.Fatalf("unset span decoded (%v, %v), want (UnderlineNone, false)", ul, set)
+	}
+}
+
+// T03: Host inheritance, explicit span overrides, explicit None cancellation, and hot link forcing Solid.
+func TestRichWavyUnderlinePriorityAndHotLink(t *testing.T) {
+	t.Parallel()
+	hostWavy := NewStyle().Width(520).Underline(UnderlineWavy).TextColor(RGB(0x222222)).Build()
+	hc := newTestHeadlessRich(t,
+		Column(
+			Rich(
+				Span("inherit "),
+				Span("explicit-none ").Underline(UnderlineNone),
+				Span("link-wavy").Underline(UnderlineWavy).Link(func(*Cx) {}),
+			).Style(hostWavy).ID("wavy-host"),
+			Rich(
+				Span("only-none").Underline(UnderlineNone),
+			).Style(hostWavy).ID("only-none"),
+			Rich(
+				Span("hot-link-only").Underline(UnderlineWavy).Link(func(*Cx) {}),
+			).Style(NewStyle().Width(300).TextColor(RGB(0x222222)).Build()).ID("hot-link-row"),
+		),
+		560, 200, 1,
+	)
+	defer hc.Close()
+
+	hostNode := findRichNodeByPath(hc.win.pipeline.tree, "wavy-host")
+	res := hostNode.cold.text.rich.resolved
+	if res[0].underline != UnderlineWavy || res[1].underline != UnderlineNone || res[2].underline != UnderlineWavy {
+		t.Fatalf("unexpected resolved underline matrix: %+v", res)
+	}
+
+	// Control 1: explicit UnderlineNone cancels host UnderlineWavy (0 masks).
+	hcNone := newTestHeadlessRich(t,
+		Rich(Span("cancelled").Underline(UnderlineNone)).Style(hostWavy),
+		300, 80, 1,
+	)
+	defer hcNone.Close()
+	if len(hcNone.win.pipeline.render.presentedScene().Masks) != 0 {
+		t.Fatalf("explicit UnderlineNone still drew %d wavy masks", len(hcNone.win.pipeline.render.presentedScene().Masks))
+	}
+
+	// Control 2: Link with UnderlineWavy draws wavy mask when cold, switches to Solid quad (0 masks) when hovered.
+	hcLink := newTestHeadlessRich(t,
+		Rich(Span("hover-link").Underline(UnderlineWavy).Link(func(*Cx) {})).
+			Style(NewStyle().Width(240).TextColor(RGB(0x111111)).Build()).ID("lk"),
+		300, 80, 1,
+	)
+	defer hcLink.Close()
+	scCold := hcLink.win.pipeline.render.presentedScene()
+	if len(scCold.Masks) == 0 || len(scCold.Quads) != 0 {
+		t.Fatalf("cold wavy link: masks=%d quads=%d, want >0 masks and 0 quads", len(scCold.Masks), len(scCold.Quads))
+	}
+	lkNode := findRichNodeByPath(hcLink.win.pipeline.tree, "lk/link0")
+	if lkNode == nil || len(lkNode.cold.textLink.hits) == 0 {
+		t.Fatal("missing lk/link0 hits")
+	}
+	hcLink.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: lkNode.cold.textLink.hits[0].Center()})
+	runRichFrame(t, hcLink)
+	scHot := hcLink.win.pipeline.render.presentedScene()
+	if len(scHot.Masks) != 0 || len(scHot.Quads) == 0 {
+		t.Fatalf("hot wavy link must force UnderlineSolid: masks=%d quads=%d", len(scHot.Masks), len(scHot.Quads))
+	}
+}
+
+// T16: Bidi text, combining diacritics, and ellipsis exclusion under UnderlineWavy.
+func TestRichWavyUnderlineBidiCombiningAndEllipsis(t *testing.T) {
+	t.Parallel()
+	hcBidi := newTestHeadlessRich(t,
+		Rich(
+			Span("e\u0301\u0327 a\u0300\u0302 שָׁלוֹם hello").Underline(UnderlineWavy),
+		).Style(NewStyle().Width(400).TextColor(RGB(0x111111)).Build()).ID("bidi"),
+		440, 80, 1,
+	)
+	defer hcBidi.Close()
+	bidiNode := findRichNodeByPath(hcBidi.win.pipeline.tree, "bidi")
+	scBidi := hcBidi.win.pipeline.render.presentedScene()
+	if len(scBidi.Masks) == 0 {
+		t.Fatal("bidi/combining wavy emitted 0 masks")
+	}
+	// Verify wavy clip spans the full combining/bidi glyph cluster envelope.
+	line := &bidiNode.cold.text.para.Lines[0]
+	cx, _, availW := textContentBox(bidiNode)
+	originX, _, _, _ := richLineMetrics(bidiNode.cold.text, line, cx, 0, availW, 1)
+	wantMinX, wantMaxX := glyphSliceSpanX(line.Glyphs, originX, 1)
+	clipMinX, clipMaxX := float32(math.Inf(1)), float32(math.Inf(-1))
+	activeClip := scene.Rect{}
+	for _, cmd := range scBidi.Cmds {
+		switch cmd.Kind {
+		case scene.CmdClip:
+			activeClip = scBidi.Clips[cmd.Start].Rect
+		case scene.CmdMasks:
+			clipMinX = min(clipMinX, activeClip.X)
+			clipMaxX = max(clipMaxX, activeClip.X+activeClip.W)
+		}
+	}
+	if clipMinX > float32(math.Ceil(float64(wantMinX)-0.5))+1 || clipMaxX < float32(math.Ceil(float64(wantMaxX)-0.5))-1 {
+		t.Fatalf("bidi wavy clip [%v,%v] did not cover cluster envelope [%v,%v]", clipMinX, clipMaxX, wantMinX, wantMaxX)
+	}
+
+	// Control: truncated Rich with ellipsis must NOT draw wavy underline beneath ellipsis glyphs.
+	hcEllip := newTestHeadlessRich(t,
+		Rich(
+			Span("truncated rich wavy underline with many words overflowing box").Underline(UnderlineWavy),
+		).Style(NewStyle().Width(64).MaxLines(1).TextColor(RGB(0x111111)).Build()).ID("ellip"),
+		120, 80, 1,
+	)
+	defer hcEllip.Close()
+	ellipNode := findRichNodeByPath(hcEllip.win.pipeline.tree, "ellip")
+	ellipLine := &ellipNode.cold.text.para.Lines[0]
+	if !ellipNode.cold.text.para.Truncated {
+		t.Fatal("expected ellip node to be truncated")
+	}
+	// Locate first ellipsis glyph X.
+	ellipStartX := float32(math.Inf(1))
+	hasEllip := false
+	ecx, _, eAvailW := textContentBox(ellipNode)
+	eOriginX, _, _, _ := richLineMetrics(ellipNode.cold.text, ellipLine, ecx, 0, eAvailW, 1)
+	for _, g := range ellipLine.Glyphs {
+		if g.Cluster >= ellipLine.End {
+			ellipStartX = min(ellipStartX, eOriginX+g.X)
+			hasEllip = true
+		}
+	}
+	if !hasEllip {
+		t.Fatal("expected ellipsis glyph in truncated rich line")
+	}
+	scEllip := hcEllip.win.pipeline.render.presentedScene()
+	if len(scEllip.Masks) == 0 {
+		t.Fatal("expected wavy masks under non-ellipsis prefix")
+	}
+	wavyRight := float32(math.Inf(-1))
+	activeClip = scene.Rect{}
+	for _, cmd := range scEllip.Cmds {
+		switch cmd.Kind {
+		case scene.CmdClip:
+			activeClip = scEllip.Clips[cmd.Start].Rect
+		case scene.CmdMasks:
+			wavyRight = max(wavyRight, activeClip.X+activeClip.W)
+		}
+	}
+	if wavyRight > float32(math.Ceil(float64(ellipStartX)-0.5)) {
+		t.Fatalf("wavy clip right edge %v extended under ellipsis starting at %v", wavyRight, ellipStartX)
+	}
+}
+
+// T17: Adjacent same-size wavy spans keep continuous phase and share strip cache key;
+// adjacent different-size wavy spans use distinct cache keys.
+func TestRichWavyUnderlineAdjacentSpansPhaseAndKeys(t *testing.T) {
+	t.Parallel()
+	col := RGB(0xcc2222)
+	hcSingle := newTestHeadlessRich(t,
+		Rich(Span("Hello world").Underline(UnderlineWavy)).
+			Style(NewStyle().Width(240).FontSize(14).TextColor(col).Build()),
+		260, 60, 1,
+	)
+	defer hcSingle.Close()
+	hcAdj := newTestHeadlessRich(t,
+		Rich(
+			Span("Hello ").Underline(UnderlineWavy),
+			Span("world").Underline(UnderlineWavy),
+		).Style(NewStyle().Width(240).FontSize(14).TextColor(col).Build()),
+		260, 60, 1,
+	)
+	defer hcAdj.Close()
+
+	scSingle := hcSingle.win.pipeline.render.presentedScene()
+	scAdj := hcAdj.win.pipeline.render.presentedScene()
+	if len(scSingle.Masks) == 0 || len(scAdj.Masks) < 2 {
+		t.Fatalf("expected masks single=%d adj=%d", len(scSingle.Masks), len(scAdj.Masks))
+	}
+	if len(hcAdj.win.pipeline.paths.entries) != 1 {
+		t.Fatalf("same-size adjacent wavy spans created %d cache entries, want 1", len(hcAdj.win.pipeline.paths.entries))
+	}
+	// Compare rendered wavy strip pixels across the entire scene (excluding glyph variations if kerning splits):
+	// both spans share the exact same strip key and phase origin so their masks share identical Key values.
+	wantKey := scSingle.Masks[0].Key
+	for i, m := range scAdj.Masks {
+		if m.Key != wantKey {
+			t.Fatalf("adjacent same-size span mask[%d].Key = %#x, want shared key %#x", i, m.Key, wantKey)
+		}
+	}
+	// Verify rendered images of single vs adjacent same-size spans match in the wavy band below baseline.
+	imgSingle := renderSceneWavyTest(t, scSingle)
+	imgAdj := renderSceneWavyTest(t, scAdj)
+	wavyY0 := int(scSingle.Masks[0].Y)
+	wavyY1 := wavyY0 + scSingle.Masks[0].Src.Rect.Dy()
+	maxDiff := 0
+	for y := wavyY0; y < min(wavyY1, imgSingle.Bounds().Dy()); y++ {
+		for x := 0; x < imgSingle.Bounds().Dx(); x++ {
+			a, b := imgSingle.RGBAAt(x, y), imgAdj.RGBAAt(x, y)
+			for _, d := range [4]int{int(a.R) - int(b.R), int(a.G) - int(b.G), int(a.B) - int(b.B), int(a.A) - int(b.A)} {
+				if d < 0 {
+					d = -d
+				}
+				if d > maxDiff {
+					maxDiff = d
+				}
+			}
+		}
+	}
+	if maxDiff > 1 {
+		t.Fatalf("adjacent same-size wavy spans diverged from continuous span in wavy band: maxDiff=%d", maxDiff)
+	}
+
+	// Control: adjacent different-size wavy spans use distinct cache keys.
+	hcDiff := newTestHeadlessRich(t,
+		Rich(
+			Span("Small ").FontSize(14).Underline(UnderlineWavy),
+			Span("Large").FontSize(26).Underline(UnderlineWavy),
+		).Style(NewStyle().Width(300).TextColor(col).Build()),
+		320, 80, 1,
+	)
+	defer hcDiff.Close()
+	if len(hcDiff.win.pipeline.paths.entries) != 2 {
+		t.Fatalf("different-size adjacent wavy spans created %d cache entries, want 2", len(hcDiff.win.pipeline.paths.entries))
+	}
+	keys := map[uint64]bool{}
+	for _, m := range hcDiff.win.pipeline.render.presentedScene().Masks {
+		keys[m.Key] = true
+	}
+	if len(keys) < 2 {
+		t.Fatalf("expected >= 2 distinct mask keys for 14px vs 26px spans, got %d", len(keys))
+	}
+}
+
+// T21: Rich bidirectional toggle (host-inherited and span-level) updates inkBounds without relayout;
+// spans overriding with explicit UnderlineNone do not trigger summary dirty on host toggle.
+func TestRichWavyUnderlineSummaryDirtyToggle(t *testing.T) {
+	t.Parallel()
+	// Part A: host-inherited toggle Solid <-> Wavy.
+	hostUL := NewState(UnderlineSolid)
+	hcHost := newTestHeadlessRich(t,
+		Rich(Span("inherit host wavy")).ID("host-rich").
+			Style(NewStyle().Width(200).FontSize(14).Build()).
+			Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+				ps.Underline(hostUL.Get(fc))
+			}}),
+		260, 100, 1,
+	)
+	defer hcHost.Close()
+	hn := findRichNodeByPath(hcHost.win.pipeline.tree, "host-rich")
+	solidInk := hn.inkBounds
+	paraBefore := hn.cold.text.para
+	layoutsBefore := hcHost.win.pipeline.counters.Layouts
+
+	hostUL.Set(UnderlineWavy)
+	runRichFrame(t, hcHost)
+	wavyInk := hn.inkBounds
+	if wavyInk.Height <= solidInk.Height || wavyInk.Width <= solidInk.Width {
+		t.Fatalf("host toggle Solid->Wavy did not expand inkBounds: solid=%+v wavy=%+v", solidInk, wavyInk)
+	}
+	if hcHost.win.pipeline.counters.Layouts != layoutsBefore || hn.cold.text.para != paraBefore {
+		t.Fatalf("host toggle Solid->Wavy triggered relayout/reshape: layouts %d->%d", layoutsBefore, hcHost.win.pipeline.counters.Layouts)
+	}
+
+	hostUL.Set(UnderlineSolid)
+	runRichFrame(t, hcHost)
+	if hn.inkBounds != solidInk {
+		t.Fatalf("host toggle Wavy->Solid did not retract inkBounds: got %+v, want %+v", hn.inkBounds, solidInk)
+	}
+	if hcHost.win.pipeline.counters.Layouts != layoutsBefore || hn.cold.text.para != paraBefore {
+		t.Fatalf("host toggle Wavy->Solid triggered relayout/reshape")
+	}
+
+	// Part B: span-level toggle Solid <-> Wavy via Render.
+	spanUL := NewState(UnderlineSolid)
+	hcSpan := newTestHeadlessRich(t,
+		Func(func(cx *Cx) Element {
+			return Rich(Span("span toggle").Underline(spanUL.Get(cx))).ID("span-rich").
+				Style(NewStyle().Width(200).FontSize(14).Build())
+		}),
+		260, 100, 1,
+	)
+	defer hcSpan.Close()
+	sn := findRichNodeByPath(hcSpan.win.pipeline.tree, "span-rich")
+	spanSolidInk := sn.inkBounds
+	spanPara := sn.cold.text.para
+	spanLayouts := hcSpan.win.pipeline.counters.Layouts
+
+	spanUL.Set(UnderlineWavy)
+	runRichFrame(t, hcSpan)
+	if sn.inkBounds.Height <= spanSolidInk.Height || sn.inkBounds.Width <= spanSolidInk.Width {
+		t.Fatalf("span toggle Solid->Wavy did not expand inkBounds: solid=%+v wavy=%+v", spanSolidInk, sn.inkBounds)
+	}
+	if hcSpan.win.pipeline.counters.Layouts != spanLayouts || sn.cold.text.para != spanPara {
+		t.Fatalf("span toggle Solid->Wavy triggered relayout/reshape")
+	}
+
+	spanUL.Set(UnderlineSolid)
+	runRichFrame(t, hcSpan)
+	if sn.inkBounds != spanSolidInk {
+		t.Fatalf("span toggle Wavy->Solid did not retract inkBounds: got %+v, want %+v", sn.inkBounds, spanSolidInk)
+	}
+
+	// Control: span with explicit UnderlineNone must not report summaryDirty when host switches Solid <-> Wavy.
+	overrideUL := NewState(UnderlineSolid)
+	hcOverride := newTestHeadlessRich(t,
+		Rich(Span("override none").Underline(UnderlineNone)).ID("ov-rich").
+			Style(NewStyle().Width(200).FontSize(14).Build()).
+			Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+				ps.Underline(overrideUL.Get(fc))
+			}}),
+		260, 100, 1,
+	)
+	defer hcOverride.Close()
+	on := findRichNodeByPath(hcOverride.win.pipeline.tree, "ov-rich")
+	ovInkBefore := on.inkBounds
+	on.cold.text.underline = UnderlineWavy
+	paintDirty, summaryDirty := syncRichVisualsFromStyle(on.cold.text, LightTheme())
+	if paintDirty || summaryDirty {
+		t.Fatalf("explicit UnderlineNone span unexpectedly marked dirty on host Wavy switch: paint=%v summary=%v", paintDirty, summaryDirty)
+	}
+	on.cold.text.underline = UnderlineSolid
+	overrideUL.Set(UnderlineWavy)
+	runRichFrame(t, hcOverride)
+	if on.inkBounds != ovInkBefore {
+		t.Fatalf("explicit UnderlineNone inkBounds changed on host Wavy switch: %+v -> %+v", ovInkBefore, on.inkBounds)
+	}
+}

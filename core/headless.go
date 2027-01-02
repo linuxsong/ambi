@@ -181,6 +181,7 @@ func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
 	}
 	wasVisibleActive := w.active
 	w.hidden = true
+	geometryChanged := w.normalizeHeadlessGeometryOnHide()
 	w.clearIMESession()
 	w.hideGen++
 	w.focus.pendingRovingActivate.invalidate()
@@ -194,11 +195,17 @@ func (w *Window) applyHideTransition() (needFlushPost, needSyncInactive bool) {
 			w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
 		}
 		w.wakeIfPendingDeferredWork()
+		if geometryChanged {
+			w.markGeometryChanged()
+		}
 		return false, true
 	}
 	w.input.retireAll(deliveryNotify)
 	if wasVisibleActive {
 		w.enqueueDeactivateDismissOverlays(w.input.deactivateActionEpoch())
+	}
+	if geometryChanged {
+		w.markGeometryChanged()
 	}
 	return true, true
 }
@@ -770,11 +777,20 @@ func fromBridgeWindowInsets(in corebridge.WindowInsets) WindowInsets {
 }
 
 func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
+	var onGeometryChange func(*Cx)
+	if cfg.OnGeometryChange != nil {
+		fn, ok := cfg.OnGeometryChange.(func(*Cx))
+		if !ok {
+			panic("core: HeadlessConfig.OnGeometryChange must be func(*core.Cx)")
+		}
+		onGeometryChange = fn
+	}
+
 	rawW := normPositiveOrDefault(cfg.Width, defaultHeadlessWidth)
 	rawH := normPositiveOrDefault(cfg.Height, defaultHeadlessHeight)
 	scale := normalizeScale(cfg.Scale)
 	minW, minH, maxW, maxH := platform.NormalizeSizeLimits(cfg.MinWidth, cfg.MinHeight, cfg.MaxWidth, cfg.MaxHeight)
-	initState := normalizeWindowState(cfg.State)
+	initState := normalizeInitialWindowState(cfg.State)
 	w, h := platform.ClampContentSize(rawW, rawH, minW, minH, maxW, maxH)
 
 	var app *App
@@ -850,10 +866,17 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		active:   true,
 		headless: true,
 		meta: windowMeta{
-			title:         cfg.Title,
-			minSize:       Size{Width: minW, Height: minH},
-			maxSize:       Size{Width: maxW, Height: maxH},
-			headlessState: initState,
+			title:            cfg.Title,
+			minSize:          Size{Width: minW, Height: minH},
+			maxSize:          Size{Width: maxW, Height: maxH},
+			onGeometryChange: onGeometryChange,
+			geometry: windowGeometryState{
+				tuple: windowStateTuple{
+					state:            initState,
+					lastNonMinimized: initState,
+					preFullScreen:    WindowStateNormal,
+				},
+			},
 		},
 		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, true),
 	}
@@ -943,6 +966,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	if win == nil || win.closed {
 		return
 	}
+	win.freezeHeadlessGeometryOnClose()
 	app := win.app
 	win.closed = true
 	if app == nil {
@@ -1250,6 +1274,7 @@ func (hc *headlessCore) Resize(width, height, scale float32) {
 			return
 		}
 	}
+	hc.win.markGeometryChanged()
 	hc.Frame()
 }
 

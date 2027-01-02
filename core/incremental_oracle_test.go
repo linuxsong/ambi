@@ -2565,3 +2565,93 @@ func TestOverlayFocusPlanOraclePlacedOrderValidation(t *testing.T) {
 		}
 	})
 }
+
+// T27: Incremental equivalence oracle verifies wavy underline across cold frame,
+// hot frame (main hot / ref cold), style toggling, scrolling, and static ScaleEffect;
+// injected Mask drift fails with oracleMismatchError.
+func TestWavyUnderlineIncrementalOracle(t *testing.T) {
+	t.Parallel()
+	ulState := NewState(UnderlineWavy)
+	colState := NewState(RGB(0xcc1111))
+	scaleState := NewState(float32(1))
+	scrollCtrl := NewScrollController()
+
+	root := Func(func(cx *Cx) Element {
+		se := scaleState.Get(cx)
+		return Column(
+			Text("Plain wavy oracle").ID("plain").
+				Style(NewStyle().Width(240).FontSize(14).ScaleEffect(se).Build()).
+				Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+					ps.Underline(ulState.Get(fc)).TextColor(colState.Get(fc))
+				}}),
+			Rich(
+				Span("Rich ").Underline(UnderlineWavy),
+				Span("inherit "),
+				Span("link").Underline(UnderlineWavy).Link(func(*Cx) {}),
+			).ID("rich").
+				Style(NewStyle().Width(240).FontSize(16).Build()).
+				Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+					ps.Underline(ulState.Get(fc)).TextColor(colState.Get(fc))
+				}}),
+			ScrollView(ScrollViewSpec{
+				Controller: scrollCtrl,
+				Child: Column(
+					Text("Line 1 wavy").Style(NewStyle().FontSize(14).Underline(UnderlineWavy).Build()),
+					Text("Line 2 wavy").Style(NewStyle().FontSize(14).Underline(UnderlineWavy).Build()),
+					Text("Line 3 wavy").Style(NewStyle().FontSize(14).Underline(UnderlineWavy).Build()),
+					Text("Line 4 wavy").Style(NewStyle().FontSize(14).Underline(UnderlineWavy).Build()),
+				).Style(NewStyle().Gap(12).Build()),
+			}).Style(NewStyle().Width(240).Height(50).Build()),
+		).Style(NewStyle().Gap(8).Padding(8).Build())
+	})
+
+	// 1. Cold frame.
+	hc := newOracleHeadless(t, corebridge.HeadlessConfig{
+		Root:        root,
+		Width:       300,
+		Height:      240,
+		Scale:       1.5,
+		ManualClock: true,
+	})
+	defer hc.Close()
+	if len(hc.win.pipeline.render.presentedScene().Masks) == 0 {
+		t.Fatal("cold oracle frame emitted 0 wavy masks")
+	}
+
+	// 2. Hot frame (recolor while main pathCache is warm and reference pipeline is fresh/cold).
+	colState.Set(RGB(0x1155cc))
+	mustOracleFrame(t, hc)
+
+	// 3. Style toggling: Wavy -> Solid -> Dashed -> None -> Wavy.
+	for _, next := range []UnderlineStyle{UnderlineSolid, UnderlineDashed, UnderlineNone, UnderlineWavy} {
+		ulState.Set(next)
+		mustOracleFrame(t, hc)
+	}
+
+	// 4. Scroll inside ScrollView.
+	scrollCtrl.ScrollTo(hc.win.pipeline.tree.baseCx(), Point{X: 0, Y: 35}, ScrollOptions{})
+	mustOracleFrame(t, hc)
+	scrollCtrl.ScrollTo(hc.win.pipeline.tree.baseCx(), Point{X: 0, Y: 0}, ScrollOptions{})
+	mustOracleFrame(t, hc)
+
+	// 5. Static ScaleEffect changes (downscale and upscale).
+	for _, se := range []float32{0.5, 1.5, 1.0} {
+		scaleState.Set(se)
+		mustOracleFrame(t, hc)
+	}
+
+	// Control: injected Mask drift (position, key, or color) must be caught by compareSceneImagesAndMasks.
+	scA := hc.win.pipeline.render.presentedScene()
+	if len(scA.Masks) == 0 {
+		t.Fatal("expected non-empty wavy masks for drift check")
+	}
+	scB := *scA
+	scB.Masks = slices.Clone(scA.Masks)
+	scB.Masks[0].X += 1
+	mustOracleMismatch(t, "mask_x_drift", compareSceneImagesAndMasks(scA, &scB), "scene Mask[0] mismatch")
+
+	scC := *scA
+	scC.Masks = slices.Clone(scA.Masks)
+	scC.Masks[0].Color.R = 1 - scC.Masks[0].Color.R
+	mustOracleMismatch(t, "mask_color_drift", compareSceneImagesAndMasks(scA, &scC), "scene Mask[0] mismatch")
+}

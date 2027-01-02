@@ -41,9 +41,22 @@ type WindowOptions struct {
 	Hidden          bool
 	Parent          *Window
 	LayoutDirection LayoutDirection
-	OnActiveChange  func(cx *Cx, active bool)
-	OnCloseRequest  func(cx *Cx) bool
-	OnClosed        func()
+	// State is the initial presentation state. WindowStateMinimized and
+	// unknown values are treated as WindowStateNormal.
+	State WindowState
+	// Placement is an opaque placement string previously reported by the same
+	// backend. Core passes it through without parsing or validating it.
+	Placement string
+
+	OnActiveChange func(cx *Cx, active bool)
+	// OnGeometryChange runs on the UI thread after the logical size, scale,
+	// state, normal size or placement changed. It runs at most once per window
+	// for each external post batch. It is not bound to a frame: one pump or
+	// frame may process several batches. It never runs while the window is
+	// closing; save the final geometry from OnClosed.
+	OnGeometryChange func(cx *Cx)
+	OnCloseRequest   func(cx *Cx) bool
+	OnClosed         func()
 }
 
 type renderSurface interface {
@@ -1161,6 +1174,13 @@ func (w *Window) isRealHostUnavailable() bool {
 	return w.host != nil && (!w.host.isOpen() || w.host.appHost.isStopping())
 }
 
+func (w *Window) isHiddenTarget() bool {
+	if w.ime.lifeDepth > 0 {
+		return w.ime.desiredHidden
+	}
+	return w.hidden
+}
+
 // Activate shows w if hidden and asks the window system to focus it.
 func (w *Window) Activate() {
 	if w == nil {
@@ -1187,8 +1207,14 @@ func (w *Window) Activate() {
 	if w.effectiveHidden() {
 		w.show()
 	}
-	if permit == outboundHeadless {
-		w.setActive(true)
+	if permit == outboundHeadless && !w.closed && !w.isHiddenTarget() {
+		if w.meta.geometry.tuple.state == WindowStateMinimized ||
+			len(w.meta.geometry.headlessReqs) > 0 {
+			w.enqueueHeadlessStateReq(headlessReqRestore)
+		}
+		if !w.closed && !w.isHiddenTarget() {
+			w.setActive(true)
+		}
 	}
 	w.flushPendingNativeWindowOp()
 	completed = true

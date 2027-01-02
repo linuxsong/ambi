@@ -252,6 +252,7 @@ type divInteract struct {
 	onWheel        WheelHandler
 	onFocus        func(cx *Cx)
 	onBlur         func(cx *Cx)
+	focusDelegate  *Ref
 	onTextInput    func(cx *Cx, text string)
 	onPaste        func(cx *Cx, ev PasteEvent) bool
 	actionHandlers []ActionHandler
@@ -273,6 +274,7 @@ func (di *divInteract) hasInteractCallbacks() bool {
 			di.onWheel != nil ||
 			di.onFocus != nil ||
 			di.onBlur != nil ||
+			di.focusDelegate != nil ||
 			di.onTextInput != nil ||
 			di.onPaste != nil ||
 			len(di.actionHandlers) > 0 ||
@@ -305,6 +307,7 @@ type interactCold struct {
 	onWheel            WheelHandler
 	onFocus            func(cx *Cx)
 	onBlur             func(cx *Cx)
+	focusDelegate      *Ref
 	onTextInput        func(cx *Cx, text string)
 	onPaste            func(cx *Cx, ev PasteEvent) bool
 	actionHandlers     []ActionHandler

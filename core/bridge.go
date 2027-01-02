@@ -314,7 +314,21 @@ func (h *appBridgeHandle) RunSync(ctx context.Context, fn func()) error {
 var (
 	_ corebridge.OffscreenScreenshotConfig = (*appBridgeHandle)(nil)
 	_ corebridge.ActivationBridge          = (*appBridgeHandle)(nil)
+	_ corebridge.GeometryBridge            = (*appBridgeHandle)(nil)
 )
+
+func (h *appBridgeHandle) WindowGeometry(window any) (corebridge.WindowGeometryDTO, bool) {
+	if h == nil || h.app == nil {
+		return corebridge.WindowGeometryDTO{}, false
+	}
+	h.app.checkUIThread("App.WindowGeometry")
+	// Closed windows stay readable, so this must not check h.app.isAlive().
+	w, ok := window.(*Window)
+	if !ok || w == nil || w.app != h.app {
+		return corebridge.WindowGeometryDTO{}, false
+	}
+	return w.geometryDTO(), true
+}
 
 // Caller corebridge.DeliverSecondInstance guarantees h != nil && h.app != nil.
 func (h *appBridgeHandle) DeliverSecondInstance(payload corebridge.SecondInstancePayload) bool {
@@ -940,6 +954,7 @@ func (a *App) closeBareWindowCollectPanic(w *Window) any {
 	if w.closed {
 		return nil
 	}
+	w.freezeHeadlessGeometryOnClose()
 	w.closed = true
 	var merged any
 	merged = mergePanic(merged, callRecover(func() { a.cancelSystemOpsByWindow(w, true) }))

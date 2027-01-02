@@ -62,12 +62,23 @@ const FORMAT_RGBA16FLOAT = 5;
 const ALPHA_MODE_OPAQUE = 1;
 const COLOR_SPACE_SRGB = 0;
 const COLOR_SPACE_DISPLAY_P3 = 1;
+const COLOR_SPACE_EXTENDED_LINEAR_SRGB = 2;
 const SYNC_CONFIG_REJECTED = 1;
 const SYNC_CONFIG_RECOVERY_FAILED = 2;
 const COLOR_SPACE = {
   [COLOR_SPACE_SRGB]: "srgb",
   [COLOR_SPACE_DISPLAY_P3]: "display-p3",
 };
+
+function isValidSurfaceColorPair(format, colorSpace) {
+  if (format === FORMAT_BGRA8UNORM || format === FORMAT_RGBA8UNORM) {
+    return colorSpace === COLOR_SPACE_SRGB || colorSpace === COLOR_SPACE_DISPLAY_P3;
+  }
+  if (format === FORMAT_RGBA16FLOAT) {
+    return colorSpace === COLOR_SPACE_EXTENDED_LINEAR_SRGB;
+  }
+  return false;
+}
 const SURFACE_STATUS_OPTIMAL = 1;
 const SURFACE_STATUS_LOST = 5;
 
@@ -1616,20 +1627,23 @@ export function createWebGL2Executor({ canvases, getWasmMemory, preserveDrawingB
     const colorSpace = argDV.getUint32(32, true);
     const surf = surfaces.get(surfH);
     if (!surf) throw new Error(`unknown surface handle: ${surfH}`);
-    if (format !== FORMAT_RGBA8UNORM) {
-      throw new Error(`webgl2 surface supports only rgba8unorm, got format ${format}`);
-    }
     if (alphaMode !== 0 && alphaMode !== ALPHA_MODE_OPAQUE) {
       throw new Error(`webgl2 surface supports only opaque alpha mode, got ${alphaMode}`);
     }
     if (width === 0 || height === 0 || width > maxTexDim || height > maxTexDim) {
       throw new RangeError(`invalid surface dimensions: ${width}x${height}`);
     }
-    const wantCS = COLOR_SPACE[colorSpace];
-    if (!wantCS) {
-      const msg = `unsupported webgl2 surface color space code: ${colorSpace}`;
+    if (!isValidSurfaceColorPair(format, colorSpace)) {
+      const msg = `invalid webgl2 surface format/colorSpace pair: format=${format} colorSpace=${colorSpace}`;
       return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
     }
+    if (format !== FORMAT_RGBA8UNORM) {
+      const msg = format === FORMAT_RGBA16FLOAT
+        ? "webgl2 surface does not support rgba16float HDR presentation"
+        : `webgl2 surface supports only rgba8unorm, got format ${format}`;
+      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
+    }
+    const wantCS = COLOR_SPACE[colorSpace];
     const hasCSProp = "drawingBufferColorSpace" in gl;
     if (!hasCSProp && wantCS !== "srgb") {
       return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, "drawingBufferColorSpace is unavailable");

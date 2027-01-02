@@ -554,9 +554,9 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 
 	// Unrounded Compute allocates no physical side table.
 	mustCompute(t, tree, r1, definiteAvailable(100, 100), Options{RoundingScale: 0})
-	if len(tree.physRects) != 0 || cap(tree.physRects) != 0 || len(tree.physBorders) != 0 || cap(tree.physBorders) != 0 {
+	if len(tree.physGeoms) != 0 || cap(tree.physGeoms) != 0 || len(tree.physBorders) != 0 || cap(tree.physBorders) != 0 {
 		t.Fatalf("scale=0 allocated phys side tables: rects=%d/%d borders=%d/%d",
-			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
+			len(tree.physGeoms), cap(tree.physGeoms), len(tree.physBorders), cap(tree.physBorders))
 	}
 	if len(tree.physEnds) != 0 || cap(tree.physEnds) != 0 {
 		t.Fatalf("scale=0 allocated physEnds: %d/%d", len(tree.physEnds), cap(tree.physEnds))
@@ -614,8 +614,8 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 	// Remove zeroes side-table slots and invalidates accessors.
 	mustCompute(t, tree, r1, definiteAvailable(100, 100), Options{RoundingScale: 1.5})
 	tree.Remove(n)
-	if tree.physRects[n] != (PhysRect{}) || tree.physBorders[n] != (Rect[int32]{}) {
-		t.Fatalf("Remove did not clear phys slots: rect=%+v border=%+v", tree.physRects[n], tree.physBorders[n])
+	if tree.physGeoms[n] != (physNodeGeom{}) || tree.physBorders[n] != (Rect[int32]{}) {
+		t.Fatalf("Remove did not clear phys slots: geom=%+v border=%+v", tree.physGeoms[n], tree.physBorders[n])
 	}
 	if tree.physEnds[n] != (Point[float64]{}) {
 		t.Fatalf("Remove did not clear physEnds: %+v", tree.physEnds[n])
@@ -629,19 +629,19 @@ func TestPhysLifecycleBoundsAndNodeSize(t *testing.T) {
 
 	// Reset keeps capacity and reuses it on rebuild with 0 extra slice growth.
 	tree.Reset()
-	if len(tree.physRects) != 0 || len(tree.physBorders) != 0 || cap(tree.physRects) == 0 || cap(tree.physBorders) == 0 {
+	if len(tree.physGeoms) != 0 || len(tree.physBorders) != 0 || cap(tree.physGeoms) == 0 || cap(tree.physBorders) == 0 {
 		t.Fatalf("Reset did not clear len while preserving cap: rects=%d/%d borders=%d/%d",
-			len(tree.physRects), cap(tree.physRects), len(tree.physBorders), cap(tree.physBorders))
+			len(tree.physGeoms), cap(tree.physGeoms), len(tree.physBorders), cap(tree.physBorders))
 	}
 	if len(tree.physEnds) != 0 || cap(tree.physEnds) == 0 {
 		t.Fatalf("Reset left physEnds at %d/%d", len(tree.physEnds), cap(tree.physEnds))
 	}
-	rectCap, borderCap, endCap := cap(tree.physRects), cap(tree.physBorders), cap(tree.physEnds)
+	rectCap, borderCap, endCap := cap(tree.physGeoms), cap(tree.physBorders), cap(tree.physEnds)
 	rebuilt := tree.NewLeaf(s, nil)
 	mustCompute(t, tree, rebuilt, definiteAvailable(100, 100), Options{RoundingScale: 2})
-	if cap(tree.physRects) != rectCap || cap(tree.physBorders) != borderCap {
+	if cap(tree.physGeoms) != rectCap || cap(tree.physBorders) != borderCap {
 		t.Fatalf("rebuild after Reset reallocated side tables: rects cap %d->%d, borders cap %d->%d",
-			rectCap, cap(tree.physRects), borderCap, cap(tree.physBorders))
+			rectCap, cap(tree.physGeoms), borderCap, cap(tree.physBorders))
 	}
 
 	if cap(tree.physEnds) != endCap {
@@ -1254,7 +1254,7 @@ func TestPhysRootsDisplayNoneAbsoluteAndToolbarOverflow(t *testing.T) {
 }
 
 func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
-	t.Run("absolute_root_display_none_to_flex", func(t *testing.T) {
+	t.Run("absolute_root_display_none_reveal", func(t *testing.T) {
 		tree := NewTree()
 		s := DefaultStyle()
 		s.Position = PositionAbsolute
@@ -1270,8 +1270,11 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		if got, ok := tree.PhysicalBorder(root); !ok || got != (Rect[int32]{}) {
 			t.Fatalf("DisplayNone abs root PhysicalBorder=(%+v, %v), want zero", got, ok)
 		}
-		beforeFinal := tree.nodes[root].final
-		beforeRect, _ := tree.PhysicalRect(root)
+		// A hidden absolute root has no box, so revealing it changes more than
+		// the physical border.
+		if got := tree.Layout(root); got != (Layout{}) {
+			t.Fatalf("DisplayNone abs root Layout = %+v, want zero", got)
+		}
 
 		s.Display = DisplayFlex
 		tree.SetStyle(root, s)
@@ -1280,12 +1283,6 @@ func TestPhysChangedSinceOnPhysicalBorderOnlyChange(t *testing.T) {
 		want := Rect[int32]{Left: 1, Right: 1, Top: 1, Bottom: 1}
 		if got, ok := tree.PhysicalBorder(root); !ok || got != want {
 			t.Fatalf("DisplayFlex abs root PhysicalBorder=(%+v, %v), want %+v", got, ok, want)
-		}
-		if !nodeLayoutBitEq(&tree.nodes[root].final, &beforeFinal) {
-			t.Fatalf("expected identical rounded Layout on abs root border-only reveal (test precondition)")
-		}
-		if afterRect, _ := tree.PhysicalRect(root); afterRect != beforeRect {
-			t.Fatalf("expected identical PhysicalRect (%+v vs %+v)", beforeRect, afterRect)
 		}
 		if !tree.ChangedSince(root, gen1) {
 			t.Fatal("ChangedSince(root, gen1) = false after PhysicalBorder changed 0 -> 1")

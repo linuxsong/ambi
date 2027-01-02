@@ -2128,12 +2128,24 @@ func (t *treeStore) commitStagedTextFieldHosts(stagedStates *map[*TextFieldState
 }
 
 func (t *treeStore) pruneDeadTextFieldHosts() {
+	t.pruneTextFieldHosts(false)
+}
+
+// pruneDeadNodeTextFieldHosts drops only entries whose host RenderNode is dead,
+// preserving committed subscriptions of live nodes whose in-place state swap
+// unwound before PONR.
+func (t *treeStore) pruneDeadNodeTextFieldHosts() {
+	t.pruneTextFieldHosts(true)
+}
+
+func (t *treeStore) pruneTextFieldHosts(keepLiveSwap bool) {
 	if t == nil || len(t.textFieldHosts) == 0 {
 		return
 	}
 	var next map[*TextFieldState]NodeID
 	for st, entry := range t.textFieldHosts {
-		if n := t.arena.resolve(entry.nodeID); n == nil || nodeTextFieldState(n) != st {
+		n := t.arena.resolve(entry.nodeID)
+		if n == nil || (!keepLiveSwap && nodeTextFieldState(n) != st) {
 			continue
 		}
 		if next == nil {

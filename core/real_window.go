@@ -141,6 +141,8 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	pipe.viewScale = 1
 	pipe.verifyIncremental = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
 
+	initState := normalizeInitialWindowState(uint8(opts.State))
+
 	w := &Window{
 		id:       nextWindowID.Add(1),
 		app:      a,
@@ -149,12 +151,21 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		hidden:   opts.Hidden,
 		headless: false,
 		meta: windowMeta{
-			title:          opts.Title,
-			minSize:        Size{Width: minW, Height: minH},
-			maxSize:        Size{Width: maxW, Height: maxH},
-			onActiveChange: opts.OnActiveChange,
-			onCloseRequest: opts.OnCloseRequest,
-			onClosed:       opts.OnClosed,
+			title:            opts.Title,
+			minSize:          Size{Width: minW, Height: minH},
+			maxSize:          Size{Width: maxW, Height: maxH},
+			onActiveChange:   opts.OnActiveChange,
+			onGeometryChange: opts.OnGeometryChange,
+			onCloseRequest:   opts.OnCloseRequest,
+			onClosed:         opts.OnClosed,
+			geometry: windowGeometryState{
+				normalSize: Size{Width: initW, Height: initH},
+				tuple: windowStateTuple{
+					state:            WindowStateNormal,
+					lastNonMinimized: WindowStateNormal,
+					preFullScreen:    WindowStateNormal,
+				},
+			},
 		},
 		env: newWindowEnvValues(a, WindowInsets{}, 1, false),
 	}
@@ -183,6 +194,8 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		MaxHeight: maxH,
 		Resizable: !opts.FixedSize,
 		Hidden:    opts.Hidden,
+		State:     platform.WindowState(initState),
+		Placement: opts.Placement,
 	}
 	if opts.Parent != nil {
 		platOpts.Parent = opts.Parent.plat
@@ -254,6 +267,10 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 
 	wh.surface = surf
+	if wh.openingAborted() {
+		return nil, errWindowClosedDuringOpen
+	}
+	w.syncNativeGeometry(true)
 	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
 	}
@@ -496,6 +513,10 @@ func (wh *realWindowHost) handleClosed() {
 
 	snapGen := h.winOpenGen
 
+	geomPanic := callRecover(func() {
+		w.syncNativeGeometry(false)
+	})
+
 	// ADR-066 paired active-change notification before closing if previously active
 	// (including reentrant close triggered during setActive(false) before notify).
 	// Isolate panics so Surface release and destroyCore ALWAYS execute and never
@@ -514,7 +535,7 @@ func (wh *realWindowHost) handleClosed() {
 	// Surface-first release (respecting DeferredDestroy and X11 Abandon).
 	// Isolate panics so destroyCore ALWAYS executes and advances wh.state to realWinClosed.
 	surfacePanic := callRecover(wh.releaseSurfaceWithDeferredDestroy)
-	priorPanic := mergePanic(activePanic, surfacePanic)
+	priorPanic := mergePanic(mergePanic(geomPanic, activePanic), surfacePanic)
 
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
@@ -678,28 +699,39 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 		return
 	}
 	p := wh.win.pipeline
-	changed := false
+	widthChanged := false
+	heightChanged := false
 	scaleChanged := false
 	if width > 0 && isFinite(width) && p.viewWidth != width {
 		p.viewWidth = width
-		changed = true
+		widthChanged = true
 	}
 	if height > 0 && isFinite(height) && p.viewHeight != height {
 		p.viewHeight = height
-		changed = true
+		heightChanged = true
 	}
 	ns := normalizeScale(scale)
 	if p.viewScale != ns {
 		p.viewScale = ns
 		scaleChanged = true
-		changed = true
 	}
+	physicalChanged := false
 	physW, physH := snapshotWindowPhysSize(pw, p.viewWidth, p.viewHeight, p.viewScale)
 	if physW != wh.physWidth || physH != wh.physHeight {
 		wh.physWidth, wh.physHeight = physW, physH
 		p.physWidth, p.physHeight = physW, physH
 		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
-		changed = true
+		physicalChanged = true
+	}
+	logicalOrScaleChanged := widthChanged || heightChanged || scaleChanged
+	changed := logicalOrScaleChanged || physicalChanged
+
+	geometryChanged := wh.win.syncNativeGeometry(true)
+	if !wh.canDispatchEvent() {
+		return
+	}
+	if logicalOrScaleChanged || geometryChanged {
+		wh.win.markGeometryChanged()
 	}
 	if !changed {
 		return
@@ -721,6 +753,35 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 	})
 }
 
+func (wh *realWindowHost) handleStateChanged() {
+	if !wh.canDispatchEvent() {
+		return
+	}
+	idleProbeRecordExternal(idleExtResizeMove)
+	changed := wh.win.syncNativeGeometry(true)
+	if !wh.canDispatchEvent() {
+		return
+	}
+	if changed {
+		wh.win.markGeometryChanged()
+	}
+}
+
+func (wh *realWindowHost) handleMoved() {
+	if !wh.canDispatchEvent() {
+		return
+	}
+	idleProbeRecordExternal(idleExtResizeMove)
+	// Sample Placement() immediately on the existing platform Moved callback.
+	// On X11, MapNotify/_NET_FRAME_EXTENTS may silently refresh backend cache
+	// without emitting Moved (ADR-066 §4.6, FOLLOWUPS #56).
+	wh.win.syncNativeGeometry(false)
+	if !wh.canDispatchEvent() {
+		return
+	}
+	wh.win.markGeometryChanged()
+}
+
 func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 	if !wh.canDispatchEvent() {
 		return
@@ -729,6 +790,13 @@ func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 	// VisibilityChanged ONLY updates the platform confirmation phase platVisible;
 	// it never writes back to Window.hidden (H2 single source of truth).
 	wh.platVisible = visible
+	geometryChanged := wh.win.syncNativeGeometry(visible)
+	if !wh.canDispatchEvent() {
+		return
+	}
+	if geometryChanged {
+		wh.win.markGeometryChanged()
+	}
 	if !visible {
 		return
 	}
@@ -928,15 +996,11 @@ func (h *realWindowHandler) canDispatchExternalEvent() bool {
 }
 
 func (h *realWindowHandler) StateChanged() {
-	if h.canDispatchExternalEvent() {
-		idleProbeRecordExternal(idleExtResizeMove)
-	}
+	h.host.handleStateChanged()
 }
 
 func (h *realWindowHandler) Moved() {
-	if h.canDispatchExternalEvent() {
-		idleProbeRecordExternal(idleExtResizeMove)
-	}
+	h.host.handleMoved()
 }
 
 func (h *realWindowHandler) TitleBarChanged() {}

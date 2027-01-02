@@ -3,11 +3,13 @@ package core
 import (
 	"context"
 	"errors"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -3858,4 +3860,1148 @@ func TestRealHostProcessGlobalSubmitIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runWithPlatform: %v", err)
 	}
+}
+
+type fakeGeometryRealWindow struct {
+	*fakeRealWindow
+
+	state           platform.WindowState
+	normalW         float32
+	normalH         float32
+	placement       string
+	stateCalls      int
+	normalSizeCalls int
+	placementCalls  int
+
+	setSizeCalls       []Size
+	setMaximizedCalls  []bool
+	setFullScreenCalls []bool
+	minimizeCalls      int
+	toggleMaxCalls     int
+
+	onState         func(*fakeGeometryRealWindow) platform.WindowState
+	onNormalSize    func(*fakeGeometryRealWindow) (float32, float32)
+	onPlacement     func(*fakeGeometryRealWindow) string
+	onSetMaximized  func(*fakeGeometryRealWindow, bool)
+	onSetFullScreen func(*fakeGeometryRealWindow, bool)
+	onMinimize      func(*fakeGeometryRealWindow)
+	onToggleMax     func(*fakeGeometryRealWindow)
+}
+
+func newFakeGeometryRealWindow(plat *fakeRealPlatform, opts platform.WindowOptions, h platform.Handler) *fakeGeometryRealWindow {
+	return &fakeGeometryRealWindow{
+		fakeRealWindow: &fakeRealWindow{
+			plat:   plat,
+			opts:   opts,
+			h:      h,
+			width:  opts.Width,
+			height: opts.Height,
+			scale:  1,
+		},
+		state:     opts.State,
+		normalW:   opts.Width,
+		normalH:   opts.Height,
+		placement: opts.Placement,
+	}
+}
+
+func (w *fakeGeometryRealWindow) SetSize(width, height float32) {
+	w.setSizeCalls = append(w.setSizeCalls, Size{Width: width, Height: height})
+}
+
+func (w *fakeGeometryRealWindow) NormalSize() (float32, float32) {
+	w.normalSizeCalls++
+	if w.onNormalSize != nil {
+		return w.onNormalSize(w)
+	}
+	return w.normalW, w.normalH
+}
+
+func (w *fakeGeometryRealWindow) State() platform.WindowState {
+	w.stateCalls++
+	if w.onState != nil {
+		return w.onState(w)
+	}
+	return w.state
+}
+
+func (w *fakeGeometryRealWindow) SetMaximized(maximized bool) {
+	w.setMaximizedCalls = append(w.setMaximizedCalls, maximized)
+	if w.onSetMaximized != nil {
+		w.onSetMaximized(w, maximized)
+	}
+}
+
+func (w *fakeGeometryRealWindow) SetFullScreen(fullScreen bool) {
+	w.setFullScreenCalls = append(w.setFullScreenCalls, fullScreen)
+	if w.onSetFullScreen != nil {
+		w.onSetFullScreen(w, fullScreen)
+	}
+}
+
+func (w *fakeGeometryRealWindow) Placement() string {
+	w.placementCalls++
+	if w.onPlacement != nil {
+		return w.onPlacement(w)
+	}
+	return w.placement
+}
+
+func (w *fakeGeometryRealWindow) Minimize() {
+	w.minimizeCalls++
+	if w.onMinimize != nil {
+		w.onMinimize(w)
+	}
+}
+
+func (w *fakeGeometryRealWindow) ToggleMaximize() {
+	w.toggleMaxCalls++
+	if w.onToggleMax != nil {
+		w.onToggleMax(w)
+	}
+}
+
+type fakeGeometryBufferRealWindow struct {
+	*fakeGeometryRealWindow
+}
+
+func (w *fakeGeometryBufferRealWindow) BufferSize() (int, int) {
+	w.bufSizeCalls++
+	return w.bufW, w.bufH
+}
+
+type fakeGeometrySizeLimitsRealWindow struct {
+	*fakeGeometryRealWindow
+	setLimitsCalls [][4]float32
+	onSetLimits    func(*fakeGeometrySizeLimitsRealWindow, float32, float32, float32, float32)
+}
+
+func (w *fakeGeometrySizeLimitsRealWindow) SetSizeLimits(minW, minH, maxW, maxH float32) {
+	w.setLimitsCalls = append(w.setLimitsCalls, [4]float32{minW, minH, maxW, maxH})
+	if w.onSetLimits != nil {
+		w.onSetLimits(w, minW, minH, maxW, maxH)
+	}
+}
+
+type fakePlainStateRealWindow struct {
+	*fakeRealWindow
+	minimizeCalls  int
+	toggleMaxCalls int
+}
+
+func (w *fakePlainStateRealWindow) Minimize()       { w.minimizeCalls++ }
+func (w *fakePlainStateRealWindow) ToggleMaximize() { w.toggleMaxCalls++ }
+
+func TestInitialWindowStateNormalization(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       WindowState
+		want      WindowState
+		placement string
+	}{
+		{name: "normal", raw: WindowStateNormal, want: WindowStateNormal, placement: ""},
+		{name: "maximized", raw: WindowStateMaximized, want: WindowStateMaximized, placement: "mac:v1:opaque"},
+		{name: "fullscreen", raw: WindowStateFullScreen, want: WindowStateFullScreen, placement: "corrupt:@@@"},
+		{name: "minimized_to_normal", raw: WindowStateMinimized, want: WindowStateNormal, placement: "win:v1:data"},
+		{name: "unknown_to_normal", raw: WindowState(99), want: WindowStateNormal, placement: "x11:v1:raw"},
+	}
+
+	for _, tc := range cases {
+		t.Run("headless/"+tc.name, func(t *testing.T) {
+			hc := newHeadlessCore(corebridge.HeadlessConfig{
+				Width:  400,
+				Height: 300,
+				State:  uint8(tc.raw),
+				Root:   Div(),
+			})
+			defer hc.Close()
+			if got := hc.win.State(); got != tc.want {
+				t.Fatalf("headless initial State() = %v, want %v", got, tc.want)
+			}
+			wantTuple := windowStateTuple{
+				state:            tc.want,
+				lastNonMinimized: tc.want,
+				preFullScreen:    WindowStateNormal,
+			}
+			if hc.win.meta.geometry.tuple != wantTuple {
+				t.Fatalf("headless initial tuple = %+v, want %+v", hc.win.meta.geometry.tuple, wantTuple)
+			}
+		})
+
+		t.Run("native/"+tc.name, func(t *testing.T) {
+			plat := newFakeRealPlatform()
+			gpuBE := &fakeGPUBackend{}
+			var gotOpts platform.WindowOptions
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				gotOpts = opts
+				return newFakeGeometryRealWindow(plat, opts, h), nil
+			}
+			err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				w, err := a.OpenWindow(WindowOptions{
+					Width:     500,
+					Height:    360,
+					State:     tc.raw,
+					Placement: tc.placement,
+				}, Div())
+				if err != nil {
+					return err
+				}
+				if gotOpts.State != platform.WindowState(tc.want) {
+					t.Fatalf("platform.WindowOptions.State = %v, want %v", gotOpts.State, tc.want)
+				}
+				if gotOpts.Placement != tc.placement {
+					t.Fatalf("platform.WindowOptions.Placement = %q, want %q", gotOpts.Placement, tc.placement)
+				}
+				if w.State() != tc.want {
+					t.Fatalf("sampled native State() = %v, want %v", w.State(), tc.want)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+		})
+	}
+}
+
+func TestOpenWindowGeometrySampling(t *testing.T) {
+	t.Run("samples_before_open_without_notifying", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var notifyCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw := newFakeGeometryRealWindow(plat, opts, h)
+			gw.state = platform.WindowStateMaximized
+			gw.normalW, gw.normalH = 900, 700
+			gw.placement = "mac:v1:opened"
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{
+				Width:            640,
+				Height:           480,
+				OnGeometryChange: func(*Cx) { notifyCalls++ },
+			}, Div())
+			if err != nil {
+				return err
+			}
+			if w.State() != WindowStateMaximized {
+				t.Fatalf("State() = %v, want Maximized", w.State())
+			}
+			gb := corebridge.AppBridge(a).(corebridge.GeometryBridge)
+			dto, ok := gb.WindowGeometry(w)
+			want := corebridge.WindowGeometryDTO{
+				Placement:    "mac:v1:opened",
+				NormalWidth:  900,
+				NormalHeight: 700,
+				State:        uint8(WindowStateMaximized),
+			}
+			if !ok || dto != want {
+				t.Fatalf("DTO = (%+v, %v), want (%+v, true)", dto, ok, want)
+			}
+			plat.drainPosts()
+			if notifyCalls != 0 {
+				t.Fatalf("open sampling must not notify OnGeometryChange, got %d", notifyCalls)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("abort_during_open_sampling_closed_and_terminate", func(t *testing.T) {
+		for _, mode := range []string{"closed_in_placement", "terminate_in_normal_size"} {
+			t.Run(mode, func(t *testing.T) {
+				plat := newFakeRealPlatform()
+				gpuBE := &fakeGPUBackend{}
+				var notifyCalls int
+				var gw *fakeGeometryRealWindow
+				plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+					gw = newFakeGeometryRealWindow(plat, opts, h)
+					if mode == "closed_in_placement" {
+						gw.onPlacement = func(f *fakeGeometryRealWindow) string {
+							f.h.Closed()
+							return "discarded"
+						}
+					} else {
+						gw.onNormalSize = func(*fakeGeometryRealWindow) (float32, float32) {
+							plat.getAppHandler().Terminate()
+							return 999, 888
+						}
+					}
+					return gw, nil
+				}
+				app := NewApp()
+				err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+					w, err := a.OpenWindow(WindowOptions{
+						Width:            640,
+						Height:           480,
+						OnGeometryChange: func(*Cx) { notifyCalls++ },
+					}, Div())
+					if !errors.Is(err, errWindowClosedDuringOpen) || w != nil {
+						t.Fatalf("OpenWindow = (%v, %v), want (nil, %v)", w, err, errWindowClosedDuringOpen)
+					}
+					if len(a.Windows()) != 0 {
+						t.Fatalf("aborted open leaked window: %d", len(a.Windows()))
+					}
+					if len(gpuBE.surfaces) != 1 || gpuBE.surfaces[0].closeCnt != 1 {
+						t.Fatalf("aborted open must release surface: surfaces=%d", len(gpuBE.surfaces))
+					}
+					if gw.closeCnt != 1 {
+						t.Fatalf("aborted open must close native window, closeCnt=%d", gw.closeCnt)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("runWithPlatform: %v", err)
+				}
+				if notifyCalls != 0 {
+					t.Fatalf("aborted open notified %d times", notifyCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("plain_window_without_geometry_capability_falls_back_to_viewport", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			return &fakeRealWindow{plat: plat, opts: opts, h: h, width: 720, height: 540, scale: 1}, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{
+				Width:     640,
+				Height:    480,
+				State:     WindowStateMaximized,
+				Placement: "ignored:by:plain",
+			}, Div())
+			if err != nil {
+				return err
+			}
+			if w.State() != WindowStateNormal {
+				t.Fatalf("plain window State() = %v, want Normal", w.State())
+			}
+			dto, ok := corebridge.AppBridge(a).(corebridge.GeometryBridge).WindowGeometry(w)
+			want := corebridge.WindowGeometryDTO{
+				Placement:    "",
+				NormalWidth:  720,
+				NormalHeight: 540,
+				State:        uint8(WindowStateNormal),
+			}
+			if !ok || dto != want {
+				t.Fatalf("plain window DTO = (%+v, %v), want (%+v, true)", dto, ok, want)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("invalid_native_state_enum_normalizes_to_normal", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw := newFakeGeometryRealWindow(plat, opts, h)
+			gw.state = platform.WindowState(99)
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{Width: 640, Height: 480}, Div())
+			if err != nil {
+				return err
+			}
+			if w.State() != WindowStateNormal {
+				t.Fatalf("invalid native state 99 normalized to %v, want Normal", w.State())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+}
+
+// TestHiddenInitialStateTransition verifies the documented a1 -> a2 transition
+// state T2 (A5, ADR-066 §4.6, D2575):
+//   - a1 leaves internal/platform/** untouched and does not seed confirmed state
+//     from WindowOptions.State.
+//   - When an initially Hidden window requesting Maximized or FullScreen is
+//     closed before first show while the backend still reports Normal, core
+//     reports State() == Normal and DTO.State == Normal.
+//   - Exit condition: in M2.4-pre2-a2, desktop backends return normalized restore
+//     state prior to first show.
+func TestHiddenInitialStateTransition(t *testing.T) {
+	for _, reqState := range []WindowState{WindowStateMaximized, WindowStateFullScreen} {
+		t.Run(reqState.String(), func(t *testing.T) {
+			plat := newFakeRealPlatform()
+			gpuBE := &fakeGPUBackend{}
+			var gotOpts platform.WindowOptions
+			var notifyCalls int
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				gotOpts = opts
+				gw := newFakeGeometryRealWindow(plat, opts, h)
+				// Simulate current pre-a2 backend reporting Normal before first show.
+				gw.state = platform.WindowStateNormal
+				return gw, nil
+			}
+			app := NewApp()
+			var win *Window
+			err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				var werr error
+				win, werr = a.OpenWindow(WindowOptions{
+					Width:            700,
+					Height:           500,
+					Hidden:           true,
+					State:            reqState,
+					OnGeometryChange: func(*Cx) { notifyCalls++ },
+				}, Div())
+				if werr != nil {
+					return werr
+				}
+				if !gotOpts.Hidden || gotOpts.State != platform.WindowState(reqState) {
+					t.Fatalf("platOpts = {Hidden:%v State:%v}, want {true %v}", gotOpts.Hidden, gotOpts.State, reqState)
+				}
+				if win.State() != WindowStateNormal {
+					t.Fatalf("T2 violation: core must not seed requested %v before backend confirmation, got %v", reqState, win.State())
+				}
+				win.Close()
+				dto, ok := corebridge.AppBridge(a).(corebridge.GeometryBridge).WindowGeometry(win)
+				want := corebridge.WindowGeometryDTO{
+					NormalWidth:  700,
+					NormalHeight: 500,
+					State:        uint8(WindowStateNormal),
+				}
+				if !ok || dto != want {
+					t.Fatalf("pre-show closed DTO = (%+v, %v), want (%+v, true)", dto, ok, want)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatform: %v", err)
+			}
+			if notifyCalls != 0 {
+				t.Fatalf("hidden open+close must not notify OnGeometryChange, got %d", notifyCalls)
+			}
+		})
+	}
+}
+
+func TestNativeGeometryEvents(t *testing.T) {
+	t.Run("resized_state_only_and_physical_only_and_logical_change", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryBufferRealWindow
+		var notifyCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			base := newFakeGeometryRealWindow(plat, opts, h)
+			base.bufW, base.bufH = 640, 480
+			gw = &fakeGeometryBufferRealWindow{fakeGeometryRealWindow: base}
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{
+				Width:            640,
+				Height:           480,
+				OnGeometryChange: func(*Cx) { notifyCalls++ },
+			}, Div().Style(NewStyle().Width(100).Height(80).Build()))
+			if err != nil {
+				return err
+			}
+			// Initial frame establishes clean baseline.
+			gw.h.Frame(platform.FrameInfo{})
+			plat.drainPosts()
+			surf := gpuBE.surfaces[0]
+			cfgBefore := surf.configureCnt
+			layoutsBefore := w.pipeline.counters.Layouts
+
+			// 1. Same logical & physical size, only native state changed:
+			//    must sample BEFORE !changed early exit, notify once, and skip layout dirtying.
+			gw.state = platform.WindowStateMaximized
+			gw.h.Resized(640, 480, 1)
+			plat.drainPosts()
+			if w.State() != WindowStateMaximized {
+				t.Fatalf("State() = %v, want Maximized", w.State())
+			}
+			if notifyCalls != 1 {
+				t.Fatalf("state-only Resized notifyCalls = %d, want 1", notifyCalls)
+			}
+			if w.pipeline.counters.Layouts != layoutsBefore {
+				t.Fatalf("state-only Resized dirtied layout: %d -> %d", layoutsBefore, w.pipeline.counters.Layouts)
+			}
+
+			// 2. Physical buffer size changed only (logical size, scale, geometry snapshot unchanged):
+			//    must NOT notify OnGeometryChange, but MUST reconfigure Surface on next frame.
+			gw.bufW, gw.bufH = 1280, 960
+			gw.h.Resized(640, 480, 1)
+			plat.drainPosts()
+			if notifyCalls != 1 {
+				t.Fatalf("physical-only Resized unexpectedly notified: %d", notifyCalls)
+			}
+			gw.h.Frame(platform.FrameInfo{})
+			if surf.configureCnt != cfgBefore+1 || surf.lastCfgW != 1280 || surf.lastCfgH != 960 {
+				t.Fatalf("physical-only Resized did not reconfigure surface: cnt=%d (%dx%d)",
+					surf.configureCnt, surf.lastCfgW, surf.lastCfgH)
+			}
+
+			// 3. Logical size change notifies even when geometry NormalSize/State/Placement stay equal.
+			gw.h.Resized(720, 500, 1)
+			plat.drainPosts()
+			if notifyCalls != 2 {
+				t.Fatalf("logical Resized notifyCalls = %d, want 2", notifyCalls)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("state_changed_moved_and_visibility_events", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryRealWindow
+		var notifyCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw = newFakeGeometryRealWindow(plat, opts, h)
+			gw.placement = "p0"
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{
+				Width:            640,
+				Height:           480,
+				OnGeometryChange: func(*Cx) { notifyCalls++ },
+			}, Div())
+			if err != nil {
+				return err
+			}
+			gb := corebridge.AppBridge(a).(corebridge.GeometryBridge)
+
+			// StateChanged with no actual change -> 0 notifications.
+			gw.h.StateChanged()
+			plat.drainPosts()
+			if notifyCalls != 0 {
+				t.Fatalf("unchanged StateChanged notified %d times", notifyCalls)
+			}
+
+			// StateChanged with FullScreen -> notifies once.
+			gw.state = platform.WindowStateFullScreen
+			gw.h.StateChanged()
+			plat.drainPosts()
+			if w.State() != WindowStateFullScreen || notifyCalls != 1 {
+				t.Fatalf("StateChanged: state=%v notify=%d, want FullScreen/1", w.State(), notifyCalls)
+			}
+
+			// Moved samples Placement() with sampleState=false and always notifies (even if placement unchanged).
+			gw.state = platform.WindowStateNormal // must NOT be sampled by Moved
+			gw.h.Moved()
+			plat.drainPosts()
+			if w.State() != WindowStateFullScreen {
+				t.Fatalf("Moved must not sample State, got %v", w.State())
+			}
+			if notifyCalls != 2 {
+				t.Fatalf("Moved with unchanged placement must still notify: got %d, want 2", notifyCalls)
+			}
+			gw.placement = "p1"
+			gw.h.Moved()
+			plat.drainPosts()
+			if dto, _ := gb.WindowGeometry(w); dto.Placement != "p1" || notifyCalls != 3 {
+				t.Fatalf("Moved updated placement=%q notify=%d, want p1/3", dto.Placement, notifyCalls)
+			}
+
+			// VisibilityChanged(false): sampleState=false, does not mutate Window.hidden, notifies on placement change.
+			gw.placement = "p2"
+			gw.h.VisibilityChanged(false)
+			plat.drainPosts()
+			if w.hidden || w.State() != WindowStateFullScreen || notifyCalls != 4 {
+				t.Fatalf("VisibilityChanged(false): hidden=%v state=%v notify=%d", w.hidden, w.State(), notifyCalls)
+			}
+
+			// VisibilityChanged(true): sampleState=true, updates State to Normal, does not mutate Window.hidden.
+			gw.state = platform.WindowStateNormal
+			gw.h.VisibilityChanged(true)
+			plat.drainPosts()
+			if w.hidden || w.State() != WindowStateNormal || notifyCalls != 5 {
+				t.Fatalf("VisibilityChanged(true): hidden=%v state=%v notify=%d", w.hidden, w.State(), notifyCalls)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("reentrant_close_during_sampling_discards_local_and_suppresses_notify", func(t *testing.T) {
+		for _, event := range []string{"Resized", "StateChanged", "Moved", "VisibilityChanged"} {
+			t.Run(event, func(t *testing.T) {
+				plat := newFakeRealPlatform()
+				gpuBE := &fakeGPUBackend{}
+				var gw *fakeGeometryRealWindow
+				var notifyCalls int
+				plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+					gw = newFakeGeometryRealWindow(plat, opts, h)
+					gw.state = platform.WindowStateMaximized
+					gw.normalW, gw.normalH = 800, 600
+					gw.placement = "before"
+					return gw, nil
+				}
+				err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+					w, err := a.OpenWindow(WindowOptions{
+						Width:            640,
+						Height:           480,
+						OnGeometryChange: func(*Cx) { notifyCalls++ },
+					}, Div())
+					if err != nil {
+						return err
+					}
+					armed := true
+					gw.onPlacement = func(f *fakeGeometryRealWindow) string {
+						if armed {
+							armed = false
+							// During reentrant close, freeze a distinct valid value, then return stale outer value.
+							f.normalW, f.normalH = 777, 555
+							f.placement = "frozen-at-close"
+							f.h.Closed()
+							return "stale-outer-must-be-discarded"
+						}
+						return f.placement
+					}
+					gw.state = platform.WindowStateNormal
+					switch event {
+					case "Resized":
+						gw.h.Resized(900, 700, 1)
+					case "StateChanged":
+						gw.h.StateChanged()
+					case "Moved":
+						gw.h.Moved()
+					case "VisibilityChanged":
+						gw.h.VisibilityChanged(true)
+					}
+					plat.drainPosts()
+					if !w.Closed() {
+						t.Fatal("expected reentrant close to close window")
+					}
+					dto, ok := corebridge.AppBridge(a).(corebridge.GeometryBridge).WindowGeometry(w)
+					want := corebridge.WindowGeometryDTO{
+						Placement:    "frozen-at-close",
+						NormalWidth:  777,
+						NormalHeight: 555,
+						State:        uint8(WindowStateMaximized),
+					}
+					if !ok || dto != want {
+						t.Fatalf("%s reentrant close DTO = (%+v, %v), want (%+v, true)", event, dto, ok, want)
+					}
+					if notifyCalls != 0 {
+						t.Fatalf("%s reentrant close must not notify OnGeometryChange, got %d", event, notifyCalls)
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatalf("runWithPlatform: %v", err)
+				}
+			})
+		}
+	})
+}
+
+func TestInvalidNormalSizeKeepsLast(t *testing.T) {
+	plat := newFakeRealPlatform()
+	gpuBE := &fakeGPUBackend{}
+	var gw *fakeGeometryRealWindow
+	var notifyCalls int
+	plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+		gw = newFakeGeometryRealWindow(plat, opts, h)
+		gw.normalW, gw.normalH = 800, 600
+		return gw, nil
+	}
+	err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+		w, err := a.OpenWindow(WindowOptions{
+			Width:            640,
+			Height:           480,
+			OnGeometryChange: func(*Cx) { notifyCalls++ },
+		}, Div())
+		if err != nil {
+			return err
+		}
+		gb := corebridge.AppBridge(a).(corebridge.GeometryBridge)
+
+		nan := float32(math.NaN())
+		posInf := float32(math.Inf(1))
+		negInf := float32(math.Inf(-1))
+		invalidPairs := [][2]float32{
+			{0, 600},
+			{800, 0},
+			{-10, 600},
+			{800, -5},
+			{900, nan},
+			{nan, 700},
+			{posInf, 600},
+			{900, negInf},
+		}
+		for _, pair := range invalidPairs {
+			gw.normalW, gw.normalH = pair[0], pair[1]
+			gw.h.StateChanged()
+			plat.drainPosts()
+			dto, ok := gb.WindowGeometry(w)
+			if !ok || dto.NormalWidth != 800 || dto.NormalHeight != 600 {
+				t.Fatalf("invalid NormalSize %v corrupted saved pair to (%v, %v)", pair, dto.NormalWidth, dto.NormalHeight)
+			}
+			if notifyCalls != 0 {
+				t.Fatalf("invalid NormalSize %v should not notify, got %d", pair, notifyCalls)
+			}
+		}
+
+		// Valid pair updates both dimensions and notifies once.
+		gw.normalW, gw.normalH = 1024, 768
+		gw.h.StateChanged()
+		plat.drainPosts()
+		dto, ok := gb.WindowGeometry(w)
+		if !ok || dto.NormalWidth != 1024 || dto.NormalHeight != 768 || notifyCalls != 1 {
+			t.Fatalf("valid NormalSize update: dto=%+v ok=%v notify=%d", dto, ok, notifyCalls)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("runWithPlatform: %v", err)
+	}
+}
+
+func TestWindowGeometryCloseFreeze(t *testing.T) {
+	t.Run("active_window_freezes_before_deactivate_and_preserves_confirmed_state", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryRealWindow
+		var win *Window
+		var gb corebridge.GeometryBridge
+		var activeDeactivateDTO corebridge.WindowGeometryDTO
+		var activeDeactivateOK bool
+		var sawDeactivate, sawClosed bool
+		var notifyCalls int
+
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw = newFakeGeometryRealWindow(plat, opts, h)
+			gw.state = platform.WindowStateMaximized
+			gw.normalW, gw.normalH = 800, 600
+			gw.placement = "initial"
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			gb = corebridge.AppBridge(a).(corebridge.GeometryBridge)
+			var werr error
+			win, werr = a.OpenWindow(WindowOptions{
+				Width:  640,
+				Height: 480,
+				OnActiveChange: func(_ *Cx, active bool) {
+					if !active {
+						sawDeactivate = true
+						activeDeactivateDTO, activeDeactivateOK = gb.WindowGeometry(win)
+					}
+				},
+				OnGeometryChange: func(*Cx) { notifyCalls++ },
+				OnClosed:         func() { sawClosed = true },
+			}, Div())
+			if werr != nil {
+				return werr
+			}
+			gw.h.FocusChanged(true)
+
+			// Simulate backend teardown changing State() to Normal while refreshing NormalSize/Placement.
+			gw.state = platform.WindowStateNormal
+			gw.normalW, gw.normalH = 910, 620
+			gw.placement = "win:v1:frozen"
+			win.Close()
+			plat.drainPosts()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		want := corebridge.WindowGeometryDTO{
+			Placement:    "win:v1:frozen",
+			NormalWidth:  910,
+			NormalHeight: 620,
+			State:        uint8(WindowStateMaximized),
+		}
+		if !sawDeactivate || !activeDeactivateOK || activeDeactivateDTO != want {
+			t.Fatalf("OnActiveChange(false) DTO = (%+v, %v, saw=%v), want (%+v, true, true)",
+				activeDeactivateDTO, activeDeactivateOK, sawDeactivate, want)
+		}
+		if !sawClosed || notifyCalls != 0 {
+			t.Fatalf("sawClosed=%v notifyCalls=%d, want true/0", sawClosed, notifyCalls)
+		}
+		if win.State() != WindowStateMaximized {
+			t.Fatalf("closed State() = %v, want Maximized", win.State())
+		}
+	})
+
+	t.Run("active_window_close_sampling_panic_still_deactivates_releases_surface_and_destroys_core", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryRealWindow
+		var win *Window
+		var deactivateCalls, closedCalls, notifyCalls int
+
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw = newFakeGeometryRealWindow(plat, opts, h)
+			gw.state = platform.WindowStateMaximized
+			gw.normalW, gw.normalH = 800, 600
+			gw.placement = "kept-before-panic"
+			return gw, nil
+		}
+		app := NewApp()
+		var gotPanic any
+		func() {
+			defer func() { gotPanic = recover() }()
+			_ = app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+				var werr error
+				win, werr = a.OpenWindow(WindowOptions{
+					Width:  640,
+					Height: 480,
+					OnActiveChange: func(_ *Cx, active bool) {
+						if !active {
+							deactivateCalls++
+						}
+					},
+					OnGeometryChange: func(*Cx) { notifyCalls++ },
+					OnClosed:         func() { closedCalls++ },
+				}, Div())
+				if werr != nil {
+					return werr
+				}
+				gw.h.FocusChanged(true)
+				if !win.Active() {
+					t.Fatal("expected active window before close")
+				}
+				gw.normalW, gw.normalH = 999, 888
+				gw.onPlacement = func(*fakeGeometryRealWindow) string {
+					panic("close-geometry-sample-boom")
+				}
+				win.Close()
+				return nil
+			})
+		}()
+
+		if gotPanic != "close-geometry-sample-boom" {
+			t.Fatalf("recovered panic = %#v, want close-geometry-sample-boom", gotPanic)
+		}
+		if deactivateCalls != 1 || win.Active() {
+			t.Fatalf("active cleanup skipped on geomPanic: deactivateCalls=%d active=%v", deactivateCalls, win.Active())
+		}
+		if len(gpuBE.surfaces) != 1 || gpuBE.surfaces[0].closeCnt != 1 {
+			t.Fatalf("surface release skipped on geomPanic: surfaces=%d", len(gpuBE.surfaces))
+		}
+		if !win.Closed() || win.host.state != realWinClosed || len(app.Windows()) != 0 {
+			t.Fatalf("destroyCore incomplete: closed=%v state=%v wins=%d", win.Closed(), win.host.state, len(app.Windows()))
+		}
+		if closedCalls != 0 || notifyCalls != 0 {
+			t.Fatalf("priorPanic must skip OnClosed and never notify geometry: closed=%d notify=%d", closedCalls, notifyCalls)
+		}
+		dto, ok := corebridge.AppBridge(app).(corebridge.GeometryBridge).WindowGeometry(win)
+		want := corebridge.WindowGeometryDTO{
+			Placement:    "kept-before-panic",
+			NormalWidth:  800,
+			NormalHeight: 600,
+			State:        uint8(WindowStateMaximized),
+		}
+		if !ok || dto != want {
+			t.Fatalf("panicking close sampling corrupted previous snapshot: got (%+v, %v), want (%+v, true)", dto, ok, want)
+		}
+	})
+
+	t.Run("stopping_shutdown_close_still_samples_via_acquire_window_outbound", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryRealWindow
+		var win *Window
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw = newFakeGeometryRealWindow(plat, opts, h)
+			gw.state = platform.WindowStateMaximized
+			gw.normalW, gw.normalH = 800, 600
+			gw.placement = "before-shutdown"
+			return gw, nil
+		}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var werr error
+			win, werr = a.OpenWindow(WindowOptions{Width: 640, Height: 480}, Div())
+			if werr != nil {
+				return werr
+			}
+			// Update backend values just before shutdown teardown runs under hostStopping.
+			gw.normalW, gw.normalH = 950, 650
+			gw.placement = "at-stopping-close"
+			plat.getAppHandler().Terminate()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		dto, ok := corebridge.AppBridge(app).(corebridge.GeometryBridge).WindowGeometry(win)
+		want := corebridge.WindowGeometryDTO{
+			Placement:    "at-stopping-close",
+			NormalWidth:  950,
+			NormalHeight: 650,
+			State:        uint8(WindowStateMaximized),
+		}
+		if !ok || dto != want {
+			t.Fatalf("stopping close DTO = (%+v, %v), want (%+v, true)", dto, ok, want)
+		}
+	})
+
+	t.Run("bare_headless_window_close_freezes_derived_normal_size", func(t *testing.T) {
+		app := NewApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.viewWidth = 1000
+		pipe.viewHeight = 800
+		w := &Window{
+			id:       nextWindowID.Add(1),
+			app:      app,
+			pipeline: pipe,
+			headless: true,
+			meta: windowMeta{
+				minSize: Size{Width: 300, Height: 200},
+				maxSize: Size{Width: 700, Height: 500},
+				geometry: windowGeometryState{
+					tuple: windowStateTuple{
+						state:            WindowStateMaximized,
+						lastNonMinimized: WindowStateMaximized,
+						preFullScreen:    WindowStateNormal,
+					},
+				},
+			},
+		}
+		w.async.init()
+		app.windows = append(app.windows, w)
+
+		// Close via App.closeApp -> closeBareWindowCollectPanic (no closeSelf).
+		app.closeApp()
+		dto, ok := corebridge.AppBridge(app).(corebridge.GeometryBridge).WindowGeometry(w)
+		want := corebridge.WindowGeometryDTO{
+			NormalWidth:  700,
+			NormalHeight: 500,
+			State:        uint8(WindowStateMaximized),
+		}
+		if !ok || dto != want {
+			t.Fatalf("bare headless close DTO = (%+v, %v), want (%+v, true)", dto, ok, want)
+		}
+	})
+}
+
+func TestWindowStateMethodsAdmission(t *testing.T) {
+	t.Run("nil_closed_and_stopping_are_safe_noops", func(t *testing.T) {
+		var nilW *Window
+		if nilW.State() != WindowStateNormal {
+			t.Fatalf("nil.State() = %v, want Normal", nilW.State())
+		}
+		nilW.SetMaximized(true)
+		nilW.SetFullScreen(true)
+		nilW.Minimize()
+		nilW.ToggleMaximize()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			State:  uint8(WindowStateMaximized),
+			Root:   Div(),
+		})
+		w := hc.win
+		hc.Close()
+		if w.State() != WindowStateMaximized {
+			t.Fatalf("closed State() = %v, want Maximized", w.State())
+		}
+		w.SetMaximized(false)
+		w.SetFullScreen(true)
+		w.Minimize()
+		w.ToggleMaximize()
+		if w.State() != WindowStateMaximized {
+			t.Fatalf("closed write methods mutated State() to %v", w.State())
+		}
+
+		// Stopping host with w.host == nil directly exercises admitWindowOutbound() == outboundDenied.
+		app := NewApp()
+		defer app.closeApp()
+		hcStop := newHeadlessCore(corebridge.HeadlessConfig{App: app, Width: 400, Height: 300, Root: Div()})
+		defer hcStop.Close()
+		stoppingHost := &realAppHost{app: app}
+		stoppingHost.stopPhase.Store(uint32(hostStopping))
+		app.host.Store(stoppingHost)
+		defer app.host.Store(nil)
+
+		hcStop.win.SetMaximized(true)
+		hcStop.win.SetFullScreen(true)
+		hcStop.win.Minimize()
+		hcStop.win.ToggleMaximize()
+		if len(hcStop.win.meta.geometry.headlessReqs) != 0 || hcStop.win.meta.geometry.flushQueued {
+			t.Fatalf("stopping host admitted headless state requests: reqs=%v queued=%v",
+				hcStop.win.meta.geometry.headlessReqs, hcStop.win.meta.geometry.flushQueued)
+		}
+	})
+
+	t.Run("hidden_headless_window_ignores_public_state_requests", func(t *testing.T) {
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			Width:  400,
+			Height: 300,
+			State:  uint8(WindowStateMaximized),
+			Root:   Div(),
+		})
+		defer hc.Close()
+		w := hc.win
+		w.Hide()
+
+		w.SetMaximized(false)
+		w.SetFullScreen(true)
+		w.Minimize()
+		w.ToggleMaximize()
+		if len(w.meta.geometry.headlessReqs) != 0 || w.meta.geometry.flushQueued {
+			t.Fatalf("hidden headless window admitted state requests: reqs=%v queued=%v",
+				w.meta.geometry.headlessReqs, w.meta.geometry.flushQueued)
+		}
+		if w.State() != WindowStateMaximized {
+			t.Fatalf("hidden headless window State() mutated to %v", w.State())
+		}
+	})
+
+	t.Run("plain_native_forwards_minimize_and_toggle_ignores_geometry_window_methods", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var pw *fakePlainStateRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			pw = &fakePlainStateRealWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+			}
+			return pw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{Width: 500, Height: 400}, Div())
+			if err != nil {
+				return err
+			}
+			w.SetMaximized(true)
+			w.SetFullScreen(true)
+			w.Minimize()
+			w.ToggleMaximize()
+			if pw.minimizeCalls != 1 || pw.toggleMaxCalls != 1 {
+				t.Fatalf("plain native calls: minimize=%d toggle=%d, want 1/1", pw.minimizeCalls, pw.toggleMaxCalls)
+			}
+			if w.State() != WindowStateNormal {
+				t.Fatalf("plain native State() = %v, want Normal", w.State())
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("native_synchronous_callbacks_and_no_optimistic_writeback", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var gw *fakeGeometryRealWindow
+		var notifyCalls int
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			gw = newFakeGeometryRealWindow(plat, opts, h)
+			return gw, nil
+		}
+		err := NewApp().runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, err := a.OpenWindow(WindowOptions{
+				Width:            640,
+				Height:           480,
+				OnGeometryChange: func(*Cx) { notifyCalls++ },
+			}, Div())
+			if err != nil {
+				return err
+			}
+
+			// 1. Plain request with no synchronous callback does NOT optimistically change State().
+			w.SetMaximized(true)
+			if w.State() != WindowStateNormal || len(gw.setMaximizedCalls) != 1 || !gw.setMaximizedCalls[0] {
+				t.Fatalf("SetMaximized(true) must not optimistically mutate State(): state=%v calls=%v", w.State(), gw.setMaximizedCalls)
+			}
+
+			// 2. Synchronous StateChanged inside SetMaximized(true).
+			gw.onSetMaximized = func(f *fakeGeometryRealWindow, maximized bool) {
+				if maximized {
+					f.state = platform.WindowStateMaximized
+					f.h.StateChanged()
+				}
+			}
+			w.SetMaximized(true)
+			if w.State() != WindowStateMaximized {
+				t.Fatalf("sync StateChanged inside SetMaximized: state=%v, want Maximized", w.State())
+			}
+			plat.drainPosts()
+			if notifyCalls != 1 {
+				t.Fatalf("notifyCalls = %d, want 1", notifyCalls)
+			}
+
+			// 3. Synchronous Resized inside SetFullScreen(true).
+			gw.onSetFullScreen = func(f *fakeGeometryRealWindow, fs bool) {
+				if fs {
+					f.state = platform.WindowStateFullScreen
+					f.h.Resized(1920, 1080, 1)
+				}
+			}
+			w.SetFullScreen(true)
+			if w.State() != WindowStateFullScreen || w.Size() != (Size{Width: 1920, Height: 1080}) {
+				t.Fatalf("sync Resized inside SetFullScreen: state=%v size=%+v", w.State(), w.Size())
+			}
+			plat.drainPosts()
+			if notifyCalls != 2 {
+				t.Fatalf("notifyCalls = %d, want 2", notifyCalls)
+			}
+
+			// 4. Synchronous Closed inside Minimize(): freezes state and never revives notification.
+			gw.onMinimize = func(f *fakeGeometryRealWindow) {
+				f.h.Closed()
+			}
+			w.Minimize()
+			plat.drainPosts()
+			if !w.Closed() || w.State() != WindowStateFullScreen {
+				t.Fatalf("sync Closed inside Minimize: closed=%v state=%v", w.Closed(), w.State())
+			}
+			if notifyCalls != 2 {
+				t.Fatalf("sync Closed must not revive geometry notification: notifyCalls=%d, want 2", notifyCalls)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("off_ui_thread_panics_under_ambi_dev_or_race", func(t *testing.T) {
+		if unsafe.Sizeof(threadGuard{}) == 0 {
+			t.Skip("UI-thread check active only under ambi_dev or race builds")
+		}
+		hc := newHeadlessCore(corebridge.HeadlessConfig{Width: 400, Height: 300, Root: Div()})
+		defer hc.Close()
+		w := hc.win
+
+		checks := []struct {
+			op string
+			fn func()
+		}{
+			{"Window.State", func() { _ = w.State() }},
+			{"Window.SetMaximized", func() { w.SetMaximized(true) }},
+			{"Window.SetFullScreen", func() { w.SetFullScreen(true) }},
+			{"Window.Minimize", func() { w.Minimize() }},
+			{"Window.ToggleMaximize", func() { w.ToggleMaximize() }},
+		}
+		for _, tc := range checks {
+			var pv any
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				defer func() { pv = recover() }()
+				tc.fn()
+			})
+			wg.Wait()
+			want := lifecyclePhaseError{op: tc.op, phase: "non-UI thread"}
+			if pv != want {
+				t.Errorf("off-UI-thread %s panic = %#v, want %#v", tc.op, pv, want)
+			}
+		}
+	})
 }

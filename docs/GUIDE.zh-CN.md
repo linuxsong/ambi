@@ -812,7 +812,7 @@ ui.Div().ID("card").Background(th.Surface).
 文字样式会继承（颜色、字号、粗细、等宽、对齐、行高）。
 
 `ui.Text` 的状态样式需要 ID，没有 ID 时不生效。它们的变化立即到位，不随 `Transition` 过渡。
-文字下划线用 `.Underline(ui.UnderlineSolid)`（还有 `UnderlineDotted`、`UnderlineDashed`），按每行实际文字绘制，不画在省略号下，也不继承。
+文字下划线用 `.Underline(ui.UnderlineSolid)`（还有 `UnderlineDotted`、`UnderlineDashed`、`UnderlineWavy`），按每行实际文字绘制，不画在省略号下，也不继承。
 写在 `HoverStyle` 里只重画、不重新布局，例如可点击值的悬停提示
 `ui.Text(v).ID("value").Selectable().HoverStyle(func(s *ui.Style) { s.Underline(ui.UnderlineDashed) })`。
 `Rich` 片段自己的下划线和链接下划线优先。

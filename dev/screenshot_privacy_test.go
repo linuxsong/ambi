@@ -535,3 +535,73 @@ func TestHeadlessScreenshotSharedAppMultiWindowAndErrors(t *testing.T) {
 		t.Fatal("expected error calling Screenshot on closed h2")
 	}
 }
+
+// T24 (end-to-end screenshot part): Private plain Text and Rich with UnderlineWavy
+// show visible wavy pixels in normal Screenshot, are fully masked in ScreenshotRedacted,
+// and yield byte-identical redacted images for equal-width secrets.
+func TestHeadlessScreenshotPrivacyWavyUnderline(t *testing.T) {
+	build := func(secret string) *dev.Headless {
+		mono := core.FontFamilies(core.FontMonospace)
+		root := core.Div().Style(core.NewStyle().SizeFull().Background(core.RGB(0xffffff)).Padding(12).Build()).Child(
+			core.Column(
+				core.Text(secret).Private().ID("priv-plain-wavy").Style(core.NewStyle().
+					Width(180).FontFamily(mono).FontSize(16).
+					TextColor(core.RGB(0xff0000)).
+					Underline(core.UnderlineWavy).
+					Build()),
+				core.Rich(
+					core.Span(secret).Underline(core.UnderlineWavy),
+				).Private().ID("priv-rich-wavy").Style(core.NewStyle().
+					Width(180).FontFamily(mono).FontSize(16).
+					TextColor(core.RGB(0xff0000)).
+					Build()),
+			).Style(core.NewStyle().Gap(16).Build()),
+		)
+		return dev.NewHeadless(root, dev.WithSize(240, 120), dev.WithScale(1), dev.WithVerifyIncremental(true))
+	}
+
+	h1 := build("SECRETAAA111")
+	defer h1.Close()
+	h2 := build("SECRETZZZ999")
+	defer h2.Close()
+
+	plain1, err := h1.Screenshot()
+	if err != nil {
+		t.Fatalf("h1.Screenshot: %v", err)
+	}
+	red1, err := h1.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("h1.ScreenshotRedacted: %v", err)
+	}
+	red2, err := h2.ScreenshotRedacted()
+	if err != nil {
+		t.Fatalf("h2.ScreenshotRedacted: %v", err)
+	}
+
+	// Control: normal screenshot must contain red pixels from the private wavy text/underline.
+	hasRed := func(img *image.RGBA) bool {
+		b := img.Bounds()
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				p := img.RGBAAt(x, y)
+				if p.R > 180 && p.G < 120 && p.B < 120 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	if !hasRed(plain1) {
+		t.Fatal("normal screenshot missing expected red private wavy text pixels")
+	}
+	// Redacted screenshot must leak zero red pixels and contain solid black mask blocks.
+	if hasRed(red1) {
+		t.Fatal("redacted screenshot leaked red private wavy pixels")
+	}
+	assertHasSolidBlackInRect(t, red1, image.Rect(12, 12, 192, 100), "private wavy redaction mask")
+
+	// Equal-width different secrets must produce byte-identical redacted images.
+	if !bytes.Equal(red1.Pix, red2.Pix) {
+		t.Fatal("redacted screenshots differed for equal-width secrets with UnderlineWavy")
+	}
+}

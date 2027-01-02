@@ -702,6 +702,7 @@ func clonePreFrameFocusSnapshot(src preFrameFocusSnapshot) preFrameFocusSnapshot
 	dst := src
 	dst.tabOrder = slices.Clone(src.tabOrder)
 	dst.prevFocusOverlays = slices.Clone(src.prevFocusOverlays)
+	dst.prevFocusedDelegates = slices.Clone(src.prevFocusedDelegates)
 	dst.rovingScopes = slices.Clone(src.rovingScopes)
 	for i, scope := range src.rovingScopes {
 		dst.rovingScopes[i].items = slices.Clone(scope.items)
@@ -729,6 +730,9 @@ func mapFocusSettlementInput(src focusSettlementInput, idMap map[NodeID]NodeID) 
 	}
 	dst.snap.tabOrder = mapNodeIDSlice(src.snap.tabOrder, idMap)
 	dst.snap.prevFocusOverlays = mapNodeIDSlice(src.snap.prevFocusOverlays, idMap)
+	for i := range dst.snap.prevFocusedDelegates {
+		dst.snap.prevFocusedDelegates[i].id = mapOptionalNodeID(src.snap.prevFocusedDelegates[i].id, idMap)
+	}
 	dst.snap.tabAnchor = mapOptionalNodeID(src.snap.tabAnchor, idMap)
 	dst.snap.prevActiveModalID = mapOptionalNodeID(src.snap.prevActiveModalID, idMap)
 	dst.snap.prevFocusedID = mapOptionalNodeID(src.snap.prevFocusedID, idMap)
@@ -2875,12 +2879,12 @@ func compareFocusSettlementPlans(mainTree, refTree *treeStore, mainToRef map[Nod
 	if !refTree.verifyHasFocusInput {
 		return nil
 	}
-	mainInput := refTree.verifyMainFocusInput
-	refInput := refTree.verifyFocusInput
+	mainInput := &refTree.verifyMainFocusInput
+	refInput := &refTree.verifyFocusInput
 	mainStack := slices.Clone(mainInput.overlayStack)
 	refStack := slices.Clone(refInput.overlayStack)
-	mainPlan := computeFocusSettlementPlan(mainTree, mainTree.rootNode(), &mainInput, mainStack, nil, nil)
-	refPlan := computeFocusSettlementPlan(refTree, refTree.rootNode(), &refInput, refStack, nil, nil)
+	mainPlan := computeFocusSettlementPlan(mainTree, mainTree.rootNode(), mainInput, mainStack, nil, nil)
+	refPlan := computeFocusSettlementPlan(refTree, refTree.rootNode(), refInput, refStack, nil, nil)
 	return compareFocusSettlementPlanValues(mainTree, refTree, mainToRef, mainPlan, refPlan)
 }
 
@@ -4021,6 +4025,9 @@ func compareNodeInteract(path string, mn, rn *RenderNode) error {
 		(mi.onTextInput == nil) != (ri.onTextInput == nil) ||
 		(mi.onPaste == nil) != (ri.onPaste == nil) {
 		return mismatchf("%s interact callback presence mismatch", path)
+	}
+	if mi.focusDelegate != ri.focusDelegate {
+		return mismatchf("%s interact focusDelegate mismatch", path)
 	}
 	if len(mi.wrapPointers) != len(ri.wrapPointers) ||
 		len(mi.wrapContextMenus) != len(ri.wrapContextMenus) ||

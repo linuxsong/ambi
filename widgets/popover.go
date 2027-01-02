@@ -33,6 +33,7 @@ type PopoverElement struct {
 	dismissOnEscape          bool
 	hasDismissOnEscape       bool
 	dismissOnHidden          bool
+	dismissOnDisabled        bool
 	focusOnOpen              bool
 	restoreFocus             bool
 	hasRestoreFocus          bool
@@ -62,6 +63,7 @@ type popoverProps struct {
 	consumeOutsideClick   bool
 	dismissOnEscape       bool
 	dismissOnHidden       bool
+	dismissOnDisabled     bool
 	focusOnOpen           bool
 	restoreFocus          bool
 	onDismiss             func(*core.Cx)
@@ -270,6 +272,16 @@ func (e *PopoverElement) DismissOnHidden(dismiss bool) *PopoverElement {
 	return e
 }
 
+// DismissOnDisabled configures whether disabling the popover's ancestor subtree
+// invokes OnDismiss (default false). Ignored when OnDismiss is nil.
+func (e *PopoverElement) DismissOnDisabled(dismiss bool) *PopoverElement {
+	if e == nil {
+		return nil
+	}
+	e.dismissOnDisabled = dismiss
+	return e
+}
+
 // FocusOnOpen moves focus into the popover when it first opens. When true, it
 // focuses the first focusable descendant in the popover (leaving focus
 // unchanged if none exists).
@@ -412,10 +424,12 @@ func (e *PopoverElement) freezeProps() popoverProps {
 		dismissEsc = e.dismissOnEscape
 	}
 	dismissHidden := e.dismissOnHidden
+	dismissDisabled := e.dismissOnDisabled
 	if e.onDismiss == nil {
 		dismissOutside = false
 		dismissEsc = false
 		dismissHidden = false
+		dismissDisabled = false
 	}
 	consumeOutside := e.consumeOutsideClick
 	if !dismissOutside {
@@ -463,6 +477,7 @@ func (e *PopoverElement) freezeProps() popoverProps {
 		consumeOutsideClick:   consumeOutside,
 		dismissOnEscape:       dismissEsc,
 		dismissOnHidden:       dismissHidden,
+		dismissOnDisabled:     dismissDisabled,
 		focusOnOpen:           e.focusOnOpen,
 		restoreFocus:          restoreFocus,
 		onDismiss:             e.onDismiss,
@@ -490,6 +505,7 @@ func (e *PopoverElement) Element() core.Element {
 		ConsumeOutsideClick:   p.consumeOutsideClick,
 		DismissOnEscape:       p.dismissOnEscape,
 		DismissOnHidden:       p.dismissOnHidden,
+		DismissOnDisabled:     p.dismissOnDisabled,
 		FocusOnOpen:           p.focusOnOpen,
 		RestoreFocus:          p.restoreFocus,
 		TriggerRef:            p.trigger,

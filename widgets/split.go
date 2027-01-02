@@ -480,7 +480,6 @@ func newSplitComp(ic *core.InitContext, props core.ReadSource[splitViewProps]) *
 	initProps := props.Peek()
 	c.syncInitialPaneMemory(initProps.panes)
 	core.Effect(ic, func(cx *core.Cx) func() {
-		_ = c.version.Get(cx)
 		p := c.props.Get(cx)
 		c.syncInitialPaneMemory(p.panes)
 		if c.drag.session.active {
@@ -1787,7 +1786,7 @@ func (c *splitComp) Build(cx *core.Cx) core.Element {
 		rootSB.Row()
 		innerSB.Row()
 	}
-	inner := core.Div(children...).Style(innerSB.Build()).OnSizeChange(func(_ *core.Cx, sz core.Size) {
+	inner := core.Div(children...).Style(innerSB.Build()).OnSizeChange(func(obsCx *core.Cx, sz core.Size) {
 		if !isFiniteFloat32(sz.Width) || !isFiniteFloat32(sz.Height) {
 			return
 		}
@@ -1797,6 +1796,12 @@ func (c *splitComp) Build(cx *core.Cx) core.Element {
 		c.containerSize = sz
 		c.hasContainerSize = true
 		c.bump()
+		if c.drag.session.active {
+			curProps := c.props.Peek()
+			if curProps.disabled || !c.dragPairStillValid(&curProps) {
+				c.finishDrag(obsCx)
+			}
+		}
 	})
 	root := core.Div(inner)
 	return applyRootVisual(root, rootSB.Build(), p.common)

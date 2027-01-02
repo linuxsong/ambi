@@ -2311,3 +2311,51 @@ func TestSplitViewR8MemoryAndAgentClosure(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitViewContainerResizeAbortsActiveDrag(t *testing.T) {
+	t.Parallel()
+	boxWidth := core.NewState(float32(306))
+	var resizeEnds []float32
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("cr-l").Key("cr-l").Size(120).
+					OnResizeEnd(func(_ *core.Cx, v float32) { resizeEnds = append(resizeEnds, v) }),
+				widgets.Pane(core.Text("R")).ID("cr-r").Key("cr-r").Flex(1),
+			).Style(core.NewStyle().Width(boxWidth.Get(cx)).Height(80).Build()).Element()
+		}),
+		dev.WithSize(360, 120),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+	h.Settle()
+
+	div, ok := h.Find("cr-l-divider")
+	if !ok {
+		t.Fatal("cr-l-divider not found")
+	}
+	pt := div.Bounds().Center()
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+	})
+	boxWidth.Set(240)
+	h.Frame()
+	if len(resizeEnds) != 1 || resizeEnds[0] != 120 {
+		t.Fatalf("container resize during active drag OnResizeEnd = %v, want [120]", resizeEnds)
+	}
+
+	// Subsequent pointer move/up after abort must not emit duplicate OnResizeEnd.
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Buttons: core.PointerButtonsPrimary, Position: core.Point{X: pt.X + 30, Y: pt.Y},
+	})
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone, Position: core.Point{X: pt.X + 30, Y: pt.Y},
+	})
+	h.Settle()
+	if len(resizeEnds) != 1 {
+		t.Fatalf("post-abort pointer events emitted extra OnResizeEnd = %v, want [120]", resizeEnds)
+	}
+}

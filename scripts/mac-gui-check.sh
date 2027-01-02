@@ -123,9 +123,17 @@ if [[ -d e2e || -n ${AMBI_MAC_GUI_FORCE_E2E:-} ]]; then
   go test ${e2e_tags[@]+"${e2e_tags[@]}"} -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
   scripts/check-no-gpu-skip.sh "$e2e_log" || exit 1
   echo "screenshots: $AMBI_E2E_SHOTS"
+  allowed_skip_parts=('TestLoad[A-Za-z0-9_]*' 'TestInjectPointer/[^[:space:]()]+')
+  if [[ -f e2e/idle_window_test.go ]]; then
+    allowed_skip_parts+=('TestIdleWindowZeroFrameAndZeroAlloc/[^[:space:]()]+')
+  fi
+  if [[ -f e2e/on_next_frame_test.go ]]; then
+    allowed_skip_parts+=('TestOnNextFrameInWindow/[^[:space:]()]+')
+  fi
+  allowed_skip_re="^[[:space:]]*--- SKIP: ($(IFS='|'; echo "${allowed_skip_parts[*]}"))([[:space:]]|\\(|$)"
   # Check unknown SKIPs before idle attention so they cannot be downgraded to exit 2.
   # TestHelloInWindow skips are never allowed and always fail here with exit 1.
-  if grep -E '^[[:space:]]*--- SKIP: ' "$e2e_log" | grep -vE '^[[:space:]]*--- SKIP: (TestIdleWindowZeroFrameAndZeroAlloc/[^[:space:]()]+|TestOnNextFrameInWindow/[^[:space:]()]+|TestLoad[A-Za-z0-9_]*|TestInjectPointer/[^[:space:]()]+)([[:space:]]|\(|$)'; then
+  if grep -E '^[[:space:]]*--- SKIP: ' "$e2e_log" | grep -vE "$allowed_skip_re"; then
     echo "mac-gui-check: unexpected skip in ./e2e/" >&2
     exit 1
   fi

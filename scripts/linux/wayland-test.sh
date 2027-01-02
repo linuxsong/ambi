@@ -105,7 +105,10 @@ if [[ -d e2e ]]; then
     e2e_parts+=(WaylandOnNextFrameInWindow)
   fi
   if [[ -f e2e/wayland_linux_test.go ]]; then
-    e2e_parts+=('Wayland(Backpressure|DesktopServices|TrayPanelReopen)')
+    e2e_parts+=('Wayland(Backpressure|DesktopServices)')
+  fi
+  if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
+    e2e_parts+=(WaylandTrayPanelReopen)
   fi
   e2e_run="^Test($(IFS='|'; echo "${e2e_parts[*]}"))$"
   strict_test -timeout 10m -tags ambi_wayland_test -run "$e2e_run" ./e2e/
@@ -123,6 +126,14 @@ if [[ -d e2e ]]; then
   fi
   if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
     grep -qE '^--- PASS: TestWaylandOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestWaylandOnNextFrameInWindow" >&2; exit 1; }
+  fi
+  if [[ -f e2e/wayland_linux_test.go ]]; then
+    for req_test in TestWaylandBackpressure TestWaylandDesktopServices; do
+      grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
+    done
+  fi
+  if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
+    grep -qE '^--- PASS: TestWaylandTrayPanelReopen \(' "$work/test.log" || { echo "Missing PASS for TestWaylandTrayPanelReopen" >&2; exit 1; }
   fi
 
   if [[ -d e2e/testdata/wayland ]]; then

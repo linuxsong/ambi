@@ -569,7 +569,6 @@ merge_go_tags() {
 
 build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
-	local tags=()
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
 	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
@@ -707,10 +706,6 @@ build_job() {
 				# shellcheck disable=SC2086 # file names without spaces
 				e2e_apps=$(cd e2e && { grep -ho -E "$variant_pattern" $files || true; } | sed -E 's/.*"(.*)"/\1/' | sort -u)
 				merged_tags=$(merge_go_tags "${AMBI_VM_GO_TAGS:-}" "$variant_tag")
-				tags=()
-				if [[ -n $merged_tags ]]; then
-					tags=(-tags "$merged_tags")
-				fi
 				for app in $e2e_apps; do
 					if ((${#e2e_pids[@]} >= max_build_jobs)); then
 						wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
@@ -718,7 +713,7 @@ build_job() {
 					log "building $app ($variant_name) for e2e"
 					e2e_seq=$((e2e_seq + 1))
 					e2e_log="$e2e_log_dir/${variant_name}-$e2e_seq.log"
-					GOOS=windows GOARCH="$vm_arch" go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.${variant_name}.exe" "./$app" >"$e2e_log" 2>&1 &
+					GOOS=windows GOARCH="$vm_arch" go build -tags "$merged_tags" -o "$job/bin/e2e/${app//\//_}.${variant_name}.exe" "./$app" >"$e2e_log" 2>&1 &
 					e2e_pids[${#e2e_pids[@]}]=$!
 					_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
 					e2e_logs[${#e2e_logs[@]}]=$e2e_log

@@ -1347,6 +1347,9 @@ esac
 	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
 	const onfPass = "--- PASS: TestOnNextFrameInWindow (0.01s)\n"
 	const wlOnfPass = "--- PASS: TestWaylandOnNextFrameInWindow (0.01s)\n"
+	const wlBackpressurePass = "--- PASS: TestWaylandBackpressure (0.01s)\n"
+	const wlDesktopPass = "--- PASS: TestWaylandDesktopServices (0.01s)\n"
+	const wlTrayPass = "--- PASS: TestWaylandTrayPanelReopen (0.01s)\n"
 
 	makeWaylandRepo := func(t *testing.T, withE2E bool, files []string, withBenchDir bool) string {
 		t.Helper()
@@ -1435,13 +1438,46 @@ esac
 			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
 		},
 		{
+			name:           "wayland_linux_only_passes",
+			withE2E:        true,
+			e2eFiles:       []string{"hello_window_test.go", "wayland_linux_test.go"},
+			e2eOut:         helloPass + wlBackpressurePass + wlDesktopPass,
+			wantRC:         0,
+			wantRun:        "^Test(HelloInWindow|Wayland(Backpressure|DesktopServices))$",
+			wantScale2Test: true,
+		},
+		{
+			name:     "wayland_linux_missing_desktop_services_pass_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "wayland_linux_test.go"},
+			e2eOut:   helloPass + wlBackpressurePass,
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow|Wayland(Backpressure|DesktopServices))$",
+		},
+		{
+			name:     "wayland_tray_panel_only_passes",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "wayland_tray_panel_linux_test.go"},
+			e2eOut:   helloPass + wlTrayPass,
+			wantRC:   0,
+			wantRun:  "^Test(HelloInWindow|WaylandTrayPanelReopen)$",
+		},
+		{
+			name:     "wayland_tray_panel_missing_pass_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "wayland_tray_panel_linux_test.go"},
+			e2eOut:   helloPass,
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow|WaylandTrayPanelReopen)$",
+		},
+		{
 			name:           "all_layers_enabled",
 			withE2E:        true,
-			e2eFiles:       []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go", "on_next_frame_wayland_test.go", "wayland_linux_test.go"},
+			e2eFiles:       []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go", "on_next_frame_wayland_test.go", "wayland_linux_test.go", "wayland_tray_panel_linux_test.go"},
 			withBenchDir:   true,
-			e2eOut:         helloPass + idlePass + onfPass + wlOnfPass,
+			e2eOut:         helloPass + idlePass + onfPass + wlOnfPass + wlBackpressurePass + wlDesktopPass + wlTrayPass,
 			wantRC:         0,
-			wantRun:        "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|OnNextFrameInWindow|WaylandOnNextFrameInWindow|Wayland(Backpressure|DesktopServices|TrayPanelReopen))$",
+			wantRun:        "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|OnNextFrameInWindow|WaylandOnNextFrameInWindow|Wayland(Backpressure|DesktopServices)|WaylandTrayPanelReopen)$",
 			wantBench:      true,
 			wantScale2Test: true,
 		},

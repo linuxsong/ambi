@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -93,6 +94,11 @@ func prebuiltBinaryName(pkg, variant string) string {
 	return strings.ReplaceAll(pkg, "/", "_") + "." + variant + ext
 }
 
+func buildGoArgs(inherited, tag, out, pkg string) []string {
+	tags := mergeGoTags(inherited, tag)
+	return []string{"build", "-tags", tags, "-o", out, "./" + pkg}
+}
+
 func buildVariant(tb testing.TB, pkg, tag, variant string) string {
 	tb.Helper()
 	name := prebuiltBinaryName(pkg, variant)
@@ -106,11 +112,7 @@ func buildVariant(tb testing.TB, pkg, tag, variant string) string {
 	}
 
 	out := filepath.Join(tb.TempDir(), name)
-	args := []string{"build"}
-	if tags := mergeGoTags(inheritedBuildTags(), tag); tags != "" {
-		args = append(args, "-tags", tags)
-	}
-	args = append(args, "-o", out, "./"+pkg)
+	args := buildGoArgs(inheritedBuildTags(), tag, out, pkg)
 
 	cmd := exec.Command("go", args...)
 	cmd.Dir = ".."
@@ -181,28 +183,34 @@ func launch(t *testing.T, bin string) *appProc {
 		_ = proc.stdoutR.Close()
 		select {
 		case <-proc.done:
-			return
 		case <-time.After(5 * time.Second):
+			_ = proc.cmd.Process.Kill()
+			<-proc.done
 		}
-		_ = proc.cmd.Process.Kill()
-		<-proc.done
+		if t.Failed() {
+			if s := strings.TrimSpace(proc.stderr.String()); s != "" {
+				t.Logf("child stderr:\n%s", s)
+			}
+		}
 	})
 	return proc
 }
 
-func hello(t *testing.T, c *agent.Client) agent.HelloResult {
+func hello(t *testing.T, proc *appProc) agent.HelloResult {
 	t.Helper()
-	res, err := c.Hello(agent.HelloParams{
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	res, err := proc.client.HelloContext(ctx, agent.HelloParams{
 		Client:       "ambi-e2e",
 		Capabilities: []string{agent.CapRead, agent.CapMutate},
 	})
 	if err != nil {
-		t.Fatalf("agent hello: %v", err)
+		t.Fatalf("agent hello: %v\nstderr:\n%s", err, proc.stderr.String())
 	}
 	return res
 }
 
-func observe(t *testing.T, c *agent.Client) agent.ObserveResult {
+func observe(t *testing.T, proc *appProc) agent.ObserveResult {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	var last agent.ObserveResult
@@ -211,29 +219,33 @@ func observe(t *testing.T, c *agent.Client) agent.ObserveResult {
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			t.Fatalf("observe timed out waiting for presented idle frame (lastErr=%v frame=%d rev=%d waitRev=%d busy=%v)",
-				lastErr, last.Frame, last.Rev, lastWaitRev, last.Busy)
+			t.Fatalf("observe timed out waiting for presented idle frame (lastErr=%v frame=%d rev=%d waitRev=%d busy=%v)\nstderr:\n%s",
+				lastErr, last.Frame, last.Rev, lastWaitRev, last.Busy, proc.stderr.String())
 		}
 		waitMS := max(int(rem/time.Millisecond), 1)
-		w, err := c.Wait(agent.WaitParams{Idle: true, TimeoutMS: waitMS})
+		waitCtx, cancelWait := context.WithDeadline(t.Context(), deadline)
+		w, err := proc.client.WaitContext(waitCtx, agent.WaitParams{Idle: true, TimeoutMS: waitMS})
+		cancelWait()
 		if err != nil {
 			if agent.ErrorCode(err) == agent.ErrNotFound {
 				lastErr = err
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
-			t.Fatalf("agent wait idle: %v", err)
+			t.Fatalf("agent wait idle: %v\nstderr:\n%s", err, proc.stderr.String())
 		}
 		lastWaitRev = w.Rev
 
-		obs, err := c.Observe(agent.ObserveParams{})
+		obsCtx, cancelObs := context.WithDeadline(t.Context(), deadline)
+		obs, err := proc.client.ObserveContext(obsCtx, agent.ObserveParams{})
+		cancelObs()
 		if err != nil {
 			if agent.ErrorCode(err) == agent.ErrNotFound {
 				lastErr = err
 				time.Sleep(10 * time.Millisecond)
 				continue
 			}
-			t.Fatalf("agent observe: %v", err)
+			t.Fatalf("agent observe: %v\nstderr:\n%s", err, proc.stderr.String())
 		}
 		last = obs
 		lastErr = nil
@@ -351,5 +363,31 @@ func TestBuildVariantPrebuiltLookup(t *testing.T) {
 				t.Fatalf("missing %s failed=%v msg=%q, want fatal missing error", tc.variant, fake.failed, fake.msg)
 			}
 		})
+	}
+}
+
+func TestBuildExplicitTagsOverridesGOFLAGS(t *testing.T) {
+	helloPkg := "examples/hello"
+	wantEmptyArgs := []string{"build", "-tags", "", "-o", "/tmp/out", "./" + helloPkg}
+	if got := buildGoArgs("ambi_dev,ambi_metrics", "", "/tmp/out", helloPkg); !slices.Equal(got, wantEmptyArgs) {
+		t.Fatalf("buildGoArgs default = %q, want %q", got, wantEmptyArgs)
+	}
+	wantDevArgs := []string{"build", "-tags", "ambi_metal_native,ambi_dev", "-o", "/tmp/out", "./" + helloPkg}
+	if got := buildGoArgs("ambi_metal_native,ambi_metrics", "ambi_dev", "/tmp/out", helloPkg); !slices.Equal(got, wantDevArgs) {
+		t.Fatalf("buildGoArgs dev = %q, want %q", got, wantDevArgs)
+	}
+
+	if _, err := exec.LookPath("go"); err != nil {
+		return
+	}
+	t.Setenv("AMBI_E2E_BIN", "")
+	t.Setenv("GOFLAGS", "-tags=ambi_dev")
+	bin := build(t, helloPkg)
+	nmOut, err := exec.Command("go", "tool", "nm", bin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("go tool nm %s: %v\n%s", bin, err, nmOut)
+	}
+	if strings.Contains(string(nmOut), "internal/agentserver.") {
+		t.Fatalf("default build leaked ambi_dev agentserver symbols despite explicit -tags \"\" under GOFLAGS=-tags=ambi_dev")
 	}
 }

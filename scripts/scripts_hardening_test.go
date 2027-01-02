@@ -190,9 +190,21 @@ exit 0
 		{
 			name:     "hello_skip_fails_and_not_downgraded",
 			e2eFiles: []string{"idle_window_test.go"},
-			e2eLog:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + idlePass,
+			e2eLog:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
 			wantRC:   1,
 			wantSub:  "unexpected skip in ./e2e/",
+		},
+		{
+			name:    "idle_skip_without_idle_file_fails",
+			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./e2e/",
+		},
+		{
+			name:    "onf_skip_without_onf_file_fails",
+			e2eLog:  helloPass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./e2e/",
 		},
 		{
 			name:     "idle_file_present_all_pass",

@@ -5331,7 +5331,21 @@ esac
 		if err := os.MkdirAll(e2eDir, 0o755); err != nil {
 			st.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte("package e2e\nimport \"testing\"\nfunc TestE2EPlaceholder(t *testing.T) {}\n"), 0o644); err != nil {
+		const e2eStubSrc = `package e2e
+
+import "testing"
+
+func build(_ *testing.T, _ string) string        { return "" }
+func buildDev(_ *testing.T, _ string) string     { return "" }
+func buildMetrics(_ *testing.T, _ string) string { return "" }
+
+func TestE2EPlaceholder(t *testing.T) {
+	_ = build(t, "examples/hello")
+	_ = buildDev(t, "examples/hello")
+	_ = buildMetrics(t, "examples/hello")
+}
+`
+		if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte(e2eStubSrc), 0o644); err != nil {
 			st.Fatal(err)
 		}
 		for rel, content := range map[string]string{
@@ -5458,7 +5472,27 @@ esac
 		e2eNoAKJobDir := filepath.Join(st.TempDir(), "e2e-no-ak-job")
 		e2eNoAKGoLog := filepath.Join(st.TempDir(), "e2e-no-ak-go.log")
 		e2eNoAKMockBin := filepath.Join(mockRoot, "e2e-no-ak-go-bin")
-		h.writeDir(e2eNoAKMockBin, "go", `printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
+		h.writeDir(e2eNoAKMockBin, "go", `if [[ ${1:-} == build ]]; then
+  {
+    printf 'GOOS=%s GOARCH=%s ARGS=' "${GOOS:-}" "${GOARCH:-}"
+    for a in "$@"; do
+      printf '[%s] ' "$a"
+    done
+    printf '\n'
+  } >>"$MOCK_GO_LOG"
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [[ $prev == -o ]]; then out=$a; fi
+    prev=$a
+  done
+  if [[ -n $out ]]; then
+    mkdir -p "$(dirname "$out")"
+    printf 'stub-exe\n' >"$out"
+  fi
+  exit 0
+fi
+printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
 exec "$MOCK_REAL_GO" "$@"
 `)
 		const e2eHelloPass = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
@@ -5471,6 +5505,7 @@ exec "$MOCK_REAL_GO" "$@"
 			"MOCK_RUN_CMD_OUT=" + e2eNoAKRunCmdOut,
 		}, vmEnv...)
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"AMBI_VM_GO_TAGS=",
 			"MOCK_VM_RESULT=" + e2eHelloPass,
 		}, e2eNoAKBaseEnv...)); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e without packaged fixture rc=%d, want 0\n%s", rc, out)
@@ -5479,8 +5514,27 @@ exec "$MOCK_REAL_GO" "$@"
 		if err != nil {
 			st.Fatalf("read e2e no-ak go.log: %v", err)
 		}
-		if strings.Contains(string(e2eNoAKGoData), "ambi-bundle") {
-			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e unexpectedly invoked ambi-bundle:\n%s", e2eNoAKGoData)
+		e2eNoAKGoLogText := string(e2eNoAKGoData)
+		if strings.Contains(e2eNoAKGoLogText, "ambi-bundle") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e unexpectedly invoked ambi-bundle:\n%s", e2eNoAKGoLogText)
+		}
+		for _, wantBuild := range []string{
+			"GOOS=windows GOARCH=amd64 ARGS=[build] [-tags] [] [-o] ",
+			"GOOS=windows GOARCH=amd64 ARGS=[build] [-tags] [ambi_dev] [-o] ",
+			"GOOS=windows GOARCH=amd64 ARGS=[build] [-tags] [ambi_metrics] [-o] ",
+		} {
+			if !strings.Contains(e2eNoAKGoLogText, wantBuild) {
+				st.Fatalf("empty AMBI_VM_GO_TAGS build log missing %q:\n%s", wantBuild, e2eNoAKGoLogText)
+			}
+		}
+		for _, wantExe := range []string{
+			"examples_hello.default.exe",
+			"examples_hello.dev.exe",
+			"examples_hello.metrics.exe",
+		} {
+			if _, err := os.Stat(filepath.Join(e2eNoAKJobDir, "bin", "e2e", wantExe)); err != nil {
+				st.Fatalf("missing staged e2e binary %s: %v", wantExe, err)
+			}
 		}
 		e2eNoAKRunCmd, err := os.ReadFile(e2eNoAKRunCmdOut)
 		if err != nil {
@@ -5488,6 +5542,45 @@ exec "$MOCK_REAL_GO" "$@"
 		}
 		if strings.Contains(string(e2eNoAKRunCmd), "missing accesskit.dll") || !strings.Contains(string(e2eNoAKRunCmd), "echo ACCESSKIT_ABSENT=1\r\n") {
 			st.Fatalf("e2e no-ak run.cmd unexpected AccessKit requirement:\n%s", e2eNoAKRunCmd)
+		}
+		// Verify merge_go_tags inherits ambi_d3d11_native while stripping ambi_metrics/ambi_dev across all 3 variants.
+		e2eTaggedGoLog := filepath.Join(st.TempDir(), "e2e-tagged-go.log")
+		e2eTaggedJobDir := filepath.Join(st.TempDir(), "e2e-tagged-job")
+		e2eTaggedEnv := append(slices.Clone(e2eNoAKBaseEnv),
+			"MOCK_GO_LOG="+e2eTaggedGoLog,
+			"MOCK_JOB_DIR_OUT="+e2eTaggedJobDir,
+			"AMBI_VM_GO_TAGS=ambi_d3d11_native,ambi_metrics,ambi_dev",
+			"MOCK_VM_RESULT="+e2eHelloPass,
+		)
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, e2eTaggedEnv); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test ./e2e with AMBI_VM_GO_TAGS rc=%d, want 0\n%s", rc, out)
+		}
+		e2eTaggedGoData, err := os.ReadFile(e2eTaggedGoLog)
+		if err != nil {
+			st.Fatalf("read e2e tagged go.log: %v", err)
+		}
+		e2eTaggedGoText := string(e2eTaggedGoData)
+		for _, tc := range []struct {
+			tags string
+			exe  string
+		}{
+			{tags: "ambi_d3d11_native", exe: "examples_hello.default.exe"},
+			{tags: "ambi_d3d11_native,ambi_dev", exe: "examples_hello.dev.exe"},
+			{tags: "ambi_d3d11_native,ambi_metrics", exe: "examples_hello.metrics.exe"},
+		} {
+			matched := false
+			for line := range strings.SplitSeq(e2eTaggedGoText, "\n") {
+				if strings.Contains(line, "ARGS=[build] [-tags] ["+tc.tags+"] [-o] ") && strings.Contains(line, tc.exe) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				st.Fatalf("tagged e2e build log missing tags=%q exe=%q:\n%s", tc.tags, tc.exe, e2eTaggedGoText)
+			}
+			if _, err := os.Stat(filepath.Join(e2eTaggedJobDir, "bin", "e2e", tc.exe)); err != nil {
+				st.Fatalf("missing staged tagged e2e binary %s: %v", tc.exe, err)
+			}
 		}
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
 			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
@@ -5498,6 +5591,69 @@ exec "$MOCK_REAL_GO" "$@"
 			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
 		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "TestHelloInWindow skipped") {
 			st.Fatalf("vm-test ./e2e Hello SKIP rc=%d, want 1\n%s", rc, out)
+		}
+		// Verify layered idle_window_test.go and on_next_frame_test.go result guards, then clean up.
+		idleStub := filepath.Join(e2eDir, "idle_window_test.go")
+		onfStub := filepath.Join(e2eDir, "on_next_frame_test.go")
+		if err := os.WriteFile(idleStub, []byte("package e2e\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(onfStub, []byte("package e2e\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		const e2eIdlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+		const e2eONFPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.01s)\n"
+		layeredCases := []struct {
+			name    string
+			result  string
+			wantRC  int
+			wantSub string
+		}{
+			{
+				name:    "all_layered_pass",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + e2eIdlePass + e2eONFPass + "PASS\n",
+				wantRC:  0,
+				wantSub: "passed",
+			},
+			{
+				name:    "idle_missing_subtest_fails",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n" + e2eONFPass + "PASS\n",
+				wantRC:  1,
+				wantSub: "TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control did not report PASS",
+			},
+			{
+				name:    "idle_skip_fails",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.00s)\n" + e2eONFPass + "PASS\n",
+				wantRC:  1,
+				wantSub: "TestIdleWindowZeroFrameAndZeroAlloc skipped",
+			},
+			{
+				name:    "onf_missing_pass_fails",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + e2eIdlePass + "PASS\n",
+				wantRC:  1,
+				wantSub: "TestOnNextFrameInWindow did not report PASS",
+			},
+			{
+				name:    "onf_subtest_skip_fails",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + e2eIdlePass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.00s)\nPASS\n",
+				wantRC:  1,
+				wantSub: "TestOnNextFrameInWindow skipped",
+			},
+		}
+		for _, lc := range layeredCases {
+			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+				"MOCK_VM_RESULT=" + lc.result,
+			}, e2eNoAKBaseEnv...)); rc != lc.wantRC || !strings.Contains(out, lc.wantSub) {
+				_ = os.Remove(idleStub)
+				_ = os.Remove(onfStub)
+				st.Fatalf("vm-test layered %s rc=%d want %d (want %q)\n%s", lc.name, rc, lc.wantRC, lc.wantSub, out)
+			}
+		}
+		if err := os.Remove(idleStub); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.Remove(onfStub); err != nil {
+			st.Fatal(err)
 		}
 		packagedFixtureDir := filepath.Join(e2eRepo, "e2e", "testdata", "packaged")
 		if err := os.MkdirAll(packagedFixtureDir, 0o755); err != nil {

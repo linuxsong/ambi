@@ -1,6 +1,8 @@
 package e2e
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"os"
 	"os/exec"
@@ -19,6 +21,17 @@ func hasSubtestRunFilter() bool {
 	return strings.Contains(f.Value.String(), "/")
 }
 
+func isExpectedInterruptExit(err error) bool {
+	if err == nil {
+		return true
+	}
+	ee, ok := errors.AsType[*exec.ExitError](err)
+	if !ok || ee.ProcessState == nil {
+		return false
+	}
+	return ee.ExitCode() == -1 && ee.ProcessState.String() == "signal: interrupt"
+}
+
 func TestHelloInWindow(t *testing.T) {
 	if os.Getenv("AMBI_GUI_TESTS") != "1" {
 		t.Skip("set AMBI_GUI_TESTS=1 to run real-window e2e")
@@ -32,12 +45,12 @@ func TestHelloInWindow(t *testing.T) {
 		bin := buildDev(t, "examples/hello")
 		proc := launch(t, bin)
 
-		res := hello(t, proc.client)
+		res := hello(t, proc)
 		if res.Protocol != agent.Protocol {
 			t.Fatalf("hello protocol = %q, want %q", res.Protocol, agent.Protocol)
 		}
 
-		obs := observe(t, proc.client)
+		obs := observe(t, proc)
 		if obs.Frame == 0 {
 			t.Fatalf("expected Frame > 0, got %d", obs.Frame)
 		}
@@ -49,8 +62,12 @@ func TestHelloInWindow(t *testing.T) {
 			t.Fatalf("hello node label = %q, want %q", node.Label, "Hello, World!")
 		}
 
-		if _, err := proc.client.Invoke(agent.InvokeParams{Action: "hello.quit"}); err != nil {
-			t.Fatalf("invoke hello.quit: %v (stderr=%q)", err, proc.stderr.String())
+		quitDeadline := time.Now().Add(15 * time.Second)
+		invokeCtx, cancelInvoke := context.WithDeadline(t.Context(), quitDeadline)
+		_, err := proc.client.InvokeContext(invokeCtx, agent.InvokeParams{Action: "hello.quit"})
+		cancelInvoke()
+		if err != nil {
+			t.Fatalf("invoke hello.quit: %v\nstderr:\n%s", err, proc.stderr.String())
 		}
 
 		select {
@@ -59,7 +76,7 @@ func TestHelloInWindow(t *testing.T) {
 				t.Fatalf("examples/hello exited with error after hello.quit: %v\nstderr:\n%s",
 					proc.exitErr, proc.stderr.String())
 			}
-		case <-time.After(15 * time.Second):
+		case <-time.After(max(time.Until(quitDeadline), 0)):
 			t.Fatalf("examples/hello did not exit within 15s after hello.quit\nstderr:\n%s",
 				proc.stderr.String())
 		}
@@ -90,9 +107,17 @@ func TestHelloInWindow(t *testing.T) {
 		case <-time.After(2 * time.Second):
 		}
 
-		_ = cmd.Process.Signal(os.Interrupt)
+		if sigErr := cmd.Process.Signal(os.Interrupt); sigErr != nil {
+			_ = cmd.Process.Kill()
+			<-done
+			return
+		}
 		select {
 		case <-done:
+			if !isExpectedInterruptExit(exitErr) {
+				t.Fatalf("examples/hello exited unexpectedly after SIGINT: %v\nstderr:\n%s",
+					exitErr, stderr.String())
+			}
 			return
 		case <-time.After(5 * time.Second):
 		}

@@ -64,14 +64,14 @@ func (l wrappingLeaf) Baselines(size Size[float32]) LeafBaselines {
 	return LeafBaselines{First: size.Height}
 }
 
-func approxEqF32(a, b, tol float32) bool {
+func approxEqF32(a, b float32) bool {
 	if math.IsInf(float64(a), 1) && math.IsInf(float64(b), 1) {
 		return true
 	}
 	if math.IsInf(float64(a), 1) || math.IsInf(float64(b), 1) {
 		return false
 	}
-	return math.Abs(float64(a-b)) <= float64(tol)
+	return math.Abs(float64(a-b)) <= 1e-3
 }
 
 func assertObs(t *testing.T, name string, got ObservedConstraints, minW, maxW, minH, maxH float32, active bool) {
@@ -82,8 +82,8 @@ func assertObs(t *testing.T, name string, got ObservedConstraints, minW, maxW, m
 	if !active {
 		return
 	}
-	if !approxEqF32(float32(got.MinWidth), minW, 1e-3) || !approxEqF32(float32(got.MaxWidth), maxW, 1e-3) ||
-		!approxEqF32(float32(got.MinHeight), minH, 1e-3) || !approxEqF32(float32(got.MaxHeight), maxH, 1e-3) {
+	if !approxEqF32(float32(got.MinWidth), minW) || !approxEqF32(float32(got.MaxWidth), maxW) ||
+		!approxEqF32(float32(got.MinHeight), minH) || !approxEqF32(float32(got.MaxHeight), maxH) {
 		t.Fatalf("%s: got [%v..%v] x [%v..%v], want [%v..%v] x [%v..%v]",
 			name, got.MinWidth, got.MaxWidth, got.MinHeight, got.MaxHeight, minW, maxW, minH, maxH)
 	}

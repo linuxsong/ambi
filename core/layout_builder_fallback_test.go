@@ -197,6 +197,7 @@ func TestLayoutBuilderInFallbackMatchesRegularContent(t *testing.T) {
 		lb, leaf    corebridge.Rect
 	}
 	run := func(t *testing.T, box func(bool, Element) Element, inFallback, verify bool) []outcome {
+		t.Helper()
 		var last BoxConstraints
 		builds := 0
 		small, fail := NewState(true), NewState(false)

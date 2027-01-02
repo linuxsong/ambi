@@ -75,7 +75,7 @@ func TestConstraintsOfCommonLayouts(t *testing.T) {
 					mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(800), Height: Definite(600)}, Options{RoundingScale: scale})
 					got := tree.ObservedConstraints(observed)
 					assertObs(t, test.name, got, test.minW, test.maxW, test.minH, test.maxH, true)
-					if box := tree.Layout(observed).Size; test.minW == test.maxW && !approxEqF32(box.Width, test.minW, 1e-3) {
+					if box := tree.Layout(observed).Size; test.minW == test.maxW && !approxEqF32(box.Width, test.minW) {
 						t.Fatalf("content %v: width %v does not match tight %v", size, box.Width, test.minW)
 					}
 				}
@@ -255,7 +255,7 @@ func TestConstraintsBesideFixedSiblings(t *testing.T) {
 					if test.vertical {
 						lo, hi = got.MinHeight, got.MaxHeight
 					}
-					if lo != 0 || !approxEqF32(float32(hi), test.max, 1e-3) {
+					if lo != 0 || !approxEqF32(float32(hi), test.max) {
 						t.Fatalf("observed first %v, content %v: [%v, %v], want [0, %v]", first, size, lo, hi, test.max)
 					}
 				}
@@ -293,8 +293,8 @@ func runConstraintsCases(t *testing.T, tests []constraintsCase) {
 				}
 				n := &tree.nodes[observed]
 				box := n.contentBoxSize()
-				if n.isExternal(absoluteAxisHorizontal) && test.minW == test.maxW && !approxEqF32(float32(box.Width), test.minW, 1e-3) ||
-					n.isExternal(absoluteAxisVertical) && test.minH == test.maxH && !approxEqF32(float32(box.Height), test.minH, 1e-3) {
+				if n.isExternal(absoluteAxisHorizontal) && test.minW == test.maxW && !approxEqF32(float32(box.Width), test.minW) ||
+					n.isExternal(absoluteAxisVertical) && test.minH == test.maxH && !approxEqF32(float32(box.Height), test.minH) {
 					t.Errorf("content %v: size %v does not match the tight constraints", size, box)
 				}
 			}
@@ -442,11 +442,11 @@ func TestConstraintsSettleOnSecondBuild(t *testing.T) {
 			tree.SetLeaf(child, build(seen))
 			tree.MarkDirty(child)
 			mustComputeObs(t, tree, root, available)
-			if now := tree.ObservedConstraints(observed); now == seen || count > 2 {
+			now := tree.ObservedConstraints(observed)
+			if now == seen || count > 2 {
 				return count
-			} else {
-				seen = now
 			}
+			seen = now
 		}
 	}
 

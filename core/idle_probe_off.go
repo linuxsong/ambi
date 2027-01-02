@@ -29,6 +29,8 @@ func idleProbeRecordProduceFrame()          {}
 func idleProbeRecordWSIPresent()            {}
 func idleProbeRecordExternal(uint64)        {}
 func idleProbeRecordError(error)            {}
+func idleProbeMarkFirstPresent() bool       { return false }
+func idleProbeDispatchFirstPresent(*App)    {}
 func idleProbeNotePresent(*App)             {}
 
 func (*timerQueue) claimWallCallbackLocked() {}

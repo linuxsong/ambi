@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -877,4 +878,156 @@ func TestWin32ShareReentrantReleaseZeroDoubleRelease(t *testing.T) {
 			host.objs[fakeDTM].removed.Load(), host.objs[fakePackage3].removed.Load(), host.objs[fakePackage4].removed.Load(),
 			doneCalls, doneErr)
 	}
+}
+
+type stubForeignWindow struct{ platform.Window }
+
+func TestWin32ShellOwnerValidationAndStaleHWND(t *testing.T) {
+	t.Run("owner-window-ui-thread-evaluation-and-platform-match", func(t *testing.T) {
+		p := &plat{windows: make(map[uintptr]*window)}
+		other := &plat{windows: make(map[uintptr]*window)}
+
+		samePlatWin := &window{p: p, hwnd: 0x1234}
+		unboundWin := &window{hwnd: 0x2345}
+		foreignPlatWin := &window{p: other, hwnd: 0x3456}
+		closedWin := &window{p: p, hwnd: 0x4567, closed: true}
+		var typedNil *window
+
+		if got := p.shellOwnerWindow(samePlatWin); got != 0x1234 {
+			t.Fatalf("same-platform owner = %#x, want 0x1234", got)
+		}
+		if got := p.shellOwnerWindow(unboundWin); got != 0x2345 {
+			t.Fatalf("nil-plat owner = %#x, want 0x2345", got)
+		}
+		if got := p.shellOwnerWindow(foreignPlatWin); got != 0 {
+			t.Fatalf("cross-platform owner = %#x, want 0", got)
+		}
+		if got := p.shellOwnerWindow(closedWin); got != 0 {
+			t.Fatalf("closed owner = %#x, want 0", got)
+		}
+		if got := p.shellOwnerWindow(nil); got != 0 {
+			t.Fatalf("nil owner = %#x, want 0", got)
+		}
+		if got := p.shellOwnerWindow(typedNil); got != 0 {
+			t.Fatalf("typed-nil owner = %#x, want 0", got)
+		}
+		if got := p.shellOwnerWindow(stubForeignWindow{}); got != 0 {
+			t.Fatalf("foreign Window implementation = %#x, want 0", got)
+		}
+
+		// Owner HWND must be snapshotted on the UI thread before launching workers;
+		// mutating w.closed/w.hwnd immediately after dispatch must neither race nor alter the snapshot.
+		tmpFile := filepath.Join(t.TempDir(), "owner-race.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var execHWND, trashHWND atomic.Uintptr
+		var wg sync.WaitGroup
+		wg.Add(3)
+		p.shellExecHook = func(hwnd uintptr, _ string) error {
+			execHWND.Store(hwnd)
+			wg.Done()
+			return nil
+		}
+		prevRecycle := recyclePathFn
+		recyclePathFn = func(_ context.Context, hwnd uintptr, _ string) error {
+			trashHWND.Store(hwnd)
+			wg.Done()
+			return nil
+		}
+		defer func() { recyclePathFn = prevRecycle }()
+
+		liveWin := &window{p: p, hwnd: 0x5555}
+		p.OpenURL(context.Background(), "https://example.com/snap", liveWin, func(error) {})
+		p.OpenFile(context.Background(), tmpFile, liveWin, func(error) {})
+		p.TrashFile(context.Background(), tmpFile, liveWin, func(error) {})
+		liveWin.closed = true
+		liveWin.hwnd = 0
+		wg.Wait()
+		if execHWND.Load() != 0x5555 || trashHWND.Load() != 0x5555 {
+			t.Fatalf("snapshotted owner HWNDs = (exec:%#x trash:%#x), want (0x5555, 0x5555)",
+				execHWND.Load(), trashHWND.Load())
+		}
+	})
+
+	t.Run("stale-hwnd-cleared-before-real-win32-calls", func(t *testing.T) {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := findProcs(requiredProcs); err != nil {
+			t.Fatalf("findProcs(requiredProcs): %v", err)
+		}
+		inst := call(procGetModuleHandleW, 0)
+		if err := registerClasses(inst); err != nil {
+			t.Fatalf("registerClasses: %v", err)
+		}
+		// Create and immediately destroy a real hidden HWND to obtain a genuine
+		// non-zero destroyed handle (IsWindow == 0).
+		deadHWND, _, err := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(classHelper)), 0, wsPopup,
+			0, 0, 1, 1, 0, 0, inst, 0)
+		if deadHWND == 0 {
+			t.Fatalf("CreateWindowExW: %v", err)
+		}
+		call(procDestroyWindow, deadHWND)
+		if call(procIsWindow, deadHWND) != 0 {
+			t.Fatalf("destroyed HWND %#x still reported valid by IsWindow", deadHWND)
+		}
+
+		// OpenFile with nil shellExecHook uses the default execShellTarget path, which
+		// checks IsWindow and clears deadHWND to 0 before ShellExecuteExW. Using a
+		// nonexistent file with SEE_MASK_FLAG_NO_UI avoids any UI dialog or app launch.
+		p := &plat{windows: make(map[uintptr]*window)}
+		staleWin := &window{p: p, hwnd: deadHWND}
+		missing := filepath.Join(t.TempDir(), "nonexistent-ambi-shell-target.invalid")
+		var openErr error
+		p.OpenFile(context.Background(), missing, staleWin, func(err error) { openErr = err })
+		waitWin32QueueLen(t, p, 1)
+		drainWin32Posted(p)
+		if openErr == nil {
+			t.Fatal("OpenFile(default execShellTarget) succeeded for nonexistent path")
+		}
+
+		// TrashFile with default recyclePathFn checks IsWindow and clears deadHWND
+		// to 0 before IFileOperation.
+		trashTarget := filepath.Join(t.TempDir(), "stale-hwnd-trash.txt")
+		if err := os.WriteFile(trashTarget, []byte("trash"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		trashErr := errors.New("unset")
+		p.TrashFile(context.Background(), trashTarget, staleWin, func(err error) { trashErr = err })
+		waitWin32QueueLen(t, p, 1)
+		drainWin32Posted(p)
+		if trashErr != nil {
+			t.Fatalf("TrashFile(default recyclePath) with stale HWND failed: %v", trashErr)
+		}
+		if _, err := os.Stat(trashTarget); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("recyclePath did not remove file: stat err=%v", err)
+		}
+
+		// revealInExplorer checks ShellCanceled right before SHOpenFolderAndSelectItems
+		// without spawning an Explorer window.
+		revealTarget := filepath.Join(t.TempDir(), "canceled-reveal.txt")
+		if err := os.WriteFile(revealTarget, []byte("reveal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := revealInExplorer(canceledCtx, revealTarget); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("revealInExplorer(canceled) = %v, want ErrCanceled", err)
+		}
+
+		// execShellTarget checks ShellCanceled after IsWindow and right before
+		// ShellExecuteExW, returning ErrCanceled rather than a missing-file error.
+		if err := execShellTarget(canceledCtx, deadHWND, missing); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("execShellTarget(canceled, deadHWND) = %v, want ErrCanceled", err)
+		}
+	})
+
+	t.Run("exec-shell-target-honors-pre-call-cancel", func(t *testing.T) {
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+		missing := filepath.Join(t.TempDir(), "nonexistent-canceled-shell-target.invalid")
+		if err := execShellTarget(canceledCtx, 0, missing); !errors.Is(err, platform.ErrCanceled) {
+			t.Fatalf("execShellTarget(canceled) = %v, want ErrCanceled", err)
+		}
+	})
 }

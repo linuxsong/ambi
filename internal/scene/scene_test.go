@@ -217,6 +217,187 @@ func TestSnapGlyphX(t *testing.T) {
 	}
 }
 
+func TestSnapGlyphWholeX(t *testing.T) {
+	negZero := float32(math.Copysign(0, -1))
+	cases := []struct {
+		name string
+		x    float32
+		want float32
+	}{
+		{"zero", 0, 0},
+		{"neg_zero", negZero, 0},
+		{"pos_int", 10, 10},
+		{"neg_int", -3, -3},
+		{"large_int", 4096, 4096},
+		{"at_2_24", 1 << 24, 1 << 24},
+		{"pos_quarter", 10.25, 10},
+		{"pos_below_half", math.Nextafter32(10.5, 10), 10},
+		{"pos_exact_half", 10.5, 11},
+		{"pos_three_quarters", 10.75, 11},
+		{"pos_seven_eighths", 10.87, 11},
+		{"neg_quarter", -0.25, 0},
+		{"neg_exact_half", -0.5, 0},
+		{"neg_below_half", math.Nextafter32(-0.5, -1), -1},
+		{"neg_one_half", -1.5, -1},
+		{"neg_two_three_quarters", -2.75, -3},
+	}
+	for _, tc := range cases {
+		got := SnapGlyphWholeX(tc.x)
+		if math.Float32bits(got) != math.Float32bits(tc.want) {
+			t.Errorf("%s: SnapGlyphWholeX(%v) = %v (bits %#08x), want %v (bits %#08x)",
+				tc.name, tc.x, got, math.Float32bits(got), tc.want, math.Float32bits(tc.want))
+		}
+	}
+
+	// Translation invariance f(x+1) == f(x)+1 and unbiased error x - snapped in [-0.5, +0.5).
+	var errSum float64
+	const samples = 4000
+	for i := -samples / 2; i < samples/2; i++ {
+		x := float32(i) * 0.03125
+		s := SnapGlyphWholeX(x)
+		if sNext := SnapGlyphWholeX(x + 1); sNext != s+1 {
+			t.Fatalf("translation invariance failed at x=%v: f(x)=%v f(x+1)=%v", x, s, sNext)
+		}
+		d := float64(x) - float64(s)
+		if d < -0.5 || d >= 0.5 {
+			t.Fatalf("SnapGlyphWholeX(%v) = %v: error %v outside [-0.5, +0.5)", x, s, d)
+		}
+		errSum += d
+	}
+	// Uniform grid over exact 1/32 steps has mean error -1/64 (exact discrete midpoint);
+	// verify zero leftward -0.375 px bias.
+	if mean := errSum / samples; math.Abs(mean) > 0.02 {
+		t.Errorf("mean snapping error = %v, want near 0", mean)
+	}
+
+	// Non-finite inputs pass through unchanged for downstream renderer guards.
+	if got := SnapGlyphWholeX(float32(math.NaN())); !math.IsNaN(float64(got)) {
+		t.Errorf("SnapGlyphWholeX(NaN) = %v, want NaN", got)
+	}
+	if got := SnapGlyphWholeX(float32(math.Inf(1))); !math.IsInf(float64(got), 1) {
+		t.Errorf("SnapGlyphWholeX(+Inf) = %v, want +Inf", got)
+	}
+	if got := SnapGlyphWholeX(float32(math.Inf(-1))); !math.IsInf(float64(got), -1) {
+		t.Errorf("SnapGlyphWholeX(-Inf) = %v, want -Inf", got)
+	}
+}
+
+func TestSnapGlyphSize(t *testing.T) {
+	t.Run("boundary_values", func(t *testing.T) {
+		negZero := float32(math.Copysign(0, -1))
+		cases := []struct {
+			name string
+			in   float32
+			want float32
+		}{
+			{"zero", 0, 0},
+			{"neg_zero", negZero, 0},
+			{"negative", -14.5, 0},
+			{"neg_max_float32", -math.MaxFloat32, 0},
+			{"nan", float32(math.NaN()), 0},
+			{"pos_inf", float32(math.Inf(1)), 0},
+			{"neg_inf", float32(math.Inf(-1)), 0},
+			{"smallest_nonzero", math.SmallestNonzeroFloat32, 0},
+			{"below_half_step", float32(1.0/128.0) - 1e-6, 0},
+			{"exact_half_step", float32(1.0 / 128.0), float32(1.0 / 64.0)},
+			{"exact_step", float32(1.0 / 64.0), float32(1.0 / 64.0)},
+			{"below_2_24", math.Nextafter32(1<<24, 0), math.Nextafter32(1<<24, 0)},
+			{"at_2_24", 1 << 24, 1 << 24},
+			{"above_2_24", (1 << 24) + 2, (1 << 24) + 2},
+			{"large_power", 1 << 30, 1 << 30},
+			{"max_float32", math.MaxFloat32, math.MaxFloat32},
+		}
+		for _, tc := range cases {
+			got := SnapGlyphSize(tc.in)
+			if math.Float32bits(got) != math.Float32bits(tc.want) {
+				t.Errorf("%s: SnapGlyphSize(%v) = %v (bits %#08x), want %v (bits %#08x)",
+					tc.name, tc.in, got, math.Float32bits(got), tc.want, math.Float32bits(tc.want))
+			}
+		}
+	})
+
+	t.Run("norm_size_bitwise_alignment", func(t *testing.T) {
+		// Reference formula matching text.normSize on [0, 4096].
+		normRef := func(v float32) float32 {
+			if !(v > 0) {
+				return 0
+			}
+			return float32(math.Round(float64(v)*64) / 64)
+		}
+		samples := []float32{
+			0, 0.001, 0.0078124, 0.0078125, 0.015625, 0.0234375,
+			1, 9.99, 10, 12.333333, 13.75, 14.5, 21.000002, 20.999998,
+			24.125, 31.992188, 32.007812, 63.99, 64, 128.75, 512.333, 4095.99, 4096,
+		}
+		for i := range 500 {
+			samples = append(samples, float32(i)*0.137+0.003)
+		}
+		for _, v := range samples {
+			got := SnapGlyphSize(v)
+			want := normRef(v)
+			if math.Float32bits(got) != math.Float32bits(want) {
+				t.Fatalf("SnapGlyphSize(%v) = %v (%#08x), want %v (%#08x)",
+					v, got, math.Float32bits(got), want, math.Float32bits(want))
+			}
+			// Idempotence: snapping an already snapped size is a no-op.
+			if again := SnapGlyphSize(got); math.Float32bits(again) != math.Float32bits(got) {
+				t.Fatalf("SnapGlyphSize(%v) not idempotent: %v (%#08x)", got, again, math.Float32bits(again))
+			}
+		}
+	})
+
+	t.Run("ulp_round_trip_convergence", func(t *testing.T) {
+		logicalSizes := []float32{10, 12, 13, 14, 16, 20}
+		scales := []float32{1, 1.25, 1.5, 1.75, 2, 2.625, 3, float32(140) / 120, float32(160) / 120, float32(200) / 120}
+		driftCount := 0
+		for _, logical := range logicalSizes {
+			for _, scale := range scales {
+				gSize := SnapGlyphSize(logical * scale)
+				invScale := float32(1) / scale
+				roundTrip := (gSize * invScale) * scale
+				if roundTrip != gSize {
+					driftCount++
+				}
+				got := SnapGlyphSize(roundTrip)
+				if math.Float32bits(got) != math.Float32bits(gSize) {
+					t.Errorf("logical=%v scale=%v: gSize=%v roundTrip=%v snapped=%v (bits %#08x vs %#08x)",
+						logical, scale, gSize, roundTrip, got, math.Float32bits(got), math.Float32bits(gSize))
+				}
+				for _, drifted := range []float32{math.Nextafter32(gSize, float32(math.Inf(1))), math.Nextafter32(gSize, 0)} {
+					if near := SnapGlyphSize(drifted); math.Float32bits(near) != math.Float32bits(gSize) {
+						t.Errorf("1-ULP neighbor of %v (%v) snapped to %v", gSize, drifted, near)
+					}
+				}
+			}
+		}
+		if driftCount == 0 {
+			t.Fatal("expected at least one scale/size pair to exhibit ULP round-trip drift")
+		}
+		// Concrete ULP drift cases at 1.5x (14 -> 14.000001, 28 -> 28.000002)
+		// and 1.75x (12 lp -> 21 -> 21.000002), plus +/-1 ULP around 21 px.
+		for _, tc := range []struct {
+			size  float32
+			scale float32
+		}{
+			{14, 1.5},
+			{28, 1.5},
+			{21, 1.75},
+		} {
+			inv := float32(1) / tc.scale
+			drifted := (tc.size * inv) * tc.scale
+			if drifted == tc.size {
+				t.Fatalf("expected size=%v @ %vx round-trip to drift, got exact %v", tc.size, tc.scale, drifted)
+			}
+			if got := SnapGlyphSize(drifted); math.Float32bits(got) != math.Float32bits(tc.size) {
+				t.Fatalf("SnapGlyphSize(%v) = %v, want %v", drifted, got, tc.size)
+			}
+		}
+		if got := SnapGlyphSize(math.Nextafter32(21, float32(math.Inf(1)))); math.Float32bits(got) != math.Float32bits(21) {
+			t.Fatalf("SnapGlyphSize(nextafter(21, +Inf)) = %v, want 21", got)
+		}
+	})
+}
+
 func TestCopyTranslated(t *testing.T) {
 	var s Scene
 	s.Reset(100, 100, Color{})

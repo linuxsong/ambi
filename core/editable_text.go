@@ -51,9 +51,15 @@ type PasteEvent struct {
 	Text string
 }
 
-// EditEndEvent reports whether the user edited the text during the ending focus session (programmatic mutations do not set Changed).
+// EditEndEvent reports the end of a focused editing session.
+// Changed reports whether the user edited the text during the ending focus session
+// (programmatic mutations do not set Changed).
+// Disabled reports that the session ended while the field (or an ancestor) was
+// physically disabled (flagDisabled); controls that commit draft input on blur
+// should discard/revert the draft rather than commit when Disabled is true.
 type EditEndEvent struct {
-	Changed bool
+	Changed  bool
+	Disabled bool
 }
 
 // ControlledTextMode selects how EditableText synchronizes EditableTextSpec.Controlled

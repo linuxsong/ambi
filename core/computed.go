@@ -1,5 +1,7 @@
 package core
 
+import "slices"
+
 type computedState uint8
 
 const (
@@ -70,6 +72,9 @@ func (c *computedCore) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	}
 	seen[c] = struct{}{}
 	if c.ownerApp == nil {
+		if tx := app.activeTx(); tx != nil {
+			tx.recordComputedState(c)
+		}
 		c.ownerApp = app
 	}
 	for _, rec := range c.deps {
@@ -181,6 +186,21 @@ func (c *computedCore) deactivate() {
 }
 
 func (c *computedCore) onInvalidate(pass *notifyPass, dirty bool) {
+	if pass != nil && pass.unwindRollback {
+		prev := c.state
+		if prev == computedClean {
+			c.state = computedCheck
+		}
+		if pass.id != 0 && c.lastNotifyPass == pass.id && prev != computedClean {
+			return
+		}
+		c.lastNotifyPass = pass.id
+		c.subs.notify(pass, false)
+		return
+	}
+	if tx := c.ownerApp.activeTx(); tx != nil {
+		tx.recordComputedState(c)
+	}
 	prev := c.state
 	if dirty {
 		c.state = computedDirty
@@ -393,6 +413,23 @@ func evalComputed[T any](
 	if parent != nil {
 		nextPeekOp = ""
 	}
+	preVal := *dst
+	preOwnerApp := c.ownerApp
+	preState := c.state
+	preHasValue := c.hasValue
+	preVersion := c.version
+	recordedTx := false
+	var preDeps []depRecord
+	if tx := activeTxForApp(phaseApp); tx != nil {
+		if tx.needsComputedValSnap(c) {
+			tx.recordComputedVal(c, preOwnerApp, preState, preHasValue, preVersion, c.deps, func() {
+				*dst = preVal
+			})
+		}
+		recordedTx = true
+	} else if len(c.deps) > 0 {
+		preDeps = slices.Clone(c.deps)
+	}
 	c.evaluating = true
 	ctx := computedContext{app: initialApp, expectedApp: expectedApp, parent: parent, sink: sink, peekOp: nextPeekOp}
 	defer ctx.popActiveApp()
@@ -401,11 +438,35 @@ func evalComputed[T any](
 	defer func() {
 		c.evaluating = false
 		if !succeeded {
-			c.state = computedDirty
+			if !recordedTx {
+				if tx := ctx.capturedApp.activeTx(); tx != nil {
+					if tx.needsComputedValSnap(c) {
+						tx.recordComputedVal(c, preOwnerApp, preState, preHasValue, preVersion, preDeps, func() {
+							*dst = preVal
+						})
+					}
+					recordedTx = true
+				}
+			}
+			if recordedTx {
+				c.state = preState
+			} else {
+				c.state = computedDirty
+			}
 		}
 		ctx.finish(succeeded)
 	}()
 	next := fn(&ctx)
+	if !recordedTx {
+		if tx := ctx.capturedApp.activeTx(); tx != nil {
+			if tx.needsComputedValSnap(c) {
+				tx.recordComputedVal(c, preOwnerApp, preState, preHasValue, preVersion, preDeps, func() {
+					*dst = preVal
+				})
+			}
+			recordedTx = true
+		}
+	}
 	if ctx.capturedApp != nil {
 		validateAndBindWithDeps(c, ctx.recorder.reads, ctx.capturedApp, "Computed")
 	}
@@ -541,7 +602,12 @@ func (c *Computed[T]) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 	if changed {
 		return evalComputed(&c.core, &c.value, c.equal, c.fn, sink, peekOp, expectedApp, parent)
 	}
-	c.core.state = computedClean
+	if c.core.state != computedClean {
+		if tx := activeTxForApp(c.core.ownerApp); tx != nil {
+			tx.recordComputedState(&c.core)
+		}
+		c.core.state = computedClean
+	}
 	return c.value
 }
 

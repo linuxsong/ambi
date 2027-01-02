@@ -640,7 +640,7 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 		canvasDraws := 0
 		zeroScaleDraws := 0
 
-		hc := newAnimManualHeadless(t, Column(
+		hc := newTestCore(t, Column(
 			Canvas(func(p *Painter) {
 				_ = parity.Get(p)
 				canvasDraws++
@@ -651,7 +651,7 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 				zeroScaleDraws++
 				p.FillRect(0, 0, 20, 20, testRGB(0.9, 0.1, 0.1))
 			}).Style(NewStyle().Width(20).Height(20).ScaleEffect(0).Build()),
-		), true)
+		), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -689,7 +689,7 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 			t.Run(name, func(t *testing.T) {
 				t.Parallel()
 				failPaint := NewState(false)
-				hc := newAnimManualHeadless(t, Overlay(OverlaySpec{
+				hc := newTestCore(t, Overlay(OverlaySpec{
 					Content: func(*Cx) Element {
 						sb := NewStyle().Width(100).Height(60).ScaleEffect(1.4).RotationEffect(0.2)
 						if withClip {
@@ -711,7 +711,7 @@ func TestEffect25DCanvasCheckOnlyAndOverlayFallbackClip(t *testing.T) {
 							),
 						).Style(sb.Build())
 					},
-				}), true)
+				}), withSize(320, 200), withVerifyIncremental(true))
 				hc.Settle()
 				assertVerifyClean(t, hc)
 
@@ -1156,7 +1156,7 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 		innerScale := NewState(float32(0.5)) // 2.0 * 0.5 == 1.0 linear product with non-zero origin offset
 		failFallback := NewState(false)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			return Div(
 				Div(
 					Div().Style(NewStyle().Width(100).Height(30).Build()),
@@ -1198,7 +1198,7 @@ func TestEffect25DScrollbarPaintHitDragAndOcclusion(t *testing.T) {
 					},
 				}),
 			).Style(NewStyle().Width(320).Height(200).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -1440,10 +1440,10 @@ func TestEffect25DSafeDomainBoundariesAnd6WayFailClosed(t *testing.T) {
 				if tc.origin {
 					sb.EffectOrigin(0, 0)
 				}
-				hc := newAnimManualHeadless(t, Canvas(func(p *Painter) {
+				hc := newTestCore(t, Canvas(func(p *Painter) {
 					draws++
 					p.FillRect(0, 0, 40, 40, red)
-				}).Ref(ref).Style(sb.Build()), true)
+				}).Ref(ref).Style(sb.Build()), withSize(320, 200), withVerifyIncremental(true))
 				hc.Settle()
 				assertVerifyClean(t, hc)
 
@@ -1570,7 +1570,7 @@ func TestEffect25DSafeDomainBoundariesAnd6WayFailClosed(t *testing.T) {
 		occCtrl := NewScrollController()
 		draws := 0
 
-		hc := newAnimManualHeadless(t, Div(
+		hc := newTestCore(t, Div(
 			// Anchor visible ScrollView so presentedScrollbarSnapshot records zero-opacity occluder traversal.
 			ScrollView(ScrollViewSpec{
 				Axis:  ScrollAxisVertical,
@@ -1591,7 +1591,7 @@ func TestEffect25DSafeDomainBoundariesAnd6WayFailClosed(t *testing.T) {
 					}).Ref(childRef).Style(NewStyle().Width(10).Height(10).MarginBottom(1.5e10).Background(red).Build()),
 				}).Ref(svRef).Style(NewStyle().Absolute().Top(0).Left(0).Width(10).Height(10).Build()),
 			).Style(NewStyle().Absolute().Top(0).Left(0).Width(10).Height(10).ScaleEffect(1e5).EffectOrigin(0, 0).Build()),
-		), true)
+		), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 		if draws == 0 {
@@ -1916,7 +1916,7 @@ func TestEffect25DLayerDepth32Pass33FailClosedAndMovingScaleFallback(t *testing.
 			draws++
 			p.FillRect(0, 0, 40, 40, green)
 		}).Ref(leafRef).Style(NewStyle().Width(40).Height(40).Background(green).Build())
-		hc := newAnimManualHeadless(t, wrapRotations(leaf, int(maxEffectLayerDepth)), true)
+		hc := newTestCore(t, wrapRotations(leaf, int(maxEffectLayerDepth)), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -1963,7 +1963,7 @@ func TestEffect25DLayerDepth32Pass33FailClosedAndMovingScaleFallback(t *testing.
 		leafRef := NewRef()
 		draws := 0
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			scVal := float32(1.0)
 			if scaled.Get(cx) {
 				scVal = 1.5
@@ -1977,7 +1977,7 @@ func TestEffect25DLayerDepth32Pass33FailClosedAndMovingScaleFallback(t *testing.
 					Transition(100 * time.Millisecond).Ease(Linear).Build(),
 			)
 			return wrapRotations(leaf, int(maxEffectLayerDepth))
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2127,7 +2127,7 @@ func TestEffect25DErrorBoundaryPaintFallbackConsistency(t *testing.T) {
 		fbRef := NewRef()
 		fbDraws := 0
 
-		hc := newAnimManualHeadless(t, Div(
+		hc := newTestCore(t, Div(
 			ErrorBoundary(
 				func(cx *Cx) Element {
 					shouldPanic := boom.Get(cx)
@@ -2151,7 +2151,7 @@ func TestEffect25DErrorBoundaryPaintFallbackConsistency(t *testing.T) {
 		).Style(
 			NewStyle().MarginLeft(20).MarginTop(20).Width(40).Height(40).
 				ScaleEffect(1.5).RotationEffect(0.2).EffectOrigin(0, 0).Build(),
-		), true)
+		), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2205,7 +2205,7 @@ func TestEffect25DErrorBoundaryPaintFallbackConsistency(t *testing.T) {
 		for range int(maxEffectLayerDepth) {
 			el = Div(el).Style(NewStyle().Width(40).Height(40).RotationEffect(0.005).EffectOrigin(0, 0).Build())
 		}
-		hc := newAnimManualHeadless(t, el, true)
+		hc := newTestCore(t, el, withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 

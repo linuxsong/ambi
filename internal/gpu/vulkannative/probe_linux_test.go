@@ -519,6 +519,7 @@ type fakeVulkanState struct {
 	observedWaitSemVals      []uint64
 	observedSigSemVals       []uint64
 	observedBarriers         []vkImageMemoryBarrier
+	observedCopyRegions      []vkBufferImageCopy
 	observedSwapchainInfos   []vkSwapchainCreateInfoKHR
 	observedSubmitCBCounts   []uint32
 	observedCreateDevFam     uint32
@@ -533,6 +534,7 @@ type fakeVulkanState struct {
 	failCreateWaylandSurface int32
 	createWaylandSurfCalls   int
 	failSurfaceCaps          int32
+	surfaceCapsHook          func() int32
 	failSurfaceFormats       int32
 	failSurfaceModes         int32
 	failCreateSwapchain      int32
@@ -1437,7 +1439,11 @@ func (f *fakeVulkanState) getSemaphoreCounterValue(_ uintptr, sem uint64, outVal
 }
 
 func (f *fakeVulkanState) cmdCopyBufferToImage(_ uintptr, _, _ uint64, _, _ uint32, _ uintptr) {}
-func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, _ uint32, _ uintptr) {
+func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, regionCount uint32, regionsAddr uintptr) {
+	if regionCount > 0 && regionsAddr != 0 {
+		regs := unsafe.Slice((*vkBufferImageCopy)(addrToUnsafePtr(regionsAddr)), regionCount)
+		f.observedCopyRegions = append(f.observedCopyRegions, regs...)
+	}
 }
 func (f *fakeVulkanState) cmdCopyImage(_ uintptr, _ uint64, _ uint32, _ uint64, _, _ uint32, _ uintptr) {
 }
@@ -1507,6 +1513,11 @@ func (f *fakeVulkanState) getPhysicalDeviceSurfaceSupportKHR(phys uintptr, queue
 
 func (f *fakeVulkanState) getPhysicalDeviceSurfaceCapabilitiesKHR(_ uintptr, _ uint64, outCapsAddr uintptr) int32 {
 	f.surfaceCapsCalls++
+	if f.surfaceCapsHook != nil {
+		if res := f.surfaceCapsHook(); res != vkSuccess {
+			return res
+		}
+	}
 	if f.failSurfaceCaps != 0 {
 		return f.failSurfaceCaps
 	}

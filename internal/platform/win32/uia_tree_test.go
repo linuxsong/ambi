@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 func parseAccessKitRolesFromAST(t *testing.T) map[string]struct{} {
@@ -76,7 +77,7 @@ func parseAccessKitRolesFromAST(t *testing.T) map[string]struct{} {
 	return found
 }
 
-func TestUIARoleTableMatchesAccessKitPropertiesPlusWebView(t *testing.T) {
+func TestUIARoleTableMatchesAccessKitAndNativeRoles(t *testing.T) {
 	akRoles := parseAccessKitRolesFromAST(t)
 	if len(akRoles) != 63 {
 		t.Fatalf("parsed %d roles from accesskit/properties.go, want 63: %v", len(akRoles), akRoles)
@@ -89,11 +90,14 @@ func TestUIARoleTableMatchesAccessKitPropertiesPlusWebView(t *testing.T) {
 	if _, ok := uiaRoleTable["webview"]; !ok {
 		t.Error("missing native role \"webview\" in uiaRoleTable")
 	}
-	if len(uiaRoleTable) != 64 {
-		t.Fatalf("len(uiaRoleTable) = %d, want 64", len(uiaRoleTable))
+	if _, ok := uiaRoleTable["rowgroup"]; !ok {
+		t.Error("missing native role \"rowgroup\" in uiaRoleTable")
+	}
+	if len(uiaRoleTable) != 65 {
+		t.Fatalf("len(uiaRoleTable) = %d, want 65", len(uiaRoleTable))
 	}
 	for role := range uiaRoleTable {
-		if role == "webview" {
+		if role == "webview" || role == "rowgroup" {
 			continue
 		}
 		if _, ok := akRoles[role]; !ok {
@@ -146,6 +150,7 @@ func TestUIARoleControlTypesAndAriaRoles(t *testing.T) {
 		{"gridcell", uiaControlTypeDataItem, ""},
 		{"columnheader", uiaControlTypeHeaderItem, ""},
 		{"group", uiaControlTypeGroup, ""},
+		{"rowgroup", uiaControlTypeGroup, "rowgroup"},
 		{"radiogroup", uiaControlTypeGroup, ""},
 		{"scrollarea", uiaControlTypePane, ""},
 		{"tablist", uiaControlTypeTab, ""},
@@ -173,8 +178,8 @@ func TestUIARoleControlTypesAndAriaRoles(t *testing.T) {
 		{"region", uiaControlTypeGroup, ""},
 		{"form", uiaControlTypeGroup, ""},
 	}
-	if len(cases) != 64 {
-		t.Fatalf("len(cases) = %d, want 64", len(cases))
+	if len(cases) != 65 {
+		t.Fatalf("len(cases) = %d, want 65", len(cases))
 	}
 	for _, tc := range cases {
 		props := uiaBuildNodeProps(&platform.AXNode{Role: tc.role, Checked: -1}, false, uiaCollectionContext{}, false)
@@ -1274,5 +1279,220 @@ func TestUIASetFocusSemanticDisabled(t *testing.T) {
 	rootPhys := &platform.AXNode{ID: "w", Role: "window", Children: []*platform.AXNode{physClone}}
 	if _, ok := uiaResolvePendingSourceForIntent(uiaIntentFocus, "sem", semBtn, semBtn, true, rootPhys, false, nil); ok {
 		t.Fatal("focus intent must reject target that lost focus action")
+	}
+}
+
+func TestUIATableRetainedAndNeutralWrappers(t *testing.T) {
+	// 1. Standalone (non-table) IsControl / IsContent matrix for group, rowgroup, scrollarea.
+	standaloneCases := []struct {
+		name              string
+		node              platform.AXNode
+		wantCtrl, wantCnt bool
+	}{
+		{"anon_group", platform.AXNode{Role: "group", Checked: -1}, false, false},
+		{"multiselectable_only_group", platform.AXNode{Role: "group", Multiselectable: true, Checked: -1}, false, false},
+		{"desc_group", platform.AXNode{Role: "group", Description: "Help", Checked: -1}, true, true},
+		{"live_off_group", platform.AXNode{Role: "group", Live: "off", Checked: -1}, true, true},
+		{"scrolling_group", platform.AXNode{Role: "group", Scroller: true, Checked: -1}, true, true},
+		{"label_rel_group", platform.AXNode{Role: "group", LabelFromRelation: true, LabelledByIDs: []string{"l1"}, Checked: -1}, true, true},
+		{"checked_group", platform.AXNode{Role: "group", Checked: 0}, true, true},
+		{"anon_rowgroup", platform.AXNode{Role: "rowgroup", Checked: -1}, false, false},
+		{"named_rowgroup", platform.AXNode{Role: "rowgroup", Label: "Body", Checked: -1}, true, true},
+		{"scrolling_rowgroup", platform.AXNode{Role: "rowgroup", Scroller: true, Checked: -1}, true, true},
+		{"busy_rowgroup", platform.AXNode{Role: "rowgroup", Busy: true, Checked: -1}, true, true},
+		{"standalone_anon_scrollarea", platform.AXNode{Role: "scrollarea", Scroller: true, Checked: -1}, true, false},
+		{"standalone_named_scrollarea", platform.AXNode{Role: "scrollarea", Label: "Pane", Scroller: true, Checked: -1}, true, false},
+	}
+	for _, tc := range standaloneCases {
+		p := uiaBuildNodeProps(&tc.node, false, uiaCollectionContext{}, false)
+		if p.isControl != tc.wantCtrl || p.isContent != tc.wantCnt {
+			t.Errorf("%s: got (ctrl=%v, cnt=%v), want (%v, %v)", tc.name, p.isControl, p.isContent, tc.wantCtrl, tc.wantCnt)
+		}
+	}
+
+	// 2. Table wrapper classification: Neutral wrappers (including table-internal anonymous
+	// scrollarea) are (false, false); Retained wrappers (group/rowgroup/scrollarea) are (true, true);
+	// retained wrapper Count must NOT overwrite row SizeOfSet; header inside retained wrapper
+	// still populates colHeaders; nested Neutral -> Retained -> Neutral -> DataList -> row chain works.
+	tree := newUIATree()
+	hdrCell := &platform.AXNode{ID: "h0", Role: "columnheader", Label: "Name", Checked: -1}
+	hdrRow := &platform.AXNode{ID: "hr", Role: "row", Checked: -1, Children: []*platform.AXNode{hdrCell}}
+	hdrRG := &platform.AXNode{ID: "hdr-rg", Role: "rowgroup", Label: "Headers", Count: new(77), Checked: -1, Children: []*platform.AXNode{hdrRow}}
+
+	row0 := &platform.AXNode{
+		ID: "r0", Role: "row", Index: new(0), Selected: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "Alpha", Checked: -1}},
+	}
+	dataList := &platform.AXNode{
+		ID: "dl", Role: "list", Count: new(20), Checked: -1,
+		Children: []*platform.AXNode{row0},
+	}
+	neutralSc := &platform.AXNode{
+		ID: "n-sc", Role: "scrollarea", Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{dataList},
+	}
+	bodyRG := &platform.AXNode{
+		ID: "body-rg", Role: "rowgroup", Label: "Body", Count: new(99), Checked: -1,
+		Children: []*platform.AXNode{neutralSc},
+	}
+	outerNeutral := &platform.AXNode{
+		ID: "n-grp", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{bodyRG},
+	}
+	namedScRow := &platform.AXNode{
+		ID: "r1", Role: "row", Index: new(1), Checked: -1,
+		Children: []*platform.AXNode{{ID: "c1", Role: "cell", Label: "Beta", Checked: -1}},
+	}
+	namedSc := &platform.AXNode{
+		ID: "ret-sc", Role: "scrollarea", Label: "Pinned", Scroller: true, Count: new(88), Checked: -1,
+		Children: []*platform.AXNode{namedScRow},
+	}
+	scrollGrpRow := &platform.AXNode{ID: "r2", Role: "row", Index: new(2), Checked: -1}
+	scrollGrp := &platform.AXNode{
+		ID: "ret-scgrp", Role: "group", Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{scrollGrpRow},
+	}
+	tbl := &platform.AXNode{
+		ID: "tbl", Role: "table", Count: new(15), Checked: -1,
+		Children: []*platform.AXNode{hdrRG, outerNeutral, namedSc, scrollGrp},
+	}
+	root := &platform.AXNode{ID: "win", Role: "window", W: 600, H: 400, Checked: -1, Children: []*platform.AXNode{tbl}}
+	tree.apply(root, 600, 400, false, true)
+
+	for _, neutralID := range []string{"n-grp", "n-sc", "dl"} {
+		rec := tree.nodes[uiaNodeKey{id: neutralID}]
+		if rec == nil || rec.props.isControl || rec.props.isContent {
+			t.Fatalf("neutral wrapper %s props = %+v, want (false, false)", neutralID, rec)
+		}
+	}
+	for _, retainedID := range []string{"hdr-rg", "body-rg", "ret-sc", "ret-scgrp"} {
+		rec := tree.nodes[uiaNodeKey{id: retainedID}]
+		if rec == nil || !rec.props.isControl || !rec.props.isContent {
+			t.Fatalf("retained wrapper %s props = %+v, want (true, true)", retainedID, rec)
+		}
+	}
+	if rec := tree.nodes[uiaNodeKey{id: "body-rg"}]; rec.props.controlType != uiaControlTypeGroup || rec.props.ariaRole != "rowgroup" {
+		t.Fatalf("body-rg type/aria = (%d, %q), want (Group, rowgroup)", rec.props.controlType, rec.props.ariaRole)
+	}
+	tblRec := tree.nodes[uiaNodeKey{id: "tbl"}]
+	if !tblRec.canSelectMultiple {
+		t.Fatal("neutral wrapper Multiselectable did not propagate to table")
+	}
+	if tblRec.table == nil || len(tblRec.table.colHeaders) != 1 || tblRec.table.colHeaders[0].key.id != "h0" {
+		t.Fatalf("header inside retained rowgroup missing from table.colHeaders: %+v", tblRec.table)
+	}
+	r0Rec := tree.nodes[uiaNodeKey{id: "r0"}]
+	if r0Rec.props.controlType != uiaControlTypeDataItem || !r0Rec.props.hasSizeOfSet || r0Rec.props.sizeOfSet != 20 {
+		t.Fatalf("r0 under DataList = (ct=%d hasSize=%v size=%d), want (DataItem, true, 20)", r0Rec.props.controlType, r0Rec.props.hasSizeOfSet, r0Rec.props.sizeOfSet)
+	}
+	r1Rec := tree.nodes[uiaNodeKey{id: "r1"}]
+	if r1Rec.props.controlType != uiaControlTypeDataItem || !r1Rec.props.hasSizeOfSet || r1Rec.props.sizeOfSet != 15 {
+		t.Fatalf("r1 under retained scrollarea(Count=88) = (ct=%d hasSize=%v size=%d), want (DataItem, true, 15 from table.Count)",
+			r1Rec.props.controlType, r1Rec.props.hasSizeOfSet, r1Rec.props.sizeOfSet)
+	}
+	c0Rec := tree.nodes[uiaNodeKey{id: "c0"}]
+	c1Rec := tree.nodes[uiaNodeKey{id: "c1"}]
+	if c0Rec.gridItem == nil || c0Rec.gridItem.row != 1 || c0Rec.gridItem.col != 0 || c0Rec.gridItem.table != tblRec {
+		t.Fatalf("c0 gridItem = %+v, want row=1 col=0", c0Rec.gridItem)
+	}
+	if c1Rec.gridItem == nil || c1Rec.gridItem.row != 2 || c1Rec.gridItem.col != 0 || c1Rec.gridItem.table != tblRec {
+		t.Fatalf("c1 gridItem = %+v, want row=2 col=0", c1Rec.gridItem)
+	}
+	if r0Rec.selContainer != tblRec || r1Rec.selContainer != tblRec {
+		t.Fatalf("rows under retained wrappers lost selContainer binding")
+	}
+
+	// 3. Pointer reuse on retained wrapper when inserting/removing a header row updates
+	// gridItem.row and emits GridItemRow PropertyChanged; flipping Neutral <-> Retained
+	// emits StructureChanged(ChildrenInvalidated) on the table.
+	dynTree := newUIATree()
+	sharedCell := &platform.AXNode{ID: "d-c0", Role: "cell", Label: "V", Checked: -1}
+	sharedRow := &platform.AXNode{ID: "d-r0", Role: "row", Checked: -1, Children: []*platform.AXNode{sharedCell}}
+	sharedWrap := &platform.AXNode{ID: "d-wrap", Role: "rowgroup", Label: "Sec", Checked: -1, Children: []*platform.AXNode{sharedRow}}
+	insHdr := &platform.AXNode{ID: "d-hr", Role: "row", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-h0", Role: "columnheader", Label: "H", Checked: -1},
+	}}
+	dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{sharedWrap}},
+	}}, 400, 300, false, true)
+	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 0 {
+		t.Fatalf("initial reused cell row = %d, want 0", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
+	}
+	_, evIns := dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{insHdr, sharedWrap}},
+	}}, 400, 300, false, false)
+	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 1 {
+		t.Fatalf("after header insert cell row = %d, want 1", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
+	}
+	sawRowShift := false
+	for _, ev := range evIns {
+		if ev.kind == uiaEventProperty && ev.propID == uiaPropGridItemRow && ev.sender.key.id == "d-c0" &&
+			ev.oldVal == uiaI4Prop(0) && ev.newVal == uiaI4Prop(1) {
+			sawRowShift = true
+		}
+	}
+	if !sawRowShift {
+		t.Fatalf("missing GridItemRow 0->1 PropertyChanged event: %+v", evIns)
+	}
+	// Flip wrapper from Retained -> Neutral (Label cleared) and remove header row,
+	// then promote back Neutral -> Retained and assert both isControl and isContent each step.
+	demotedWrap := &platform.AXNode{ID: "d-wrap", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{sharedRow}}
+	_, evDemote := dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{demotedWrap}},
+	}}, 400, 300, false, false)
+	if p := dynTree.nodes[uiaNodeKey{id: "d-wrap"}].props; p.isControl || p.isContent {
+		t.Fatalf("demoted neutral rowgroup = (ctrl=%v cnt=%v), want (false, false)", p.isControl, p.isContent)
+	}
+	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 0 {
+		t.Fatalf("after header remove cell row = %d, want 0", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
+	}
+	sawInvalidated := false
+	for _, ev := range evDemote {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildrenInvalidated && ev.sender.key.id == "d-tbl" {
+			sawInvalidated = true
+		}
+	}
+	if !sawInvalidated {
+		t.Fatalf("missing ChildrenInvalidated after Retained->Neutral IsControl flip: %+v", evDemote)
+	}
+	promotedWrap := &platform.AXNode{ID: "d-wrap", Role: "rowgroup", Label: "Restored", Checked: -1, Children: []*platform.AXNode{sharedRow}}
+	_, evPromote := dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{promotedWrap}},
+	}}, 400, 300, false, false)
+	if p := dynTree.nodes[uiaNodeKey{id: "d-wrap"}].props; !p.isControl || !p.isContent {
+		t.Fatalf("promoted retained rowgroup = (ctrl=%v cnt=%v), want (true, true)", p.isControl, p.isContent)
+	}
+	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 0 {
+		t.Fatalf("after Neutral->Retained cell row = %d, want 0", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
+	}
+	sawPromoteInvalidated := false
+	for _, ev := range evPromote {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildrenInvalidated && ev.sender.key.id == "d-tbl" {
+			sawPromoteInvalidated = true
+		}
+	}
+	if !sawPromoteInvalidated {
+		t.Fatalf("missing ChildrenInvalidated after Neutral->Retained IsControl flip: %+v", evPromote)
+	}
+
+	// 4. Depth boundary (MaxTableWalkDepth = 256/257) and cycle guard terminate cleanly.
+	cycWrap := &platform.AXNode{ID: "c-rg", Role: "rowgroup", Label: "Loop", Checked: -1}
+	cycRow := &platform.AXNode{ID: "c-r0", Role: "row", Checked: -1}
+	cycTbl := &platform.AXNode{ID: "c-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{cycWrap}}
+	cycWrap.Children = []*platform.AXNode{cycTbl, cycRow}
+	deep := &platform.AXNode{ID: "deep-r", Role: "row", Checked: -1}
+	for range axplan.MaxTableWalkDepth + 1 {
+		deep = &platform.AXNode{Role: "group", Checked: -1, Children: []*platform.AXNode{deep}}
+	}
+	edgeTree := newUIATree()
+	edgeTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		cycTbl,
+		{ID: "deep-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{deep}},
+	}}, 400, 300, false, true)
+	if !edgeTree.nodes[uiaNodeKey{id: "c-rg"}].props.isControl {
+		t.Fatal("cycle retained wrapper lost IsControlElement=true")
+	}
+	if edgeTree.nodes[uiaNodeKey{id: "deep-tbl"}].table.rowCount != 0 {
+		t.Fatalf("depth > MaxTableWalkDepth table rowCount = %d, want 0", edgeTree.nodes[uiaNodeKey{id: "deep-tbl"}].table.rowCount)
 	}
 }

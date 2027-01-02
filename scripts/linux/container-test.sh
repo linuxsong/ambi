@@ -876,7 +876,7 @@ PY
                 "^--- PASS: TestLavapipeSevenPipelinesValidationClean \(" \
                 -- \
                 go test -p 1 -count=1 -v -timeout 600s \
-                -skip "^(TestSurfaceXlibLavapipeValidationAndPixels|TestSurfaceWaylandLavapipeValidationAndPixels)\$" \
+                -skip "^(TestSurfaceXlibLavapipeValidationAndPixels|TestSurfaceWaylandLavapipeValidationAndPixels|TestSurfaceWaylandColorManagementCoexistenceAndP3)\$" \
                 ./internal/gpu/vulkannative/...
             }
             vk_step_linear() {
@@ -941,9 +941,10 @@ PY
               fi
               run_vk_step /tmp/vk-native-wayland.log \
                 "^--- PASS: TestSurfaceWaylandLavapipeValidationAndPixels \(" \
+                "^--- PASS: TestSurfaceWaylandColorManagementCoexistenceAndP3 \(" \
                 -- \
                 go test -p 1 -count=1 -v -timeout 300s \
-                -run "^TestSurfaceWaylandLavapipeValidationAndPixels\$" \
+                -run "^(TestSurfaceWaylandLavapipeValidationAndPixels|TestSurfaceWaylandColorManagementCoexistenceAndP3)\$" \
                 ./internal/gpu/vulkannative/
             }
             export -f run_vk_step vk_step_offscreen vk_step_linear vk_step_x11 vk_step_wayland

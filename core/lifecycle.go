@@ -57,7 +57,8 @@ func (p *framePipeline) hasPendingLifecycleWork() bool {
 		len(l.discardSlots) > 0 ||
 		len(l.pendingOnError) > 0 ||
 		len(l.pendingMount) > 0 ||
-		l.hasPostEvents()
+		l.hasPostEvents() ||
+		(p.tree != nil && p.tree.hasPendingCommitEffects())
 }
 
 func (p *framePipeline) prepareFrameRecoveryState() {
@@ -385,17 +386,62 @@ func (p *framePipeline) shouldVerifyIncremental() bool {
 	return p != nil && p.tree != nil && p.verifyIncremental && !p.verifyOnly && !p.tree.app.isVerifyReadOnly()
 }
 
+const nonVisualFrameDirtyMask = framePhaseDirtyMask &^ (dirtyPaint | subDirtyPaint | dirtySemantics | subDirtySemantics | subDirtyCanvasCheck)
+
+func (p *framePipeline) hasNonVisualFrameWork() bool {
+	if p == nil || p.tree == nil {
+		return false
+	}
+	if (p.tree.rootSub != nil && p.tree.rootSub.state != computedClean) ||
+		p.tree.ids.dirty ||
+		p.tree.editableNeedsResolve ||
+		p.tree.imeNeedsResolve ||
+		len(p.tree.observers.pendingVisRemoved) > 0 ||
+		p.viewportChanged() ||
+		(p.win != nil && (p.win.hasPendingFocusSettlement() || p.win.hasPendingScrollWork() || p.win.pendingInsets != nil)) {
+		return true
+	}
+	root := p.tree.rootNode()
+	return root != nil && (root.dirty&nonVisualFrameDirtyMask != 0 || root.inhDirtyMask() != 0)
+}
+
+func (p *framePipeline) hasDrainableCommitEffects() bool {
+	return p != nil && p.tree != nil && !p.lifecycle.hasPostEvents() && p.tree.hasPendingCommitEffects() && !p.tree.hasPendingCommitBarrier()
+}
+
+func (p *framePipeline) recordVerifyErr(err error) {
+	p.lastVerifyErr = err
+	if err != nil && p.firstVerifyErr == nil {
+		p.firstVerifyErr = err
+	}
+}
+
+func (p *framePipeline) verifyErr() error {
+	if p == nil {
+		return nil
+	}
+	if p.firstVerifyErr != nil {
+		return p.firstVerifyErr
+	}
+	return p.lastVerifyErr
+}
+
 func (p *framePipeline) runIdleOracleCheck() {
+	p.runIdleOracleCheckWithSkipPaint(false)
+}
+
+func (p *framePipeline) runIdleOracleCheckWithSkipPaint(skipPaint bool) {
 	preTree := clonePreFrameTree(p.tree)
 	now := p.oracleNow()
 	scrollbarNow := now
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, false, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
-	if p.lastVerifyErr == nil {
-		p.lastVerifyErr = p.verifyCommittedAlias()
+	err := p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, skipPaint, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
+	if err == nil {
+		err = p.verifyCommittedAlias()
 	}
+	p.recordVerifyErr(err)
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -410,7 +456,17 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 		defer func() {
 			phaseTok.leave(drainDone)
 		}()
-		p.drainPostEvents()
+		if p.win == nil || p.win.input.dispatchDepth == 0 {
+			p.drainPostEvents()
+		}
+		if app != nil && len(app.pendingSel) > 0 {
+			app.flushPendingSelectorsOnly()
+		}
+		if p.hasDrainableCommitEffects() {
+			baseCx := p.tree.baseCx()
+			baseCx.now = p.now
+			p.tree.drainTreeCommitEffects(baseCx)
+		}
 		drainDone = true
 		completed = true
 		return
@@ -502,10 +558,11 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 		didWork = true
 	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
+	hasDrainableCommitEffects := p.hasDrainableCommitEffects()
 	hasDrainablePostEvents := canDrainPost && p.lifecycle.hasPostEvents()
 	hasPendingInputs := p.win != nil && p.win.input.canDrainPendingInputs()
 	hasPendingIME := p.win != nil && p.win.ime.sync.syncDirty
-	if !needFrame && !hasDrainablePostEvents && !hasPendingInputs && !hasPendingIME {
+	if !needFrame && !hasDrainableCommitEffects && !hasDrainablePostEvents && !hasPendingInputs && !hasPendingIME {
 		if p.shouldVerifyIncremental() {
 			p.runIdleOracleCheck()
 		}
@@ -516,7 +573,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 	if !needFrame && p.shouldVerifyIncremental() {
 		p.runIdleOracleCheck()
 	}
-	if needFrame || hasDrainablePostEvents {
+	if needFrame || hasDrainableCommitEffects || hasDrainablePostEvents {
 		p.runBatchedFrameWork(app, needFrame)
 	}
 	if p.win == nil {
@@ -604,7 +661,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		defer func() { p.oracle = nil }()
 	}
 
-	normalReturn := false
 	hiddenDismissEnqueued := false
 	hadPendingBindingsSync := p.pendingBindingsSync
 	presentSt := presentRestartState{
@@ -618,7 +674,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
+		if !presentSt.ponrReached {
 			p.unwindPresentFailure(&presentSt)
 			return
 		}
@@ -629,6 +685,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
+	p.tree.beginFrameReactiveTx()
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {
@@ -672,7 +729,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	paintsBefore := p.counters.Paints
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
-	normalReturn = true
 	if !p.verifyOnly && p.win != nil {
 		p.win.metricLap(metricPhaseCommit)
 		painted := !skipPaint && p.counters.Paints != paintsBefore
@@ -683,10 +739,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
-		if p.lastVerifyErr == nil {
-			p.lastVerifyErr = p.verifyCommittedAlias()
+		err := p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
+		if err == nil {
+			err = p.verifyCommittedAlias()
 		}
+		p.recordVerifyErr(err)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {
@@ -787,11 +844,12 @@ func (p *framePipeline) commitAndDrainWithGen(root *RenderNode, baseCx *Cx, layo
 	}
 
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
-	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || (canDrainPost && p.lifecycle.hasPostEvents())
+	hasCommitEffects := p.tree != nil && p.tree.hasPendingCommitEffects()
+	hasDrainWork := len(discardSlots) > 0 || len(unmountSlots) > 0 || len(mount) > 0 || len(onErrors) > 0 || hasCommitEffects || (canDrainPost && p.lifecycle.hasPostEvents())
 	if !hasDrainWork {
 		return
 	}
-	if len(mount) > 0 && baseCx == nil {
+	if (len(mount) > 0 || hasCommitEffects) && baseCx == nil {
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 	}
@@ -851,6 +909,9 @@ func (p *framePipeline) drainCommitLifecycle(
 	canDrainPost bool,
 ) {
 	app := p.tree.app
+	if app != nil && app.activeReactiveTx != nil {
+		panic("core: frame reactive tx must be committed or rolled back before drainCommitLifecycle")
+	}
 	tok := pushActiveUIApp(app)
 	defer popActiveUIApp(tok)
 	phaseTok := app.enterPhase(phaseDraining)
@@ -858,6 +919,9 @@ func (p *framePipeline) drainCommitLifecycle(
 	defer func() {
 		phaseTok.leave(completed)
 	}()
+	drain := p.tree.beginCommitEffectDrain()
+	drain.attach()
+	defer drain.finish(&completed)
 	if len(discardSlots) > 0 || len(unmountSlots) > 0 {
 		p.drainDiscardAndUnmountSlots(discardSlots, unmountSlots)
 	}
@@ -886,6 +950,19 @@ func (p *framePipeline) drainCommitLifecycle(
 	if canDrainPost {
 		p.drainPostEvents()
 	}
+	if p.lifecycle.hasPostEvents() {
+		if drain.returnUnfinished(p.tree) || p.tree.hasPendingCommitEffects() {
+			if app != nil {
+				app.pendingOverflowWake = true
+			}
+			if p.win != nil && !p.win.closed {
+				p.win.wakeIfNeedsNextFrame()
+			}
+		}
+		completed = true
+		return
+	}
+	p.tree.runCommitEffectBatch(drain, baseCx)
 	completed = true
 }
 
@@ -907,6 +984,32 @@ func (p *framePipeline) drainDiscardAndUnmountSlots(discardSlots, unmountSlots [
 	}
 }
 
+func (p *framePipeline) schedulePausedCommitEffectsDrain() {
+	if p.lifecycle.hasPostEvents() || p.win == nil || p.win.closed || !p.win.isFrameLinkPaused() || !p.hasDrainableCommitEffects() {
+		return
+	}
+	app := treeApp(p.tree)
+	if app == nil {
+		return
+	}
+	app.post(func() {
+		if p.win == nil || p.win.closed || !p.hasDrainableCommitEffects() {
+			return
+		}
+		app.Batch(func() {
+			phaseTok := app.enterPhase(phaseDraining)
+			drainDone := false
+			defer func() {
+				phaseTok.leave(drainDone)
+			}()
+			baseCx := p.tree.baseCx()
+			baseCx.now = p.now
+			p.tree.drainTreeCommitEffects(baseCx)
+			drainDone = true
+		})
+	})
+}
+
 func (p *framePipeline) drainPostEvents() {
 	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
@@ -915,6 +1018,7 @@ func (p *framePipeline) drainPostEvents() {
 	defer popActiveUIApp(tok)
 	l := &p.lifecycle
 	l.drainingPostEvents = true
+	completed := false
 	defer func() {
 		l.drainingPostEvents = false
 		if p.win != nil && p.win.closed {
@@ -941,6 +1045,9 @@ func (p *framePipeline) drainPostEvents() {
 			l.postHead = 0
 		}
 		p.win.wakeIfNeedsNextFrame()
+		if completed {
+			p.schedulePausedCommitEffectsDrain()
+		}
 	}()
 	drained := 0
 	p.drainPendingScrollEvents(&drained)
@@ -956,6 +1063,7 @@ func (p *framePipeline) drainPostEvents() {
 			fn()
 		}
 	}
+	completed = true
 }
 
 func drainUnmountFinalizers(l *lifecycleHub, outerPanicking bool) any {

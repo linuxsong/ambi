@@ -406,12 +406,12 @@ func TestProfileCloseLifecycle(t *testing.T) {
 
 		// Detaching with a mismatched session is a no-op; detaching with idle
 		// committedInput flushes it before clearing recorder.
-		p1, err := startProfileSessionWithInterval(t.TempDir(), 0, time.Hour)
+		p1, err := startProfileSessionWithInterval(t.TempDir(), 0, time.Hour, "inline")
 		if err != nil {
 			t.Fatalf("startProfileSessionWithInterval p1: %v", err)
 		}
 		defer func() { _ = p1.stop() }()
-		p2, err := startProfileSessionWithInterval(t.TempDir(), 0, time.Hour)
+		p2, err := startProfileSessionWithInterval(t.TempDir(), 0, time.Hour, "inline")
 		if err != nil {
 			t.Fatalf("startProfileSessionWithInterval p2: %v", err)
 		}

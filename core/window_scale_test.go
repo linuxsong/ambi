@@ -112,11 +112,105 @@ func TestWindowScaleSourceResizeCloseAndOracleVerifyScale(t *testing.T) {
 		}
 	})
 
-	t.Run("resize_early_return_when_effect_closes_window", func(t *testing.T) {
+	t.Run("resize_early_return_when_effect_closes_window_sync_posthook", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+		app.postHook = app.drainPost
+
+		builds := 0
+		closedInEffect := false
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 150,
+			Scale:  1,
+			Root: Mount(func(*InitContext) *scaleTestComp {
+				return &scaleTestComp{
+					build: func(cx *Cx) Element {
+						_ = cx.WindowScale()
+						if !cx.app.isVerifyReadOnly() {
+							builds++
+						}
+						return Div()
+					},
+				}
+			}),
+		})
+		defer hc.Close()
+		scaleSrc := hc.win.ScaleSource()
+		unboundSlot := &componentSlot{}
+		effH := Effect(newCx(app).withScope(unboundSlot), func(cx *Cx) func() {
+			if scaleSrc.Get(cx) == 2 && !closedInEffect {
+				closedInEffect = true
+				hc.Close()
+			}
+			return nil
+		})
+		unboundSlot.commitMount(newCx(app))
+		defer effH.Dispose()
+		buildsBefore := builds
+
+		hc.Resize(300, 200, 2)
+		if !closedInEffect || !hc.isClosed() {
+			t.Fatalf("expected unbound Effect to close window during Resize: closedInEffect=%v closed=%v", closedInEffect, hc.isClosed())
+		}
+		if builds != buildsBefore {
+			t.Fatalf("Resize ran Frame after unbound Effect closed window: builds %d -> %d", buildsBefore, builds)
+		}
+	})
+
+	t.Run("resize_early_return_when_effect_closes_window_no_posthook", func(t *testing.T) {
 		app := NewApp()
 		t.Cleanup(app.closeApp)
 
 		builds := 0
+		closedInEffect := false
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			App:    app,
+			Width:  200,
+			Height: 150,
+			Scale:  1,
+			Root: Mount(func(*InitContext) *scaleTestComp {
+				return &scaleTestComp{
+					build: func(cx *Cx) Element {
+						_ = cx.WindowScale()
+						if !cx.app.isVerifyReadOnly() {
+							builds++
+						}
+						return Div()
+					},
+				}
+			}),
+		})
+		defer hc.Close()
+		scaleSrc := hc.win.ScaleSource()
+		unboundSlot := &componentSlot{}
+		effH := Effect(newCx(app).withScope(unboundSlot), func(cx *Cx) func() {
+			if scaleSrc.Get(cx) == 2 && !closedInEffect {
+				closedInEffect = true
+				hc.Close()
+			}
+			return nil
+		})
+		unboundSlot.commitMount(newCx(app))
+		defer effH.Dispose()
+		buildsBefore := builds
+
+		hc.Resize(300, 200, 2)
+		if !closedInEffect || !hc.isClosed() {
+			t.Fatalf("expected unbound Effect to close window before Frame: closedInEffect=%v closed=%v", closedInEffect, hc.isClosed())
+		}
+		if builds != buildsBefore {
+			t.Fatalf("Resize ran Frame after unbound Effect closed window: builds %d -> %d", buildsBefore, builds)
+		}
+	})
+
+	t.Run("resize_mounted_effect_closes_window_after_commit", func(t *testing.T) {
+		app := NewApp()
+		t.Cleanup(app.closeApp)
+
+		builds := 0
+		seenScale := float32(0)
 		closedInEffect := false
 		var hc *headlessCore
 		hc = newTestHeadless(t, corebridge.HeadlessConfig{
@@ -135,8 +229,9 @@ func TestWindowScaleSourceResizeCloseAndOracleVerifyScale(t *testing.T) {
 				})
 				return &scaleTestComp{
 					build: func(cx *Cx) Element {
-						_ = cx.WindowScale()
+						sc := cx.WindowScale()
 						if !cx.app.isVerifyReadOnly() {
+							seenScale = sc
 							builds++
 						}
 						return Div()
@@ -147,13 +242,13 @@ func TestWindowScaleSourceResizeCloseAndOracleVerifyScale(t *testing.T) {
 		defer hc.Close()
 		buildsBefore := builds
 
-		// Resize commits scale=2, Effect closes window, Resize must return early without panicking or running Frame.
+		// Mounted Effect waits for the commit barrier so Build observes scale=2 first, then Effect closes window safely.
 		hc.Resize(300, 200, 2)
 		if !closedInEffect || !hc.isClosed() {
-			t.Fatalf("expected Effect to close window during Resize: closedInEffect=%v closed=%v", closedInEffect, hc.isClosed())
+			t.Fatalf("expected mounted Effect to close window after Resize commit: closedInEffect=%v closed=%v", closedInEffect, hc.isClosed())
 		}
-		if builds != buildsBefore {
-			t.Fatalf("Resize ran Frame after Effect closed window: builds %d -> %d", buildsBefore, builds)
+		if seenScale != 2 || builds != buildsBefore+1 {
+			t.Fatalf("expected Build to commit scale=2 before mounted Effect closes window: seenScale=%v builds=%d->%d", seenScale, buildsBefore, builds)
 		}
 	})
 

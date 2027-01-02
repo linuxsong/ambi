@@ -421,9 +421,9 @@ func TestPhase1PanicUnwind_FirstFrameOrphanNewNodesCleaned(t *testing.T) {
 	if len(tree.globalKeys) != 0 {
 		t.Fatalf("first-frame panic leaked globalKeys: %v", tree.globalKeys)
 	}
-	if tree.overlayHostCount != 0 || tree.editableNodeCount != 0 {
+	if len(tree.overlayHostIDs) != 0 || tree.editableNodeCount != 0 {
 		t.Fatalf("first-frame panic leaked host counters: overlay=%d editable=%d",
-			tree.overlayHostCount, tree.editableNodeCount)
+			len(tree.overlayHostIDs), tree.editableNodeCount)
 	}
 	if len(pipe.lifecycle.pendingMount) != 0 {
 		t.Fatalf("unreachable first-frame components leaked into pendingMount: %v", pipe.lifecycle.pendingMount)
@@ -2073,9 +2073,9 @@ func TestPhase1PanicUnwind_SentinelIdentityOracleAndDeferredHosts(t *testing.T) 
 		})
 		pipe := hc.win.pipeline
 
-		if pipe.tree.overlayHostCount != 1 || len(pipe.tree.overlays) != 1 || pipe.tree.virtualScrollCount != 1 {
+		if len(pipe.tree.overlayHostIDs) != 1 || len(pipe.tree.overlays) != 1 || len(pipe.tree.virtualScrollIDs) != 1 {
 			t.Fatalf("frame 1 hosts unexpected: ovCount=%d overlays=%d vsCount=%d",
-				pipe.tree.overlayHostCount, len(pipe.tree.overlays), pipe.tree.virtualScrollCount)
+				len(pipe.tree.overlayHostIDs), len(pipe.tree.overlays), len(pipe.tree.virtualScrollIDs))
 		}
 
 		// Frame 2: detach both committed Overlay and VirtualScroll, then panic on sibling B.
@@ -2086,9 +2086,9 @@ func TestPhase1PanicUnwind_SentinelIdentityOracleAndDeferredHosts(t *testing.T) 
 		if ovUnmounts != 0 || vsRowUnmounts != 0 {
 			t.Fatalf("deferred host unmount callbacks ran during unwind: ov=%d vs=%d", ovUnmounts, vsRowUnmounts)
 		}
-		if pipe.tree.overlayHostCount != 0 || len(pipe.tree.overlays) != 0 || pipe.tree.virtualScrollCount != 0 {
+		if len(pipe.tree.overlayHostIDs) != 0 || len(pipe.tree.overlays) != 0 || len(pipe.tree.virtualScrollIDs) != 0 {
 			t.Fatalf("deferred host counters leaked on unwind: ovCount=%d overlays=%d vsCount=%d",
-				pipe.tree.overlayHostCount, len(pipe.tree.overlays), pipe.tree.virtualScrollCount)
+				len(pipe.tree.overlayHostIDs), len(pipe.tree.overlays), len(pipe.tree.virtualScrollIDs))
 		}
 
 		// Frame 3: recover; all detached overlay/virtual-scroll components unmount once and Oracle passes.

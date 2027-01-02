@@ -1,6 +1,11 @@
 package widgets
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+
+	"github.com/linuxsong/ambi/core"
+)
 
 // Sentinel errors surfaced via core.Fail / core.ErrorBoundary when widget
 // runtime invariants are violated.
@@ -14,4 +19,14 @@ var (
 	// ErrRadioUncomparableValue is reported when a RadioGroup selected value or
 	// Radio option value holds a dynamically uncomparable value at runtime.
 	ErrRadioUncomparableValue = errors.New("widgets: Radio value is not comparable at runtime")
+
+	// ErrAccordionInvalidHeadingLevel is reported via core.Fail when Accordion.HeadingLevel
+	// is called with a level outside the valid WAI-ARIA heading range 1..6.
+	// It wraps core.ErrInvalidInput.
+	ErrAccordionInvalidHeadingLevel = fmt.Errorf("widgets: Accordion HeadingLevel must be in 1..6: %w", core.ErrInvalidInput)
+
+	// ErrAccordionDuplicateKey is reported via core.Fail when two or more non-nil
+	// AccordionItem entries in the same Accordion share the same logical key.
+	// It wraps core.ErrInvalidInput.
+	ErrAccordionDuplicateKey = fmt.Errorf("widgets: Accordion item keys must be unique: %w", core.ErrInvalidInput)
 )

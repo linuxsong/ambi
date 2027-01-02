@@ -269,11 +269,11 @@ type keptGlyph struct {
 // them on the GPU into a new texture packed from scratch, and forgets the
 // rest. Kept glyphs are neither rasterized nor uploaded again, and the free
 // half spreads the cost of the copy over many new glyphs.
-func (c *Context) evictGlyphs(sc *scene.Scene) error {
-	return c.evictGlyphsMode(sc, nil)
+func (c *Context) evictGlyphs(sc *scene.Scene, workingSpace webgpu.SurfaceColorSpace) error {
+	return c.evictGlyphsMode(sc, nil, nil, workingSpace)
 }
 
-func (c *Context) evictGlyphsMode(sc *scene.Scene, bucketizer scene.GlyphToneBucketizer) error {
+func (c *Context) evictGlyphsMode(sc *scene.Scene, bucketizer scene.GlyphToneBucketizer, phaser scene.GlyphSubpixelPhaser, workingSpace webgpu.SurfaceColorSpace) error {
 	a := &c.atlas
 	frame := c.cache.frame
 	// buildCommands stopped at the first glyph that did not fit; mark the
@@ -283,7 +283,7 @@ func (c *Context) evictGlyphsMode(sc *scene.Scene, bucketizer scene.GlyphToneBuc
 			continue
 		}
 		for i := cmd.Start; i < cmd.End; i++ {
-			k, _ := glyphKey(&sc.Glyphs[i], bucketizer)
+			k, _ := glyphKey(&sc.Glyphs[i], bucketizer, phaser, workingSpace)
 			if e, ok := a.entries[k]; ok && e.used != frame {
 				e.used = frame
 				a.entries[k] = e
@@ -340,8 +340,10 @@ func (c *Context) evictGlyphsMode(sc *scene.Scene, bucketizer scene.GlyphToneBuc
 			})
 			g.e.x, g.e.y, g.placed = int32(x), int32(y), true
 		}
-		if err := c.redrawAtlas(); err != nil {
-			return err
+		if len(c.glyphData) > 0 {
+			if err := c.redrawAtlas(); err != nil {
+				return err
+			}
 		}
 	}
 	a.packer = packer

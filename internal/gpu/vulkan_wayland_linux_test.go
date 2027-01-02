@@ -442,6 +442,59 @@ func TestVulkanSurfaceWaylandEndToEnd(t *testing.T) {
 	if !afterResize {
 		t.Fatal("no frame presented after resize")
 	}
+
+	// Exercise gpu.Surface.ConfigureColor(RGBA16Float, ExtendedLinearSRGB) end-to-end linear-light rendering and switch back to sRGB.
+	origFmt := s.Format()
+	if hdrErr := s.ConfigureColor(webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB); hdrErr == nil {
+		if s.Format() != webgpu.TextureFormatRGBA16Float || s.ColorSpace() != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+			t.Fatalf("Surface HDR state mismatch: format=%v colorSpace=%v", s.Format(), s.ColorSpace())
+		}
+		presentedHDR := false
+		for range 5 {
+			rErr, beforeCalled := renderWaylandFrame(t, p, presCtrl, s, &scResized, fResized, nil)
+			if rErr == nil && beforeCalled {
+				presentedHDR = true
+				break
+			}
+			if rErr != nil && !errors.Is(rErr, ErrSkipped) {
+				t.Fatalf("Render(HDR16F) failed: %v", rErr)
+			}
+		}
+		if !presentedHDR {
+			t.Fatal("no frame presented in RGBA16Float/ExtendedLinearSRGB")
+		}
+		if err := s.ConfigureColor(origFmt, webgpu.SurfaceColorSpaceSRGB); err != nil {
+			t.Fatalf("ConfigureColor(back to sRGB) failed: %v", err)
+		}
+		if s.Format() != origFmt || s.ColorSpace() != webgpu.SurfaceColorSpaceSRGB {
+			t.Fatalf("Surface sRGB restore mismatch: format=%v colorSpace=%v", s.Format(), s.ColorSpace())
+		}
+		presentedBack := false
+		for range 5 {
+			rErr, beforeCalled := renderWaylandFrame(t, p, presCtrl, s, &scResized, fResized, nil)
+			if rErr == nil && beforeCalled {
+				presentedBack = true
+				break
+			}
+			if rErr != nil && !errors.Is(rErr, ErrSkipped) {
+				t.Fatalf("Render(restored sRGB) failed: %v", rErr)
+			}
+		}
+		if !presentedBack {
+			t.Fatal("no frame presented after switching back from HDR16F to sRGB")
+		}
+	} else {
+		if os.Getenv("AMBI_REQUIRE_VK_HDR") == "1" {
+			t.Fatalf("ConfigureColor(RGBA16Float, ExtendedLinearSRGB) failed with AMBI_REQUIRE_VK_HDR=1: %v", hdrErr)
+		}
+		if !errors.Is(hdrErr, ErrUnsupportedSurfaceColor) && !errors.Is(hdrErr, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("ConfigureColor(HDR16F) unexpected error: %v", hdrErr)
+		}
+		if s.Format() != origFmt || s.ColorSpace() != webgpu.SurfaceColorSpaceSRGB {
+			t.Fatalf("rejected HDR16F mutated Surface state: format=%v colorSpace=%v", s.Format(), s.ColorSpace())
+		}
+	}
+
 	if err := c.DeviceError(); err != nil {
 		t.Fatalf("unexpected device error: %v", err)
 	}

@@ -319,7 +319,7 @@ type uiaRoleSpec struct {
 	ariaRole    string
 }
 
-// uiaRoleTable covers all 63 AccessKit-mapped roles plus native webview (64).
+// uiaRoleTable covers all 63 AccessKit-mapped roles plus native webview and rowgroup (65).
 var uiaRoleTable = map[string]uiaRoleSpec{
 	"window":           {uiaControlTypeWindow, ""},
 	"dialog":           {uiaControlTypeWindow, ""},
@@ -359,6 +359,7 @@ var uiaRoleTable = map[string]uiaRoleSpec{
 	"gridcell":         {uiaControlTypeDataItem, ""},
 	"columnheader":     {uiaControlTypeHeaderItem, ""},
 	"group":            {uiaControlTypeGroup, ""},
+	"rowgroup":         {uiaControlTypeGroup, "rowgroup"},
 	"radiogroup":       {uiaControlTypeGroup, ""},
 	"scrollarea":       {uiaControlTypePane, ""},
 	"tablist":          {uiaControlTypeTab, ""},
@@ -401,16 +402,32 @@ func uiaResolveControlType(src *platform.AXNode, isRoot bool, parentCtx uiaColle
 	return spec.controlType, true
 }
 
-func uiaIsControlAndContent(src *platform.AXNode, isRoot, known, passthroughList, focusable bool) (isControl, isContent bool) {
+func (c uiaCollectionContext) tableWrapperKind(src *platform.AXNode) axplan.TableWrapperKind {
+	if !c.kind.isTableLike() || c.inRow || c.tablePlan == nil {
+		return axplan.TableWrapperNone
+	}
+	return c.tablePlan.WrapperKind(src)
+}
+
+func uiaIsControlAndContent(src *platform.AXNode, isRoot, known bool, parentCtx uiaCollectionContext, focusable bool) (isControl, isContent bool) {
 	if isRoot {
 		return true, true
 	}
-	if !known || passthroughList {
+	if !known || uiaIsPassthroughList(src, parentCtx) {
 		return false, false
+	}
+	switch parentCtx.tableWrapperKind(src) {
+	case axplan.TableWrapperNeutral:
+		return false, false
+	case axplan.TableWrapperRetained:
+		return true, true
+	case axplan.TableWrapperNone:
 	}
 	switch src.Role {
 	case "group":
-		isControl = focusable || src.Label != "" || src.Count != nil
+		isControl = !axplan.IsAnonymousLayoutGroup(src)
+	case "rowgroup":
+		isControl = !axplan.IsNeutralTableWrapper(src)
 	case "region", "form":
 		isControl = focusable || src.Label != ""
 	default:
@@ -471,11 +488,7 @@ func uiaIsTablePassthroughWrapper(src *platform.AXNode, parentCtx uiaCollectionC
 		return false
 	}
 	if parentCtx.tablePlan != nil {
-		if src == parentCtx.tablePlan.DataList {
-			return true
-		}
-		_, ok := parentCtx.tablePlan.Wrappers[src]
-		return ok
+		return parentCtx.tablePlan.ForwardsTableContext(src)
 	}
 	switch src.Role {
 	case "list", "group", "scrollarea", "rowgroup":
@@ -505,7 +518,7 @@ func uiaAdvanceCollection(src *platform.AXNode, parentCtx uiaCollectionContext) 
 		if uiaIsTablePassthroughWrapper(src, parentCtx) {
 			next = parentCtx
 			next.multiselectable = next.multiselectable || src.Multiselectable
-			if n := uiaPositiveInt(src.Count); n > 0 {
+			if n := uiaPositiveInt(src.Count); n > 0 && uiaIsPassthroughList(src, parentCtx) {
 				next.setSize = n
 			}
 			return next, false
@@ -732,7 +745,7 @@ func uiaResolveName(n *platform.AXNode) string {
 func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectionContext, offscreen bool) uiaNodeProps {
 	ct, known := uiaResolveControlType(src, isRoot, parentCtx)
 	isFocusable := axplan.HasAction(src, "focus") || (!src.Disabled && src.Focused)
-	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, uiaIsPassthroughList(src, parentCtx), isFocusable)
+	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, parentCtx, isFocusable)
 
 	props := uiaNodeProps{
 		role:            src.Role,

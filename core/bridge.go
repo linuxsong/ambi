@@ -913,7 +913,10 @@ func (a *App) finishCloseApp(firstPanic any) {
 	for _, entry := range hooks {
 		hookPanic = mergePanic(hookPanic, callRecover(entry.hook.OnAppClosing))
 	}
-	fontPanic := a.closeFontsCollectPanic()
+	var fontPanic any
+	if a.allRenderExecutorsStopped() {
+		fontPanic = a.closeFontsCollectPanic()
+	}
 
 	// Step 3 (under postMu): commit terminal appClosed state and close closedCh.
 	a.postMu.Lock()

@@ -475,6 +475,13 @@ func (fs *FontSystem) invalidateAfterRegisterLocked() {
 	clear(fs.chains)
 	fs.shapes.clear()
 	fs.layouts.clear()
+	fs.configGen.Add(1)
+	fs.gen.Add(1)
+}
+
+func (fs *FontSystem) invalidateAfterWebEvictLocked() {
+	fs.shapes.clear()
+	fs.layouts.clear()
 	fs.gen.Add(1)
 }
 

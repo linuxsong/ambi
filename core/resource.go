@@ -585,6 +585,9 @@ func (s *resourceSourceSub) reactionQueued() bool { return s.queued }
 func (s *resourceSourceSub) setReactionQueued(q bool) { s.queued = q }
 
 func (s *resourceSourceSub) markDirtyOrCheck(dirty bool) {
+	if tx := s.app.activeTx(); tx != nil {
+		tx.recordResourceSub(s)
+	}
 	if dirty {
 		s.state = computedDirty
 	} else if s.state == computedClean {
@@ -593,6 +596,9 @@ func (s *resourceSourceSub) markDirtyOrCheck(dirty bool) {
 }
 
 func (s *resourceSourceSub) markCheckIfClean() {
+	if tx := s.app.activeTx(); tx != nil {
+		tx.recordResourceSub(s)
+	}
 	if s.state == computedClean {
 		s.state = computedCheck
 	}
@@ -600,6 +606,9 @@ func (s *resourceSourceSub) markCheckIfClean() {
 
 func (s *resourceSourceSub) onInvalidate(pass *notifyPass, dirty bool) {
 	if s.disposed || s.running {
+		return
+	}
+	if pass != nil && pass.unwindRollback {
 		return
 	}
 	pass.addReaction(s, dirty)

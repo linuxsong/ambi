@@ -15,22 +15,13 @@ import (
 
 func newClockTestHeadless(t *testing.T, cfg corebridge.HeadlessConfig) *headlessCore {
 	t.Helper()
-	if !cfg.VerifyIncrementalSet {
-		cfg.VerifyIncremental = true
-		cfg.VerifyIncrementalSet = true
-	}
 	if cfg.Width == 0 {
 		cfg.Width = 200
 	}
 	if cfg.Height == 0 {
 		cfg.Height = 120
 	}
-	if cfg.Scale == 0 {
-		cfg.Scale = 1
-	}
-	hc := newHeadlessCore(cfg)
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCoreWithConfig(t, cfg)
 }
 
 func assertClockOracleClean(t *testing.T, hc *headlessCore) {

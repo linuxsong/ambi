@@ -77,22 +77,23 @@ type ChannelBFeatures struct {
 
 // OpenReport captures a read-only diagnostic snapshot of one Open attempt.
 type OpenReport struct {
-	FormatVersion            int
-	Backend                  webgpu.Backend
-	AdapterFilter            string
-	MaxInFlight              int
-	Selected                 *webgpu.AdapterInfo
-	DeviceUUID               string
-	MaxMemoryAllocationCount uint32
-	NonCoherentAtomSize      uint64
-	MaxMemoryAllocationSize  uint64
-	ChannelBFeatures         *ChannelBFeatures
-	XlibWSIEnabled           bool
-	WaylandWSIEnabled        bool
-	SwapchainEnabled         bool
-	Candidates               []CandidateDiagnostic
-	ErrorStage               webgpu.Stage
-	Error                    string
+	FormatVersion              int
+	Backend                    webgpu.Backend
+	AdapterFilter              string
+	MaxInFlight                int
+	Selected                   *webgpu.AdapterInfo
+	DeviceUUID                 string
+	MaxMemoryAllocationCount   uint32
+	NonCoherentAtomSize        uint64
+	MaxMemoryAllocationSize    uint64
+	ChannelBFeatures           *ChannelBFeatures
+	XlibWSIEnabled             bool
+	WaylandWSIEnabled          bool
+	SwapchainEnabled           bool
+	SwapchainColorspaceEnabled bool
+	Candidates                 []CandidateDiagnostic
+	ErrorStage                 webgpu.Stage
+	Error                      string
 }
 
 func adapterFilterRaw(opts OpenOptions) string {
@@ -169,8 +170,9 @@ func writeReportBody(b *strings.Builder, r *OpenReport) {
 			cb.SamplerYCbCrConversion, cb.HasExternalMemoryFD, cb.HasExternalMemoryDMABuf,
 			cb.HasDRMFormatModifier, cb.HasExternalSemaphoreFD, cb.HasQueueFamilyForeign, len(cb.Formats))
 	}
-	if r.XlibWSIEnabled || r.WaylandWSIEnabled || r.SwapchainEnabled {
-		fmt.Fprintf(b, "  wsi: xlib=%v wayland=%v swapchain=%v\n", r.XlibWSIEnabled, r.WaylandWSIEnabled, r.SwapchainEnabled)
+	if r.XlibWSIEnabled || r.WaylandWSIEnabled || r.SwapchainEnabled || r.SwapchainColorspaceEnabled {
+		fmt.Fprintf(b, "  wsi: xlib=%v wayland=%v swapchain=%v colorspace=%v\n",
+			r.XlibWSIEnabled, r.WaylandWSIEnabled, r.SwapchainEnabled, r.SwapchainColorspaceEnabled)
 	}
 	if r.Error != "" {
 		fmt.Fprintf(b, "  error: stage=%s %s\n", r.ErrorStage, r.Error)

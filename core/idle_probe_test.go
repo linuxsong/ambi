@@ -474,7 +474,7 @@ func TestIdleProbeRunOnUIAppSyncConcurrencyAndPanicPropagation(t *testing.T) {
 	// 6. Post rejection (!ok) when host is already stopping while app is still alive.
 	aReject := NewApp()
 	stoppingHost := &realAppHost{}
-	stoppingHost.fatalShown.Store(true)
+	stoppingHost.terminalQuit.Store(uint32(terminalQuitFatal))
 	aReject.host.Store(stoppingHost)
 	rejectCh := make(chan error, 1)
 	go func() {

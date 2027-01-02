@@ -1060,7 +1060,7 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 	if c, ok := fs.chains[k]; ok {
 		return c
 	}
-	gen := fs.gen.Load()
+	cgen := fs.configGen.Load()
 	w, italic := k.w, k.italic
 	han := fs.hanLocale(k.lang)
 
@@ -1213,7 +1213,7 @@ func (fs *FontSystem) chain(k chainKey) *chain {
 	if fs.closed {
 		return &chain{key: k}
 	}
-	if gen != fs.gen.Load() {
+	if cgen != fs.configGen.Load() {
 		return fs.chain(k)
 	}
 	if existing := fs.chains[k]; existing != nil {

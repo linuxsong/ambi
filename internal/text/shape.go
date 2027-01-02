@@ -119,12 +119,12 @@ func (fs *FontSystem) shapeRunsCached(s string, runs []Run, enc string, st Style
 	// A short slice of a document must only retain the bytes charged to
 	// the caches. Share this copy with layout keys and line sources.
 	k.s = strings.Clone(s)
-	gen := fs.gen.Load()
+	cgen := fs.configGen.Load()
 	sh := fs.shape(k.s, runs, st)
 	if fs.closed || sh == nil {
 		return nil
 	}
-	if gen == fs.gen.Load() {
+	if cgen == fs.configGen.Load() {
 		fs.shapes.putSized(k, sh, sh.approxBytes()+len(enc))
 	}
 	return sh
@@ -267,6 +267,7 @@ func (fs *FontSystem) shape(s string, styles []Run, st Style) *shaped {
 
 	var pen int64
 	web := fs.webPlanLocked(chains, sh.styles, st.Scale)
+	defer web.unpin()
 	if web == nil && primary == nil {
 		return nil
 	}

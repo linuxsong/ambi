@@ -757,6 +757,9 @@ func (a *App) wakeOtherWindowsWithPendingSideEffectsCollectUncatchable(skip *Win
 			uncatchable = mergePanic(uncatchable, r)
 		}
 	}
+	if h := a.host.Load(); h != nil {
+		h.maybeEnqueueUIPumpAtSafepointSafe()
+	}
 	return uncatchable
 }
 
@@ -916,6 +919,7 @@ func (a *App) flushDirtyCursorsOnly() bool {
 	completed = true
 	if h := a.host.Load(); h != nil {
 		h.flushDeferredZeroWindowSettle()
+		h.maybeEnqueueUIPumpAtSafepoint()
 	}
 	return true
 }

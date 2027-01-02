@@ -1109,9 +1109,9 @@ func TestR1ConfigureResizedReconfigAndSyncAbortNoFatal(t *testing.T) {
 					}
 
 					fwA.h.Frame(platform.FrameInfo{})
-					if plat.fatalCnt != 0 || a.host.Load().fatalShown.Load() {
-						t.Fatalf("stage %s triggered handleFatalGPUError: fatalMsgs=%d fatalShown=%v",
-							stage, plat.fatalCnt, a.host.Load().fatalShown.Load())
+					if plat.fatalCnt != 0 || a.host.Load().isFatalClaimed() {
+						t.Fatalf("stage %s triggered handleFatalGPUError: fatalMsgs=%d fatalClaimed=%v",
+							stage, plat.fatalCnt, a.host.Load().isFatalClaimed())
 					}
 					if stage != "render-terminate" {
 						if !wA.Closed() || wB.Closed() {

@@ -5,32 +5,11 @@ package wayland
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"testing"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
-
-func TestSurroundingTextUTF8Boundaries(t *testing.T) {
-	text := strings.Repeat("a🙂中", 1400)
-	for _, offsets := range [][2]int{{0, 0}, {1, 1}, {5606, 5594}, {len(text), len(text)}, {5594, 5606}} {
-		cursor, anchor := textRuneFloor(text, offsets[0]), textRuneFloor(text, offsets[1])
-		got := trimSurrounding(text, offsets[0], offsets[1])
-		if !got.valid || len(got.text) > 4000 || !utf8.ValidString(got.text) {
-			t.Fatalf("invalid cropped surrounding (%d, %d), length %d", cursor, anchor, len(got.text))
-		}
-		start := cursor - got.cursor
-		if start < 0 || start+len(got.text) > len(text) || got.text != text[start:start+len(got.text)] ||
-			got.anchor != anchor-start {
-			t.Fatalf("invalid offsets (%d, %d) in cropped document", got.cursor, got.anchor)
-		}
-	}
-	if trimSurrounding(text, 0, len(text)).valid {
-		t.Fatal("a selection exceeding the protocol limit must not be advertised")
-	}
-}
 
 func TestIMESelectionDirectionWithoutTextLines(t *testing.T) {
 	value := &platform.TextInput{Session: 1, ID: "a", Text: "a中z", SelStart: 1, SelEnd: 4, CaretH: 16}

@@ -207,7 +207,7 @@ func resetVirtualScrollLayoutID(t *treeStore, n *RenderNode) {
 		vc.invalidatePlacedSnapshot()
 	}
 	if t != nil {
-		t.markDirty(n, dirtyPostLayout)
+		t.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 	}
 }
 
@@ -531,7 +531,7 @@ func (p *framePipeline) setSubtreeCollapsed(n *RenderNode, collapsed bool) {
 	p.syncNodeCollapsed(n, collapsed)
 	if n.isDeferredReconcileHost() {
 		if n.kind == kindVirtualScroll {
-			p.tree.markDirty(n, dirtyPostLayout)
+			p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 		}
 		return
 	}
@@ -796,12 +796,12 @@ func virtualScrollOuterOverflow(n *RenderNode) layout.Point[layout.Overflow] {
 func (p *framePipeline) markVirtualScrollPlaceDirty(n *RenderNode, scale float32) {
 	vc := n.virtualCold()
 	if vc == nil {
-		p.tree.markDirty(n, dirtyPostLayout)
+		p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 		return
 	}
 	cur := computeVirtualScrollPlacedSnapshot(n, n.scrollCold(), scale)
 	if !vc.hasPlacedWindow || vc.placed != cur || (cur.hostHidden && (len(vc.mountedRows) > 0 || len(n.children) > 0)) {
-		p.tree.markDirty(n, dirtyPostLayout)
+		p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 	}
 }
 

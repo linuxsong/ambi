@@ -2,8 +2,10 @@ package core
 
 import (
 	"errors"
+	"log/slog"
 	"math"
 	"os"
+	"time"
 
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/webgpu"
@@ -40,29 +42,40 @@ type realWindowHost struct {
 	appHost *realAppHost
 	win     *Window
 
-	targetKind platform.SurfaceKind
-	surface    renderSurface
+	targetKind       platform.SurfaceKind
+	surface          renderSurface
+	surfaceState     realSurfaceState
+	surfaceGen       uint64
+	offThreadSurface bool
 
 	surfaceOpDepth            int
 	pendingSurfaceDestroy     renderSurface
 	pendingSurfaceAbandon     bool
 	pendingSurfaceHoldRelease func()
 
-	state              realWinState
-	platVisible        bool
-	rollbackInProgress bool
-	needsDeferredWake  bool
-	frameRequested     bool
-	presentDirty       presentDirtyMask
-	framePhase         realFramePhase
+	state               realWinState
+	platVisible         bool
+	rollbackInProgress  bool
+	needsDeferredWake   bool
+	frameRequested      bool
+	animBackpressured   bool
+	presentDirty        presentDirtyMask
+	framePhase          realFramePhase
+	pendingErrorBarrier int
 
 	txDepth         int
 	physWidth       int
 	physHeight      int
 	nextSubID       uint64
+	presentGen      uint64
+	submittedGen    uint64
+	lastAckedGen    uint64
+	visualGen       uint64
 	skipStreak      int
 	presentedFrames uint64
 	seenPaints      uint64
+	displayInterval time.Duration
+	lastFrameTarget time.Time
 }
 
 func snapshotWindowPhysSize(pw platform.Window, width, height, scale float32) (int, int) {
@@ -95,11 +108,13 @@ func (h *realAppHost) openWindow(opts WindowOptions, root Element) (*Window, err
 		if completed {
 			h.flushDeferredZeroWindowSettle()
 			h.notifyWaitersAtHostSafepoint()
+			h.maybeEnqueueUIPumpAtSafepoint()
 			return
 		}
 		if len(a.windows) == 0 && !h.hasResourceLease() && !h.isStopping() {
 			_ = callRecover(h.releaseGPUAndRaster)
 		}
+		h.maybeEnqueueUIPumpAtSafepointSafe()
 	}()
 	w, err := h.openWindowBody(opts, root)
 	completed = true
@@ -113,9 +128,11 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	if err != nil {
 		return nil, err
 	}
-	if err := h.ensureGPU(fonts); err != nil {
-		h.requestZeroWindowSettle(false, h.winOpenGen)
-		return nil, err
+	if !h.executor().isThreadedActive() {
+		if err := h.ensureGPU(fonts); err != nil {
+			h.requestZeroWindowSettle(false, h.winOpenGen)
+			return nil, err
+		}
 	}
 	if opts.Parent != nil && !isValidRealWindowParent(a, opts.Parent) {
 		h.requestZeroWindowSettle(false, h.winOpenGen)
@@ -217,11 +234,16 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 
 	w.plat = pw
+	var openingExec *threadedRenderExecutor
+	registeredOnExec := false
 	handedOff := false
 	defer func() {
 		if !handedOff {
 			primary := recover()
-			secondary := wh.abortOpening(pw, wh.surface != nil)
+			if registeredOnExec && openingExec != nil && openingExec.isDestroyAbandoned() {
+				wh.surfaceState = realSurfaceOrphaned
+			}
+			secondary := wh.abortOpening(pw, wh.surface != nil || wh.surfaceState != realSurfaceNone)
 			if merged := mergePanic(primary, secondary); merged != nil {
 				panic(merged)
 			}
@@ -229,6 +251,15 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}()
 	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
+	}
+
+	if h.executor().isThreadedActive() {
+		if ipr, ok := pw.(platform.InlinePresentationRequirement); ok && ipr.RequiresInlinePresentation() {
+			h.fallbackToInline()
+			if wh.openingAborted() {
+				return nil, errWindowClosedDuringOpen
+			}
+		}
 	}
 
 	lw, lh, sc := pw.Size()
@@ -256,23 +287,42 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 	wh.targetKind = target.Kind
 	w.metricSetHasPresentationBinder(target.Binder != nil)
-	var surf renderSurface
-	err = h.withGPUOp(func() error {
-		var serr error
-		surf, serr = h.gpu.newSurface(target)
-		return serr
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	wh.surface = surf
-	if wh.openingAborted() {
-		return nil, errWindowClosedDuringOpen
+	if exec, ok := h.exec.impl.(*threadedRenderExecutor); ok && exec != nil && exec.isThreadedActive() {
+		openingExec = exec
+		if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
+			wh.offThreadSurface = true
+			oto.SetOffThreadSurface(true)
+		}
+		if wh.openingAborted() {
+			return nil, errWindowClosedDuringOpen
+		}
+		if h.exec.impl != exec || !exec.isThreadedActive() {
+			if err := wh.reconcileOpeningThreadedSwitch(h, exec, false, target); err != nil {
+				return nil, err
+			}
+			openingExec = nil
+		} else {
+			wh.surfaceGen++
+			wh.surfaceState = realSurfaceOpening
+			exec.registerWindow(wh, target, fonts)
+			registeredOnExec = true
+			if wh.openingAborted() {
+				return nil, errWindowClosedDuringOpen
+			}
+		}
+	} else {
+		if err := wh.createOpeningInlineSurface(h, target); err != nil {
+			return nil, err
+		}
 	}
 	w.syncNativeGeometry(true)
 	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
+	}
+	if openingExec != nil && (h.exec.impl != openingExec || !openingExec.isThreadedActive()) {
+		if err := wh.reconcileOpeningThreadedSwitch(h, openingExec, registeredOnExec, target); err != nil {
+			return nil, err
+		}
 	}
 	if physW > 0 && physH > 0 {
 		wh.presentDirty = presentDirtySurfaceConfig | presentDirtyFrame
@@ -310,6 +360,64 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	return w, nil
 }
 
+func (wh *realWindowHost) createOpeningInlineSurface(h *realAppHost, target platform.SurfaceTarget) error {
+	if err := h.ensureGPU(wh.win.pipeline.fonts); err != nil {
+		return err
+	}
+	if wh.openingAborted() {
+		return errWindowClosedDuringOpen
+	}
+	var surf renderSurface
+	err := h.withGPUOp(func() error {
+		var serr error
+		surf, serr = h.gpu.newSurface(target)
+		return serr
+	})
+	if err != nil {
+		return err
+	}
+	wh.surface = surf
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceReady
+	if wh.openingAborted() {
+		return errWindowClosedDuringOpen
+	}
+	return nil
+}
+
+// reconcileOpeningThreadedSwitch handles a reentrant fallbackToInline() or
+// orphanThreadedExecutor() observed after SetOffThreadSurface(true) or
+// syncNativeGeometry(true) while w is still opening.
+func (wh *realWindowHost) reconcileOpeningThreadedSwitch(
+	h *realAppHost,
+	exec *threadedRenderExecutor,
+	registered bool,
+	target platform.SurfaceTarget,
+) error {
+	if h.exec.impl == exec && exec.isThreadedActive() {
+		return nil
+	}
+	if registered && exec.isDestroyAbandoned() {
+		// Render thread may still be stuck touching target inside cmdCreateSurface;
+		// mark the window orphaned rather than creating a second inline surface.
+		wh.surfaceGen++
+		wh.surfaceState = realSurfaceOrphaned
+		wh.animBackpressured = false
+		return nil
+	}
+	if wh.offThreadSurface {
+		wh.clearOffThreadSurfaceOwner()
+		if wh.openingAborted() {
+			return errWindowClosedDuringOpen
+		}
+	}
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceNone
+	wh.surface = nil
+	wh.animBackpressured = false
+	return wh.createOpeningInlineSurface(h, target)
+}
+
 func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any {
 	wh.state = realWinClosing
 	wh.rollbackInProgress = true
@@ -318,8 +426,16 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any 
 		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	var firstPanic any
+	keepOffThread := false
 	if hasSurface {
-		firstPanic = mergePanic(firstPanic, callRecover(wh.releaseSurfaceWithDeferredDestroy))
+		var surfPanic any
+		outerPanic := callRecover(func() {
+			keepOffThread, surfPanic = wh.releaseSurfaceWithDeferredDestroyTracked()
+		})
+		firstPanic = mergePanic(firstPanic, mergePanic(surfPanic, outerPanic))
+	}
+	if !keepOffThread && wh.offThreadSurface && wh.surfaceState != realSurfaceOrphaned {
+		firstPanic = mergePanic(firstPanic, callRecover(wh.clearOffThreadSurfaceOwner))
 	}
 	if pw != nil {
 		firstPanic = mergePanic(firstPanic, callRecover(pw.Close))
@@ -377,11 +493,15 @@ func (wh *realWindowHost) withSurfaceOp(fn func(renderSurface)) bool {
 		if !completed {
 			// Ordinary Go panic unwind: surface resources were released above
 			// to prevent leaks; skip zero-window settle, callbacks, and Quit.
+			if h.gpuOpDepth == 0 {
+				h.maybeEnqueueUIPumpAtSafepointSafe()
+			}
 			return
 		}
 		if h.gpuOpDepth == 0 {
 			h.flushDeferredZeroWindowSettle()
 			h.notifyWaitersAtHostSafepoint()
+			h.maybeEnqueueUIPumpAtSafepoint()
 		}
 	}()
 	fn(surf)
@@ -413,25 +533,84 @@ func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, re
 }
 
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
-	if wh == nil || wh.surface == nil {
-		return
+	_, releasePanic := wh.releaseSurfaceWithDeferredDestroyTracked()
+	if releasePanic != nil {
+		panic(releasePanic)
 	}
-	var releaseHold func()
-	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
-		if dd, ok := pw.(platform.DeferredDestroy); ok {
-			releaseHold = dd.HoldDestroy()
+}
+
+// releaseSurfaceWithDeferredDestroyTracked releases wh's inline or threaded
+// GPU surface and reports whether offThreadSurface ownership must remain set
+// because destruction is either deferred asynchronously (awaiting
+// receiptWindowClosed) or abandoned on a stuck render thread, along with any
+// recovered callback panic.
+func (wh *realWindowHost) releaseSurfaceWithDeferredDestroyTracked() (bool, any) {
+	if wh == nil {
+		return false, nil
+	}
+	if wh.surface != nil {
+		wh.surfaceState = realSurfaceNone
+		wh.animBackpressured = false
+		var releaseHold func()
+		if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+			if dd, ok := pw.(platform.DeferredDestroy); ok {
+				releaseHold = dd.HoldDestroy()
+			}
+		}
+		surf := wh.surface
+		wh.surface = nil
+		abandon := releaseHold == nil && wh.targetKind == platform.SurfaceXlib
+		if wh.surfaceOpDepth > 0 {
+			wh.pendingSurfaceDestroy = surf
+			wh.pendingSurfaceAbandon = abandon
+			wh.pendingSurfaceHoldRelease = releaseHold
+			return false, nil
+		}
+		destroyPanic := callRecover(func() {
+			wh.destroySurfaceNow(surf, abandon, releaseHold)
+		})
+		var offThreadPanic any
+		if wh.offThreadSurface {
+			offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
+		}
+		return false, mergePanic(destroyPanic, offThreadPanic)
+	}
+	if wh.appHost != nil {
+		if exec, ok := wh.appHost.exec.impl.(*threadedRenderExecutor); ok && exec != nil && exec.isThreadedActive() &&
+			(wh.surfaceState == realSurfaceOpening || wh.surfaceState == realSurfaceReady) {
+			wh.surfaceState = realSurfaceNone
+			wh.animBackpressured = false
+			var releaseHold func()
+			if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
+				if dd, ok := pw.(platform.DeferredDestroy); ok {
+					releaseHold = dd.HoldDestroy()
+				}
+			}
+			abandon := releaseHold == nil && wh.targetKind == platform.SurfaceXlib
+			if releaseHold != nil {
+				lease := &closeLease{hold: releaseHold, counted: true}
+				exec.closeWindowAsync(wh, lease, abandon)
+				return true, nil
+			}
+			stopped, stopPanic := exec.stopWindowBounded(wh.appHost, wh, exec.getStopWindowTimeout(), abandon)
+			var offThreadPanic any
+			if stopped && wh.offThreadSurface {
+				offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
+			}
+			return !stopped, mergePanic(stopPanic, offThreadPanic)
 		}
 	}
-	surf := wh.surface
-	wh.surface = nil
-	abandon := releaseHold == nil && wh.targetKind == platform.SurfaceXlib
-	if wh.surfaceOpDepth > 0 {
-		wh.pendingSurfaceDestroy = surf
-		wh.pendingSurfaceAbandon = abandon
-		wh.pendingSurfaceHoldRelease = releaseHold
-		return
+	wasOrphaned := wh.surfaceState == realSurfaceOrphaned
+	wh.surfaceState = realSurfaceNone
+	wh.animBackpressured = false
+	if wasOrphaned {
+		return true, nil
 	}
-	wh.destroySurfaceNow(surf, abandon, releaseHold)
+	var offThreadPanic any
+	if wh.offThreadSurface {
+		offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
+	}
+	return false, offThreadPanic
 }
 
 func (wh *realWindowHost) closeNativeAndCore() {
@@ -509,6 +688,11 @@ func (wh *realWindowHost) handleClosed() {
 	completed := false
 	defer func() {
 		h.leaveAgentBusy(completed)
+		if completed {
+			h.maybeEnqueueUIPumpAtSafepoint()
+		} else {
+			h.maybeEnqueueUIPumpAtSafepointSafe()
+		}
 	}()
 
 	snapGen := h.winOpenGen
@@ -552,6 +736,13 @@ func (wh *realWindowHost) handleClosed() {
 				defer func() {
 					h.hostCallbackDepth--
 					h.leaveAgentBusy(completedOnClosed)
+					if h.hostCallbackDepth == 0 {
+						if completedOnClosed {
+							h.maybeEnqueueUIPumpAtSafepoint()
+						} else {
+							h.maybeEnqueueUIPumpAtSafepointSafe()
+						}
+					}
 				}()
 				tok := pushActiveUIApp(a)
 				defer popActiveUIApp(tok)
@@ -567,6 +758,7 @@ func (wh *realWindowHost) handleClosed() {
 			h.requestZeroWindowSettle(a.quitOnLast, snapGen)
 		}
 		wh.flushZeroWindowSettleAtSafepoint(true)
+		h.maybeEnqueueUIPumpAtSafepoint()
 	}
 
 	// Core window tree, timers, async tasks, system integration, and OnWindowRemoved.
@@ -611,6 +803,10 @@ func (wh *realWindowHost) openingAborted() bool {
 
 func (wh *realWindowHost) isOpen() bool {
 	return wh != nil && wh.win != nil && wh.state == realWinOpen && !wh.win.closed
+}
+
+func (wh *realWindowHost) isOpenOrOpening() bool {
+	return wh != nil && wh.win != nil && (wh.state == realWinOpening || wh.state == realWinOpen) && !wh.win.closed
 }
 
 func (wh *realWindowHost) canDispatchEvent() bool {
@@ -680,6 +876,13 @@ func (wh *realWindowHost) endTx(completed bool) {
 	if !completed || !wh.isOpen() || wh.appHost.isStopping() {
 		wh.needsDeferredWake = false
 		wh.flushZeroWindowSettleAtSafepoint(completed)
+		if wh.appHost != nil {
+			if completed {
+				wh.appHost.maybeEnqueueUIPumpAtSafepoint()
+			} else {
+				wh.appHost.maybeEnqueueUIPumpAtSafepointSafe()
+			}
+		}
 		return
 	}
 	if wh.needsDeferredWake {
@@ -687,6 +890,9 @@ func (wh *realWindowHost) endTx(completed bool) {
 		wh.requestNativeFrame()
 	}
 	wh.flushZeroWindowSettleAtSafepoint(completed)
+	if wh.appHost != nil {
+		wh.appHost.maybeEnqueueUIPumpAtSafepoint()
+	}
 }
 
 func (wh *realWindowHost) handleResized(width, height, scale float32) {
@@ -722,6 +928,7 @@ func (wh *realWindowHost) handleResized(width, height, scale float32) {
 		p.physWidth, p.physHeight = physW, physH
 		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
 		physicalChanged = true
+		wh.appHost.executor().updateWindowSize(wh, physW, physH)
 	}
 	logicalOrScaleChanged := widthChanged || heightChanged || scaleChanged
 	changed := logicalOrScaleChanged || physicalChanged
@@ -798,10 +1005,14 @@ func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 		wh.win.markGeometryChanged()
 	}
 	if !visible {
+		wh.animBackpressured = false
+		wh.appHost.executor().revokeWindow(wh)
 		return
 	}
+	wh.animBackpressured = false
+	wh.appHost.executor().permitWindow(wh)
 	wh.skipStreak = 0
-	if wh.presentDirty != 0 || wh.win.pipeline.hasUnsettledFrameWork() || wh.win.pipeline.needsAnimationFrame() {
+	if wh.presentDirty != 0 || wh.win.pipeline.hasUnsettledFrameWork() || wh.win.pipeline.needsAnimationFrame() || (wh.win.pipeline.tree != nil && wh.win.pipeline.tree.hasPendingCommitEffects()) {
 		wh.onNeedsFrame()
 	}
 }
@@ -824,6 +1035,21 @@ func (wh *realWindowHost) canStartFrameNow() bool {
 	return !blocked
 }
 
+func (wh *realWindowHost) updateFrameClock(info platform.FrameInfo) {
+	if wh == nil {
+		return
+	}
+	if info.Interval > 0 {
+		wh.displayInterval = info.Interval
+	}
+	if info.ResetPrediction {
+		wh.lastFrameTarget = time.Time{}
+	}
+	if !info.Target.IsZero() {
+		wh.lastFrameTarget = info.Target
+	}
+}
+
 func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	if !wh.isOpen() || wh.appHost.isStopping() {
 		return
@@ -831,6 +1057,7 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	idleProbeRecordPlatformFrameCallback()
 	h := wh.appHost
 	wh.frameRequested = false
+	wh.updateFrameClock(info)
 	if info.ContentLost {
 		idleProbeRecordExternal(idleExtContentLost)
 		wh.presentDirty |= presentDirtyFrame
@@ -850,6 +1077,43 @@ func (wh *realWindowHost) handleFrame(info platform.FrameInfo) {
 	completed = true
 }
 
+func (wh *realWindowHost) isAnimOnlyFrame() bool {
+	w := wh.win
+	p := w.pipeline
+	return w.pendingInsets == nil &&
+		!w.hasDueOrPendingTimerWork() &&
+		!p.hasUnsettledFrameWork() &&
+		!p.lifecycle.hasPostEvents() &&
+		!w.input.canDrainPendingInputs() &&
+		!w.ime.sync.syncDirty &&
+		!w.cursor.dirty &&
+		w.cursor.phase != cursorFlushDeferred &&
+		wh.presentDirty == 0 &&
+		p.needsAnimationFrame()
+}
+
+func (wh *realWindowHost) handleAbandonedLimitReached() {
+	if wh == nil || wh.appHost == nil || wh.surfaceState == realSurfaceOrphaned {
+		return
+	}
+	wh.surfaceState = realSurfaceOrphaned
+	wh.animBackpressured = false
+	if !wh.isOpen() {
+		return
+	}
+	if wh.appHost.canDispatchErrorAtSafepoint() {
+		wh.win.reportWindowError(errWindowScenePoolExhausted)
+		return
+	}
+	wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
+		kind:        effectWindowError,
+		wh:          wh,
+		err:         errWindowScenePoolExhausted,
+		surfaceGen:  wh.surfaceGen,
+		deviceEpoch: wh.appHost.currentDeviceEpoch(),
+	})
+}
+
 func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) {
 	w := wh.win
 	p := w.pipeline
@@ -858,6 +1122,12 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 		return
 	}
 	wh.needsDeferredWake = false
+
+	exec := h.executor()
+	if exec.isThreadedActive() && !info.SyncResize && wh.isAnimOnlyFrame() && exec.tryEnterAnimBackpressure(wh) {
+		wh.animBackpressured = true
+		return
+	}
 
 	wh.framePhase = realFrameActive
 	h.enterAgentBusy()
@@ -880,16 +1150,87 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 	}
 
 	if wh.presentDirty == 0 {
+		exec = h.executor()
+		if info.SyncResize && exec.isThreadedActive() && wh.submittedGen > wh.lastAckedGen && exec.hasFrameActive(wh) {
+			exec.promoteSyncResize(h, wh)
+		}
 		return
 	}
-	if !wh.platVisible || wh.isOccluded() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surface == nil {
+	if !wh.platVisible || w.hidden || wh.isOccluded() || wh.shouldAbortFrame() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surfaceState == realSurfaceOrphaned {
 		return
+	}
+	// Re-read the active executor AFTER p.runFrame() and wh.isOccluded() because
+	// either external call may have triggered fallbackToInline() or orphan.
+	exec = h.executor()
+	if exec.isThreadedActive() {
+		if wh.surfaceState != realSurfaceOpening && wh.surfaceState != realSurfaceReady {
+			return
+		}
+		if p.render.abandonedLimitReached() {
+			wh.handleAbandonedLimitReached()
+			return
+		}
+	} else if wh.surface == nil {
+		if wh.surfaceState == realSurfaceNone && h.openGPU != nil && wh.win.plat != nil {
+			wh.ensureInlineSurface()
+		}
+		if wh.surface == nil {
+			return
+		}
 	}
 	sc := p.render.presentedScene()
 	if sc == nil {
 		return
 	}
-	h.exec.configureAndPresent(wh, sc, h.raster)
+	exec.submitFrame(h, wh, sc, info)
+}
+
+func (wh *realWindowHost) ensureInlineSurface() {
+	h := wh.appHost
+	if h == nil || wh.win == nil {
+		return
+	}
+	pw, permit := wh.win.admitWindowOutbound()
+	if permit != outboundNative {
+		return
+	}
+	if err := h.ensureGPU(wh.win.pipeline.fonts); err != nil {
+		wh.handleInlineSurfaceCreateError(err)
+		return
+	}
+	target := pw.Target()
+	if wh.shouldAbortFrame() {
+		return
+	}
+	var surf renderSurface
+	err := h.withGPUOp(func() error {
+		var serr error
+		surf, serr = h.gpu.newSurface(target)
+		return serr
+	})
+	if err != nil {
+		wh.handleInlineSurfaceCreateError(err)
+		return
+	}
+	wh.surface = surf
+	wh.targetKind = target.Kind
+	wh.win.metricSetHasPresentationBinder(target.Binder != nil)
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceReady
+	wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+	if wh.shouldAbortFrame() {
+		wh.releaseSurfaceWithDeferredDestroy()
+	}
+}
+
+func (wh *realWindowHost) handleInlineSurfaceCreateError(err error) {
+	if wh == nil || err == nil {
+		return
+	}
+	wh.win.reportWindowError(err)
+	if !wh.shouldAbortFrame() {
+		wh.appHost.handleFatalGPUError(err)
+	}
 }
 
 func (wh *realWindowHost) shouldAbortFrame() bool {
@@ -910,6 +1251,13 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 		} else if safepointOK {
 			wh.appHost.notifyWaitersAtHostSafepoint()
 		}
+		if wh.appHost != nil {
+			if completed {
+				wh.appHost.maybeEnqueueUIPumpAtSafepoint()
+			} else {
+				wh.appHost.maybeEnqueueUIPumpAtSafepointSafe()
+			}
+		}
 	}()
 	if !completed || wh.shouldAbortFrame() {
 		wh.needsDeferredWake = false
@@ -920,10 +1268,11 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 	w := wh.win
 	p := w.pipeline
 	needMore := wh.needsDeferredWake ||
-		p.needsAnimationFrame() ||
+		(!wh.animBackpressured && p.needsAnimationFrame()) ||
 		w.hasDueTimersNow() ||
 		p.hasUnsettledFrameWork() ||
 		p.lifecycle.hasPostEvents() ||
+		(p.tree != nil && p.tree.hasPendingCommitEffects()) ||
 		w.input.hasPendingWork()
 	wh.needsDeferredWake = false
 	if needMore {
@@ -931,6 +1280,88 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 	}
 	wh.flushZeroWindowSettleAtSafepoint(completed)
 	safepointOK = completed
+}
+
+func (wh *realWindowHost) scheduleRetryWake() {
+	if wh == nil || !wh.isOpen() || wh.appHost == nil || wh.appHost.isStopping() || !wh.platVisible || wh.isOccluded() {
+		return
+	}
+	if wh.appHost.syncWaitDepth > 0 {
+		wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
+			kind:        effectWindowWake,
+			wh:          wh,
+			surfaceGen:  wh.surfaceGen,
+			deviceEpoch: wh.appHost.currentDeviceEpoch(),
+		})
+		return
+	}
+	wh.onNeedsFrame()
+}
+
+func (wh *realWindowHost) clearAnimBackpressureAndWake(stageWake bool) {
+	wasBackpressured := wh.animBackpressured
+	wh.animBackpressured = false
+	if !wasBackpressured || !wh.isOpen() || !wh.platVisible || !wh.win.pipeline.needsAnimationFrame() {
+		return
+	}
+	if stageWake {
+		wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
+			kind:        effectWindowWake,
+			wh:          wh,
+			surfaceGen:  wh.surfaceGen,
+			deviceEpoch: wh.appHost.currentDeviceEpoch(),
+		})
+		return
+	}
+	if !wh.isOccluded() {
+		wh.onNeedsFrame()
+	}
+}
+
+func (wh *realWindowHost) notePresentedForIdleProbe(stageWake bool) {
+	if !wh.isOpen() || wh.win.hidden || !wh.platVisible {
+		return
+	}
+	if !stageWake {
+		idleProbeNotePresent(wh.win.app)
+		return
+	}
+	if idleProbeMarkFirstPresent() {
+		wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
+			kind:        effectIdleProbeFirstPresent,
+			deviceEpoch: wh.appHost.currentDeviceEpoch(),
+		})
+	}
+}
+
+func (wh *realWindowHost) applyPresentedVisualState(
+	kind receiptKind,
+	submitGen uint64,
+	acquireStalled bool,
+	stageWake bool,
+) {
+	if wh == nil || wh.appHost == nil {
+		return
+	}
+	switch kind {
+	case receiptSurfaceReady:
+		if wh.appHost.executor().isThreadedActive() && wh.surfaceState == realSurfaceOpening {
+			wh.surfaceState = realSurfaceReady
+		}
+	case receiptSlotFreed:
+		wh.clearAnimBackpressureAndWake(stageWake)
+	case receiptFramePresented:
+		if submitGen > wh.visualGen {
+			wh.visualGen = submitGen
+		}
+		wh.presentedFrames++
+		if acquireStalled && wh.win != nil {
+			slog.Debug("core: render acquire stalled", "window_id", wh.win.id)
+		}
+		wh.notePresentedForIdleProbe(stageWake)
+		wh.clearAnimBackpressureAndWake(stageWake)
+	case receiptSurfaceCreateFailed, receiptWindowClosed, receiptScreenshotDone:
+	}
 }
 
 func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {
@@ -944,15 +1375,13 @@ func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {
 	}
 	if errors.Is(err, gpu.ErrRevoked) {
 		wh.skipStreak = 0
-		if wh.platVisible && !wh.isOccluded() {
-			wh.needsDeferredWake = true
-		}
+		wh.scheduleRetryWake()
 		return
 	}
 	if errors.Is(err, gpu.ErrSkipped) {
 		wh.skipStreak++
-		if wh.skipStreak <= maxConsecutiveSkipWake && wh.platVisible && !wh.isOccluded() {
-			wh.needsDeferredWake = true
+		if wh.skipStreak <= maxConsecutiveSkipWake {
+			wh.scheduleRetryWake()
 		}
 		return
 	}
@@ -1072,8 +1501,13 @@ func (h *realWindowHandler) AXAction(string, string) {}
 func (h *realWindowHandler) HostEvent(string, any) {}
 
 func (h *realWindowHandler) Presented(fb platform.PresentationFeedback) {
-	if h == nil || h.win == nil {
+	if h == nil {
 		return
 	}
-	h.win.metricPresentationFeedback(fb)
+	if h.host != nil && fb.RefreshInterval > 0 {
+		h.host.displayInterval = fb.RefreshInterval
+	}
+	if h.win != nil {
+		h.win.metricPresentationFeedback(fb)
+	}
 }

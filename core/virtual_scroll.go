@@ -431,6 +431,13 @@ type virtualWindowResult struct {
 	truncated        bool
 }
 
+type virtualDirtyFlags uint8
+
+const (
+	vsDirtyBuild       virtualDirtyFlags = 1 << iota // Layer 1: row build/reconcile, specDirty, truncated, rounds-exceeded, FIFO projection failure, reset, restored migration
+	vsDirtyStyleLayout                               // Layer 2: row style/layout, post-layout bubble, nested VS scroll bubble, inherited style, placement, scroll, pin
+)
+
 type virtualScrollCold struct {
 	itemCount         int
 	itemExtent        float32
@@ -452,6 +459,7 @@ type virtualScrollCold struct {
 	pinnedTargetIdx   int
 	pinnedFocusIdx    int
 	specDirty         bool
+	vsDirty           virtualDirtyFlags
 	diagSig           virtualDiagSig
 	freeRowSubs       []*nodeSubscriber
 	inheritedCtx      inheritedStyleCtx
@@ -459,6 +467,67 @@ type virtualScrollCold struct {
 	pendingInhMask    inheritedDirtyMask
 	placed            virtualScrollPlacedSnapshot
 	hasPlacedWindow   bool
+}
+
+func (t *treeStore) markVirtualScrollDirty(n *RenderNode, extraFlags dirtyFlags, vsMask virtualDirtyFlags) {
+	if t == nil || !isLiveNode(n) {
+		return
+	}
+	if n.kind == kindVirtualScroll && vsMask != 0 {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty |= vsMask
+		}
+	}
+	t.markDirty(n, dirtyPostLayout|extraFlags)
+}
+
+func (t *treeStore) markVirtualRowSubDirty(n *RenderNode, dirty bool) {
+	if t == nil || !isLiveNode(n) {
+		return
+	}
+	if n.kind == kindVirtualScroll {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty |= vsDirtyBuild
+		}
+	}
+	flag := subDirtyPostLayout
+	if dirty {
+		flag = dirtyPostLayout
+	}
+	t.markDirty(n, flag)
+}
+
+func clearVirtualScrollSelfDirty(t *treeStore, vsNode *RenderNode) {
+	if vsNode == nil {
+		return
+	}
+	vsNode.dirty &^= dirtyPostLayout
+	vc := vsNode.virtualCold()
+	if vc == nil {
+		return
+	}
+	if vsNode.dirty&subDirtyPostLayout == 0 {
+		vc.vsDirty = 0
+		return
+	}
+	if t != nil && !virtualScrollMountedRowsHaveLocalWork(t, vc) {
+		vc.vsDirty &^= vsDirtyBuild
+	}
+	if vc.vsDirty == 0 {
+		vc.vsDirty = vsDirtyStyleLayout
+	}
+}
+
+func clearVirtualScrollPostLayoutBits(n *RenderNode, clearFlags dirtyFlags) {
+	if n == nil {
+		return
+	}
+	n.dirty &^= clearFlags
+	if n.kind == kindVirtualScroll && n.dirty&(dirtyPostLayout|subDirtyPostLayout) == 0 {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty = 0
+		}
+	}
 }
 
 func newVirtualScrollCold() *virtualScrollCold {
@@ -544,6 +613,7 @@ func (vc *virtualScrollCold) teardownOnDead(t *treeStore) {
 	vc.pinnedTargetIdx = -1
 	vc.pinnedFocusIdx = -1
 	vc.specDirty = false
+	vc.vsDirty = 0
 	vc.diagSig = virtualDiagSig{}
 }
 

@@ -83,7 +83,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		return
 	}
 	if w.pipeline.lifecycle.hasPostEvents() ||
-		(w.pipeline.tree != nil && len(w.pipeline.tree.observers.pendingVisRemoved) > 0) ||
+		(w.pipeline.tree != nil && (len(w.pipeline.tree.observers.pendingVisRemoved) > 0 || w.pipeline.tree.hasPendingCommitEffects())) ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
@@ -101,6 +101,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 	}
 	if w.pipeline.hasUnsettledFrameWork() ||
 		w.pipeline.lifecycle.hasPostEvents() ||
+		(w.pipeline.tree != nil && w.pipeline.tree.hasPendingCommitEffects()) ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueOrPendingTimerWork() ||
@@ -642,8 +643,41 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) (ready
 		r.preInterruptPresentedScrollbarScroll(in.pointer)
 	}
 	if !w.hasLogicalWorkForDiscreteFlush() {
-		completed = true
-		return true
+		if !w.pipeline.hasDrainableCommitEffects() {
+			completed = true
+			return true
+		}
+		flushed = true
+		if w.pipeline.shouldVerifyIncremental() && !w.pipeline.needsAnimationFrame() {
+			if !w.pipeline.hasFrameWork() {
+				w.pipeline.runIdleOracleCheckWithSkipPaint(false)
+			} else if w.pipeline.render.visualStale && !w.pipeline.hasNonVisualFrameWork() {
+				w.pipeline.runIdleOracleCheckWithSkipPaint(true)
+			}
+		}
+		w.app.Batch(func() {
+			phaseTok := w.app.enterPhase(phaseDraining)
+			drainDone := false
+			defer func() {
+				phaseTok.leave(drainDone)
+			}()
+			baseCx := w.pipeline.tree.baseCx()
+			baseCx.now = w.currentNow()
+			w.pipeline.tree.drainTreeCommitEffects(baseCx)
+			drainDone = true
+		})
+		_ = w.drainAppWork()
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
+		if r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive) {
+			completed = true
+			return false
+		}
+		if !w.hasLogicalWorkForDiscreteFlush() {
+			completed = true
+			return true
+		}
 	}
 	flushed = true
 	aborted := false
@@ -815,6 +849,22 @@ func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBou
 	return false
 }
 
+func ensureVirtualScrollSubDirtyFloor(n *RenderNode) {
+	if n != nil && n.kind == kindVirtualScroll && n.dirty&subDirtyPostLayout != 0 {
+		if vc := n.virtualCold(); vc != nil && vc.vsDirty == 0 {
+			vc.vsDirty = vsDirtyStyleLayout
+		}
+	}
+}
+
+func clearVirtualScrollBuildDirty(n *RenderNode) {
+	if n != nil && n.kind == kindVirtualScroll && n.dirty&dirtyPostLayout == 0 {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty &^= vsDirtyBuild
+		}
+	}
+}
+
 func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
@@ -822,8 +872,12 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n.kind == kindErrorBoundary || n.dirty&dirtyPostLayout != 0 {
 		return true
 	}
-	if n.kind == kindVirtualScroll && resolveVirtualScrollRowsLogicalWork(t, n) {
-		return true
+	clearedVSBuild := false
+	if n.kind == kindVirtualScroll {
+		if resolveVirtualScrollRowsLogicalWork(t, n) {
+			return true
+		}
+		clearedVSBuild = true
 	}
 	anyChildStillDirty := false
 	for _, ch := range n.children {
@@ -834,15 +888,27 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 			continue
 		}
 		if resolvePostLayoutLogicalWork(t, ch) {
+			if clearedVSBuild {
+				clearVirtualScrollBuildDirty(n)
+			}
+			ensureVirtualScrollSubDirtyFloor(n)
 			return true
 		}
 		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
 			anyChildStillDirty = true
 		}
 	}
-	if !anyChildStillDirty {
-		n.dirty &^= subDirtyPostLayout
+	if anyChildStillDirty {
+		if clearedVSBuild {
+			clearVirtualScrollBuildDirty(n)
+		}
+		ensureVirtualScrollSubDirtyFloor(n)
+		return false
 	}
+	if clearedVSBuild {
+		clearVirtualScrollBuildDirty(n)
+	}
+	clearVirtualScrollPostLayoutBits(n, subDirtyPostLayout)
 	return false
 }
 
@@ -854,13 +920,13 @@ func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool 
 	for i := range vc.mountedRows {
 		entry := vc.mountedRows[i]
 		if entry.rowSub != nil && entry.rowSub.needsRun(t.app) {
-			t.markDirty(vsNode, dirtyPostLayout)
+			t.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 			return true
 		}
 		rowNode := t.arena.resolve(entry.nodeID)
 		if rowNode != nil && rowNode.flags&flagDead == 0 && rowNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 			if resolveCheckOnlyDirtySubtree(t, rowNode) {
-				t.markDirty(vsNode, dirtyPostLayout)
+				t.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 				return true
 			}
 		}

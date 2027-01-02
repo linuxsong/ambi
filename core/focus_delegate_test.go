@@ -1565,7 +1565,7 @@ func TestFocusDelegateWillLeaveFocusedNode(t *testing.T) {
 					OnChange:   func(_ *Cx, value string) { changes = append(changes, value) },
 				}).Ref(aRef).ID("delegate-strict-a").Style(imeFieldStyle())),
 			EditableText(EditableTextSpec{State: stateB}).Ref(bRef).Style(imeFieldStyle()),
-		), 320, 120)
+		), 320, 120, withVerifyIncremental(true))
 		idA := focusEditableByID(t, hc, "delegate-strict-a")
 		hc.win.sendPreedit("x", 1)
 		if !hc.win.ime.comp.active {

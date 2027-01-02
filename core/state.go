@@ -199,12 +199,13 @@ func (s *subList) forEach(fn func(subscriber)) {
 }
 
 type notifyPass struct {
-	app        *App
-	id         uint64
-	inlineSels [4]*selectorCore
-	selCount   int
-	selectors  []*selectorCore
-	effects    []pendingReaction
+	app            *App
+	id             uint64
+	unwindRollback bool
+	inlineSels     [4]*selectorCore
+	selCount       int
+	selectors      []*selectorCore
+	effects        []pendingReaction
 }
 
 func newNotifyPass(app *App) notifyPass {
@@ -454,6 +455,13 @@ func (s *sourceCore) depPeekVersionReadOnly(vrc *verifyReadContext) uint64 {
 func (s *sourceCore) depSubscribe(sub subscriber) { s.subs.add(sub) }
 
 func (s *sourceCore) depUnsubscribe(sub subscriber) { s.subs.remove(sub) }
+
+func (s *sourceCore) notifyRollback(pass *notifyPass) {
+	if s == nil || pass == nil || s.subs.len() == 0 {
+		return
+	}
+	s.subs.notify(pass, true)
+}
 
 func (s *sourceCore) notifyChanged() {
 	s.version++

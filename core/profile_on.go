@@ -191,7 +191,11 @@ func (a *App) startProfile() {
 	if os.Getenv(profileWastedEnv) == "1" {
 		a.recordAppError(fmt.Errorf("core: %s=1 is not supported in this build; continuing without wasted-run tracking", profileWastedEnv))
 	}
-	p, err := startProfileSession(dir, slow)
+	execMode := "inline"
+	if h := a.host.Load(); h != nil && h.executor().isThreadedActive() {
+		execMode = "threaded"
+	}
+	p, err := startProfileSessionWithInterval(dir, slow, profileFlushEvery, execMode)
 	if err != nil {
 		a.recordAppError(fmt.Errorf("core: %s: %w", profileEnv, err))
 		return
@@ -231,6 +235,10 @@ func (a *App) profileAttachWindow(w *Window, winStart time.Time) {
 		p.startup.windowStart = winStart
 		p.startup.windowEnd = time.Now()
 	}
+}
+
+func (w *Window) profileFirstSubmitReceipt(gen uint64, rec renderMetricsReceipt) {
+	w.profileFirstSubmit(gen, rec.presentReturned)
 }
 
 func (w *Window) profileFirstSubmit(gen uint64, presentReturned time.Time) {
@@ -310,11 +318,7 @@ func newProfileSession(dir string, start time.Time, slow, interval time.Duration
 	return p
 }
 
-func startProfileSession(parent string, slow time.Duration) (*profileSession, error) {
-	return startProfileSessionWithInterval(parent, slow, profileFlushEvery)
-}
-
-func startProfileSessionWithInterval(parent string, slow, interval time.Duration) (_ *profileSession, err error) {
+func startProfileSessionWithInterval(parent string, slow, interval time.Duration, executor string) (_ *profileSession, err error) {
 	start := time.Now()
 	name := fmt.Sprintf("%s-%s-%d", programName(), start.Format("20060102-150405"), os.Getpid())
 	p := newProfileSession(filepath.Join(parent, name), start, slow, interval)
@@ -331,7 +335,7 @@ func startProfileSessionWithInterval(parent string, slow, interval time.Duration
 			p.closeMetricsFile()
 		}
 	}()
-	if err := os.WriteFile(filepath.Join(p.dir, "run.txt"), runInfo(start, slow), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(p.dir, "run.txt"), runInfo(start, slow, executor), 0o644); err != nil {
 		return nil, err
 	}
 	if p.framesFile, err = os.Create(filepath.Join(p.dir, "frames.csv")); err != nil {
@@ -383,7 +387,10 @@ func programName() string {
 	return name
 }
 
-func runInfo(start time.Time, slow time.Duration) []byte {
+func runInfo(start time.Time, slow time.Duration, executor string) []byte {
+	if executor == "" {
+		executor = "inline"
+	}
 	s := []metrics.Sample{{Name: "/gc/gogc:percent"}, {Name: "/gc/gomemlimit:bytes"}}
 	metrics.Read(s)
 	var b strings.Builder
@@ -392,7 +399,7 @@ func runInfo(start time.Time, slow time.Duration) []byte {
 	line("args", strings.Join(os.Args[1:], " "))
 	line("start", start.Format(time.RFC3339Nano))
 	line("frame_scope", "handoff")
-	line("render_executor", "inline")
+	line("render_executor", executor)
 	line("go", runtime.Version())
 	line("os", runtime.GOOS+"/"+runtime.GOARCH)
 	line("gomaxprocs", runtime.GOMAXPROCS(0))

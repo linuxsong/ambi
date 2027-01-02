@@ -16,10 +16,16 @@ func (c *stringsChildComp) Build(cx *core.Cx) core.Element {
 	if !core.IsVerifyReadOnly(cx) {
 		*c.builds++
 	}
-	return calendar.TimeField(calendar.TimeOfDay{}).
-		ID("tf").
-		HourCycle(core.HourCycle24).
-		Element()
+	return core.Column(
+		calendar.TimeField(calendar.TimeOfDay{}).
+			ID("tf").
+			HourCycle(core.HourCycle24).
+			Element(),
+		calendar.Calendar(calendar.DateOf(2025, 1, 15)).
+			ID("calendar-probe").
+			Min(calendar.DateOf(2025, 1, 1)).
+			Element(),
+	)
 }
 
 func TestCalendarStringsScopeAndOracle(t *testing.T) {
@@ -29,6 +35,16 @@ func TestCalendarStringsScopeAndOracle(t *testing.T) {
 	if def.Calendar != "Calendar" ||
 		def.CalendarYears != "Years" ||
 		def.CalendarUnavailable != "Unavailable" ||
+		def.CalendarSelectableRange != "Selectable dates: {min} to {max}" ||
+		def.CalendarSelectableFrom != "Selectable dates: from {min}" ||
+		def.CalendarSelectableUntil != "Selectable dates: until {max}" ||
+		def.CalendarNoSelectableDates != "No selectable dates" ||
+		def.CalendarEarliestSelectable != "Already at the earliest selectable date" ||
+		def.CalendarLatestSelectable != "Already at the latest selectable date" ||
+		def.CalendarOutOfRange != "Outside allowed range" ||
+		def.DateDraftIncomplete != "Incomplete date" ||
+		def.DateInvalidDay != "{monthYear} does not have {day} days" ||
+		def.TimeDraftIncomplete != "Incomplete time" ||
 		def.ChooseDate != "Choose date" ||
 		def.EmptyDate != "Empty" ||
 		def.DateRangePlaceholder != "Start date – End date" ||
@@ -53,9 +69,15 @@ func TestCalendarStringsScopeAndOracle(t *testing.T) {
 			case 2:
 				set = calendar.NewStrings(calendar.Strings{})
 			case 3:
-				set = calendar.NewStrings(calendar.Strings{EmptyDate: "Unset"})
+				set = calendar.NewStrings(calendar.Strings{
+					EmptyDate: "Unset", Calendar: "Agenda", CalendarYears: "Choose year",
+					CalendarSelectableFrom: "Available from {min}",
+				})
 			case 4:
-				set = calendar.NewStrings(calendar.Strings{EmptyDate: "None"})
+				set = calendar.NewStrings(calendar.Strings{
+					EmptyDate: "None", Calendar: "Planner", CalendarYears: "Pick year",
+					CalendarSelectableFrom: "Start {min}",
+				})
 			}
 			return core.Column(
 				calendar.WithStrings(set, core.Mount(func(*core.InitContext) *stringsChildComp {
@@ -64,7 +86,7 @@ func TestCalendarStringsScopeAndOracle(t *testing.T) {
 				calendar.WithStrings(set, nil),
 			)
 		}),
-		dev.WithSize(240, 120),
+		dev.WithSize(420, 460),
 		dev.WithManualClock(),
 		dev.WithVerifyIncremental(true),
 	)
@@ -80,6 +102,22 @@ func TestCalendarStringsScopeAndOracle(t *testing.T) {
 	}
 
 	assertEmptyText("Empty")
+	calendarRoot, ok := h.Find("calendar-probe")
+	if !ok || calendarRoot.Label() != "Calendar" {
+		t.Fatalf("default Calendar root label = %q (ok=%v)", calendarRoot.Label(), ok)
+	}
+	calendarGrid, ok := h.Find("calendar-probe/grid")
+	if !ok || calendarGrid.Description() != "Selectable dates: from Wednesday, January 1, 2025" {
+		t.Fatalf("default Calendar grid description = %q (ok=%v)", calendarGrid.Description(), ok)
+	}
+	if err := h.ClickPath("calendar-probe/month"); err != nil {
+		t.Fatalf("open default years: %v", err)
+	}
+	years, ok := h.Find("calendar-probe/years")
+	if !ok || years.Label() != "Years" {
+		t.Fatalf("default years label = %q (ok=%v)", years.Label(), ok)
+	}
+	h.Press(core.KeyEscape)
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("initial VerifyIncremental: %v", err)
 	}
@@ -104,12 +142,30 @@ func TestCalendarStringsScopeAndOracle(t *testing.T) {
 	mode.Set(3)
 	h.Frame()
 	assertEmptyText("Unset")
+	calendarRoot, _ = h.Find("calendar-probe")
+	calendarGrid, _ = h.Find("calendar-probe/grid")
+	if calendarRoot.Label() != "Agenda" || calendarGrid.Description() != "Available from Wednesday, January 1, 2025" {
+		t.Fatalf("custom Calendar probes: label=%q description=%q", calendarRoot.Label(), calendarGrid.Description())
+	}
+	if err := h.ClickPath("calendar-probe/month"); err != nil {
+		t.Fatalf("open custom years: %v", err)
+	}
+	years, _ = h.Find("calendar-probe/years")
+	if years.Label() != "Choose year" {
+		t.Fatalf("custom years label = %q", years.Label())
+	}
+	h.Press(core.KeyEscape)
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("mode 3 VerifyIncremental: %v", err)
 	}
 	mode.Set(4)
 	h.Frame()
 	assertEmptyText("None")
+	calendarRoot, _ = h.Find("calendar-probe")
+	calendarGrid, _ = h.Find("calendar-probe/grid")
+	if calendarRoot.Label() != "Planner" || calendarGrid.Description() != "Start Wednesday, January 1, 2025" {
+		t.Fatalf("second custom Calendar probes: label=%q description=%q", calendarRoot.Label(), calendarGrid.Description())
+	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("mode 4 VerifyIncremental: %v", err)
 	}

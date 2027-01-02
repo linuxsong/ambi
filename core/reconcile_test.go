@@ -855,7 +855,7 @@ func TestLifecycleOrderingAndControlFlowGuards(t *testing.T) {
 		})
 	})
 	tree.runRoot(root, false)
-	wantMount := []string{"mount:parent", "eff:parent", "mount:child", "eff:child"}
+	wantMount := []string{"mount:parent", "mount:child", "eff:parent", "eff:child"}
 	if !slices.Equal(rec.events, wantMount) {
 		t.Fatalf("mount events = %v, want %v", rec.events, wantMount)
 	}

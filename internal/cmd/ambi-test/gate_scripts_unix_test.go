@@ -186,10 +186,14 @@ exit "${MOCK_WM_RC:-0}"
 		t.Fatalf("expected exactly 1 WM go test call, got: %q", lines)
 	}
 
-	// 4. Missing one WM PASS or containing SKIP fails closed.
+	// 4. Missing one WM PASS or containing top-level/deeply-nested SKIP fails closed.
 	const oneSkip = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n--- SKIP: TestX11GeometryWithWM (0.00s)\nPASS\n"
 	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+oneSkip); rc != 1 || !strings.Contains(out, "WM test skipped") {
 		t.Fatalf("ONLY_WM skip rc=%d want 1:\n%s", rc, out)
+	}
+	const deepSkip = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n        --- SKIP: TestX11GeometryWithWM/outer/leaf (0.00s)\n--- PASS: TestX11GeometryWithWM (0.01s)\nPASS\n"
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+deepSkip); rc != 1 || !strings.Contains(out, "WM test skipped") {
+		t.Fatalf("ONLY_WM deep nested skip rc=%d want 1:\n%s", rc, out)
 	}
 	const onlyOnePass = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\nPASS\n"
 	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+onlyOnePass); rc != 1 || !strings.Contains(out, "did not report PASS") {
@@ -607,6 +611,7 @@ esac
 				"weston --backend=headless",
 				"TestSurfaceXlibLavapipeValidationAndPixels",
 				"TestSurfaceWaylandLavapipeValidationAndPixels",
+				"TestSurfaceWaylandColorManagementCoexistenceAndP3",
 				"scripts/check-no-gpu-skip.sh",
 				"./internal/gpu/vulkannative/...",
 			} {
@@ -1161,6 +1166,10 @@ func TestX11ScriptLayeredE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	helperSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "lib", "linux-test-helpers.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	stubDir := t.TempDir()
 	writeScript(t, stubDir, "Xorg", `sleep 10`)
@@ -1220,7 +1229,13 @@ esac
 		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "x11-test.sh"), scriptSrc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "lib", "linux-test-helpers.sh"), helperSrc, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if len(e2eFiles) > 0 {
@@ -1316,6 +1331,17 @@ esac
 			helloOut:  helloPass,
 			idleOut:   idlePass,
 			onfOut:    "    --- SKIP: TestOnNextFrameInWindow/inline (0.00s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+			wantIdle:  true,
+			wantONF:   true,
+		},
+		{
+			name:      "onf_deep_nested_skip_fails",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
+			helloOut:  helloPass,
+			idleOut:   idlePass,
+			onfOut:    "        --- SKIP: TestOnNextFrameInWindow/inline/leaf (0.00s)\n" + onfPass,
 			wantRC:    1,
 			wantHello: true,
 			wantIdle:  true,
@@ -1423,6 +1449,24 @@ esac
 			pass1Out:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\nPASS\n",
 			wantRC:    1,
 			wantGoSub: "-v -run=^TestHelloInWindow$ ./e2e",
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_rejects_zero_pass_lines",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestCustom$", "-v=false"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "PASS\n",
+			wantRC:    1,
+			wantGoSub: "-v -run=^TestCustom$ -v=false ./e2e",
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_allows_any_nonempty_pass_line",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestCustom$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "--- PASS: TestCustom (0.01s)\nPASS\n",
+			wantRC:    0,
+			wantGoSub: "-v -run=^TestCustom$ ./e2e",
 		},
 		{
 			name:     "pkgs_e2e_allow_filtered_opt_in_verbose_false_suppresses_pass_but_fails_when_unfiltered",
@@ -1847,6 +1891,10 @@ func TestWaylandScriptLayeredE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	helperSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "lib", "linux-test-helpers.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	const icdNeedle = "icds=(/usr/share/vulkan/icd.d/lvp*json)"
 	if !strings.Contains(string(rawScript), icdNeedle) {
 		t.Fatalf("wayland-test.sh missing expected ICD glob %q", icdNeedle)
@@ -1948,7 +1996,13 @@ esac
 		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-test.sh"), []byte(patchedScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "lib", "linux-test-helpers.sh"), helperSrc, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-frame-bench.py"), []byte("import os, sys\nwith open(os.environ['CALL_LOG'], 'a') as f:\n    f.write('bench-py ' + ' '.join(sys.argv[1:]) + '\\n')\n"), 0o644); err != nil {
@@ -2007,6 +2061,14 @@ esac
 			withE2E:  true,
 			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
 			e2eOut:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + idlePass + "PASS\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
+		},
+		{
+			name:     "hello_deep_nested_skip_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   "        --- SKIP: TestHelloInWindow/agent/sub (0.00s)\n" + helloPass + idlePass,
 			wantRC:   1,
 			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
 		},

@@ -54,7 +54,7 @@ func TestAtlasCopyExplicitLayoutWithoutMaskAndAfterRender(t *testing.T) {
 			t.Fatalf("maskTexView = %d, want 0 before mask preparation", c.activeSlot().maskTexView)
 		}
 		c.cache.frame++
-		if err := c.evictGlyphs(&scene.Scene{}); err != nil {
+		if err := c.evictGlyphs(&scene.Scene{}, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatalf("evictGlyphs without maskTexView: %v", err)
 		}
 		if c.activeSlot().maskTexView != 0 || c.Stats().AtlasEvictions != 1 {

@@ -509,9 +509,15 @@ func TestVirtualScrollStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(overlayDirtyFlags(0)); got != 2 {
 		t.Fatalf("sizeof(overlayDirtyFlags) = %d, want 2", got)
 	}
-	// Lock scrollCold size at exact ec6e4b1c M1.4c baseline (+0 B invariant).
+	// Lock scrollCold and virtualScrollCold sizes (+0 B invariant).
 	if got := unsafe.Sizeof(scrollCold{}); got != 512 {
 		t.Fatalf("sizeof(scrollCold) = %d, want 512 (+0 B)", got)
+	}
+	if got := unsafe.Sizeof(virtualScrollCold{}); got != 400 {
+		t.Fatalf("sizeof(virtualScrollCold) = %d, want 400 (+0 B)", got)
+	}
+	if got := typePtrData(reflect.TypeFor[virtualScrollCold]()); got != 264 {
+		t.Fatalf("ptrdata(virtualScrollCold) = %d, want 264 (+0 B)", got)
 	}
 	if got := unsafe.Sizeof(VirtualScrollElement{}); got > 240 {
 		t.Fatalf("sizeof(VirtualScrollElement) = %d, want <= 240", got)
@@ -674,6 +680,50 @@ func TestWavyUnderlineHotStructSizes(t *testing.T) {
 			if got := typePtrData(tc.typ); got != tc.ptrData {
 				t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
 			}
+		}
+	}
+}
+
+func TestEffectNodeSize(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(effectNode{}); got != 80 {
+		t.Fatalf("sizeof(effectNode) = %d, want 80 (+0 B)", got)
+	}
+	if got := typePtrData(reflect.TypeFor[effectNode]()); got != 56 {
+		t.Fatalf("ptrdata(effectNode) = %d, want 56 (+0 B)", got)
+	}
+}
+
+func TestReactivePrimitivesZeroBloatSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	locks := []struct {
+		name    string
+		typ     reflect.Type
+		size    uintptr
+		ptrData uintptr
+	}{
+		{"virtualScrollCold", reflect.TypeFor[virtualScrollCold](), 400, 264},
+		{"selectorCore", reflect.TypeFor[selectorCore](), 216, 216},
+		{"Selector[int]", reflect.TypeFor[Selector[int]](), 312, 296},
+		{"Animated[float32]", reflect.TypeFor[Animated[float32]](), 376, 368},
+		{"Animated[Color]", reflect.TypeFor[Animated[Color]](), 408, 400},
+		{"ReadTracker", reflect.TypeFor[ReadTracker](), 168, 168},
+		{"computedCore", reflect.TypeFor[computedCore](), 192, 192},
+		{"nodeSubscriber", reflect.TypeFor[nodeSubscriber](), 112, 112},
+		{"componentSlot", reflect.TypeFor[componentSlot](), 112, 88},
+	}
+	for _, tc := range locks {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d (+0 B)", tc.name, got, tc.size)
+		}
+		if got := typePtrData(tc.typ); got != tc.ptrData {
+			t.Errorf("ptrdata(%s) = %d, want %d (+0 B)", tc.name, got, tc.ptrData)
 		}
 	}
 }

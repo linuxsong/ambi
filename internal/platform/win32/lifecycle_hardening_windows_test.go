@@ -3,13 +3,18 @@
 package win32
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
@@ -1500,6 +1505,510 @@ func TestWin32WebViewEventReentrancyGuards(t *testing.T) {
 		if !host.placement.interactive || args.handles != 0 || !host.w.webTabUp {
 			t.Fatalf("webAccelerator bypassed guard: interactive=%v handles=%d webTabUp=%v",
 				host.placement.interactive, args.handles, host.w.webTabUp)
+		}
+	})
+}
+
+// cancelOnWorkerContext remains live for RunOperation admission and
+// linkParentContext (first 2 Err() calls) and cancels deterministically on the
+// next Err() call inside the worker goroutine.
+type cancelOnWorkerContext struct {
+	context.Context
+	done  chan struct{}
+	calls atomic.Int32
+	once  sync.Once
+}
+
+func newCancelOnWorkerContext() *cancelOnWorkerContext {
+	return &cancelOnWorkerContext{
+		Context: context.Background(),
+		done:    make(chan struct{}),
+	}
+}
+
+func (c *cancelOnWorkerContext) Done() <-chan struct{} { return c.done }
+
+func (c *cancelOnWorkerContext) Err() error {
+	if c.calls.Add(1) > 2 {
+		c.once.Do(func() { close(c.done) })
+		return context.Canceled
+	}
+	return nil
+}
+
+func waitWin32QueueLen(t *testing.T, p *plat, want int) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		p.mu.Lock()
+		n := len(p.queue)
+		p.mu.Unlock()
+		if n >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for win32 queue length %d (got %d)", want, n)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestWin32OutboundBarrierLifecycle(t *testing.T) {
+	t.Run("quit-normal-and-short-circuit", func(t *testing.T) {
+		var wakeCalls atomic.Int32
+		prevWake := postWakeMessage
+		postWakeMessage = func(uintptr, uintptr, uintptr, uintptr) bool {
+			wakeCalls.Add(1)
+			return true
+		}
+		defer func() { postWakeMessage = prevWake }()
+
+		p := &plat{windows: make(map[uintptr]*window), helper: 0x100}
+		p.Quit()
+		if !p.quit.Load() || !p.outbound.IsQuitting() || p.outbound.IsShuttingDown() || wakeCalls.Load() != 1 {
+			t.Fatalf("normal Quit state = (quit=%v quitting=%v shutting=%v wakes=%d)",
+				p.quit.Load(), p.outbound.IsQuitting(), p.outbound.IsShuttingDown(), wakeCalls.Load())
+		}
+
+		// Calling Quit after BeginShutdown must short-circuit without setting quit or waking.
+		pShut := &plat{windows: make(map[uintptr]*window), helper: 0x150}
+		pShut.outbound.BeginShutdown()
+		pShut.Quit()
+		if pShut.quit.Load() || wakeCalls.Load() != 1 {
+			t.Fatalf("Quit during ShuttingDown mutated quit or woke helper: quit=%v wakes=%d",
+				pShut.quit.Load(), wakeCalls.Load())
+		}
+
+		// Calling Quit on a dead platform must short-circuit without BeginQuit, quit, or wake.
+		pDead := &plat{windows: make(map[uintptr]*window), helper: 0x200, dead: true}
+		pDead.Quit()
+		if pDead.quit.Load() || pDead.outbound.IsQuitting() || wakeCalls.Load() != 1 {
+			t.Fatalf("Quit while dead mutated state or woke helper: quit=%v quitting=%v wakes=%d",
+				pDead.quit.Load(), pDead.outbound.IsQuitting(), wakeCalls.Load())
+		}
+	})
+
+	t.Run("closed-callback-blocks-all-four-entries", func(t *testing.T) {
+		_ = withStubDestroyWindow(t)
+		prevReveal := revealInExplorerFn
+		prevRecycle := recyclePathFn
+		var sideEffects atomic.Int32
+		revealInExplorerFn = func(context.Context, string) error {
+			sideEffects.Add(1)
+			return nil
+		}
+		recyclePathFn = func(context.Context, uintptr, string) error {
+			sideEffects.Add(1)
+			return nil
+		}
+		defer func() {
+			revealInExplorerFn = prevReveal
+			recyclePathFn = prevRecycle
+		}()
+
+		tmpFile := filepath.Join(t.TempDir(), "closed-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var nestedDoneCalls atomic.Int32
+		p := &plat{
+			windows: make(map[uintptr]*window),
+			running: true,
+			shellExecHook: func(uintptr, string) error {
+				sideEffects.Add(1)
+				return nil
+			},
+		}
+		h := &win32LifecycleSpyHandler{}
+		h.onClosed = func() {
+			done := func(error) { nestedDoneCalls.Add(1) }
+			p.OpenURL(context.Background(), "https://example.com/in-closed", nil, done)
+			p.OpenFile(context.Background(), tmpFile, nil, done)
+			p.RevealFile(context.Background(), tmpFile, nil, done)
+			p.TrashFile(context.Background(), tmpFile, nil, done)
+			p.OpenURL(context.Background(), "https://example.com/in-closed-ff", nil, nil)
+			p.Quit()
+		}
+		w := &window{p: p, h: h, hwnd: 0x301}
+		p.windows[w.hwnd] = w
+		p.order = []*window{w}
+
+		p.shutdown()
+		// Post-shutdown Dead phase must also silently ignore all four entries.
+		done := func(error) { nestedDoneCalls.Add(1) }
+		p.OpenURL(context.Background(), "https://example.com/dead", nil, done)
+		p.OpenFile(context.Background(), tmpFile, nil, done)
+		p.RevealFile(context.Background(), tmpFile, nil, done)
+		p.TrashFile(context.Background(), tmpFile, nil, done)
+		drainWin32Posted(p)
+
+		if h.closedCount != 1 || sideEffects.Load() != 0 || nestedDoneCalls.Load() != 0 ||
+			p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || !p.isDead() {
+			t.Fatalf("Closed/Dead barrier mismatch: closed=%d sideEffects=%d done=%d pending=%d shutting=%v dead=%v",
+				h.closedCount, sideEffects.Load(), nestedDoneCalls.Load(),
+				p.outbound.PendingCount(), p.outbound.IsShuttingDown(), p.isDead())
+		}
+	})
+
+	t.Run("drain-preserves-settled-cancels-pending-and-reentrant-safe", func(t *testing.T) {
+		tmpFile := filepath.Join(t.TempDir(), "drain-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		sentinelErr := errors.New("win32-openurl-sentinel")
+		revealEntered := make(chan struct{})
+		openFileEntered := make(chan struct{})
+		unblockWorkers := make(chan struct{})
+		var workersWG sync.WaitGroup
+		workersWG.Add(2)
+
+		prevReveal := revealInExplorerFn
+		prevRecycle := recyclePathFn
+		revealInExplorerFn = func(context.Context, string) error {
+			defer workersWG.Done()
+			close(revealEntered)
+			<-unblockWorkers
+			return errors.New("late-reveal-error")
+		}
+		recyclePathFn = func(context.Context, uintptr, string) error {
+			return nil
+		}
+		defer func() {
+			revealInExplorerFn = prevReveal
+			recyclePathFn = prevRecycle
+		}()
+
+		p := &plat{windows: make(map[uintptr]*window)}
+		p.shellExecHook = func(_ uintptr, target string) error {
+			if target == "https://example.com/settled" {
+				return sentinelErr
+			}
+			defer workersWG.Done()
+			close(openFileEntered)
+			<-unblockWorkers
+			return nil
+		}
+
+		var mu sync.Mutex
+		var order []int
+		var results [4]error
+		var counts [4]int
+		var reentrantCalls atomic.Int32
+		record := func(idx int, err error) {
+			mu.Lock()
+			order = append(order, idx)
+			results[idx] = err
+			counts[idx]++
+			mu.Unlock()
+		}
+
+		p.OpenURL(context.Background(), "https://example.com/settled", nil, func(err error) {
+			record(0, err)
+			// Reentrant outbound calls and Quit inside DrainOnShutdown must not loop or enqueue.
+			p.OpenURL(context.Background(), "https://example.com/reentrant", nil, func(error) {
+				reentrantCalls.Add(1)
+			})
+			p.TrashFile(context.Background(), tmpFile, nil, func(error) {
+				reentrantCalls.Add(1)
+			})
+			p.Quit()
+		})
+		p.RevealFile(context.Background(), tmpFile, nil, func(err error) { record(1, err) })
+		p.TrashFile(context.Background(), tmpFile, nil, func(err error) { record(2, err) })
+		p.OpenFile(context.Background(), tmpFile, nil, func(err error) { record(3, err) })
+
+		// Wait until ops #0 and #2 have settled into p.queue and ops #1/#3 are blocked in workers.
+		waitWin32QueueLen(t, p, 2)
+		<-revealEntered
+		<-openFileEntered
+
+		// shutdown() must not block on the two hung worker goroutines.
+		p.shutdown()
+		close(unblockWorkers)
+		workersWG.Wait()
+		drainWin32Posted(p)
+
+		wantOrder := []int{0, 1, 2, 3}
+		if !slices.Equal(order, wantOrder) {
+			t.Fatalf("DrainOnShutdown order = %v, want %v", order, wantOrder)
+		}
+		if counts != [4]int{1, 1, 1, 1} {
+			t.Fatalf("callback counts = %v, want [1 1 1 1]", counts)
+		}
+		if !errors.Is(results[0], sentinelErr) || !errors.Is(results[1], platform.ErrCanceled) ||
+			results[2] != nil || !errors.Is(results[3], platform.ErrCanceled) {
+			t.Fatalf("results = [%v, %v, %v, %v]", results[0], results[1], results[2], results[3])
+		}
+		if reentrantCalls.Load() != 0 || p.outbound.PendingCount() != 0 || !p.isDead() {
+			t.Fatalf("post-drain state: reentrant=%d pending=%d dead=%v",
+				reentrantCalls.Load(), p.outbound.PendingCount(), p.isDead())
+		}
+	})
+
+	t.Run("minimal-teardown-on-fatal-aborts-with-zero-callbacks", func(t *testing.T) {
+		entered := make(chan struct{})
+		unblock := make(chan struct{})
+		var workerDone sync.WaitGroup
+		workerDone.Add(1)
+
+		p := &plat{windows: make(map[uintptr]*window)}
+		p.shellExecHook = func(_ uintptr, target string) error {
+			if target == "https://example.com/fast" {
+				return nil
+			}
+			defer workerDone.Done()
+			close(entered)
+			<-unblock
+			return nil
+		}
+
+		var callbacks atomic.Int32
+		p.OpenURL(context.Background(), "https://example.com/fast", nil, func(error) { callbacks.Add(1) })
+		p.OpenURL(context.Background(), "https://example.com/slow", nil, func(error) { callbacks.Add(1) })
+		waitWin32QueueLen(t, p, 1)
+		<-entered
+
+		p.minimalTeardownOnFatal()
+		close(unblock)
+		workerDone.Wait()
+		drainWin32Posted(p)
+
+		// Post-abort calls and Quit must remain silent no-ops.
+		p.OpenURL(context.Background(), "https://example.com/after-abort", nil, func(error) { callbacks.Add(1) })
+		p.Quit()
+
+		if callbacks.Load() != 0 || p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || !p.isDead() {
+			t.Fatalf("minimalTeardownOnFatal leaked: callbacks=%d pending=%d shutting=%v dead=%v",
+				callbacks.Load(), p.outbound.PendingCount(), p.outbound.IsShuttingDown(), p.isDead())
+		}
+	})
+
+	t.Run("fire-and-forget-open-vs-quitting", func(t *testing.T) {
+		tmpFile := filepath.Join(t.TempDir(), "ff-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var openWG sync.WaitGroup
+		openWG.Add(4)
+		var openRan, quitRan atomic.Int32
+		var quitting atomic.Bool
+
+		prevReveal := revealInExplorerFn
+		prevRecycle := recyclePathFn
+		revealInExplorerFn = func(context.Context, string) error {
+			if quitting.Load() {
+				quitRan.Add(1)
+				return nil
+			}
+			openRan.Add(1)
+			openWG.Done()
+			return nil
+		}
+		recyclePathFn = func(context.Context, uintptr, string) error {
+			if quitting.Load() {
+				quitRan.Add(1)
+				return nil
+			}
+			openRan.Add(1)
+			openWG.Done()
+			return nil
+		}
+		defer func() {
+			revealInExplorerFn = prevReveal
+			recyclePathFn = prevRecycle
+		}()
+
+		p := &plat{windows: make(map[uintptr]*window)}
+		p.shellExecHook = func(uintptr, string) error {
+			if quitting.Load() {
+				quitRan.Add(1)
+				return nil
+			}
+			openRan.Add(1)
+			openWG.Done()
+			return nil
+		}
+
+		p.OpenURL(context.Background(), "https://example.com/ff", nil, nil)
+		p.OpenFile(context.Background(), tmpFile, nil, nil)
+		p.RevealFile(context.Background(), tmpFile, nil, nil)
+		p.TrashFile(context.Background(), tmpFile, nil, nil)
+		openWG.Wait()
+		if openRan.Load() != 4 || p.outbound.PendingCount() != 0 {
+			t.Fatalf("Open fire-and-forget = (ran=%d pending=%d), want (4, 0)", openRan.Load(), p.outbound.PendingCount())
+		}
+
+		quitting.Store(true)
+		p.Quit()
+		p.OpenURL(context.Background(), "https://example.com/ff-q", nil, nil)
+		p.OpenFile(context.Background(), tmpFile, nil, nil)
+		p.RevealFile(context.Background(), tmpFile, nil, nil)
+		p.TrashFile(context.Background(), tmpFile, nil, nil)
+		if quitRan.Load() != 0 || p.outbound.PendingCount() != 0 {
+			t.Fatalf("Quitting fire-and-forget = (ran=%d pending=%d), want (0, 0)", quitRan.Load(), p.outbound.PendingCount())
+		}
+	})
+
+	t.Run("pre-run-queued-and-pre-run-quit", func(t *testing.T) {
+		tmpFile := filepath.Join(t.TempDir(), "prerun-target.txt")
+		if err := os.WriteFile(tmpFile, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var hookRuns atomic.Int32
+		prevReveal := revealInExplorerFn
+		prevRecycle := recyclePathFn
+		revealInExplorerFn = func(context.Context, string) error {
+			hookRuns.Add(1)
+			return nil
+		}
+		recyclePathFn = func(context.Context, uintptr, string) error {
+			hookRuns.Add(1)
+			return nil
+		}
+		defer func() {
+			revealInExplorerFn = prevReveal
+			recyclePathFn = prevRecycle
+		}()
+
+		// Pre-Run operations settle into p.queue and deliver once Run drains them.
+		p := &plat{windows: make(map[uintptr]*window)}
+		p.shellExecHook = func(uintptr, string) error {
+			hookRuns.Add(1)
+			return nil
+		}
+		var errs [4]error
+		var calls [4]int
+		p.OpenURL(context.Background(), "https://example.com/pre", nil, func(err error) { calls[0]++; errs[0] = err })
+		p.OpenFile(context.Background(), tmpFile, nil, func(err error) { calls[1]++; errs[1] = err })
+		p.RevealFile(context.Background(), tmpFile, nil, func(err error) { calls[2]++; errs[2] = err })
+		p.TrashFile(context.Background(), tmpFile, nil, func(err error) { calls[3]++; errs[3] = err })
+		waitWin32QueueLen(t, p, 4)
+		drainWin32Posted(p)
+		if calls != [4]int{1, 1, 1, 1} || errs[0] != nil || errs[1] != nil || errs[2] != nil || errs[3] != nil ||
+			hookRuns.Load() != 4 || p.outbound.PendingCount() != 0 {
+			t.Fatalf("pre-Run queued = (calls=%v errs=%v hooks=%d pending=%d)",
+				calls, errs, hookRuns.Load(), p.outbound.PendingCount())
+		}
+
+		// Pre-Run Quit short-circuits all subsequent calls to ErrCanceled without side effects.
+		hookRuns.Store(0)
+		pQuit := &plat{windows: make(map[uintptr]*window)}
+		pQuit.shellExecHook = func(uintptr, string) error {
+			hookRuns.Add(1)
+			return nil
+		}
+		pQuit.Quit()
+		var qErrs [4]error
+		pQuit.OpenURL(context.Background(), "https://example.com/preq", nil, func(err error) { qErrs[0] = err })
+		pQuit.OpenFile(context.Background(), tmpFile, nil, func(err error) { qErrs[1] = err })
+		pQuit.RevealFile(context.Background(), tmpFile, nil, func(err error) { qErrs[2] = err })
+		pQuit.TrashFile(context.Background(), tmpFile, nil, func(err error) { qErrs[3] = err })
+		drainWin32Posted(pQuit)
+		for i, err := range qErrs {
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("pre-Run Quit err[%d] = %v, want ErrCanceled", i, err)
+			}
+		}
+		if hookRuns.Load() != 0 || pQuit.outbound.PendingCount() != 0 {
+			t.Fatalf("pre-Run Quit side effects = (hooks=%d pending=%d)", hookRuns.Load(), pQuit.outbound.PendingCount())
+		}
+		pQuit.shutdown()
+	})
+
+	t.Run("opctx-cancel-short-circuit-and-validation", func(t *testing.T) {
+		dir := t.TempDir()
+		missing := filepath.Join(dir, "does-not-exist.txt")
+		existing := filepath.Join(dir, "exists.txt")
+		if err := os.WriteFile(existing, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var hookCalled atomic.Int32
+		prevReveal := revealInExplorerFn
+		prevRecycle := recyclePathFn
+		revealInExplorerFn = func(context.Context, string) error {
+			hookCalled.Add(1)
+			return nil
+		}
+		recyclePathFn = func(context.Context, uintptr, string) error {
+			hookCalled.Add(1)
+			return nil
+		}
+		defer func() {
+			revealInExplorerFn = prevReveal
+			recyclePathFn = prevRecycle
+		}()
+
+		p := &plat{
+			windows: make(map[uintptr]*window),
+			shellExecHook: func(uintptr, string) error {
+				hookCalled.Add(1)
+				return nil
+			},
+		}
+
+		// Each call cancels deterministically on the worker's ShellCanceled(opCtx) check,
+		// ahead of empty/NUL validation for OpenURL/OpenFile and shellFilePath for RevealFile/TrashFile.
+		var cancelErrs [4]error
+		p.OpenURL(newCancelOnWorkerContext(), "   ", nil, func(err error) { cancelErrs[0] = err })
+		p.OpenFile(newCancelOnWorkerContext(), "bad\x00path", nil, func(err error) { cancelErrs[1] = err })
+		p.RevealFile(newCancelOnWorkerContext(), missing, nil, func(err error) { cancelErrs[2] = err })
+		p.TrashFile(newCancelOnWorkerContext(), missing, nil, func(err error) { cancelErrs[3] = err })
+		waitWin32QueueLen(t, p, 4)
+		drainWin32Posted(p)
+		for i, err := range cancelErrs {
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("worker opCtx cancel[%d] = %v, want ErrCanceled", i, err)
+			}
+		}
+		if hookCalled.Load() != 0 {
+			t.Fatalf("worker opCtx cancel invoked backend %d time(s)", hookCalled.Load())
+		}
+
+		// Validation errors (empty/NUL/missing) settle cleanly through the barrier.
+		var valErrs [4]error
+		p.OpenURL(context.Background(), "   ", nil, func(err error) { valErrs[0] = err })
+		p.OpenFile(context.Background(), "bad\x00path", nil, func(err error) { valErrs[1] = err })
+		p.RevealFile(context.Background(), missing, nil, func(err error) { valErrs[2] = err })
+		p.TrashFile(context.Background(), "bad\x00path", nil, func(err error) { valErrs[3] = err })
+		waitWin32QueueLen(t, p, 4)
+		drainWin32Posted(p)
+		for i, err := range valErrs {
+			if err == nil || errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("validation err[%d] = %v, want non-canceled validation error", i, err)
+			}
+		}
+
+		// Live Quit synchronously closes opCtx.Done() inside an in-flight worker.
+		entered := make(chan struct{})
+		observedCancel := make(chan error, 1)
+		revealInExplorerFn = func(opCtx context.Context, _ string) error {
+			close(entered)
+			<-opCtx.Done()
+			err := platform.ShellCanceled(opCtx)
+			observedCancel <- err
+			return err
+		}
+		var quitErr error
+		p.RevealFile(context.Background(), existing, nil, func(err error) { quitErr = err })
+		<-entered
+		p.Quit()
+		select {
+		case err := <-observedCancel:
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("worker opCtx after Quit = %v, want ErrCanceled", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Quit to cancel worker opCtx")
+		}
+		waitWin32QueueLen(t, p, 1)
+		drainWin32Posted(p)
+		if !errors.Is(quitErr, platform.ErrCanceled) {
+			t.Fatalf("quitErr = %v, want ErrCanceled", quitErr)
 		}
 	})
 }

@@ -42,6 +42,8 @@ type window struct {
 	normalWidth, normalHeight float32
 	reportedState             platform.WindowState
 	geomPhase                 win32GeometryPhase
+	pendingGeom               win32PendingGeometryAction
+	geomInit                  win32GeomInitScope
 	savedRestore              win32SavedRestore
 	pendingPlacement          string
 	savedPlacement            string
@@ -53,8 +55,8 @@ type window struct {
 	titleBarRightToLeft bool
 	controlStyle        platform.WindowControlStyle
 	placeWindowControls bool
-	titleBarMaximized   bool // the state last reported by TitleBarChanged
-	legacyOverlayFrame  bool // Windows 10 needs an explicit top border
+	reportedTitleBar    win32TitleBarState // the state last reported by TitleBarChanged
+	legacyOverlayFrame  bool               // Windows 10 needs an explicit top border
 
 	ready              bool // native initialization has finished; ShowWindow can now run
 	opening            bool // NewWindow has not yet returned the handle to the caller
@@ -180,7 +182,8 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	}
 	w.dpi = dpiForWindow(hwnd)
 	initState := win32NormalizeInitialState(opts)
-	w.geomPhase = win32PhaseInitializing
+	initTok := w.geomInit.begin()
+	defer w.geomInit.end(initTok)
 	var restorePlan win32RestorePlan
 	var hasRestorePos bool
 	if opts.Hidden {
@@ -228,7 +231,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		case platform.WindowStateFullScreen:
 			call(procShowWindow, hwnd, swShow)
 			if !w.closed && !w.hidden {
-				w.captureNormalPlacementNow()
+				w.capturePlacement()
 				w.enterFullScreen(false)
 			}
 		default:
@@ -241,21 +244,18 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		w.width, w.height = r.width(), r.height()
 		w.reported = w.logicalSize()
 		w.reportedState = w.currentState()
-		w.titleBarMaximized = w.Maximized()
+		w.reportedTitleBar = w.currentTitleBarState()
 		if !opts.Hidden && !hasRestorePos && w.reportedState == platform.WindowStateNormal && w.width > 0 && w.height > 0 {
 			s := w.logicalSize()
 			w.normalWidth, w.normalHeight = s[0], s[1]
 		}
 	}
-	if w.geomPhase == win32PhaseInitializing {
-		if opts.Hidden {
-			w.geomPhase = win32InitialPendingPhase(initState)
-		} else {
-			w.geomPhase = win32PhaseIdle
-		}
+	if opts.Hidden && !w.closed && w.hidden && w.geomInit.matches(initTok) {
+		w.pendingGeom = win32InitialPendingAction(initState)
 	}
+	w.geomInit.end(initTok)
 	if !opts.Hidden && !w.closed && !w.hidden {
-		w.refreshPlacement()
+		w.capturePlacement()
 	}
 	if w.closed {
 		return nil, errors.New("win32: window closed while opening")
@@ -427,7 +427,7 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		}
 		if !w.closed {
 			w.webViewParentMoved()
-			if !w.geomPhase.suppressingCallbacks() && w.panel == nil && !w.minimized && call(procIsIconic, w.hwnd) == 0 {
+			if w.canEmitGeometryCallback() && w.panel == nil && !w.minimized && call(procIsIconic, w.hwnd) == 0 {
 				w.refreshPlacement()
 				w.queueDisplayOwnershipSync()
 				w.p.enterUI()
@@ -760,7 +760,7 @@ func (w *window) handleDPIChanged(wParam, lParam uintptr) {
 		w.panel.handleDPIChanged()
 		return
 	}
-	if w.geomPhase == win32PhaseInitializing {
+	if w.isInitializingGeometry() {
 		return
 	}
 	pending, outermost := w.applyDPIChanged(lParam)
@@ -807,8 +807,8 @@ func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
 		skip:                 func() bool { return w.closed || (w.panel != nil && w.hidden) },
 		closed:               func() bool { return w.closed },
 		reportStateIfChanged: w.reportStateIfChanged,
-		reportTitleBarMax:    w.reportTitleBarMaximized,
-		shouldNotifyTitleBar: func() bool { return w.overlayActive() && !w.geomPhase.suppressingCallbacks() },
+		reportTitleBarMax:    w.reportTitleBarState,
+		shouldNotifyTitleBar: func() bool { return w.overlayActive() && w.canEmitGeometryCallback() },
 		notifyTitleBarChanged: func() {
 			w.p.enterUI()
 			w.h.TitleBarChanged()
@@ -824,8 +824,16 @@ func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
 	})
 }
 
+func (w *window) atUISafePointOutsideFrame() bool {
+	return w != nil && !w.closed && !w.inFrame && w.p.atUISafePoint()
+}
+
+func (w *window) canDeliverSyncFrame() bool {
+	return w.atUISafePointOutsideFrame() && w.frameRequested && !(w.panel != nil && w.hidden)
+}
+
 func (w *window) canDeliverSyncResize() bool {
-	return w.inSizeMove && w.frameRequested && !w.inFrame && !w.minimized && w.p.uiBusy == 0 && !w.closed && !(w.panel != nil && w.hidden)
+	return w.canDeliverSyncFrame() && w.inSizeMove && !w.minimized
 }
 
 // resized handles WM_SIZE. While the user moves or resizes the window, a
@@ -834,13 +842,13 @@ func (w *window) canDeliverSyncResize() bool {
 func (w *window) resized(wParam, lParam uintptr) {
 	if wParam == sizeMinimized {
 		w.minimized = true // the client area is 0×0; keep the last size
-		if w.ready && !w.geomPhase.suppressingCallbacks() {
+		if w.ready && w.canEmitGeometryCallback() {
 			if w.dpiChange.active() {
 				w.dpiChange.recordSize(false, false)
 				return
 			}
 			w.reportStateIfChanged()
-			w.reportTitleBarMaximized()
+			w.reportTitleBarState()
 		}
 		return
 	}
@@ -851,7 +859,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 	if r := clientRect(w.hwnd); r.width() >= 0x10000 || r.height() >= 0x10000 || (lo == 0 && r.width() > 0) || (hi == 0 && r.height() > 0) {
 		w.width, w.height = r.width(), r.height()
 	}
-	if !w.ready || w.geomPhase.suppressingCallbacks() {
+	if !w.ready || !w.canEmitGeometryCallback() {
 		return
 	}
 	if w.panel == nil && !w.geomPhase.isFullScreen() && wParam == sizeRestored && call(procIsZoomed, w.hwnd) == 0 && w.width > 0 && w.height > 0 {
@@ -868,7 +876,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 	w.refreshPlacement()
 	w.reportStateIfChanged()
 	w.reportSize()
-	w.reportTitleBarMaximized()
+	w.reportTitleBarState()
 	w.resizeDirectManipulation()
 	if w.panel != nil && w.hidden {
 		return
@@ -883,7 +891,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 }
 
 func (w *window) reportSize() {
-	if w.geomPhase.suppressingCallbacks() {
+	if !w.canEmitGeometryCallback() {
 		return
 	}
 	if s := w.logicalSize(); s != w.reported && !w.closed {
@@ -1474,51 +1482,58 @@ func (w *window) Activate() {
 	}
 	wasHidden := w.hidden
 	firstShow := wasHidden && w.savedPlacement == ""
-	prevPhase := w.geomPhase
-	if firstShow && prevPhase != win32PhaseFullScreen {
-		w.geomPhase = win32PhaseInitializing
+	var initTok uint64
+	if firstShow {
+		initTok = w.geomInit.begin()
+		defer w.geomInit.end(initTok)
 	}
-	restorePhase := func() {
-		if firstShow && w.geomPhase == win32PhaseInitializing {
-			w.geomPhase = prevPhase
-		}
+	aborted := func() bool {
+		return w.closed || w.hidden || (firstShow && !w.geomInit.matches(initTok))
 	}
 	if wasHidden {
 		w.hidden = false
 		if firstShow {
 			w.applyRestorePlacementBeforeShow(w.pendingPlacement, w.pendingPlacement == "" && w.parent == nil)
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
-				restorePhase()
+			if aborted() {
 				return
 			}
 		}
 		call(procShowWindow, w.hwnd, swShow)
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
-			restorePhase()
+		if aborted() {
 			return
 		}
 	}
 	if call(procIsIconic, w.hwnd) != 0 {
 		call(procShowWindow, w.hwnd, swRestore)
-		if w.geomPhase.isFullScreen() && !w.closed && !w.hidden {
-			w.syncFullScreenBounds()
-		}
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
-			restorePhase()
+		if aborted() {
 			return
+		}
+		if w.geomPhase.isFullScreen() {
+			w.syncFullScreenBounds()
+			if aborted() {
+				return
+			}
 		}
 	}
 	call(procSetForegroundWindow, w.hwnd)
-	restorePhase()
-	if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+	if aborted() {
 		return
 	}
+	w.geomInit.end(initTok)
 	if wasHidden {
 		if firstShow {
 			w.pendingPlacement = ""
 		}
 		w.refreshPlacement()
+		w.reportStateIfChanged()
+		if w.closed || w.hidden {
+			return
+		}
 		w.reportSize()
+		if w.closed || w.hidden {
+			return
+		}
+		w.reportTitleBarState()
 		if w.closed || w.hidden {
 			return
 		}
@@ -1540,12 +1555,12 @@ func (w *window) Hide() {
 		w.panel.HidePanel()
 		return
 	}
-	if w.closed || w.hidden {
+	if w.closed {
 		return
 	}
-	initializing := w.geomPhase == win32PhaseInitializing
-	if w.geomPhase.isPending() {
-		w.geomPhase = win32PhaseIdle
+	w.pendingGeom = win32PendingNone
+	if w.hidden {
+		return
 	}
 	w.cancelAllPointers(false)
 	if w.closed || w.hidden {
@@ -1561,9 +1576,7 @@ func (w *window) Hide() {
 			return
 		}
 	}
-	if !initializing {
-		w.refreshPlacement()
-	}
+	w.refreshPlacement()
 	w.restoreOwnerFocusBeforeHide(w.parent)
 	if w.closed || w.hidden {
 		return
@@ -1573,10 +1586,8 @@ func (w *window) Hide() {
 		return
 	}
 	w.hidden = true
+	w.geomInit.cancel()
 	w.clearAccessibilityAnnouncements()
-	if initializing && w.geomPhase == win32PhaseInitializing {
-		w.geomPhase = win32PhaseIdle
-	}
 	w.cancelAllPointers(false)
 	if w.closed || !w.hidden {
 		return
@@ -1591,6 +1602,7 @@ func (w *window) retire() {
 	p := w.p
 	w.refreshPlacement()
 	w.reportedState = w.currentState()
+	w.pendingGeom = win32PendingNone
 	w.closed = true
 	w.ncCapture = false
 	w.cancelAllPointers(true)

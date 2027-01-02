@@ -378,6 +378,7 @@ type App struct {
 	postQueue              []func()
 	pendingEffects         []pendingReaction
 	pendingSel             []*selectorCore
+	activeReactiveTx       *frameReactiveTx
 	errLedger              errorLedger
 	onError                func(error)
 	pendingOnErrors        []error
@@ -1136,12 +1137,21 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 	prevVRC := a.verifyCtx
 	a.phase = phaseVerifyReadOnly
 	a.verifyCtx = targetVRC
+	completed := false
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
 		a.flushPendingImageUpdatesIfWritable()
+		if h := a.host.Load(); h != nil {
+			if completed {
+				h.maybeEnqueueUIPumpAtSafepoint()
+			} else {
+				h.maybeEnqueueUIPumpAtSafepointSafe()
+			}
+		}
 	}()
 	fn()
+	completed = true
 }
 
 func (a *App) beginBatch() activeUIAppToken {
@@ -1202,12 +1212,69 @@ func (a *App) flushAfterBatch() {
 	completed = true
 }
 
+// flushPendingSelectorsOnly reconciles and notifies pending Selectors without
+// triggering drainEffects or scheduling post work. Used inside commit Effect
+// batches to materialize real Layer 1 UI barriers before deciding subsequent
+// Effects without stalling background Effects that have no UI subscribers.
+func (a *App) flushPendingSelectorsOnly() {
+	if a == nil || len(a.pendingSel) == 0 {
+		return
+	}
+	pass := newNotifyPass(a)
+	pass.selectors = a.pendingSel
+	a.pendingSel = nil
+	defer func() {
+		pass.finalizeWithoutSchedule()
+	}()
+	pass.flushSelectors()
+}
+
 func (a *App) enqueueReaction(r pendingReaction) {
-	if r == nil || r.reactionDisposed() || r.reactionQueued() {
+	if r == nil || r.reactionDisposed() {
+		return
+	}
+	if eff, ok := r.(*effectNode); ok {
+		a.enqueueEffectNode(eff)
+		return
+	}
+	if res, ok := r.(*resourceSourceSub); ok && a.activeReactiveTx != nil {
+		a.activeReactiveTx.recordResourceSub(res)
+	}
+	if r.reactionQueued() {
 		return
 	}
 	r.setReactionQueued(true)
 	a.pendingEffects = append(a.pendingEffects, r)
+}
+
+func (a *App) parkEffectForCommitBarrier(tree *treeStore, eff *effectNode) {
+	tree.parkCommitEffect(eff)
+	if tree.drainingCommitEffects {
+		eff.deferToNextCommit = true
+	}
+	a.pendingOverflowWake = true
+	if tree.win != nil && !tree.win.closed && !tree.drainingCommitEffects {
+		tree.win.wakeIfNeedsNextFrame()
+	}
+}
+
+func (a *App) enqueueEffectNode(eff *effectNode) {
+	tree := eff.ownerTree()
+	if tree != nil && tree.isInFrameMutation() {
+		tree.enqueueFrameCandidateEffect(eff, eff.state == computedDirty)
+		return
+	}
+	if tx := a.activeTx(); tx != nil {
+		tx.recordEffectState(eff)
+	}
+	if tree != nil && tree.hasPendingCommitOrPostBarrier() {
+		a.parkEffectForCommitBarrier(tree, eff)
+		return
+	}
+	if eff.queueKind == effQueueNone {
+		eff.queueKind = effQueueApp
+		a.pendingEffects = append(a.pendingEffects, eff)
+	}
 }
 
 func (a *App) invokePostHook() {
@@ -1245,6 +1312,11 @@ func (a *App) schedulePost(unwinding bool) {
 		defer func() {
 			r := recover()
 			a.panicUnwindDepth--
+			if a.panicUnwindDepth == 0 {
+				if h := a.host.Load(); h != nil {
+					h.maybeEnqueueUIPumpAtSafepointSafe()
+				}
+			}
 			if r != nil {
 				if isUncatchablePanic(r) {
 					panic(r)
@@ -1368,6 +1440,12 @@ func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 				}
 				continue
 			}
+			if eff, ok := r.(*effectNode); ok {
+				if eff.queueKind == effQueueApp {
+					rem = append(rem, eff)
+				}
+				continue
+			}
 			r.setReactionQueued(true)
 			rem = append(rem, r)
 		}
@@ -1377,6 +1455,22 @@ func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 	for idx = range batch {
 		r := batch[idx]
 		if r == nil {
+			continue
+		}
+		if eff, ok := r.(*effectNode); ok {
+			if !eff.isLiveInQueue(effQueueApp) {
+				continue
+			}
+			if tree := eff.ownerTree(); tree != nil && tree.hasPendingCommitOrPostBarrier() {
+				a.parkEffectForCommitBarrier(tree, eff)
+				continue
+			}
+			eff.queueKind = effQueueNone
+			eff.runIfDirty(cx)
+			continue
+		}
+		if r.reactionDisposed() {
+			r.setReactionQueued(false)
 			continue
 		}
 		r.setReactionQueued(false)

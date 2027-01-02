@@ -38,7 +38,7 @@ func buildProfileOverheadBenchTree(tick *State[int]) Element {
 
 func BenchmarkProfileOverhead(b *testing.B) {
 	b.Run("rebuild", func(b *testing.B) {
-		p, err := startProfileSession(b.TempDir(), 0)
+		p, err := startProfileSessionWithInterval(b.TempDir(), 0, profileFlushEvery, "inline")
 		if err != nil {
 			b.Fatalf("startProfileSession: %v", err)
 		}
@@ -152,7 +152,7 @@ func parseRunTxt(t *testing.T, dir string) map[string]string {
 func TestProfileSession(t *testing.T) {
 	t.Run("writes_all_files_headers_refresh_and_idempotent_stop", func(t *testing.T) {
 		dir := t.TempDir()
-		p, err := startProfileSessionWithInterval(dir, 0, 10*time.Millisecond)
+		p, err := startProfileSessionWithInterval(dir, 0, 10*time.Millisecond, "inline")
 		if err != nil {
 			t.Fatalf("startProfileSessionWithInterval: %v", err)
 		}
@@ -291,7 +291,7 @@ func TestProfileSession(t *testing.T) {
 
 	t.Run("stop_io_errors_and_alive_app_error_reporting", func(t *testing.T) {
 		dir := t.TempDir()
-		p, err := startProfileSessionWithInterval(dir, 0, time.Hour)
+		p, err := startProfileSessionWithInterval(dir, 0, time.Hour, "inline")
 		if err != nil {
 			t.Fatalf("startProfileSessionWithInterval: %v", err)
 		}

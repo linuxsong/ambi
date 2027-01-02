@@ -144,7 +144,13 @@ func (p *plat) finishUIARetry(eventsBlocked, disconnectBlocked bool) {
 }
 
 func (p *plat) canFlushUIADisconnect(allowShuttingDown bool) bool {
-	return p.uiBusy == 0 && !p.dead && !p.anyWindowInFrame() && (allowShuttingDown || !p.shuttingDown)
+	if p == nil || p.anyWindowInFrame() {
+		return false
+	}
+	if allowShuttingDown {
+		return p.uiBusy == 0 && !p.dead
+	}
+	return p.atUISafePoint()
 }
 
 func uiaRetiredHWNDDead(base uintptr) bool {
@@ -917,7 +923,7 @@ func (w *window) flushUIAEvents(b *uiaBridge) (blocked bool) {
 	p := w.p
 	kit := w.ax
 	for b.hasEvents() {
-		if w.closed || w.ax != kit || w.inFrame || p.uiBusy != 0 || p.shuttingDown || p.dead || !b.Publishes() {
+		if !w.canFlushAccessibility() || w.ax != kit || !b.Publishes() {
 			return false
 		}
 		if p.uiaInSendMessage() {
@@ -1014,7 +1020,7 @@ func (b *uiaBridge) activateOnWMGetObject(wParam, lParam uintptr) (uintptr, bool
 		return 0, true
 	}
 	// Step 6: promote Placeholder -> Active only at a top-level safe point.
-	if !b.w.inFrame && p.uiBusy == 0 && b.rootDirty && b.stagedRoot != nil {
+	if b.w.canFlushAccessibility() && b.rootDirty && b.stagedRoot != nil {
 		promoteInvalidate := b.exposedPlaceholder
 		b.exposedPlaceholder = false
 		b.state = uiaBridgeActive
@@ -1754,9 +1760,8 @@ func (n *uiaBridgeNode) valueSetValue(val string, valid bool) uint32 {
 		if w.isIMETargetComposing(rec.key.id) {
 			return uiaEInvalidOperation
 		}
-		p := w.p
-		if p != nil && !w.closed && !p.shuttingDown && !p.dead &&
-			!w.inFrame && p.uiBusy == 0 && !p.axFlushing && w.h != nil {
+		if w.canQueryHandlerInUIA() {
+			p := w.p
 			windowFocused := b.effectiveFocused()
 			p.enterUI()
 			composing := axplan.TargetIsComposing(rec.key.id, w.h, b.knownFocusedFieldIDFor(windowFocused))

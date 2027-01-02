@@ -178,12 +178,16 @@ func isRealWindowSettledForIdleProbe(w *Window) bool {
 	wh := w.host
 	p := w.pipeline
 	return wh.state == realWinOpen &&
+		wh.surfaceState != realSurfaceOpening &&
 		w.isQuiescentForAgent() &&
 		p != nil &&
 		!p.needsAnimationFrame() &&
 		wh.presentedFrames > 0 &&
 		wh.seenPaints == p.counters.Paints &&
 		wh.presentDirty == 0 &&
+		wh.submittedGen == wh.lastAckedGen &&
+		!wh.appHost.executor().hasFrameActive(wh) &&
+		!wh.animBackpressured &&
 		!wh.frameRequested &&
 		!wh.needsDeferredWake &&
 		wh.framePhase == realFrameIdle &&
@@ -198,19 +202,24 @@ func (*idleProbeController) QueryAppState() (idleprobe.AppState, error) {
 	}
 	var st idleprobe.AppState
 	err := runOnUIAppSync(a, func() {
+		h := a.host.Load()
+		execMode := "inline"
+		if h != nil && h.executor().isThreadedActive() {
+			execMode = "threaded"
+		}
 		st = idleprobe.AppState{
 			HasFirstPresent: idleprobe.HasFirstPresent(),
 			LastError:       idleprobe.LastError(),
-			ExecutorMode:    "inline",
+			ExecutorMode:    execMode,
 			UIThreadID:      currentOSThreadID(),
 		}
-		h := a.host.Load()
 		if h == nil || h.isStopping() || len(a.windows) == 0 {
 			st.Snapshot = idleprobe.SnapshotNow()
 			return
 		}
 		st.WindowCount = len(a.windows)
-		settled, visible := true, true
+		settled := !h.hasPendingEffects() && h.executor().pendingAsyncCloses() == 0
+		visible := true
 		for _, w := range a.windows {
 			if !isRealWindowSettledForIdleProbe(w) {
 				settled = false
@@ -283,6 +292,16 @@ func idleProbeRecordExternal(kind uint64) {
 	idleprobe.RecordExternal(idleprobe.ExternalEventMask(kind))
 }
 func idleProbeRecordError(err error) { idleprobe.RecordError(err) }
+
+func idleProbeMarkFirstPresent() bool {
+	return idleprobe.NoteFirstPresent()
+}
+
+func idleProbeDispatchFirstPresent(a *App) {
+	if a != nil {
+		a.Post(idleprobe.DispatchFirstPresent)
+	}
+}
 
 func idleProbeNotePresent(a *App) {
 	if idleprobe.NoteFirstPresent() && a != nil {

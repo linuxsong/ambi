@@ -1949,7 +1949,7 @@ func markFocusVirtualScrollAncestorsDirty(tree *treeStore, focusID NodeID) {
 	for cur := oldNode.parentPtr; cur != nil; cur = cur.parentPtr {
 		if cur.flags&flagDead == 0 && cur.kind == kindVirtualScroll {
 			if vc := cur.virtualCold(); vc != nil && vc.pinnedFocusIdx >= 0 {
-				tree.markDirty(cur, dirtyPostLayout)
+				tree.markVirtualScrollDirty(cur, 0, vsDirtyStyleLayout)
 			}
 		}
 		if cur.isOverlayHost() {
@@ -2052,6 +2052,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	if oldTarget == nil || oldTarget.flags&flagDead != 0 {
 		return
 	}
+	disabled := oldTarget.flags&flagDisabled != 0
 	cb := old.onEditEnd
 	changed := old.editedSinceFocus
 	now := w.pipeline.now
@@ -2066,7 +2067,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		baseCx := tree.baseCx()
 		baseCx.now = now
 		cx := tree.buildNodeCx(target, baseCx)
-		cb(cx, EditEndEvent{Changed: changed})
+		cb(cx, EditEndEvent{Changed: changed, Disabled: disabled || target.flags&flagDisabled != 0})
 	})
 }
 
@@ -2194,6 +2195,10 @@ func focusRingActiveFor(t *treeStore, focusID NodeID, focusVisible bool, n *Rend
 
 func (p *framePipeline) committedRingVisible(tx *presentRestartState) bool {
 	return p.windowActive() && p.focusVisible() && (tx == nil || !tx.resolvedFocusRing.handoff)
+}
+
+func (p *framePipeline) suppressesLegacyFocusRing(ring frameFocusRing) bool {
+	return ring.handoff && p.focusVisible() && p.windowActive()
 }
 
 func isStrictSameLayerDescendant(target, host *RenderNode) bool {

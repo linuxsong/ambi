@@ -341,7 +341,7 @@ func (p *framePipeline) probeOverlayContentEmpty(ovNode *RenderNode, ov *overlay
 		}()
 		bodyCx := t.buildNodeCx(ovNode, baseCx)
 		bodyCx.readTarget = rec
-		el = ov.spec.content(bodyCx)
+		el = t.invokeFuncBuild(sub, ov.spec.content, bodyCx)
 		done = true
 	}()
 	if !done {

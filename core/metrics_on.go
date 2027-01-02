@@ -9,9 +9,7 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/platform"
-	"github.com/linuxsong/ambi/internal/scene"
 )
 
 const frameMetricsEnabled = true
@@ -152,11 +150,16 @@ func (r *metricsRecorder) Drain() []frameMetrics {
 
 type renderMetricsSubmit struct {
 	submitID uint64
+	measure  bool
+	trace    bool
+	traceCtx context.Context
 }
 
 type renderMetricsReceipt struct {
 	submitID        uint64
 	presentReturned time.Time
+	acquireDur      time.Duration
+	renderDur       time.Duration
 }
 
 type stagedFrameMetric struct {
@@ -165,6 +168,7 @@ type stagedFrameMetric struct {
 	awaitingFeedback  bool
 	hasFeedback       bool
 	feedbackDiscarded bool
+	tookCommitted     bool
 	submitID          uint64
 	presentReturned   time.Time
 	feedbackQueuedAt  time.Time
@@ -174,9 +178,9 @@ type stagedFrameMetric struct {
 	task              *trace.Task
 }
 
-// activeFrameState holds strictly per-frame transient state (20 fields),
-// physically separated from cross-frame window state so nested DiscreteFlush
-// frames can suspend/restore by stack value with 0 heap allocations.
+// activeFrameState holds strictly per-frame transient state, physically
+// separated from cross-frame window state so nested DiscreteFlush frames can
+// suspend/restore by stack value with 0 heap allocations.
 type activeFrameState struct {
 	frame              frameMetrics
 	active             *frameMetrics
@@ -190,11 +194,12 @@ type activeFrameState struct {
 	handedOff          bool
 	tookCommittedInput bool
 	inlinePresented    bool
+	asyncSubmitted     bool
+	asyncSubmitID      uint64
 	inlineSubmit       renderMetricsSubmit
 	inlineReceipt      renderMetricsReceipt
 	inlineSignal       time.Time
 	frameSignal        time.Time
-	renderTiming       gpu.RenderTiming
 	task               *trace.Task
 	taskCtx            context.Context
 	region             *trace.Region
@@ -482,34 +487,161 @@ func (w *Window) metricPreparePresentHandoff(visualStale bool) {
 	w.metricFrameHandoff()
 }
 
-type measuredRenderSurface interface {
-	RenderMeasured(sc *scene.Scene, raster scene.GlyphRasterizer, timing *gpu.RenderTiming) error
+func (w *Window) buildRenderMetricsSubmit(subID uint64) renderMetricsSubmit {
+	s := &w.metrics
+	if s.cur.active == nil {
+		return renderMetricsSubmit{submitID: subID}
+	}
+	return renderMetricsSubmit{
+		submitID: subID,
+		measure:  true,
+		trace:    s.cur.region != nil,
+		traceCtx: s.cur.taskCtx,
+	}
 }
 
-func (wh *realWindowHost) renderSurfaceWithMetrics(surf renderSurface, sc *scene.Scene, raster scene.GlyphRasterizer) (time.Time, error) {
-	if wh == nil || wh.win == nil || wh.win.metrics.cur.active == nil {
-		return time.Time{}, surf.Render(sc, raster)
+func (w *Window) metricPrepareInlineSubmit(subID uint64, visualStale bool) renderMetricsSubmit {
+	if w == nil {
+		return renderMetricsSubmit{submitID: subID}
 	}
-	s := &wh.win.metrics
-	s.cur.renderTiming = gpu.RenderTiming{
-		Trace:    s.cur.region != nil,
-		TraceCtx: s.cur.taskCtx,
+	w.metricPreparePresentHandoff(visualStale)
+	return w.buildRenderMetricsSubmit(subID)
+}
+
+func (w *Window) metricApplyInlineRenderTiming(rec renderMetricsReceipt) {
+	if w == nil || w.metrics.cur.active == nil {
+		return
 	}
-	start := time.Now()
-	var err error
-	if ms, ok := surf.(measuredRenderSurface); ok {
-		err = ms.RenderMeasured(sc, raster, &s.cur.renderTiming)
-	} else {
-		err = surf.Render(sc, raster)
-		if err == nil {
-			s.cur.renderTiming.PresentReturned = time.Now()
+	w.metrics.cur.active.Phases[metricPhaseAcquire] += rec.acquireDur
+	w.metrics.cur.active.Phases[metricPhaseRender] += rec.renderDur
+}
+
+func (w *Window) metricInlineSurfaceSucceeded(rec renderMetricsReceipt) {
+	if w == nil {
+		return
+	}
+	w.metricSurfaceSucceeded(rec.submitID, rec.presentReturned)
+}
+
+func (w *Window) metricPrepareAsyncSubmit(subID uint64, visualStale bool) renderMetricsSubmit {
+	if w == nil {
+		return renderMetricsSubmit{submitID: subID}
+	}
+	w.metricPreparePresentHandoff(visualStale)
+	if w.metrics.cur.active != nil {
+		w.metrics.cur.asyncSubmitted = true
+		w.metrics.cur.asyncSubmitID = subID
+	}
+	return w.buildRenderMetricsSubmit(subID)
+}
+
+func (s *metricsState) findStagedByPendingReceipt(frameID uint64) *stagedFrameMetric {
+	if frameID == 0 {
+		return nil
+	}
+	for i := 0; i < s.stagedCount; i++ {
+		e := s.stagedAt(i)
+		if e.used && !e.ready && e.submitID == frameID {
+			return e
 		}
 	}
-	total := max(time.Since(start), 0)
-	acq := max(s.cur.renderTiming.Acquire, 0)
-	s.cur.active.Phases[metricPhaseAcquire] += acq
-	s.cur.active.Phases[metricPhaseRender] += max(total-acq, 0)
-	return s.cur.renderTiming.PresentReturned, err
+	return nil
+}
+
+func (s *metricsState) returnStagedUnpresentedInput(e *stagedFrameMetric, replacedByNewer bool) {
+	if e == nil || e.frame.Input.Events == 0 {
+		return
+	}
+	switch {
+	case e.frame.Produced || e.tookCommitted:
+		e.frame.Input.clearLatencyResults()
+		if replacedByNewer && s.cur.active != nil && s.cur.asyncSubmitted {
+			s.cur.active.Input.merge(&e.frame.Input)
+			s.cur.active.Input.handoff(s.cur.lap)
+			s.cur.tookCommittedInput = true
+		} else {
+			s.committedInput.merge(&e.frame.Input)
+		}
+		e.frame.Input = inputMetrics{}
+		e.tookCommitted = false
+	case !e.frame.Committed:
+		e.frame.Input.clearLatencyResults()
+		s.pending.Input.merge(&e.frame.Input)
+		e.frame.Input = inputMetrics{}
+	}
+}
+
+func (s *metricsState) isActiveAsyncFrame(frameID uint64) bool {
+	return s.cur.active != nil && s.cur.asyncSubmitted && s.cur.asyncSubmitID == frameID
+}
+
+func (w *Window) metricAsyncFramePresented(frameID uint64, rec renderMetricsReceipt) {
+	if w == nil || frameID == 0 {
+		return
+	}
+	s := &w.metrics
+	if s.isActiveAsyncFrame(frameID) {
+		s.cur.asyncSubmitted = false
+		s.cur.active.Phases[metricPhaseAcquire] += rec.acquireDur
+		s.cur.active.Phases[metricPhaseRender] += rec.renderDur
+		w.metricSurfaceSucceeded(frameID, rec.presentReturned)
+		return
+	}
+	e := s.findStagedByPendingReceipt(frameID)
+	if e == nil {
+		return
+	}
+	e.frame.Phases[metricPhaseAcquire] += rec.acquireDur
+	e.frame.Phases[metricPhaseRender] += rec.renderDur
+	e.presentReturned = rec.presentReturned
+	if !e.signal.IsZero() && !e.presentReturned.IsZero() {
+		e.frame.Latency = max(e.presentReturned.Sub(e.signal), 0)
+		e.frame.HasLatency = true
+	}
+	if e.frame.Produced || e.frame.Input.Events > 0 {
+		s.lastPresentedGen = e.frame.Gen
+		s.lastPresentedMetrics = captureFirstFrameMetrics(e.started, &e.frame)
+	}
+	e.ready = true
+	if !e.frame.DiscreteFlush && w.expectsPresentationFeedback() && e.submitID != 0 {
+		if fb, ok := s.takeEarlyFeedback(e.submitID); ok {
+			e.hasFeedback = true
+			e.feedbackDiscarded = fb.Discarded || fb.PresentedAt.IsZero()
+			applyFeedbackToFrame(&e.frame, e.signal, e.presentReturned, fb)
+			e.awaitingFeedback = false
+		} else {
+			e.awaitingFeedback = true
+			e.feedbackQueuedAt = w.nowForMetrics()
+		}
+	}
+	s.expireStagedFeedback(w.nowForMetrics())
+	s.flushReadyMetrics(w.metricWindowID())
+	w.scheduleFeedbackExpireTimer()
+}
+
+func (w *Window) metricAsyncFrameUnpresented(frameID uint64, rec renderMetricsReceipt, replacedByNewer bool) {
+	if w == nil || frameID == 0 {
+		return
+	}
+	s := &w.metrics
+	if s.isActiveAsyncFrame(frameID) {
+		s.cur.asyncSubmitted = false
+		s.cur.active.Phases[metricPhaseAcquire] += rec.acquireDur
+		s.cur.active.Phases[metricPhaseRender] += rec.renderDur
+		s.returnUnpresentedInput()
+		return
+	}
+	e := s.findStagedByPendingReceipt(frameID)
+	if e == nil {
+		return
+	}
+	e.frame.Phases[metricPhaseAcquire] += rec.acquireDur
+	e.frame.Phases[metricPhaseRender] += rec.renderDur
+	s.returnStagedUnpresentedInput(e, replacedByNewer)
+	e.ready = true
+	e.awaitingFeedback = false
+	s.flushReadyMetrics(w.metricWindowID())
+	w.scheduleFeedbackExpireTimer()
 }
 
 // metricSurfaceSucceeded is the sole write point recording a successful GPU
@@ -615,7 +747,7 @@ func (w *Window) finishActiveFrame(saved savedActiveFrame, managed bool) {
 	}
 
 	endNow := time.Now()
-	if !s.cur.inlinePresented && (!s.cur.handedOff || managed) {
+	if !s.cur.inlinePresented && !s.cur.asyncSubmitted && (!s.cur.handedOff || managed) {
 		s.returnUnpresentedInput()
 	}
 	if !s.cur.handedOff {
@@ -670,6 +802,29 @@ func (w *Window) finishActiveFrame(saved savedActiveFrame, managed bool) {
 func (w *Window) emitOrStageActiveFrame(m *frameMetrics) {
 	s := &w.metrics
 	wid := w.metricWindowID()
+	if s.cur.asyncSubmitted {
+		if w.metricsClosing() {
+			s.returnUnpresentedInput()
+			s.emitFrame(wid, m, s.cur.rawStarted)
+			return
+		}
+		entry := stagedFrameMetric{
+			used:          true,
+			ready:         false,
+			tookCommitted: s.cur.tookCommittedInput,
+			submitID:      s.cur.asyncSubmitID,
+			frame:         *m,
+			started:       s.cur.rawStarted,
+			signal:        s.cur.frameSignal,
+			task:          s.cur.task,
+		}
+		s.cur.task = nil
+		s.enqueueStaged(wid, entry)
+		s.expireStagedFeedback(w.nowForMetrics())
+		s.flushReadyMetrics(wid)
+		w.scheduleFeedbackExpireTimer()
+		return
+	}
 	awaitingFeedback := !m.DiscreteFlush && w.expectsPresentationFeedback() && s.cur.inlinePresented && s.cur.inlineSubmit.submitID != 0
 	var hasFeedback, feedbackDiscarded bool
 	if awaitingFeedback {
@@ -749,7 +904,9 @@ func (s *metricsState) enqueueStaged(windowID string, entry stagedFrameMetric) {
 	if s.stagedCount == len(s.staged) {
 		head, ok := s.popHeadStaged()
 		if ok {
-			if head.awaitingFeedback {
+			if !head.ready {
+				s.returnStagedUnpresentedInput(&head, false)
+			} else if head.awaitingFeedback {
 				if fb, found := s.takeEarlyFeedback(head.submitID); found {
 					applyFeedbackToFrame(&head.frame, head.signal, head.presentReturned, fb)
 					head.awaitingFeedback = false
@@ -988,7 +1145,9 @@ func (w *Window) flushStagedForCloseOrDetach() {
 	for s.stagedCount > 0 {
 		head, _ := s.popHeadStaged()
 		if head.used {
-			if head.awaitingFeedback {
+			if !head.ready {
+				s.returnStagedUnpresentedInput(&head, false)
+			} else if head.awaitingFeedback {
 				if fb, ok := s.takeEarlyFeedback(head.submitID); ok {
 					applyFeedbackToFrame(&head.frame, head.signal, head.presentReturned, fb)
 					head.awaitingFeedback = false

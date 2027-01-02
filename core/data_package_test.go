@@ -13,30 +13,6 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-type testFileHandle struct {
-	name      string
-	path      string
-	mime      string
-	size      int64
-	closeErr  error
-	panicMsg  string
-	closedCnt atomic.Int32
-}
-
-func (f *testFileHandle) Name() string                       { return f.name }
-func (f *testFileHandle) MIMEType() string                   { return f.mime }
-func (f *testFileHandle) Size() int64                        { return f.size }
-func (f *testFileHandle) Path() string                       { return f.path }
-func (f *testFileHandle) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
-func (f *testFileHandle) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
-func (f *testFileHandle) Close() error {
-	f.closedCnt.Add(1)
-	if f.panicMsg != "" {
-		panic(f.panicMsg)
-	}
-	return f.closeErr
-}
-
 type panicBoundsImage struct{}
 
 func (panicBoundsImage) ColorModel() color.Model { return color.RGBAModel }
@@ -70,7 +46,7 @@ func TestDataPackageConstructorsFormatsAndCloseIsolation(t *testing.T) {
 	if !(DataPackage{}).IsEmpty() || (DataPackage{}).Formats() != 0 {
 		t.Fatal("zero DataPackage must be empty")
 	}
-	var typedNil *testFileHandle
+	var typedNil *spyFileHandle
 	if !FilesPackage(nil, typedNil).IsEmpty() {
 		t.Fatal("FilesPackage with only nil/typed-nil handles must be empty")
 	}
@@ -99,8 +75,8 @@ func TestDataPackageConstructorsFormatsAndCloseIsolation(t *testing.T) {
 	// Close joins non-panic errors and isolates panics so every remaining handle closes.
 	errA := errors.New("close-A")
 	errB := errors.New("close-B")
-	hA := &testFileHandle{name: "a", closeErr: errA}
-	hB := &testFileHandle{name: "b", closeErr: errB}
+	hA := &spyFileHandle{name: "a", closeErr: errA}
+	hB := &spyFileHandle{name: "b", closeErr: errB}
 	pkgErr := FilesPackage(nil, hA, hB)
 	if pkgErr.Formats() != DataFormatFiles {
 		t.Fatalf("FilesPackage formats = %v", pkgErr.Formats())
@@ -109,32 +85,32 @@ func TestDataPackageConstructorsFormatsAndCloseIsolation(t *testing.T) {
 	if !errors.Is(joined, errA) || !errors.Is(joined, errB) {
 		t.Fatalf("Close joined err = %v, want both errA and errB", joined)
 	}
-	if hA.closedCnt.Load() != 1 || hB.closedCnt.Load() != 1 {
-		t.Fatalf("close counts = (%d, %d), want 1/1", hA.closedCnt.Load(), hB.closedCnt.Load())
+	if hA.closeCalls.Load() != 1 || hB.closeCalls.Load() != 1 {
+		t.Fatalf("close counts = (%d, %d), want 1/1", hA.closeCalls.Load(), hB.closeCalls.Load())
 	}
 
-	hP1 := &testFileHandle{name: "p1", panicMsg: "first-panic"}
-	hP2 := &testFileHandle{name: "p2", panicMsg: "second-panic"}
-	hTail := &testFileHandle{name: "tail"}
+	hP1 := &spyFileHandle{name: "p1", panicOnClose: "first-panic"}
+	hP2 := &spyFileHandle{name: "p2", panicOnClose: "second-panic"}
+	hTail := &spyFileHandle{name: "tail"}
 	pv := callRecover(func() {
 		_ = FilesPackage(hP1, hP2, hTail).Close()
 	})
 	if pv != "first-panic" {
 		t.Fatalf("re-thrown panic = %v, want first-panic", pv)
 	}
-	if hP1.closedCnt.Load() != 1 || hP2.closedCnt.Load() != 1 || hTail.closedCnt.Load() != 1 {
-		t.Fatalf("panic isolation missed handle close: %d %d %d", hP1.closedCnt.Load(), hP2.closedCnt.Load(), hTail.closedCnt.Load())
+	if hP1.closeCalls.Load() != 1 || hP2.closeCalls.Load() != 1 || hTail.closeCalls.Load() != 1 {
+		t.Fatalf("panic isolation missed handle close: %d %d %d", hP1.closeCalls.Load(), hP2.closeCalls.Load(), hTail.closeCalls.Load())
 	}
 
 	// Duplicate handles (both pointer and comparable value identities) are deduplicated on Close (P1-6).
-	hDup := &testFileHandle{name: "dup"}
+	hDup := &spyFileHandle{name: "dup"}
 	var cmpClosed atomic.Int32
 	vDup := countedComparableValueHandle{id: 42, closed: &cmpClosed}
 	if err := FilesPackage(hDup, hDup, vDup, vDup).Close(); err != nil {
 		t.Fatalf("duplicate Close err = %v", err)
 	}
-	if hDup.closedCnt.Load() != 1 || cmpClosed.Load() != 1 {
-		t.Fatalf("duplicate Close counts = (ptr=%d, val=%d), want 1/1", hDup.closedCnt.Load(), cmpClosed.Load())
+	if hDup.closeCalls.Load() != 1 || cmpClosed.Load() != 1 {
+		t.Fatalf("duplicate Close counts = (ptr=%d, val=%d), want 1/1", hDup.closeCalls.Load(), cmpClosed.Load())
 	}
 }
 
@@ -266,13 +242,13 @@ func TestDataPackageValidationBoundaries(t *testing.T) {
 	half := strings.Repeat("a", platform.MaxDataPackageBytes/2+1)
 	overFiles := FilesPackage(
 		nil,
-		&testFileHandle{path: half},
-		&testFileHandle{path: half},
+		&spyFileHandle{path: half},
+		&spyFileHandle{path: half},
 	)
 	if _, err := prepareDataPackage(overFiles); !errors.Is(err, ErrDataTooLarge) {
 		t.Fatalf("over-limit file paths = %v, want ErrDataTooLarge", err)
 	}
-	if prep, err := prepareDataPackage(FilesPackage(&testFileHandle{path: "/tmp/ok.txt"})); err != nil || prep.formats != DataFormatFiles || len(prep.files) != 1 {
+	if prep, err := prepareDataPackage(FilesPackage(&spyFileHandle{path: "/tmp/ok.txt"})); err != nil || prep.formats != DataFormatFiles || len(prep.files) != 1 {
 		t.Fatalf("valid file path = (%+v, %v)", prep, err)
 	}
 
@@ -320,7 +296,7 @@ func TestDataPackageValidationBoundaries(t *testing.T) {
 
 func TestPrepareDataPackageIsolatesFileHandlePathPanic(t *testing.T) {
 	t.Parallel()
-	panicSpy := &extSpyFile{
+	panicSpy := &spyFileHandle{
 		name: "boom.txt",
 		onPath: func(int32) string {
 			panic("prep-path-boom")
@@ -331,8 +307,8 @@ func TestPrepareDataPackageIsolatesFileHandlePathPanic(t *testing.T) {
 	}
 
 	// End-to-end outbound headless trigger: returns ErrInvalidInput and closes all owned handles.
-	peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
-	dragPanicSpy := &extSpyFile{
+	peerSpy := &spyFileHandle{name: "peer.txt", path: "/tmp/peer.txt"}
+	dragPanicSpy := &spyFileHandle{
 		name: "drag-boom.txt",
 		onPath: func(int32) string {
 			panic("drag-prep-boom")
@@ -356,7 +332,7 @@ func TestPrepareDataPackageIsolatesFileHandlePathPanic(t *testing.T) {
 
 func TestPrepareDataPackageRejectsFileHandlePathWithNUL(t *testing.T) {
 	t.Parallel()
-	nulSpy := &extSpyFile{name: "bad.txt", path: "/tmp/bad\x00name.txt"}
+	nulSpy := &spyFileHandle{name: "bad.txt", path: "/tmp/bad\x00name.txt"}
 	if _, err := prepareDataPackage(FilesPackage(nulSpy)); !errors.Is(err, ErrInvalidInput) || !strings.Contains(err.Error(), "NUL byte") {
 		t.Fatalf("prepareDataPackage NUL path err = %v, want ErrInvalidInput(NUL byte)", err)
 	}

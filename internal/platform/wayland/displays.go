@@ -30,25 +30,27 @@ type xdgOutputState struct {
 // wlOutputEntry tracks wl_output and zxdg_output_v1 double-buffered state
 // separately so partial updates and protocol version differences never leak.
 type wlOutputEntry struct {
-	id, version  uint32
-	xdgVersion   uint32
-	gen          uint64
-	wlStaged     wlCoreOutputState
-	wlCommitted  wlCoreOutputState
-	hasWLCommit  bool
-	xdgStaged    xdgOutputState
-	xdgCommitted xdgOutputState
-	hasXDGCommit bool
+	id, version    uint32
+	xdgVersion     uint32
+	gen            uint64
+	wlStaged       wlCoreOutputState
+	wlCommitted    wlCoreOutputState
+	hasWLCommit    bool
+	xdgStaged      xdgOutputState
+	xdgCommitted   xdgOutputState
+	hasXDGCommit   bool
+	colorCommitted wlOutputColorState
 }
 
 func newWLOutputEntry(id, version uint32, gen uint64) wlOutputEntry {
 	init := wlCoreOutputState{scale: 1}
 	return wlOutputEntry{
-		id:          id,
-		version:     version,
-		gen:         gen,
-		wlStaged:    init,
-		wlCommitted: init,
+		id:             id,
+		version:        version,
+		gen:            gen,
+		wlStaged:       init,
+		wlCommitted:    init,
+		colorCommitted: defaultWLOutputColorState(),
 	}
 }
 
@@ -137,6 +139,14 @@ func (e *wlOutputEntry) commitXDG() bool {
 	return changed
 }
 
+func (e *wlOutputEntry) commitColor(next wlOutputColorState) bool {
+	if next == e.colorCommitted {
+		return false
+	}
+	e.colorCommitted = next
+	return true
+}
+
 func (e *wlOutputEntry) canonicalID() string {
 	if e.wlCommitted.name != "" {
 		return e.wlCommitted.name
@@ -199,7 +209,10 @@ func (e *wlOutputEntry) displayInfo() (platform.DisplayInfo, bool) {
 		HasWorkArea:   false,
 		Scale:         scale,
 		RefreshRateHz: hz,
-		HDR:           false,
+		HDR:           e.colorCommitted.hdr,
+		ColorGamut:    e.colorCommitted.gamut,
+		HDRHeadroom:   e.colorCommitted.hdrHeadroom,
+		SDRWhiteNits:  e.colorCommitted.sdrWhiteNits,
 	})
 }
 

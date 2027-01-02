@@ -35,13 +35,14 @@ import (
 // Blocks keeps the runs slice it is given, which must not be modified
 // afterwards. A Blocks is not safe for concurrent use.
 type Blocks struct {
-	fs    *FontSystem
-	s     string
-	runs  []Run
-	st    Style
-	opt   LayoutOptions
-	gen   uint64 // fs.gen of the fonts the paragraphs were shaped with
-	paras []block
+	fs        *FontSystem
+	s         string
+	runs      []Run
+	st        Style
+	opt       LayoutOptions
+	gen       uint64 // fs.gen of the fonts and web epochs the paragraphs were shaped with
+	configGen uint64 // fs.configGen when the paragraphs were shaped
+	paras     []block
 
 	width  float32
 	height float64
@@ -104,11 +105,16 @@ func (b *Blocks) resetEmptyLocked() {
 
 // rebuildLocked splits s into paragraphs and lays out all of them.
 func (b *Blocks) rebuildLocked(s string, runs []Run) {
+	b.rebuildWithRetryLocked(s, runs, 0)
+}
+
+func (b *Blocks) rebuildWithRetryLocked(s string, runs []Run, evictRetry int) {
 	if b.fs.closed {
 		b.resetEmptyLocked()
 		return
 	}
-	b.s, b.runs, b.gen = s, runs, b.fs.gen.Load()
+	b.s, b.runs = s, runs
+	b.gen, b.configGen = b.fs.gen.Load(), b.fs.configGen.Load()
 	b.unshaped = false
 	// Old paragraphs left beyond the new ones would keep their texts alive.
 	clear(b.paras)
@@ -129,7 +135,7 @@ func (b *Blocks) rebuildLocked(s string, runs []Run) {
 		}
 		start = end
 	}
-	b.aggregate(0)
+	b.aggregateWithRetry(0, evictRetry)
 }
 
 func alignRuneStart(s string, i int) int {
@@ -279,9 +285,9 @@ func (b *Blocks) shapeLocked(blk *block, src string) bool {
 // shaped now keeps its text (see keepLocked). It returns false only when the
 // font system is closed.
 func (b *Blocks) shapeOrKeepLocked(blk *block, src string) bool {
-	// Once a web glyph provider has changed the generation, the other
-	// paragraphs would be laid out for nothing, calling it again for each.
-	stale := b.unshaped && b.gen != b.fs.gen.Load()
+	// Once a web glyph provider has changed the configuration generation, the
+	// other paragraphs would be laid out for nothing, calling it again for each.
+	stale := b.unshaped && b.configGen != b.fs.configGen.Load()
 	if !stale && b.shapeLocked(blk, src) {
 		return true
 	}
@@ -456,16 +462,28 @@ func remapRuns(p *Paragraph, from, fromBase, to, toBase int) (visited int) {
 // heights (D3483), so they do not depend on which paragraphs an update
 // changed, and round to the tops Layout gives the whole text.
 func (b *Blocks) aggregate(k int) {
+	b.aggregateWithRetry(k, 0)
+}
+
+func (b *Blocks) aggregateWithRetry(k, evictRetry int) {
 	if b.fs.closed {
 		b.resetEmptyLocked()
 		return
 	}
-	// A file callback may have registered fonts between paragraphs. Do not
-	// start over when a paragraph could not be shaped: a web glyph provider
-	// may change the generation on every call.
-	if !b.unshaped && b.gen != b.fs.gen.Load() {
-		b.rebuildLocked(b.s, b.runs)
-		return
+	// A file callback may have registered fonts between paragraphs, or a web
+	// glyph cold-epoch eviction may have bumped fs.gen. Do not start over when
+	// a paragraph could not be shaped: a web glyph provider may change the
+	// configuration on every call. Bound eviction retries to 1 so a document
+	// exceeding the web archive quota cannot recurse indefinitely.
+	if !b.unshaped {
+		if b.configGen != b.fs.configGen.Load() {
+			b.rebuildWithRetryLocked(b.s, b.runs, 0)
+			return
+		}
+		if b.gen != b.fs.gen.Load() && evictRetry < 1 {
+			b.rebuildWithRetryLocked(b.s, b.runs, evictRetry+1)
+			return
+		}
 	}
 	y := 0.0
 	if k > 0 {

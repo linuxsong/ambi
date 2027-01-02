@@ -2486,7 +2486,7 @@ func TestOverlayFocusPlanOraclePlacedOrderValidation(t *testing.T) {
 	child.parentPtr = parent
 	parent.children = []*RenderNode{child}
 	mainTree.root = parent.id
-	mainTree.overlayHostCount = 2
+	mainTree.overlayHostIDs = []NodeID{parent.id, child.id}
 	mainTree.overlays = []NodeID{parent.id, child.id}
 	mainTree.overlayPlacedOrder = []NodeID{parent.id, child.id}
 	refTree := clonePreFrameTree(mainTree)

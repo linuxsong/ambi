@@ -153,33 +153,128 @@ func TestWindowStateWin32Helpers(t *testing.T) {
 		}
 	})
 
-	t.Run("collapsed geometry phase and saved restore invariants", func(t *testing.T) {
-		if win32InitialPendingPhase(platform.WindowStateNormal) != win32PhaseIdle ||
-			win32InitialPendingPhase(platform.WindowStateMaximized) != win32PhasePendingMaximized ||
-			win32InitialPendingPhase(platform.WindowStateFullScreen) != win32PhasePendingFullScreen {
-			t.Fatalf("unexpected win32InitialPendingPhase mapping")
+	t.Run("orthogonal geometry phase, pending action, and init scope invariants", func(t *testing.T) {
+		phaseCases := []struct {
+			name          string
+			phase         win32GeometryPhase
+			fullScreen    bool
+			styleActive   bool
+			exiting       bool
+			transitioning bool
+		}{
+			{"idle", win32PhaseIdle, false, false, false, false},
+			{"entering_fullscreen", win32PhaseEnteringFullScreen, false, true, false, true},
+			{"fullscreen", win32PhaseFullScreen, true, true, false, false},
+			{"exiting_fullscreen", win32PhaseExitingFullScreen, false, false, true, true},
 		}
-		if win32PhaseIdle.isFullScreen() || win32PhaseIdle.fullScreenStyleActive() || win32PhaseIdle.suppressingCallbacks() {
-			t.Fatalf("Idle phase reported active fullScreen or callback suppression")
+		for _, tc := range phaseCases {
+			if tc.phase.isFullScreen() != tc.fullScreen ||
+				tc.phase.fullScreenStyleActive() != tc.styleActive ||
+				tc.phase.exitingFullScreen() != tc.exiting ||
+				tc.phase.isFullScreenTransition() != tc.transitioning {
+				t.Errorf("phase %s predicates = (fs=%v style=%v exit=%v trans=%v), want (%v,%v,%v,%v)",
+					tc.name,
+					tc.phase.isFullScreen(), tc.phase.fullScreenStyleActive(),
+					tc.phase.exitingFullScreen(), tc.phase.isFullScreenTransition(),
+					tc.fullScreen, tc.styleActive, tc.exiting, tc.transitioning)
+			}
 		}
-		if !win32PhaseEnteringFullScreen.fullScreenStyleActive() || win32PhaseEnteringFullScreen.isFullScreen() || !win32PhaseEnteringFullScreen.suppressingCallbacks() {
-			t.Fatalf("EnteringFullScreen phase flags mismatch")
+
+		pendingCases := []struct {
+			state platform.WindowState
+			want  win32PendingGeometryAction
+		}{
+			{platform.WindowStateNormal, win32PendingNone},
+			{platform.WindowStateMinimized, win32PendingNone},
+			{platform.WindowStateMaximized, win32PendingMaximized},
+			{platform.WindowStateFullScreen, win32PendingFullScreen},
 		}
-		if !win32PhaseFullScreen.fullScreenStyleActive() || !win32PhaseFullScreen.isFullScreen() || win32PhaseFullScreen.suppressingCallbacks() {
-			t.Fatalf("FullScreen phase flags mismatch")
+		for _, tc := range pendingCases {
+			if got := win32InitialPendingAction(tc.state); got != tc.want {
+				t.Errorf("win32InitialPendingAction(%v) = %v, want %v", tc.state, got, tc.want)
+			}
 		}
-		if win32PhaseExitingFullScreen.fullScreenStyleActive() || win32PhaseExitingFullScreen.isFullScreen() || !win32PhaseExitingFullScreen.suppressingCallbacks() || !win32PhaseExitingFullScreen.exitingFullScreen() {
-			t.Fatalf("ExitingFullScreen phase flags mismatch")
+
+		var scope win32GeomInitScope
+		if scope.isActive() || scope.matches(0) || scope.matches(1) {
+			t.Fatalf("zero scope reported active: %+v", scope)
 		}
-		if win32PhaseExitingReenterFullScreen.fullScreenStyleActive() || win32PhaseExitingReenterFullScreen.isFullScreen() || !win32PhaseExitingReenterFullScreen.suppressingCallbacks() || !win32PhaseExitingReenterFullScreen.exitingFullScreen() {
-			t.Fatalf("ExitingReenterFullScreen phase flags mismatch")
+		scope.end(0)
+		scope.end(1)
+		scope.cancel()
+		if scope.isActive() {
+			t.Fatalf("noop end/cancel activated zero scope: %+v", scope)
 		}
-		if win32PhasePendingReenterFullScreen.fullScreenStyleActive() || win32PhasePendingReenterFullScreen.isFullScreen() || win32PhasePendingReenterFullScreen.suppressingCallbacks() || win32PhasePendingReenterFullScreen.exitingFullScreen() || !win32PhasePendingReenterFullScreen.isPending() {
-			t.Fatalf("PendingReenterFullScreen phase flags mismatch")
+
+		tok1 := scope.begin()
+		if tok1 == 0 || !scope.isActive() || !scope.matches(tok1) || scope.matches(0) || scope.matches(tok1+1) {
+			t.Fatalf("first begin mismatch: tok1=%d scope=%+v", tok1, scope)
 		}
-		if win32PhaseIdle.isPending() || !win32PhasePendingMaximized.isPending() || !win32PhasePendingFullScreen.isPending() || win32PhaseFullScreen.isPending() || win32PhaseExitingFullScreen.isPending() {
-			t.Fatalf("isPending() mismatch across geometry phases")
+		scope.cancel()
+		if scope.isActive() || scope.matches(tok1) {
+			t.Fatalf("cancel left scope active: tok1=%d scope=%+v", tok1, scope)
 		}
+
+		tok2 := scope.begin()
+		if tok2 == 0 || tok2 == tok1 || !scope.isActive() || !scope.matches(tok2) || scope.matches(tok1) {
+			t.Fatalf("re-entered scope reused or matched stale token: tok1=%d tok2=%d scope=%+v", tok1, tok2, scope)
+		}
+		scope.end(0)
+		scope.end(tok1)
+		if !scope.isActive() || !scope.matches(tok2) {
+			t.Fatalf("stale end cleared active token: tok1=%d tok2=%d scope=%+v", tok1, tok2, scope)
+		}
+		scope.end(tok2)
+		if scope.isActive() || scope.matches(tok2) {
+			t.Fatalf("matching end left scope active: tok2=%d scope=%+v", tok2, scope)
+		}
+		scope.end(tok2)
+		if scope.isActive() {
+			t.Fatalf("duplicate end mutated inactive scope: %+v", scope)
+		}
+
+		// Re-entering begin without cancel supersedes the outer token without allowing stale end to clobber it.
+		tokOuter := scope.begin()
+		tokInner := scope.begin()
+		if tokInner == tokOuter || scope.matches(tokOuter) || !scope.matches(tokInner) {
+			t.Fatalf("nested begin token isolation failed: outer=%d inner=%d scope=%+v", tokOuter, tokInner, scope)
+		}
+		scope.end(tokOuter)
+		if !scope.isActive() || !scope.matches(tokInner) {
+			t.Fatalf("outer end cleared inner token: outer=%d inner=%d scope=%+v", tokOuter, tokInner, scope)
+		}
+		scope.end(tokInner)
+		if scope.isActive() {
+			t.Fatalf("inner end left scope active: %+v", scope)
+		}
+
+		// Deferred end unwinds cleanly on panic and never clears a superseding token.
+		func() {
+			defer func() { _ = recover() }()
+			tokPanic := scope.begin()
+			defer scope.end(tokPanic)
+			panic("synthetic init abort")
+		}()
+		if scope.isActive() {
+			t.Fatalf("panic defer left scope active: %+v", scope)
+		}
+
+		var tokSurvivor uint64
+		func() {
+			defer func() { _ = recover() }()
+			tokStale := scope.begin()
+			defer scope.end(tokStale)
+			tokSurvivor = scope.begin()
+			panic("synthetic nested abort")
+		}()
+		if !scope.isActive() || !scope.matches(tokSurvivor) {
+			t.Fatalf("panic defer clobbered superseding token: survivor=%d scope=%+v", tokSurvivor, scope)
+		}
+		scope.end(tokSurvivor)
+		if scope.isActive() {
+			t.Fatalf("cleanup end left scope active: %+v", scope)
+		}
+
 		var empty win32SavedRestore
 		if empty.hasPlacement() || empty.wasMaximized() {
 			t.Fatalf("zero win32SavedRestore reported valid placement/maximized")

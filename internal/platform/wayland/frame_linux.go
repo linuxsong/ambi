@@ -138,6 +138,7 @@ type output struct {
 	id, version                            uint32
 	scale, refresh, nextScale, nextRefresh int32
 	xdgOutput                              uintptr
+	color                                  outputColorQuery
 	entry                                  wlOutputEntry
 }
 
@@ -164,6 +165,7 @@ func (p *Platform) addOutput(id, version uint32) {
 		p.handleWLOutputEvent(proxy, o, op, a)
 	})
 	p.bindXDGOutput(proxy, o)
+	p.bindColorOutput(proxy, o)
 }
 
 func (p *Platform) handleWLOutputEvent(proxy uintptr, o *output, op uint32, a []uintptr) {

@@ -2,7 +2,6 @@ package text
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -157,9 +156,11 @@ func within(t *testing.T, what string, f func()) {
 }
 
 func isWebFace(fs *FontSystem, id uint32) bool {
-	return id != 0 && fs.webGlyph != nil && slices.ContainsFunc(fs.webGlyph.active[:], func(ep *webGlyphEpoch) bool {
-		return ep != nil && ep.faceID == id
-	})
+	if id == 0 || fs == nil {
+		return false
+	}
+	spec := fs.rasterSpecs.get(id)
+	return spec != nil && (spec.web != nil || spec.webEvicted)
 }
 
 func TestShapeStructSizes(t *testing.T) {
@@ -459,25 +460,123 @@ func TestWebShapeLineBox(t *testing.T) {
 	}
 }
 
-// The bitmap of a glyph stays inside the ink of its line at every subpixel
-// phase the renderer may choose.
+// The bitmap of a fixed-bitmap web glyph stays inside the ink of its line at
+// every fractional origin after SnapGlyphWholeX (±0.5 px) alignment, and color
+// web glyphs stay within line ink bounds across quantized size scaling and
+// non-zero bearings too.
 func TestWebShapeInkCoversBitmap(t *testing.T) {
 	fs, _ := newWebFS(t)
+	// Mono web glyph alone must have symmetric ±0.5 px ink padding (no -1 px bias).
+	monoLine := &fs.Layout("中", Style{Size: 16}, LayoutOptions{}).Lines[0]
+	if monoLine.InkLeft != -0.5 || monoLine.InkRight != 16.5 {
+		t.Fatalf("mono web glyph ink = [%v, %v), want [-0.5, 16.5)", monoLine.InkLeft, monoLine.InkRight)
+	}
+
 	p := fs.Layout("a中😀", Style{Size: 15.3}, LayoutOptions{})
 	l := &p.Lines[0]
 	for _, g := range l.Glyphs[1:] {
+		if fs.IsColorFace(g.Face) {
+			cg, ok := fs.ColorGlyph(g.Face, g.ID, g.Size)
+			if !ok {
+				t.Fatalf("no color glyph for %+v", g)
+			}
+			for origin := float32(0); origin < 1; origin += 0.0625 {
+				left, right := origin+g.X+cg.X, origin+g.X+cg.X+cg.W
+				if left < origin+l.InkLeft || right > origin+l.InkRight {
+					t.Errorf("color glyph at %v: bounds [%v, %v) outside ink [%v, %v)", origin, left, right, origin+l.InkLeft, origin+l.InkRight)
+				}
+			}
+			continue
+		}
 		x0, _, x1, _, ok := fs.GlyphInkBounds(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size})
 		if !ok {
 			t.Fatalf("no ink bounds for %+v", g)
 		}
 		for origin := float32(0); origin < 1; origin += 0.0625 {
-			snapped := float32(math.Floor(float64(origin + g.X)))
+			snapped := scene.SnapGlyphWholeX(origin + g.X)
 			left, right := snapped+float32(x0), snapped+float32(x1)
-			if left < origin+l.InkLeft-1 || right > origin+l.InkRight+1 {
-				t.Errorf("glyph at %v: bitmap [%v, %v) outside ink [%v, %v)", origin, left, right, origin+l.InkLeft, origin+l.InkRight)
+			if left < origin+l.InkLeft || right > origin+l.InkRight {
+				t.Errorf("mono glyph at %v: bitmap [%v, %v) outside ink [%v, %v)", origin, left, right, origin+l.InkLeft, origin+l.InkRight)
 			}
 		}
 	}
+
+	t.Run("color_scaled_sizes_and_nonzero_bearing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			text     string
+			size     float32
+			bearingX float32
+			width    int
+		}{
+			{name: "size_128_9_upscale", text: "😀", size: 128.9, bearingX: 0, width: 128},
+			{name: "size_129_1_downscale", text: "😀", size: 129.1, bearingX: 0, width: 130},
+			{name: "nonzero_pos_bearing_upscale", text: "🚀", size: 10.1, bearingX: 100, width: 10},
+			{name: "nonzero_neg_bearing_upscale", text: "🚀", size: 10.1, bearingX: -100, width: 10},
+			{name: "nonzero_pos_bearing_large_upscale", text: "🚀", size: 128.9, bearingX: 80, width: 128},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfs := newGoFS(t)
+				defer cfs.Close()
+				cfs.SetWebGlyphProvider(&fakeWebGlyphProvider{
+					fn: func(req webglyph.Request) webglyph.Result {
+						em := req.Style.SizePx
+						res := makeColorResult(tc.width, max(int(em), 1), [4]byte{1, 2, 3, 255}, tc.bearingX, em*0.875, em*1.25, len(req.ClusterStarts))
+						res.Ascent, res.Descent = em*0.875, em*0.25
+						return res
+					},
+				})
+				cp := cfs.Layout(tc.text, Style{Size: tc.size}, LayoutOptions{})
+				if len(cp.Lines) != 1 || len(cp.Lines[0].Glyphs) != 1 {
+					t.Fatalf("layout %q at %v produced unexpected lines: %+v", tc.text, tc.size, cp.Lines)
+				}
+				cl := &cp.Lines[0]
+				g := cl.Glyphs[0]
+				cg, ok := cfs.ColorGlyph(g.Face, g.ID, g.Size)
+				if !ok {
+					t.Fatalf("ColorGlyph failed for %+v", g)
+				}
+				if !Fits(cl, cp.Width) {
+					t.Fatalf("Fits(line, para.Width=%v) = false (line width=%v ink=[%v, %v))", cp.Width, cl.Width, cl.InkLeft, cl.InkRight)
+				}
+				for origin := float32(0); origin < 1; origin += 0.0625 {
+					left, right := origin+g.X+cg.X, origin+g.X+cg.X+cg.W
+					if left < origin+cl.InkLeft || right > origin+cl.InkRight {
+						t.Errorf("origin %v: color glyph [%v, %v) outside line ink [%v, %v)", origin, left, right, origin+cl.InkLeft, origin+cl.InkRight)
+					}
+				}
+				// Verify upscaled cases actually expand past unscaled bitmap bounds.
+				unscaledRight := g.X + float32(int(tc.bearingX)+tc.width) + 0.5
+				if cg.X+cg.W > float32(int(tc.bearingX)+tc.width)+0.5 && cl.InkRight <= unscaledRight {
+					t.Errorf("upscaled InkRight=%v did not expand past unscaled bound %v (cg=[%v, %v))", cl.InkRight, unscaledRight, cg.X, cg.X+cg.W)
+				}
+			})
+		}
+	})
+
+	t.Run("color_invalid_scale_keeps_no_ink", func(t *testing.T) {
+		w := &webPlan{
+			styles: []styleInfo{{size: 16}},
+			reqs: []webglyph.Request{{
+				Style:     webglyph.Style{SizePx: 0},
+				ColorMode: webglyph.ColorModeColor,
+			}},
+			out: []webOutcome{{
+				status: webglyph.StatusReady,
+				face:   1,
+				gid:    1,
+				adv:    16,
+				asc:    12,
+				dsc:    4,
+				x0:     0,
+				width:  16,
+			}},
+		}
+		g := w.glyph(run{web: 1, style: 0}, 0, false)
+		if g.inkR != noInk {
+			t.Fatalf("invalid scaledColorRect left inkR=%d, want noInk (%d)", g.inkR, noInk)
+		}
+	})
 }
 
 func TestWebShapeNoInk(t *testing.T) {
@@ -1308,4 +1407,293 @@ func TestWebShapeDisabledAllocs(t *testing.T) {
 	if got := never.Layout("中", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs; len(got) != 1 || got[0].Face != never.goSans[0].id {
 		t.Errorf("glyphs %+v", got)
 	}
+}
+
+func assertAllWebEpochPinsZero(t *testing.T, fs *FontSystem) {
+	t.Helper()
+	fs.webGlyph.mu.Lock()
+	defer fs.webGlyph.mu.Unlock()
+	for ep := fs.webGlyph.lruHead; ep != nil; ep = ep.lruNext {
+		if ep.pin != 0 {
+			t.Fatalf("epoch face=%d leaked pin=%d", ep.faceID, ep.pin)
+		}
+	}
+}
+
+// TestWebShapeMidPlanEvictionPinProtection verifies that a cold-epoch eviction
+// triggered mid-webPlan does not abort shaping or evict epochs already hit or
+// committed by the active plan, succeeds in a single Layout call, and leaves
+// zero leaked pins.
+func TestWebShapeMidPlanEvictionPinProtection(t *testing.T) {
+	fs, _ := newWebFS(t)
+
+	// Seed a hot 16 px glyph ("中") and two cold epochs (24 px, 30 px).
+	fs.Layout("中", Style{Size: 16}, LayoutOptions{})
+	fs.Layout("冷", Style{Size: 24}, LayoutOptions{})
+	fs.Layout("旧", Style{Size: 30}, LayoutOptions{})
+
+	// Tighten maxEpochs to 2 so a single LayoutRuns mixing hot 16 px ("中" hit
+	// in peek) and new 40 px ("新") evicts cold epochs mid-webPlan while keeping
+	// the pinned 16 px epoch alive.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 2
+	fs.webGlyph.mu.Unlock()
+
+	cgenBefore := fs.configGen.Load()
+	genBefore := fs.Generation()
+	var para *Paragraph
+	within(t, "mid-plan eviction LayoutRuns", func() {
+		para = fs.LayoutRuns("中新", []Run{{End: 3, Size: 16}, {End: 6, Size: 40}}, Style{Size: 16}, LayoutOptions{})
+	})
+	if len(para.Lines) != 1 || len(para.Lines[0].Glyphs) != 2 {
+		t.Fatalf("LayoutRuns after mid-plan eviction = %+v, want 1 line with 2 glyphs", para)
+	}
+	if fs.configGen.Load() != cgenBefore {
+		t.Fatalf("cold-epoch eviction bumped configGen: %d -> %d", cgenBefore, fs.configGen.Load())
+	}
+	if fs.Generation() <= genBefore {
+		t.Fatalf("cold-epoch eviction did not advance Generation: %d -> %d", genBefore, fs.Generation())
+	}
+	for _, g := range para.Lines[0].Glyphs {
+		if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+			t.Fatalf("glyph %+v from mid-plan layout became undrawable", g)
+		}
+	}
+	assertAllWebEpochPinsZero(t, fs)
+}
+
+// TestWebShapeEllipsisEvictionBoundedRetry verifies that layoutMiss handles
+// cold-epoch eviction triggered while shaping the ellipsis inside layoutShaped
+// and caps eviction retries at 1 so tight quotas can never livelock.
+func TestWebShapeEllipsisEvictionBoundedRetry(t *testing.T) {
+	t.Run("recovers_after_one_ellipsis_eviction_retry", func(t *testing.T) {
+		fs := newFontlessFS(t)
+		p := &webRecorder{}
+		fs.SetWebGlyphProvider(p)
+
+		// Prewarm two cold epochs (28 px, 32 px), then set maxEpochs=2 so a
+		// 2-hot-epoch layout (20 px body + 16 px ellipsis) evicts cold epochs on
+		// round 1 (body evicts 28 px, ellipsis evicts 32 px) and converges cleanly
+		// on its single retry with both epochs resident.
+		fs.Layout("冷", Style{Size: 28}, LayoutOptions{})
+		fs.Layout("旧", Style{Size: 32}, LayoutOptions{})
+		fs.webGlyph.mu.Lock()
+		fs.webGlyph.maxEpochs = 2
+		fs.webGlyph.mu.Unlock()
+
+		runs := []Run{{End: 12, Size: 20}}
+		st := Style{Size: 16}
+		opt := LayoutOptions{MaxWidth: 50, Ellipsis: true}
+		callsBefore := fs.ShapeCalls()
+		genBefore := fs.Generation()
+
+		var out *Paragraph
+		within(t, "ellipsis eviction retry", func() {
+			out = fs.LayoutRuns("一二三四", runs, st, opt)
+		})
+		if len(out.Lines) != 1 || !out.Truncated || len(out.Lines[0].Glyphs) < 2 {
+			t.Fatalf("ellipsis layout = %+v, want 1 truncated line with body + ellipsis glyphs", out)
+		}
+		// Round 1 shapes body + ellipsis (ellipsis triggers cold eviction and caches
+		// itself in fs.shapes) -> 1 retry reshapes body while ellipsis hits fs.shapes:
+		// 3 shape calls total.
+		callsAfterFirst := fs.ShapeCalls()
+		if got := callsAfterFirst - callsBefore; got != 3 {
+			t.Fatalf("ShapeCalls delta = %d, want 3 (body+ellipsis, then 1 retry body with cached ellipsis)", got)
+		}
+		if fs.Generation() < genBefore+2 {
+			t.Fatalf("Generation = %d, want >= %d after body + ellipsis cold evictions", fs.Generation(), genBefore+2)
+		}
+		for _, g := range out.Lines[0].Glyphs {
+			if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+				t.Fatalf("converged glyph %+v (body or ellipsis) failed RasterizeGlyph", g)
+			}
+		}
+		// Repeating the identical LayoutRuns must hit fs.layouts without reshaping.
+		again := fs.LayoutRuns("一二三四", runs, st, opt)
+		if again != out || fs.ShapeCalls() != callsAfterFirst {
+			t.Fatalf("repeat LayoutRuns missed cache: samePtr=%v ShapeCalls %d->%d", again == out, callsAfterFirst, fs.ShapeCalls())
+		}
+		assertAllWebEpochPinsZero(t, fs)
+	})
+
+	t.Run("caps_retry_under_persistent_eviction", func(t *testing.T) {
+		fs := newFontlessFS(t)
+		p := &webRecorder{}
+		// Force an eviction every time ellipsis is rasterized under maxEpochs=1.
+		fs.SetWebGlyphProvider(p)
+		fs.webGlyph.mu.Lock()
+		fs.webGlyph.maxEpochs = 1
+		fs.webGlyph.mu.Unlock()
+
+		callsBefore := fs.ShapeCalls()
+		var out *Paragraph
+		within(t, "bounded ellipsis eviction retry", func() {
+			out = fs.LayoutRuns(
+				"一二三四",
+				[]Run{{End: 12, Size: 24}},
+				Style{Size: 16},
+				LayoutOptions{MaxWidth: 40, Ellipsis: true},
+			)
+		})
+		if len(out.Lines) != 1 || !out.Truncated {
+			t.Fatalf("bounded ellipsis layout = %+v, want 1 truncated line", out)
+		}
+		// Strictly capped at 1 eviction retry (2 rounds x [body + ellipsis] = 4 shape calls).
+		if got := fs.ShapeCalls() - callsBefore; got != 4 {
+			t.Fatalf("bounded retry ShapeCalls delta = %d, want 4", got)
+		}
+		// Semi-stale paragraph after persistent eviction must not be cached in fs.layouts.
+		if fs.layouts.len() != 0 {
+			t.Fatalf("fs.layouts cached %d entries after persistent eviction cap, want 0", fs.layouts.len())
+		}
+		assertAllWebEpochPinsZero(t, fs)
+	})
+}
+
+// TestWebShapeBlocksRebuildOnColdEviction verifies that Blocks detects
+// Generation bumps from cold-epoch eviction on Update/SetOptions/SetStyle/
+// ExtractEditSpan, and bounds internal rebuild recursion without hiding stale
+// generations when a multi-paragraph document itself exceeds the quota.
+func TestWebShapeBlocksRebuildOnColdEviction(t *testing.T) {
+	fs, _ := newWebFS(t)
+	st := Style{Size: 16}
+	opt := LayoutOptions{MaxWidth: 200}
+
+	bUpdate := fs.NewBlocks("你好\n世界", nil, st, opt)
+	bOpts := bUpdate.Clone()
+	bStyle := bUpdate.Clone()
+	bSpan := bUpdate.Clone()
+	oldFace := bUpdate.paras[0].p.Lines[0].Glyphs[0].Face
+
+	// Trigger cold-epoch eviction of the 16 px epoch using a tighter maxEpochs=1.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 1
+	fs.webGlyph.mu.Unlock()
+	evictEnt, evictRes := fs.ResolveWebGlyph(makeWebRequest("新", 32))
+	if evictRes.Status != webglyph.StatusReady || evictEnt.Face <= oldFace {
+		t.Fatalf("evicting resolve = (%+v, %+v)", evictEnt, evictRes)
+	}
+	// Restore generous quota so Blocks rebuilds cleanly.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Unlock()
+
+	if _, _, _, ok := bSpan.ExtractEditSpan(0, 3); ok {
+		t.Fatal("ExtractEditSpan must return false after cold-epoch eviction bumped Generation")
+	}
+
+	bUpdate.Update("你好！\n世界", nil, 6, 6, 9)
+	bOpts.SetOptions(opt)
+	bStyle.SetStyle(st)
+	for name, b := range map[string]*Blocks{"Update": bUpdate, "SetOptions": bOpts, "SetStyle": bStyle} {
+		if b.gen != fs.Generation() {
+			t.Errorf("%s: blocks gen=%d, want %d", name, b.gen, fs.Generation())
+		}
+		p0, _, _ := b.Paragraph(0)
+		if len(p0.Lines) == 0 || len(p0.Lines[0].Glyphs) == 0 {
+			t.Fatalf("%s: rebuilt paragraph has no glyphs", name)
+		}
+		g := p0.Lines[0].Glyphs[0]
+		if g.Face == oldFace {
+			t.Errorf("%s: kept evicted face %d", name, oldFace)
+		}
+		if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+			t.Errorf("%s: rebuilt glyph %+v is not rasterizable", name, g)
+		}
+	}
+
+	// Multi-paragraph rebuild that exceeds maxEpochs=1 across paragraphs must
+	// complete without infinite recursion AND retain b.gen != fs.Generation()
+	// so ExtractEditSpan rejects stale spans and subsequent SetOptions/Update
+	// automatically rebuild once quota is restored.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 1
+	fs.webGlyph.mu.Unlock()
+	doc := "一\n二\n三"
+	runs := []Run{{End: 4, Size: 16}, {End: 8, Size: 24}, {End: len(doc), Size: 32}}
+	var bOver *Blocks
+	within(t, "multi-paragraph Blocks under maxEpochs=1", func() {
+		bOver = fs.NewBlocks(doc, runs, st, opt)
+		if bOver.Paragraphs() != 3 || bOver.Text() != doc {
+			t.Fatalf("multi-paragraph Blocks = %d paras text=%q", bOver.Paragraphs(), bOver.Text())
+		}
+	})
+	if bOver.gen == fs.Generation() {
+		t.Fatalf("multi-paragraph Blocks overwrote stale gen (%d == %d), hiding evicted glyphs", bOver.gen, fs.Generation())
+	}
+	if _, _, _, ok := bOver.ExtractEditSpan(0, 3); ok {
+		t.Fatal("ExtractEditSpan must return false while Blocks retains evicted glyphs after retry cap")
+	}
+
+	bAfterOpts := bOver.Clone()
+	bAfterUpdate := bOver.Clone()
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Unlock()
+
+	bAfterOpts.SetOptions(opt)
+	bAfterUpdate.Update(doc, runs, 0, 0, 0)
+	for name, b := range map[string]*Blocks{"SetOptions_after_quota_restore": bAfterOpts, "Update_after_quota_restore": bAfterUpdate} {
+		if b.gen != fs.Generation() {
+			t.Errorf("%s: blocks gen=%d, want %d", name, b.gen, fs.Generation())
+		}
+		for k := range b.Paragraphs() {
+			p, _, _ := b.Paragraph(k)
+			if len(p.Lines) == 0 || len(p.Lines[0].Glyphs) == 0 {
+				t.Fatalf("%s: paragraph %d missing glyphs", name, k)
+			}
+			for _, g := range p.Lines[0].Glyphs {
+				if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+					t.Errorf("%s: paragraph %d glyph %+v failed RasterizeGlyph after quota restore", name, k, g)
+				}
+			}
+		}
+	}
+	assertAllWebEpochPinsZero(t, fs)
+}
+
+func TestWebShapeConcurrentZoomEviction(t *testing.T) {
+	fs, _ := newWebFS(t)
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxArchiveBytes = 256 << 10
+	fs.webGlyph.maxEpochs = 8
+	fs.webGlyph.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for g := range 6 {
+		id := g
+		wg.Go(func() {
+			gr := fs.NewGlyphRasterizer()
+			defer gr.Close()
+			for i := range 60 {
+				sz := float32(12 + ((id*7 + i) % 24))
+				st := Style{Size: sz, Scale: 2}
+				s := fmt.Sprintf("中%c文😀", rune(0x4E00+(id*13+i)%32))
+				p := fs.Layout(s, st, LayoutOptions{MaxWidth: 80, Wrap: true, Ellipsis: i%3 == 0})
+				for _, ln := range p.Lines {
+					for _, gl := range ln.Glyphs {
+						_ = fs.GlyphSubpixelPhases(gl.Face)
+						_ = gr.GlyphSubpixelPhases(gl.Face)
+						k := scene.GlyphKey{Face: gl.Face, Glyph: gl.ID, Size: gl.Size}
+						_, _, _, _, _ = fs.GlyphInkBounds(k)
+						if fs.IsColorFace(gl.Face) {
+							_, _ = fs.ColorGlyph(gl.Face, gl.ID, gl.Size)
+						} else {
+							_, _, _, _ = fs.RasterizeGlyph(k)
+							_, _, _, _ = gr.RasterizeGlyph(k)
+						}
+					}
+				}
+				if i%10 == 0 {
+					_ = fs.NewBlocks(s+"\n"+s, nil, st, LayoutOptions{MaxWidth: 60})
+				}
+			}
+		})
+	}
+	wg.Wait()
+	assertAllWebEpochPinsZero(t, fs)
+	fs.webGlyph.mu.Lock()
+	assertWebArchiveAccountingLocked(t, fs.webGlyph)
+	fs.webGlyph.mu.Unlock()
 }

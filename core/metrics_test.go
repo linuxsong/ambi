@@ -564,6 +564,12 @@ func TestMetricsFrameKindAndNilGuards(t *testing.T) {
 	nilWin.metricLap(metricPhaseBuild)
 	nilWin.metricResubmitStart(1)
 	nilWin.metricPreparePresentHandoff(false)
+	_ = nilWin.metricPrepareInlineSubmit(1, false)
+	nilWin.metricApplyInlineRenderTiming(renderMetricsReceipt{})
+	nilWin.metricInlineSurfaceSucceeded(renderMetricsReceipt{})
+	_ = nilWin.metricPrepareAsyncSubmit(1, false)
+	nilWin.metricAsyncFramePresented(1, renderMetricsReceipt{})
+	nilWin.metricAsyncFrameUnpresented(1, renderMetricsReceipt{}, false)
 	nilWin.metricSurfaceSucceeded(1, time.Now())
 	nilWin.metricSubmissionRejected()
 	nilWin.metricPresentationFeedback(platform.PresentationFeedback{FrameID: 1})
@@ -573,8 +579,11 @@ func TestMetricsFrameKindAndNilGuards(t *testing.T) {
 	if subClampedU64(5, 10) != 0 {
 		t.Fatal("subClampedU64 did not clamp underflow")
 	}
-	if _, err := (*realWindowHost)(nil).renderSurfaceWithMetrics(&fakeRenderSurface{}, nil, nil); err != nil {
-		t.Fatalf("nil host renderSurfaceWithMetrics error: %v", err)
+	if _, err := renderSurfaceFrame(&fakeRenderSurface{}, nil, nil, renderMetricsSubmit{}); err != nil {
+		t.Fatalf("unmeasured renderSurfaceFrame error: %v", err)
+	}
+	if rec, err := renderSurfaceFrame(&fakeRenderSurface{}, nil, nil, renderMetricsSubmit{submitID: 1, measure: true}); err != nil || rec.presentReturned.IsZero() {
+		t.Fatalf("measured fallback renderSurfaceFrame = (%+v, %v), want non-zero presentReturned and nil err", rec, err)
 	}
 
 	// Non-nil boundary paths: idempotent freezeFrameTime, DiscreteFlush input carry,

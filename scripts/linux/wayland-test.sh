@@ -2,26 +2,15 @@
 # Run in a private D-Bus session in the pinned Wayland CI image.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-# Containerized CI runs as root over a host-owned checkout, where `go build`
-# VCS stamping fails with git dubious-ownership (exit 128).
-if [[ ${GOFLAGS:-} != *-buildvcs=* ]]; then
-  export GOFLAGS="${GOFLAGS:+$GOFLAGS }-buildvcs=false"
-fi
-work=$(mktemp -d)
-weston_pid=
-stop_weston() {
-  if [[ -n $weston_pid ]]; then
-    kill "$weston_pid" 2>/dev/null || true
-    wait "$weston_pid" 2>/dev/null || true
-    weston_pid=
-  fi
-}
-cleanup() { stop_weston; rm -rf "$work"; }
-trap cleanup EXIT
+# shellcheck source=scripts/lib/linux-test-helpers.sh
+source scripts/lib/linux-test-helpers.sh
+linux_test_init_env
+work=$(linux_test_mktemp_dir wl)
+trap 'linux_cleanup_workdir "${work:-}"' EXIT
 export XDG_RUNTIME_DIR="$work/runtime" WAYLAND_DISPLAY=ambi-ci
 mkdir -m 700 "$XDG_RUNTIME_DIR"
 unset DISPLAY WAYLAND_SOCKET
-export AMBI_WINDOW_BACKEND=wayland AMBI_GUI_TESTS=1 AMBI_WAYLAND_TESTS=1 AMBI_E2E_STRICT_IDLE=1 AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
+export AMBI_WINDOW_BACKEND=wayland AMBI_GUI_TESTS=1 AMBI_WAYLAND_TESTS=1 AMBI_E2E_STRICT_IDLE=1
 icds=(/usr/share/vulkan/icd.d/lvp*json)
 [[ -f ${icds[0]} ]]
 export VK_DRIVER_FILES=${icds[0]}
@@ -49,11 +38,7 @@ dpkg-query -W weston mesa-vulkan-drivers libvulkan1 libwayland-client0 libwaylan
 uname -m
 weston --version
 strict_test() {
-  go test -p 1 -count 1 -v "$@" 2>&1 | tee "$work/test.log"
-  if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$work/test.log"; then
-    echo "Required tests did not run" >&2
-    return 1
-  fi
+  linux_strict_go_test --prefix wayland-test --log "$work/test.log" -- "$@"
 }
 start_weston() {
   local scale=$1
@@ -61,22 +46,25 @@ start_weston() {
   weston --backend=headless --renderer=pixman --width=1280 --height=800 --scale="$scale" --refresh-rate=60000 "$@" \
     --no-config --idle-time=0 --socket="$WAYLAND_DISPLAY" --debug --debug-scopes=scene-graph \
     --log="$work/weston-$scale.log" &
-  weston_pid=$!
-  for _ in {1..200}; do
-    [[ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]] && break
-    if ! kill -0 "$weston_pid" 2>/dev/null; then cat "$work/weston-$scale.log"; return 1; fi
-    sleep .05
-  done
+  local weston_pid=$!
+  linux_register_bg_pid "$weston_pid"
+  if ! linux_wait_bg_ready "$weston_pid" 200 0.05 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"; then
+    echo "wayland-test: weston (scale=$scale) failed to become ready" >&2
+    [[ -r $work/weston-$scale.log ]] && cat "$work/weston-$scale.log" >&2 || true
+    return 1
+  fi
   wayland-info | tee "$work/globals"
-  grep -Eq "^interface: 'wp_fifo_manager_v1'," "$work/globals" || { echo 'Weston must advertise fifo-v1' >&2; return 1; }
+  grep -Eq "^interface: 'wp_fifo_manager_v1'," "$work/globals" || { echo 'wayland-test: Weston must advertise fifo-v1' >&2; return 1; }
 }
 start_weston 1 --fake-seat
-AMBI_WAYLAND_CLIPBOARD_TEST=1 AMBI_WAYLAND_TEST_COMPOSITOR=weston strict_test -timeout 30s -tags ambi_wayland_test \
+AMBI_WAYLAND_CLIPBOARD_TEST=1 AMBI_WAYLAND_TEST_COMPOSITOR=weston \
+  linux_strict_go_test --prefix wayland-test --log "$work/test.log" \
+  --require TestWaylandCompositorClipboard \
+  --require TestWaylandCompositorCursorTheme \
+  --require TestWaylandCompositorGeometry \
+  -- -timeout 30s -tags ambi_wayland_test \
   -run '^TestWaylandCompositor(Clipboard|CursorTheme|Geometry)$' ./internal/platform/wayland/
-for req_test in TestWaylandCompositorClipboard TestWaylandCompositorCursorTheme TestWaylandCompositorGeometry; do
-  grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
-done
-stop_weston
+linux_stop_all_bg
 start_weston 1
 vulkaninfo --summary
 WAYLAND_DEBUG=client timeout 45 vkcube --wsi wayland --present_mode 2 --width 128 --height 128 --c 8 \
@@ -98,41 +86,33 @@ if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go 
   exit 1
 fi
 e2e_parts=(HelloInWindow IdleWindowZeroFrameAndZeroAlloc)
+e2e_required=(
+  TestHelloInWindow/agent
+  TestHelloInWindow/default-cold-start
+  TestIdleWindowZeroFrameAndZeroAlloc
+  TestIdleWindowZeroFrameAndZeroAlloc/inline
+  TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control
+  TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control
+)
 if [[ -f e2e/on_next_frame_test.go ]]; then
   e2e_parts+=(OnNextFrameInWindow)
+  e2e_required+=(TestOnNextFrameInWindow)
 fi
 if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
   e2e_parts+=(WaylandOnNextFrameInWindow)
+  e2e_required+=(TestWaylandOnNextFrameInWindow)
 fi
 if [[ -f e2e/wayland_linux_test.go ]]; then
   e2e_parts+=('Wayland(Backpressure|DesktopServices)')
+  e2e_required+=(TestWaylandBackpressure TestWaylandDesktopServices)
 fi
 if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
   e2e_parts+=(WaylandTrayPanelReopen)
+  e2e_required+=(TestWaylandTrayPanelReopen)
 fi
 e2e_run="^Test($(IFS='|'; echo "${e2e_parts[*]}"))$"
 strict_test -timeout 10m -tags ambi_wayland_test -run "$e2e_run" ./e2e/
-for req_sub in agent default-cold-start; do
-  grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestHelloInWindow/$req_sub" >&2; exit 1; }
-done
-grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc" >&2; exit 1; }
-for req_sub in inline inline-redraw-control inline-alloc-control; do
-  grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
-done
-if [[ -f e2e/on_next_frame_test.go ]]; then
-  grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestOnNextFrameInWindow" >&2; exit 1; }
-fi
-if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
-  grep -qE '^--- PASS: TestWaylandOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestWaylandOnNextFrameInWindow" >&2; exit 1; }
-fi
-if [[ -f e2e/wayland_linux_test.go ]]; then
-  for req_test in TestWaylandBackpressure TestWaylandDesktopServices; do
-    grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
-  done
-fi
-if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
-  grep -qE '^--- PASS: TestWaylandTrayPanelReopen \(' "$work/test.log" || { echo "Missing PASS for TestWaylandTrayPanelReopen" >&2; exit 1; }
-fi
+linux_test_require_pass "$work/test.log" wayland-test ${e2e_required[@]+"${e2e_required[@]}"}
 
 if [[ -d e2e/testdata/wayland ]]; then
   # Use one binary, one Mesa driver and one output scale for both measurements.
@@ -145,7 +125,9 @@ if [[ -d e2e/testdata/wayland ]]; then
   python3 scripts/linux/wayland-frame-bench.py "$work"
 fi
 if [[ -f e2e/wayland_linux_test.go ]]; then
-  stop_weston
+  linux_stop_all_bg
   start_weston 2
-  strict_test -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
+  linux_strict_go_test --prefix wayland-test --log "$work/test.log" \
+    --require TestWaylandOutputScale \
+    -- -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
 fi

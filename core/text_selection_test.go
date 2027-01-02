@@ -16,16 +16,21 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func newROSelHC(root Element, w, h, scale float32, verify bool) *headlessCore {
-	return newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
-	})
+// newROSelHC constructs a read-only selection headless core. allowVerify=true
+// inherits AMBI_VERIFY_INCREMENTAL; allowVerify=false disables oracle checks.
+func newROSelHC(root Element, w, h, scale float32, allowVerify bool) *headlessCore {
+	cfg := corebridge.HeadlessConfig{
+		Root:        root,
+		Width:       w,
+		Height:      h,
+		Scale:       scale,
+		ManualClock: true,
+	}
+	if !allowVerify {
+		cfg.VerifyIncremental = false
+		cfg.VerifyIncrementalSet = true
+	}
+	return newHeadlessCore(cfg)
 }
 
 func roLookupNode(t *testing.T, hc *headlessCore, id string) *RenderNode {
@@ -907,7 +912,7 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			phase := NewState(0) // 0=normal, 1=empty, 2=rebuilt (shifts mainID != refID), 3=unmount scopeA
-			hc := newROSelHC(Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				p := phase.Get(cx)
 				if p == 1 {
 					return nil
@@ -926,8 +931,9 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 						Text("Oracle line two").ID("o2"),
 					).ID("o_scope")),
 				)
-			}), 320, 200, 1, true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			defer hc.Close()
+			assertInFrameVerifyClean(t, hc)
 
 			if axOn {
 				_ = hc.win.pipeline.tree.ensureAXExported()
@@ -2720,7 +2726,7 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 		showF := NewState(true)
 		edState := NewTextFieldState("editable neighbor")
 		var scopeRef Ref
-		hc := newROSelHC(Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			return Column(
 				SelectionScope(Column(
 					Text("Selected text before focus recovery").ID("r1_p1_txt").Style(NewStyle().Height(22).Build()),
@@ -2729,7 +2735,7 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 				When(showF.Get(cx), Div(Text("F")).ID("r1_p1_f").Focusable(true).Style(NewStyle().Height(22).Build())),
 				EditableText(EditableTextSpec{State: edState}).ID("r1_p1_e").Style(NewStyle().Width(160).Height(26).Build()),
 			)
-		}), 300, 200, 1, true)
+		}), withSize(300, 200), withVerifyIncremental(true))
 		defer hc.Close()
 
 		fNode := roLookupNode(t, hc, "r1_p1_f")
@@ -2748,9 +2754,7 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 		// and clear selection on the very same Frame() with zero Oracle divergence.
 		showF.Set(false)
 		hc.Frame()
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("same-frame Oracle mismatch after lost-focus recovery to EditableText: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if hc.win.textSel.active {
 			t.Fatal("selection must be cleared in the same frame when lost-focus recovery lands on EditableText E")
 		}
@@ -3075,15 +3079,16 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 
 		// 2. End-to-end skipPaint unmount + remount + re-select identical text with VerifyIncremental=true.
 		gen := NewState(0)
-		hc := newROSelHC(Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			g := gen.Get(cx)
 			return Div(
 				SelectionScope(Column(
 					Text("Identical").ID("r1_p6_t"),
 				).ID("r1_p6_s").Key(fmt.Sprintf("k%d", g))),
 			)
-		}), 240, 100, 1, true)
+		}), withSize(240, 100), withVerifyIncremental(true))
 		defer hc.Close()
+		assertInFrameVerifyClean(t, hc)
 
 		s0 := roLookupNode(t, hc, "r1_p6_s")
 		hc.Run(func(any) {
@@ -3179,7 +3184,7 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 
 	t.Run("P1_9_ZeroWidthLiveDragEscapeAndEditableMutex", func(t *testing.T) {
 		edState := NewTextFieldState("editor")
-		hc := newROSelHC(
+		hc := newTestCore(t,
 			Column(
 				SelectionScope(Column(
 					Text("Zero width live drag target").ID("r1_p9_txt").Style(NewStyle().Width(200).Height(24).Build()),
@@ -3187,7 +3192,8 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 				Div(Text("OtherBtn")).ID("r1_p9_btn").Focusable(true).Style(NewStyle().Height(24).Build()),
 				EditableText(EditableTextSpec{State: edState}).ID("r1_p9_ed").Style(NewStyle().Width(160).Height(26).Build()),
 			),
-			280, 160, 1, true,
+			withSize(280, 160),
+			withVerifyIncremental(true),
 		)
 		defer hc.Close()
 
@@ -3236,9 +3242,7 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 		}
 		hc.Focus(uint64(edNode.id))
 		hc.Frame()
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("same-frame Oracle mismatch after zero-width drag editable mutex: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if hc.win.textSel.drag.active || hasROCap() {
 			t.Fatalf("focusing EditableText must cancel zero-width live drag and capture in same frame: drag=%v cap=%v",
 				hc.win.textSel.drag.active, hasROCap())
@@ -4531,7 +4535,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Auto-sized text (no fixed Width/Height) with incremental oracle verification enabled:
 		// proves restoreRolledBackDynEntry's p.tree.layout.MarkDirty(n.layoutID) actually recomputes
 		// plaintext intrinsic bounds on the subsequent clean frame (deleting MarkDirty fails width/oracle).
-		hc := newROSelHC(
+		hc := newTestCore(t,
 			ErrorBoundary(
 				func(*Cx) Element {
 					panic("enter-fallback-for-redaction-tx")
@@ -4547,9 +4551,11 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 					})
 				},
 			),
-			240, 100, 1, true,
+			withSize(240, 100),
+			withVerifyIncremental(true),
 		)
 		defer hc.Close()
+		assertInFrameVerifyClean(t, hc)
 
 		redTxt := roLookupNode(t, hc, "f25d_red_txt")
 		redScope := roLookupNode(t, hc, "f25d_red_scope")
@@ -4588,7 +4594,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// from restoreRolledBackDynEntry triggers re-measurement back to origWidth.
 		privState.Set(false)
 		hc.Frame()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if math.Abs(float64(redTxt.bounds.Width-origWidth)) > 0.5 {
 			t.Fatalf("layout after false->true rollback did not restore plaintext width: got %v, want %v", redTxt.bounds.Width, origWidth)
 		}
@@ -4600,7 +4606,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Commit Private=true cleanly.
 		privState.Set(true)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if redTxt.flags&flagRedacted == 0 || !redTxt.cold.text.redacted {
 			t.Fatalf("expected committed redacted=true: flag=%v tc=%v", redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
@@ -4639,7 +4645,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Keep Private=true and run a clean frame to confirm incremental oracle stays 0 mismatch after direction-2 rollback.
 		privState.Set(true)
 		hc.Frame()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 	})
 
 	t.Run("P1_2_OverflowHiddenVisibleClipClampsHitAndIndexAtX", func(t *testing.T) {
@@ -7590,7 +7596,7 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		// Theme.Focus.A between 0 and >0; resolveHostNodeStyle marks dirtyPaint|dirtySummary so
 		// inkBounds and focus ring quads strictly match Cold Oracle with zero clip/verify error.
 		showFocusRing := NewState(false)
-		hc := newROSelHC(Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			th := *LightTheme()
 			if showFocusRing.Get(cx) {
 				th.Focus = RGBA(0x3366ff, 1)
@@ -7604,14 +7610,14 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 					)
 				}))),
 			).Style(NewStyle().Padding(10).Build()))
-		}), 240, 80, 1, true)
+		}), withSize(240, 80), withVerifyIncremental(true))
 		defer hc.Close()
 
 		host := roLookupNode(t, hc, "r3_theme_host")
 		body := roLookupNode(t, hc, "r3_theme_body")
 		hc.Focus(uint64(host.id))
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 
 		hasFocusRingQuad := func() bool {
 			for _, q := range hc.win.pipeline.render.presentedScene().Quads {
@@ -7627,14 +7633,14 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		// 0 -> >0: transparent host must repaint and expand inkBounds cleanly.
 		showFocusRing.Set(true)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if !hasFocusRingQuad() {
 			t.Fatal("expected focus ring quad after Theme.Focus.A toggled 0 -> 1")
 		}
 		// >0 -> 0: transparent host must shrink inkBounds and remove ring cleanly.
 		showFocusRing.Set(false)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if hasFocusRingQuad() {
 			t.Fatal("expected focus ring quad removed after Theme.Focus.A toggled 1 -> 0")
 		}

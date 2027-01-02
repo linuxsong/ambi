@@ -222,7 +222,7 @@ func TestOverlayModalHidesOverlayPreeditSettlesInOneFrame(t *testing.T) {
 			st := NewTextFieldState("one\ntwo\nthree\nfour")
 			modal := NewState(false)
 			var probe func()
-			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				layer := Element(EditableText(EditableTextSpec{State: st, LineLimits: MultiLine(2, 2)}).ID("ed").Style(fieldStyle))
 				if nested {
 					inner := layer
@@ -237,7 +237,7 @@ func TestOverlayModalHidesOverlayPreeditSettlesInOneFrame(t *testing.T) {
 					}))
 				}
 				return Column(children...)
-			}), 260, 200)
+			}), withSize(260, 200), withVerifyIncremental(true))
 			edID := focusEditableByID(t, hc, "ed")
 			tree := hc.win.pipeline.tree
 			preedit := strings.Repeat("line\n", 6)
@@ -825,7 +825,7 @@ func TestIMEIneligibleInputHasNoSideEffects(t *testing.T) {
 // next frame, straight from the laid out paragraph.
 func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 	st := NewTextFieldState(strings.Repeat("w", 60))
-	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 	edID := focusEditableByID(t, hc, "ed")
 	field := imeFieldGeometryForTest(hc, edID)
 	for _, offset := range []int{0, 60, 30} {
@@ -869,7 +869,7 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 						during = append(during, anchor)
 					}
 				}).Style(NewStyle().Width(10).Height(10).Build()),
-			), 260, 100)
+			), 260, 100, withVerifyIncremental(true))
 			edID := focusEditableByID(t, hc, "ed")
 			if preedit == "" {
 				st.SetSelection(CollapsedSelection(0))

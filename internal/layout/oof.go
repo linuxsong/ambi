@@ -443,8 +443,8 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, area oofPositioningAr
 		l, end := t.layoutOOFBox(candidate, area, direction, containerOverflow, gridInfo)
 		overflowRect = rectUnion(overflowRect, computeScrollableOverflowContribution(
 			line[float64]{start: l.location.X, end: end.X}, line[float64]{start: l.location.Y, end: end.Y}, l.size,
-			l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer, direction,
-			t.nodes[candidate.node].style.Direction != direction, &area.frame))
+			l.border, l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer, direction,
+			t.nodes[candidate.node].style.Direction, &area.frame))
 	}
 	return overflowRect
 }

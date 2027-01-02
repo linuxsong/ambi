@@ -1177,6 +1177,9 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	tree.commitScrollControllers(nil)
 	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
+	tree.clearEffectsOnClose()
+	tree.overlayHostIDs = nil
+	tree.virtualScrollIDs = nil
 	pipe.drainArenaPendingFree()
 	tree.rootSub.clearDeps()
 	tree.root = 0
@@ -1315,8 +1318,9 @@ func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 		appEntries = hc.app.errLedger.entries
 		dropped += hc.app.errLedger.dropped
 	}
+	verifyErr := pipe.verifyErr()
 	n := len(tree.nodeErrors) + len(ovErrs) + len(dupErrors) + len(qDiag) + len(appEntries) + len(winEntries)
-	if pipe.lastVerifyErr != nil {
+	if verifyErr != nil {
 		n++
 	}
 	if dropped > 0 {
@@ -1330,8 +1334,8 @@ func (hc *headlessCore) collectLiveErrors(dupErrors []error) []error {
 	out = append(out, ovErrs...)
 	out = append(out, dupErrors...)
 	out = append(out, qDiag...)
-	if pipe.lastVerifyErr != nil {
-		out = append(out, pipe.lastVerifyErr)
+	if verifyErr != nil {
+		out = append(out, verifyErr)
 	}
 	out = append(out, appEntries...)
 	out = append(out, winEntries...)
@@ -1991,8 +1995,8 @@ func (hc *headlessCore) VerifyIncremental() error {
 		return errHeadlessClosed
 	}
 	p := hc.win.pipeline
-	if p.lastVerifyErr != nil {
-		return p.lastVerifyErr
+	if err := p.verifyErr(); err != nil {
+		return err
 	}
 	if hc.app.isBusyOrPending() ||
 		hc.isInNonSettleableContext() ||

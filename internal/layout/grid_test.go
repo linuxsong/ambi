@@ -369,3 +369,302 @@ func TestGridComputeSizeMatchesPerformLayout(t *testing.T) {
 		}
 	})
 }
+
+func TestGridExplicitAutoRepeatContracts(t *testing.T) {
+	t.Run("min_width_overflow_strategy", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			minWidth      float32
+			gap           float32
+			template      GridTemplateTrackList
+			wantReps      uint16
+			wantExplicit  uint16
+			wantGridWidth float32
+			wantLastColX  float32
+			wantLastColW  float32
+		}{
+			{
+				name:          "exact_multiple",
+				minWidth:      120,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(40))),
+				wantReps:      3,
+				wantExplicit:  3,
+				wantGridWidth: 120,
+				wantLastColX:  80,
+				wantLastColW:  40,
+			},
+			{
+				name:          "exact_multiple_with_gap",
+				minWidth:      140,
+				gap:           10,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(40))),
+				wantReps:      3,
+				wantExplicit:  3,
+				wantGridWidth: 140,
+				wantLastColX:  100,
+				wantLastColW:  40,
+			},
+			{
+				name:     "exact_multiple_with_leading_track",
+				minWidth: 100,
+				template: NewGridTemplateTracks(
+					GridTemplateSingle(TrackLength(20)),
+					GridTemplateRepeat(RepeatAutoFill(), TrackLength(40)),
+				),
+				wantReps:      2,
+				wantExplicit:  3,
+				wantGridWidth: 100,
+				wantLastColX:  60,
+				wantLastColW:  40,
+			},
+			{
+				name:          "non_multiple_rounds_up_to_overflow_min",
+				minWidth:      100,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(40))),
+				wantReps:      3,
+				wantExplicit:  3,
+				wantGridWidth: 120,
+				wantLastColX:  80,
+				wantLastColW:  40,
+			},
+			{
+				name:          "non_multiple_with_gap_rounds_up",
+				minWidth:      100,
+				gap:           10,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(40))),
+				wantReps:      3,
+				wantExplicit:  3,
+				wantGridWidth: 140,
+				wantLastColX:  100,
+				wantLastColW:  40,
+			},
+			{
+				name:          "non_multiple_multi_track_group",
+				minWidth:      120,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(30), TrackLength(20))),
+				wantReps:      3,
+				wantExplicit:  6,
+				wantGridWidth: 150,
+				wantLastColX:  130,
+				wantLastColW:  20,
+			},
+			{
+				name:     "negative_remaining_falls_back_to_one",
+				minWidth: 100,
+				template: NewGridTemplateTracks(
+					GridTemplateSingle(TrackLength(200)),
+					GridTemplateRepeat(RepeatAutoFill(), TrackLength(40)),
+				),
+				wantReps:      1,
+				wantExplicit:  2,
+				wantGridWidth: 240,
+				wantLastColX:  200,
+				wantLastColW:  40,
+			},
+			{
+				name:          "single_rep_exceeds_min_falls_back_to_one",
+				minWidth:      30,
+				template:      NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(80))),
+				wantReps:      1,
+				wantExplicit:  1,
+				wantGridWidth: 80,
+				wantLastColX:  0,
+				wantLastColW:  80,
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				gridStyle := DefaultStyle()
+				gridStyle.Display = DisplayGrid
+				gridStyle.MinSize.Width = Length(tc.minWidth)
+				gridStyle.Gap.Width = Length(tc.gap)
+				gridStyle.GridTemplateColumns = tc.template
+				gridStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(20)))
+
+				gotReps, gotExplicit := computeExplicitGridSizeInAxis(&gridStyle, some(float64(tc.minWidth)), autoRepeatMinDoOverflow, absoluteAxisHorizontal, 1)
+				if gotReps != tc.wantReps || gotExplicit != tc.wantExplicit {
+					t.Fatalf("computeExplicitGridSizeInAxis = (reps=%d, explicit=%d), want (%d, %d)",
+						gotReps, gotExplicit, tc.wantReps, tc.wantExplicit)
+				}
+
+				tree := NewTree()
+				lastStyle := DefaultStyle()
+				lastStyle.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(-2), End: GridPlacementLine(-1)}
+				lastItem := tree.NewLeaf(lastStyle, nil)
+				root := tree.NewNode(gridStyle, lastItem)
+
+				avail := Size[AvailableSpace]{Width: MaxContent(), Height: Definite(100)}
+				mustCompute(t, tree, root, avail, Options{})
+				rl := tree.Layout(root)
+				if rl.Size.Width != tc.wantGridWidth {
+					t.Fatalf("grid width = %v, want %v", rl.Size.Width, tc.wantGridWidth)
+				}
+				ll := tree.Layout(lastItem)
+				if ll.Location.X != tc.wantLastColX || ll.Size.Width != tc.wantLastColW {
+					t.Fatalf("last explicit column item = (x=%v, w=%v), want (%v, %v)",
+						ll.Location.X, ll.Size.Width, tc.wantLastColX, tc.wantLastColW)
+				}
+			})
+		}
+	})
+
+	t.Run("surrounding_non_repeating_tracks_line_placement", func(t *testing.T) {
+		template := NewGridTemplateTracks(
+			GridTemplateSingle(TrackLength(20)),
+			GridTemplateRepeat(RepeatAutoFill(), TrackLength(30), TrackLength(40)),
+			GridTemplateSingle(TrackLength(50)),
+		)
+		type placedExpect struct {
+			name  string
+			col   Line[GridPlacement]
+			wantX float32
+			wantW float32
+		}
+		placements := []placedExpect{
+			{name: "leading_pos", col: Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(2)}, wantX: 0, wantW: 20},
+			{name: "first_repeat_group", col: Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(4)}, wantX: 20, wantW: 70},
+			{name: "last_repeat_track_neg", col: Line[GridPlacement]{Start: GridPlacementLine(-3), End: GridPlacementLine(-2)}, wantX: 120, wantW: 40},
+			{name: "trailing_neg", col: Line[GridPlacement]{Start: GridPlacementLine(-2), End: GridPlacementLine(-1)}, wantX: 160, wantW: 50},
+			{name: "full_explicit_span", col: Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(-1)}, wantX: 0, wantW: 210},
+		}
+
+		cases := []struct {
+			name       string
+			sizeWidth  Dimension
+			minWidth   Dimension
+			availWidth AvailableSpace
+		}{
+			{name: "definite_width", sizeWidth: Length(210), minWidth: Auto(), availWidth: Definite(300)},
+			{name: "min_width_only", sizeWidth: Auto(), minWidth: Length(150), availWidth: MaxContent()},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				tree := NewTree()
+				gridStyle := DefaultStyle()
+				gridStyle.Display = DisplayGrid
+				gridStyle.Size.Width = tc.sizeWidth
+				gridStyle.MinSize.Width = tc.minWidth
+				gridStyle.GridTemplateColumns = template
+				gridStyle.GridAutoRows = NewGridAutoTracks(TrackLength(10))
+
+				kids := make([]NodeID, len(placements))
+				for i, p := range placements {
+					st := DefaultStyle()
+					st.GridColumn = p.col
+					st.GridRow = Line[GridPlacement]{Start: GridPlacementLine(int16(i + 1)), End: GridPlacementLine(int16(i + 2))}
+					kids[i] = tree.NewLeaf(st, nil)
+				}
+				root := tree.NewNode(gridStyle, kids...)
+				mustCompute(t, tree, root, Size[AvailableSpace]{Width: tc.availWidth, Height: Definite(200)}, Options{})
+				if gotW := tree.Layout(root).Size.Width; gotW != 210 {
+					t.Fatalf("grid width = %v, want 210", gotW)
+				}
+				for i, p := range placements {
+					l := tree.Layout(kids[i])
+					if l.Location.X != p.wantX || l.Size.Width != p.wantW {
+						t.Errorf("%s: got (x=%v, w=%v), want (%v, %v)", p.name, l.Location.X, l.Size.Width, p.wantX, p.wantW)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("insertion_point_near_max_grid_tracks_truncates_inside_repeat", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			leadingCount   uint16
+			repeatTracks   []TrackSizingFunction
+			trailingTrack  TrackSizingFunction
+			wantReps       uint16
+			wantExplicit   uint16
+			wantTailWidths []float32 // widths of the last explicit tracks up to maxGridTracks
+		}{
+			{
+				name:           "partial_second_rep_drops_trailing_track",
+				leadingCount:   9995,
+				repeatTracks:   []TrackSizingFunction{TrackLength(10), TrackLength(20), TrackLength(30)},
+				trailingTrack:  TrackLength(99),
+				wantReps:       2,
+				wantExplicit:   maxGridTracks,
+				wantTailWidths: []float32{10, 10, 20, 30, 10, 20},
+			},
+			{
+				name:           "single_remaining_slot_keeps_first_repeat_track",
+				leadingCount:   9999,
+				repeatTracks:   []TrackSizingFunction{TrackLength(20), TrackLength(30)},
+				trailingTrack:  TrackLength(99),
+				wantReps:       1,
+				wantExplicit:   maxGridTracks,
+				wantTailWidths: []float32{10, 20},
+			},
+			{
+				name:           "zero_remaining_slots_drops_auto_repeat_and_trailing",
+				leadingCount:   maxGridTracks,
+				repeatTracks:   []TrackSizingFunction{TrackLength(20), TrackLength(30)},
+				trailingTrack:  TrackLength(99),
+				wantReps:       0,
+				wantExplicit:   maxGridTracks,
+				wantTailWidths: []float32{10, 10},
+			},
+		}
+
+		for _, tc := range tests {
+			t.Run(tc.name, func(t *testing.T) {
+				gridStyle := DefaultStyle()
+				gridStyle.Display = DisplayGrid
+				gridStyle.Size = lengthSize(200_000, 40)
+				gridStyle.GridTemplateColumns = NewGridTemplateTracks(
+					GridTemplateRepeat(RepeatCount(tc.leadingCount), TrackLength(10)),
+					GridTemplateRepeat(RepeatAutoFill(), tc.repeatTracks...),
+					GridTemplateSingle(tc.trailingTrack),
+				)
+				gridStyle.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(40)))
+
+				gotReps, gotExplicit := computeExplicitGridSizeInAxis(&gridStyle, some(200_000), autoRepeatMaxDoNotOverflow, absoluteAxisHorizontal, 1)
+				if gotReps != tc.wantReps || gotExplicit != tc.wantExplicit {
+					t.Fatalf("computeExplicitGridSizeInAxis = (reps=%d, explicit=%d), want (%d, %d)",
+						gotReps, gotExplicit, tc.wantReps, tc.wantExplicit)
+				}
+
+				counts := trackCounts{explicit: gotExplicit}
+				tracks := initializeGridTracks(nil, counts, &gridStyle, absoluteAxisHorizontal, gotReps, func(int) bool { return true })
+				if gotTrackCount := (len(tracks) - 1) / 2; gotTrackCount != int(maxGridTracks) {
+					t.Fatalf("initialized track count = %d, want %d", gotTrackCount, maxGridTracks)
+				}
+				tailStart := int(maxGridTracks) - len(tc.wantTailWidths)
+				for i, wantW := range tc.wantTailWidths {
+					tr := tracks[2*(tailStart+i)+1]
+					if tr.minTrackSizingFunction.Kind != MinTrackLength || tr.minTrackSizingFunction.Value != wantW {
+						t.Errorf("track[%d] min = %+v, want length %v", tailStart+i, tr.minTrackSizingFunction, wantW)
+					}
+					if tr.maxTrackSizingFunction.Kind != MaxTrackLength || tr.maxTrackSizingFunction.Value != wantW {
+						t.Errorf("track[%d] max = %+v, want length %v", tailStart+i, tr.maxTrackSizingFunction, wantW)
+					}
+				}
+
+				// End-to-end placement against negative lines from the explicit end
+				// verifies that the trailing 99px track never leaks into the grid.
+				tree := NewTree()
+				kids := make([]NodeID, len(tc.wantTailWidths))
+				for i := range tc.wantTailWidths {
+					offsetFromEnd := int16(len(tc.wantTailWidths) - i)
+					st := DefaultStyle()
+					st.GridColumn = Line[GridPlacement]{
+						Start: GridPlacementLine(-offsetFromEnd - 1),
+						End:   GridPlacementLine(-offsetFromEnd),
+					}
+					st.GridRow = Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(2)}
+					kids[i] = tree.NewLeaf(st, nil)
+				}
+				root := tree.NewNode(gridStyle, kids...)
+				mustCompute(t, tree, root, definiteAvailable(200_000, 40), Options{})
+				for i, wantW := range tc.wantTailWidths {
+					if gotW := tree.Layout(kids[i]).Size.Width; gotW != wantW {
+						t.Errorf("placed tail item %d width = %v, want %v", i, gotW, wantW)
+					}
+				}
+			})
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/language"
 	"github.com/linuxsong/ambi/internal/webglyph"
 )
@@ -249,6 +250,7 @@ type webOutcome struct {
 // then turned into glyphs under fs.mu again.
 type webPlan struct {
 	fs     *FontSystem
+	store  *webGlyphStore
 	chains []*chain
 	styles []styleInfo
 	dpr    float32
@@ -258,9 +260,10 @@ type webPlan struct {
 	graph []bool
 	near  []bool // see nearCJK; computed on first use
 
-	reqs  []webglyph.Request
-	index map[webReqKey]int32 // 1-based index into reqs
-	out   []webOutcome        // results of reqs
+	reqs   []webglyph.Request
+	index  map[webReqKey]int32 // 1-based index into reqs
+	out    []webOutcome        // results of reqs
+	pinned []*webGlyphEpoch    // hot epochs pinned while this plan is active
 	// faces are the faces of the glyphs: they carry only an ID and metrics
 	// and are never registered.
 	faces []*faceRec
@@ -286,8 +289,16 @@ func (fs *FontSystem) webPlanLocked(chains []*chain, styles []styleInfo, dpr flo
 	// Without a provider short chains and graph (see itemize) live on the
 	// caller's stack; keeping them here instead of copies would move them to
 	// the heap on every call.
-	return &webPlan{fs: fs, chains: slices.Clone(chains), styles: styles, dpr: dpr,
+	return &webPlan{fs: fs, store: fs.webGlyph, chains: slices.Clone(chains), styles: styles, dpr: dpr,
 		stacks: make([][]string, len(styles)), index: map[webReqKey]int32{}}
+}
+
+func (w *webPlan) unpin() {
+	if w == nil {
+		return
+	}
+	w.store.unpinEpochs(w.pinned)
+	w.pinned = nil
 }
 
 // route plans the grapheme g at rune a for the provider when face, the one
@@ -342,14 +353,14 @@ func (w *webPlan) add(style uint32, g []rune, color, rtl bool) int32 {
 	w.reqs = append(w.reqs, webglyph.Request{
 		Style: webglyph.Style{
 			FontStack: w.stacks[style],
-			SizePx:    float32(w.styles[style].size),
+			SizePx:    quantizeWebGlyphSize(float32(w.styles[style].size)),
 			Weight:    uint16(min(max(ck.w, 1), 1000)),
 			Italic:    ck.italic,
 			Lang:      k.lang,
-			DPR:       w.dpr,
+			DPR:       quantizeWebGlyphDPR(w.dpr),
 		},
 		Text:          k.text,
-		ClusterStarts: []uint32{0},
+		ClusterStarts: singleClusterStart,
 		RightToLeft:   rtl,
 		ColorMode:     mode,
 	})
@@ -358,34 +369,37 @@ func (w *webPlan) add(style uint32, g []rune, color, rtl bool) int32 {
 	return i
 }
 
-// resolveLocked fills w.out. Cached results are read under fs.mu, which is
-// released only to call the provider, with no shaping scratch in use. It
-// returns false when this shaping attempt must be given up: a result is
-// pending, or fs was closed or its generation changed meanwhile. The caller
-// must not retry then, as that may happen on every call.
+// resolveLocked fills w.out. Cached results are read and their epochs pinned
+// under fs.mu, which is released only to call the provider, with no shaping
+// scratch in use. It returns false when this shaping attempt must be given up:
+// a result is pending, or fs was closed or its configuration generation changed
+// meanwhile. Cold web-epoch evictions do not bump configGen and never evict
+// epochs pinned by this plan. The caller must not retry then, as that may
+// happen on every call.
 func (w *webPlan) resolveLocked() bool {
 	w.out = make([]webOutcome, len(w.reqs))
-	misses := w.fs.webGlyph.peek(w.reqs, w.out)
+	misses := w.store.peekAndPin(w.reqs, w.out, &w.pinned)
 	if len(misses) == 0 {
 		return true
 	}
-	gen := w.fs.gen.Load()
-	ready := w.callProvider(misses, gen)
-	return ready && !w.fs.closed && w.fs.gen.Load() == gen
+	cgen := w.fs.configGen.Load()
+	ready := w.callProvider(misses, cgen)
+	return ready && !w.fs.closed && w.fs.configGen.Load() == cgen
 }
 
 // callProvider resolves the missing requests, each once, without fs.mu. It
-// stops when the generation changes, as the results are dropped then.
-func (w *webPlan) callProvider(misses []int32, gen uint64) (ready bool) {
+// stops when the configuration generation changes, as the results are dropped
+// then.
+func (w *webPlan) callProvider(misses []int32, cgen uint64) (ready bool) {
 	fs := w.fs
 	fs.mu.Unlock()
 	defer fs.mu.Lock()
 	ready = true
 	for _, i := range misses {
-		if fs.gen.Load() != gen {
+		if fs.configGen.Load() != cgen {
 			return false
 		}
-		entry, res := fs.ResolveWebGlyph(w.reqs[i])
+		entry, res := fs.resolveWebGlyph(w.reqs[i], &w.pinned)
 		w.out[i] = webOutcome{
 			status: res.Status, face: entry.Face, gid: entry.Glyph,
 			adv: res.Advance, asc: res.Ascent, dsc: res.Descent,
@@ -499,10 +513,21 @@ func (w *webPlan) glyph(r run, pen int64, tab bool) sglyph {
 	}
 	g := sglyph{face: w.face(r.web), id: o.gid, cluster: int32(r.start), adv: adv, run: r.style, pen: pen, inkR: noInk}
 	if o.width > 0 {
-		// Bitmaps ignore the subpixel phase: scene.SnapGlyphX moves them up
-		// to 7/8 px to the left of the pen and 1/8 px to the right.
-		g.inkL = pen + int64(o.x0)*64 - 64
-		g.inkR = pen + int64(o.x0+o.width)*64 + 32
+		if req := &w.reqs[r.web-1]; req.ColorMode == webglyph.ColorModeColor {
+			if x, _, bw, _, _, _, _, _, ok := scaledColorRect(
+				font.GlyphExtents{XBearing: float32(o.x0), Width: float32(o.width), Height: -1},
+				req.Style.SizePx,
+				float32(w.styles[r.style].size),
+			); ok {
+				g.inkL = pen + int64(math.Floor(float64(x)*64)) - 32
+				g.inkR = pen + int64(math.Ceil(max(float64(x)+float64(bw), float64(x+bw))*64)) + 32
+			}
+		} else {
+			// Fixed-bitmap web glyphs snap to whole pixels via scene.SnapGlyphWholeX,
+			// which shifts the bitmap at most 0.5 px left or right of the pen.
+			g.inkL = pen + int64(o.x0)*64 - 32
+			g.inkR = pen + int64(o.x0+o.width)*64 + 32
+		}
 	}
 	return g
 }
@@ -515,6 +540,7 @@ func (fs *FontSystem) webMetricsLocked(ch *chain, st Style) Metrics {
 	if w == nil {
 		return Metrics{}
 	}
+	defer w.unpin()
 	n := w.add(0, []rune{' '}, false, false)
 	if !w.resolveLocked() {
 		return Metrics{}
@@ -526,14 +552,16 @@ func (fs *FontSystem) webMetricsLocked(ch *chain, st Style) Metrics {
 	return face.metrics(size)
 }
 
-// peek fills out with the cached results of reqs and returns the indexes of
-// the others.
-func (s *webGlyphStore) peek(reqs []webglyph.Request, out []webOutcome) (misses []int32) {
+// peekAndPin fills out with the cached results of reqs, touches and pins their
+// epochs into pinned, and returns the indexes of misses.
+func (s *webGlyphStore) peekAndPin(reqs []webglyph.Request, out []webOutcome, pinned *[]*webGlyphEpoch) (misses []int32) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, req := range reqs {
 		key := encodeWebGlyphKey(req)
 		if hit, ok := s.selection[key]; ok {
+			s.touchEpochLocked(hit.ep)
+			pinEpochLocked(hit.ep, pinned)
 			d := hit.desc
 			out[i] = webOutcome{
 				status: webglyph.StatusReady, face: hit.face, gid: uint32(hit.gid),

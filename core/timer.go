@@ -264,6 +264,18 @@ func (q *timerQueue) schedule(w *Window, at time.Time, ownerNodeID NodeID, fn fu
 	return id
 }
 
+func (q *timerQueue) peekInternalTimerAt(kind internalTimerKind, key uint64) (time.Time, bool) {
+	if q == nil {
+		return time.Time{}, false
+	}
+	for i := range q.internalEntries {
+		if q.internalEntries[i].kind == kind && q.internalEntries[i].key == key {
+			return q.internalEntries[i].at, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // scheduleInternalTimer schedules or re-arms in place the internal timer keyed
 // by (kind, key), returning the monotonically increasing generation token.
 func (q *timerQueue) scheduleInternalTimer(w *Window, kind internalTimerKind, key uint64, at time.Time, ownerNodeID NodeID, fn func(*Window)) uint64 {

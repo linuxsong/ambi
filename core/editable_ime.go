@@ -1664,7 +1664,10 @@ func (w *Window) commitIMECompositionCore(
 	baseCx := tree.baseCx()
 	baseCx.now = now
 	cx := tree.buildNodeCx(n, baseCx)
-	onEditEnd(cx, EditEndEvent{Changed: oldEditedSinceFocus || textChanged})
+	onEditEnd(cx, EditEndEvent{
+		Changed:  oldEditedSinceFocus || textChanged,
+		Disabled: n.flags&flagDisabled != 0,
+	})
 	return deferred
 }
 
@@ -1836,8 +1839,16 @@ func (w *Window) flushPendingNativeWindowOp() {
 	pw, permit := w.admitWindowOutbound()
 	switch {
 	case permit == outboundNative && op == imeNativeOpHide:
+		if w.host != nil && w.host.appHost != nil {
+			w.host.animBackpressured = false
+			w.host.appHost.executor().revokeWindow(w.host)
+		}
 		pw.Hide()
 	case permit == outboundNative:
+		if w.host != nil && w.host.appHost != nil {
+			w.host.animBackpressured = false
+			w.host.appHost.executor().permitWindow(w.host)
+		}
 		pw.Activate()
 	}
 }

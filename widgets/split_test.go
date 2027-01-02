@@ -2311,3 +2311,193 @@ func TestSplitViewR8MemoryAndAgentClosure(t *testing.T) {
 		}
 	})
 }
+
+func TestSplitViewContainerResizeAbortsActiveDrag(t *testing.T) {
+	t.Parallel()
+	var resizeEnds []float32
+	h := dev.NewHeadless(
+		widgets.SplitView(
+			widgets.Pane(core.Text("L")).ID("cr-l").Key("cr-l").Size(120).
+				OnResizeEnd(func(_ *core.Cx, v float32) { resizeEnds = append(resizeEnds, v) }),
+			widgets.Pane(core.Text("R")).ID("cr-r").Key("cr-r").Flex(1),
+		).Style(core.NewStyle().WidthFull().HeightFull().Build()).Element(),
+		dev.WithSize(306, 80),
+		dev.WithVerifyIncremental(true),
+	)
+	defer h.Close()
+	h.Settle()
+
+	div, ok := h.Find("cr-l-divider")
+	if !ok {
+		t.Fatal("cr-l-divider not found")
+	}
+	pt := div.Bounds().Center()
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+	})
+	h.Resize(240, 80, 1)
+	h.Frame()
+	if len(resizeEnds) != 1 || resizeEnds[0] != 120 {
+		t.Fatalf("container resize during active drag OnResizeEnd = %v, want [120]", resizeEnds)
+	}
+
+	// Subsequent pointer move/up after abort must not emit duplicate OnResizeEnd.
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Buttons: core.PointerButtonsPrimary, Position: core.Point{X: pt.X + 30, Y: pt.Y},
+	})
+	h.SendPointer(core.PointerEvent{
+		Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+		Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone, Position: core.Point{X: pt.X + 30, Y: pt.Y},
+	})
+	h.Settle()
+	if len(resizeEnds) != 1 {
+		t.Fatalf("post-abort pointer events emitted extra OnResizeEnd = %v, want [120]", resizeEnds)
+	}
+	if errs := h.Errors(); len(errs) != 0 {
+		t.Fatalf("unexpected headless errors: %v", errs)
+	}
+}
+
+func TestSplitViewUncontrolledDiscreteMutationAbortsActiveDrag(t *testing.T) {
+	t.Parallel()
+	t.Run("keyboard_collapse_aborts_active_drag", func(t *testing.T) {
+		t.Parallel()
+		var resizeEnds []float32
+		h := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("kd-l").Key("kd-l").Size(120).MinSize(40).Collapsible().
+					OnResizeEnd(func(_ *core.Cx, v float32) { resizeEnds = append(resizeEnds, v) }),
+				widgets.Pane(core.Text("R")).ID("kd-r").Key("kd-r").Flex(1),
+			).Style(core.NewStyle().Width(306).Height(80).Build()).Element(),
+			dev.WithSize(360, 120),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		h.Settle()
+
+		div, ok := h.Find("kd-l-divider")
+		if !ok {
+			t.Fatal("kd-l-divider not found")
+		}
+		pt := div.Bounds().Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		// Collapse primary pane via keyboard Enter while pointer drag is active.
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter})
+		h.Frame()
+		if len(resizeEnds) != 1 || resizeEnds[0] != 120 {
+			t.Fatalf("keyboard collapse during active drag OnResizeEnd = %v, want [120]", resizeEnds)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerMove, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Buttons: core.PointerButtonsPrimary, Position: core.Point{X: pt.X + 20, Y: pt.Y},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone, Position: core.Point{X: pt.X + 20, Y: pt.Y},
+		})
+		h.Settle()
+		if len(resizeEnds) != 1 {
+			t.Fatalf("post-abort pointer events emitted extra OnResizeEnd = %v, want [120]", resizeEnds)
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected headless errors: %v", errs)
+		}
+	})
+
+	t.Run("sibling_semantic_resize_aborts_active_drag", func(t *testing.T) {
+		t.Parallel()
+		var leftEnds []float32
+		h := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("sd-l").Key("sd-l").Size(100).MinSize(40).
+					OnResizeEnd(func(_ *core.Cx, v float32) { leftEnds = append(leftEnds, v) }),
+				widgets.Pane(core.Text("M")).ID("sd-m").Key("sd-m").Flex(1),
+				widgets.Pane(core.Text("R")).ID("sd-r").Key("sd-r").Size(100).MinSize(40),
+			).Style(core.NewStyle().Width(360).Height(80).Build()).Element(),
+			dev.WithSize(400, 120),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		h.Settle()
+
+		divL, ok := h.Find("sd-l-divider")
+		if !ok {
+			t.Fatal("sd-l-divider not found")
+		}
+		pt := divL.Bounds().Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		// Adjust sibling divider via semantic action while left divider drag is active.
+		if !h.PerformAction("sd-m-divider", "increment", "") {
+			t.Fatal("expected sibling divider semantic increment to succeed")
+		}
+		h.Frame()
+		if len(leftEnds) != 1 || leftEnds[0] != 100 {
+			t.Fatalf("sibling semantic resize during active drag OnResizeEnd = %v, want [100]", leftEnds)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone, Position: pt,
+		})
+		h.Settle()
+		if len(leftEnds) != 1 {
+			t.Fatalf("post-abort pointer up emitted extra OnResizeEnd = %v, want [100]", leftEnds)
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected headless errors: %v", errs)
+		}
+	})
+
+	t.Run("sibling_semantic_reopen_aborts_active_drag", func(t *testing.T) {
+		t.Parallel()
+		var leftEnds []float32
+		h := dev.NewHeadless(
+			widgets.SplitView(
+				widgets.Pane(core.Text("L")).ID("sr-l").Key("sr-l").Size(100).MinSize(40).
+					OnResizeEnd(func(_ *core.Cx, v float32) { leftEnds = append(leftEnds, v) }),
+				widgets.Pane(core.Text("M")).ID("sr-m").Key("sr-m").Flex(1),
+				widgets.Pane(core.Text("R")).ID("sr-r").Key("sr-r").Size(100).MinSize(40).Collapsible().Collapsed(true),
+			).Style(core.NewStyle().Width(360).Height(80).Build()).Element(),
+			dev.WithSize(400, 120),
+			dev.WithVerifyIncremental(true),
+		)
+		defer h.Close()
+		h.Settle()
+
+		divL, ok := h.Find("sr-l-divider")
+		if !ok {
+			t.Fatal("sr-l-divider not found")
+		}
+		pt := divL.Bounds().Center()
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary, Position: pt,
+		})
+		// Reopen collapsed sibling pane via semantic increment while left divider drag is active.
+		if !h.PerformAction("sr-m-divider", "increment", "") {
+			t.Fatal("expected collapsed sibling divider semantic increment to succeed")
+		}
+		h.Frame()
+		if len(leftEnds) != 1 || leftEnds[0] != 100 {
+			t.Fatalf("sibling semantic reopen during active drag OnResizeEnd = %v, want [100]", leftEnds)
+		}
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID,
+			Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsNone, Position: pt,
+		})
+		h.Settle()
+		if len(leftEnds) != 1 {
+			t.Fatalf("post-abort pointer up emitted extra OnResizeEnd = %v, want [100]", leftEnds)
+		}
+		if errs := h.Errors(); len(errs) != 0 {
+			t.Fatalf("unexpected headless errors: %v", errs)
+		}
+	})
+}

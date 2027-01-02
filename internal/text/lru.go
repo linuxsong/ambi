@@ -101,6 +101,17 @@ func (c *lru[K, V]) remove(e *list.Element, ent *lruEntry[K, V]) {
 	c.bytes -= ent.bytes
 }
 
+func (c *lru[K, V]) delete(k K) {
+	if c == nil {
+		return
+	}
+	if e, ok := c.m[k]; ok {
+		if ent, ok := e.Value.(*lruEntry[K, V]); ok {
+			c.remove(e, ent)
+		}
+	}
+}
+
 func (c *lru[K, V]) overSoft() bool {
 	return c.l.Len() > c.cap || (c.byteCap > 0 && c.bytes > c.byteCap)
 }

@@ -174,3 +174,57 @@ func ParseFiniteNumber(raw string) (float64, bool) {
 	}
 	return v, true
 }
+
+// hasExplicitContainerSemantics reports whether a non-nil container carries
+// explicit accessibility semantics that must be preserved instead of eliding it
+// as an anonymous layout shell. Multiselectable is excluded because it
+// propagates to the owning collection rather than making a wrapper semantic on
+// its own.
+func hasExplicitContainerSemantics(n *platform.AXNode) bool {
+	if n.Label != "" || n.Description != "" || n.Count != nil {
+		return true
+	}
+	if (n.LabelFromRelation && len(n.LabelledByIDs) > 0) ||
+		(n.DescFromRelation && len(n.DescribedByIDs) > 0) {
+		return true
+	}
+	if n.Focused || n.ActiveDescendantID != "" {
+		return true
+	}
+	if n.Live != "" || n.LiveAtomic {
+		return true
+	}
+	if (!n.Disabled && len(n.Actions) > 0) || HasAction(n, "focus") {
+		return true
+	}
+	if n.Modal || n.Busy || n.Invalid {
+		return true
+	}
+	return n.Expanded != nil || n.HasPopup != "" || n.Selected || NormalizeChecked(n.Role, n.Checked) >= 0
+}
+
+// IsAnonymousLayoutGroup reports whether n is a pure anonymous layout group
+// without scroller behavior or explicit container semantics.
+func IsAnonymousLayoutGroup(n *platform.AXNode) bool {
+	return n != nil && n.Role == "group" && !n.Scroller && !hasExplicitContainerSemantics(n)
+}
+
+// IsNeutralTableWrapper reports whether n is a pure layout wrapper inside a
+// table container (role group, rowgroup, or scrollarea) without explicit
+// container semantics. Scroller is exempted only for scrollarea so scrolling
+// group and rowgroup containers are retained.
+func IsNeutralTableWrapper(n *platform.AXNode) bool {
+	if n == nil {
+		return false
+	}
+	switch n.Role {
+	case "group", "rowgroup":
+		if n.Scroller {
+			return false
+		}
+	case "scrollarea":
+	default:
+		return false
+	}
+	return !hasExplicitContainerSemantics(n)
+}

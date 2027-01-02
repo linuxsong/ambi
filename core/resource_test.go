@@ -1650,55 +1650,78 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 
 	// 2b. applyFetchError wraps notifyChanged + reportWindowError in beginBatch so a synchronous
 	//     Effect closing the window on ResourceError cannot drop the fromPanic diagnostic.
+	//     When Build does not read the Resource (background Effect), it closes synchronously in endBatch;
+	//     when Build reads the Resource (UI-dirty), the commit barrier defers the mounted Effect until Frame commit.
 	t.Run("apply_fetch_error_panic_batched_against_sync_close", func(t *testing.T) {
-		app := NewApp()
-		defer app.closeApp()
-		var gotErrs []error
-		app.OnError(func(err error) { gotErrs = append(gotErrs, err) })
-		app.postHook = func() { app.drainPost() }
-
-		var hc *headlessCore
-		gate := make(chan struct{})
-		var resPtr **Resource[int]
-		var el Element
-		el, resPtr = mountResHost[int, int](
-			func(ic *InitContext) *Resource[int] {
-				r := NewResource(
-					ic,
-					func(ReadContext) (int, bool) { return 1, true },
-					func(ResourceContext, int) (int, error) {
-						<-gate
-						panic("batch-err-boom")
-					},
-				)
-				Effect(ic, func(cx *Cx) func() {
-					if r.Get(cx).Phase == ResourceError && hc != nil {
-						hc.Close()
-					}
-					return nil
-				})
-				return r
-			},
-			nil, nil, nil, true,
-		)
-		hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: el})
-		close(gate)
-		waitUntil(t, 2*time.Second, func() bool {
-			app.drainExternalPosts()
-			return hc.isClosed()
-		}, "sync effect closed window on ResourceError")
-		_ = resPtr
-		if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "batch-err-boom") {
-			t.Fatalf("OnError = %v, want single batch-err-boom", gotErrs)
-		}
-		foundWinErr := false
-		for _, err := range hc.Errors() {
-			if strings.Contains(err.Error(), "batch-err-boom") {
-				foundWinErr = true
+		for _, readInBuild := range []bool{false, true} {
+			sub := "background_effect_sync_close"
+			if readInBuild {
+				sub = "ui_dirty_mounted_effect_closes_after_commit"
 			}
-		}
-		if !foundWinErr {
-			t.Fatalf("closed hc.Errors() missing batch-err-boom: %v", hc.Errors())
+			t.Run(sub, func(t *testing.T) {
+				app := NewApp()
+				defer app.closeApp()
+				var gotErrs []error
+				app.OnError(func(err error) { gotErrs = append(gotErrs, err) })
+				app.postHook = func() { app.drainPost() }
+
+				var hc *headlessCore
+				gate := make(chan struct{})
+				var resPtr **Resource[int]
+				var el Element
+				el, resPtr = mountResHost[int, int](
+					func(ic *InitContext) *Resource[int] {
+						r := NewResource(
+							ic,
+							func(ReadContext) (int, bool) { return 1, true },
+							func(ResourceContext, int) (int, error) {
+								<-gate
+								panic("batch-err-boom")
+							},
+						)
+						Effect(ic, func(cx *Cx) func() {
+							if r.Get(cx).Phase == ResourceError && hc != nil {
+								hc.Close()
+							}
+							return nil
+						})
+						return r
+					},
+					nil, nil, nil, readInBuild,
+				)
+				hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: el})
+				close(gate)
+				if !readInBuild {
+					waitUntil(t, 2*time.Second, func() bool {
+						app.drainExternalPosts()
+						return hc.isClosed()
+					}, "sync effect closed window on ResourceError")
+				} else {
+					waitUntil(t, 2*time.Second, func() bool {
+						app.drainExternalPosts()
+						return (*resPtr).Peek().Phase == ResourceError
+					}, "resource settled to ResourceError")
+					if hc.isClosed() {
+						t.Fatal("mounted Effect must wait for commit barrier when Build also reads Resource")
+					}
+					hc.Frame()
+					if !hc.isClosed() {
+						t.Fatal("mounted Effect did not close window after Frame commit")
+					}
+				}
+				if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "batch-err-boom") {
+					t.Fatalf("OnError = %v, want single batch-err-boom", gotErrs)
+				}
+				foundWinErr := false
+				for _, err := range hc.Errors() {
+					if strings.Contains(err.Error(), "batch-err-boom") {
+						foundWinErr = true
+					}
+				}
+				if !foundWinErr {
+					t.Fatalf("closed hc.Errors() missing batch-err-boom: %v", hc.Errors())
+				}
+			})
 		}
 	})
 
@@ -1856,7 +1879,7 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 	// 1. Default disposal for FileHandle, []FileHandle, and DataPackage without explicit WithDispose.
 	t.Run("default_disposal_and_opt_out", func(t *testing.T) {
-		hSingle := &testFileHandle{name: "single"}
+		hSingle := &spyFileHandle{name: "single"}
 		elSingle, resSinglePtr := mountResHost[int, FileHandle](
 			func(ic *InitContext) *Resource[FileHandle] {
 				return NewResource(
@@ -1870,13 +1893,13 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		hcSingle := newAsyncTestHeadless(t, elSingle, nil)
 		(*resSinglePtr).Mutate(hSingle)
 		hcSingle.Close()
-		if hSingle.closedCnt.Load() != 1 {
-			t.Fatalf("default FileHandle dispose count = %d, want 1", hSingle.closedCnt.Load())
+		if hSingle.closeCalls.Load() != 1 {
+			t.Fatalf("default FileHandle dispose count = %d, want 1", hSingle.closeCalls.Load())
 		}
 
 		// []FileHandle default disposal + panic isolation on close.
-		hSlice1 := &testFileHandle{name: "s1"}
-		hSlice2 := &testFileHandle{name: "s2"}
+		hSlice1 := &spyFileHandle{name: "s1"}
+		hSlice2 := &spyFileHandle{name: "s2"}
 		elSlice, resSlicePtr := mountResHost[int, []FileHandle](
 			func(ic *InitContext) *Resource[[]FileHandle] {
 				return NewResource(
@@ -1890,12 +1913,12 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		hcSlice := newAsyncTestHeadless(t, elSlice, nil)
 		(*resSlicePtr).Mutate([]FileHandle{hSlice1, hSlice2})
 		hcSlice.Close()
-		if hSlice1.closedCnt.Load() != 1 || hSlice2.closedCnt.Load() != 1 {
-			t.Fatalf("default []FileHandle dispose counts = (%d,%d), want 1/1", hSlice1.closedCnt.Load(), hSlice2.closedCnt.Load())
+		if hSlice1.closeCalls.Load() != 1 || hSlice2.closeCalls.Load() != 1 {
+			t.Fatalf("default []FileHandle dispose counts = (%d,%d), want 1/1", hSlice1.closeCalls.Load(), hSlice2.closeCalls.Load())
 		}
 
 		// DataPackage default disposal.
-		hPkg := &testFileHandle{name: "pkg"}
+		hPkg := &spyFileHandle{name: "pkg"}
 		elPkg, resPkgPtr := mountResHost[int, DataPackage](
 			func(ic *InitContext) *Resource[DataPackage] {
 				return NewResource(
@@ -1909,14 +1932,14 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		hcPkg := newAsyncTestHeadless(t, elPkg, nil)
 		(*resPkgPtr).Mutate(FilesPackage(hPkg))
 		hcPkg.Close()
-		if hPkg.closedCnt.Load() != 1 {
-			t.Fatalf("default DataPackage dispose count = %d, want 1", hPkg.closedCnt.Load())
+		if hPkg.closeCalls.Load() != 1 {
+			t.Fatalf("default DataPackage dispose count = %d, want 1", hPkg.closeCalls.Load())
 		}
 
 		// Explicit WithDispose[T](nil) opts out of disposal AND ownership checks for all 3 builtin types.
-		optSingle := &testFileHandle{name: "opt-single"}
-		optSlice := &testFileHandle{name: "opt-slice"}
-		optPkg := &testFileHandle{name: "opt-pkg"}
+		optSingle := &spyFileHandle{name: "opt-single"}
+		optSlice := &spyFileHandle{name: "opt-slice"}
+		optPkg := &spyFileHandle{name: "opt-pkg"}
 		elOptS, rOptS := mountResHost[int, FileHandle](
 			func(ic *InitContext) *Resource[FileHandle] {
 				return NewResource(ic, func(ReadContext) (int, bool) { return 0, false }, func(ResourceContext, int) (FileHandle, error) { return nil, nil }, WithDispose[FileHandle](nil))
@@ -1943,16 +1966,16 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		(*rOptP).Mutate(FilesPackage(optPkg))
 		(*rOptP).MutateInPlace(func(p *DataPackage) { p.Files[0] = nil }) // allowed when opted out
 		hcOpt.Close()
-		if optSingle.closedCnt.Load() != 0 || optSlice.closedCnt.Load() != 0 || optPkg.closedCnt.Load() != 0 {
-			t.Fatalf("WithDispose(nil) closed handles: %d %d %d", optSingle.closedCnt.Load(), optSlice.closedCnt.Load(), optPkg.closedCnt.Load())
+		if optSingle.closeCalls.Load() != 0 || optSlice.closeCalls.Load() != 0 || optPkg.closeCalls.Load() != 0 {
+			t.Fatalf("WithDispose(nil) closed handles: %d %d %d", optSingle.closeCalls.Load(), optSlice.closeCalls.Load(), optPkg.closeCalls.Load())
 		}
 	})
 
 	// 2. Container MutateInPlace overwrite/append/delete/duplicate-alias/panic restoration.
 	t.Run("TestResourceBuiltinContainerMutateInPlaceOverwriteAndRestore", func(t *testing.T) {
-		h1 := &testFileHandle{name: "h1"}
-		h2 := &testFileHandle{name: "h2"}
-		h3 := &testFileHandle{name: "h3"}
+		h1 := &spyFileHandle{name: "h1"}
+		h2 := &spyFileHandle{name: "h2"}
+		h3 := &spyFileHandle{name: "h3"}
 		elPkg, resPkgPtr := mountResHost[int, DataPackage](
 			func(ic *InitContext) *Resource[DataPackage] {
 				return NewResource(
@@ -2022,17 +2045,17 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		if cur := res.Peek().Data.Files; len(cur) != 3 || cur[0] != h1 || cur[1] != h2 {
 			t.Fatalf("p.Files not restored after tamper+panic: %+v", cur)
 		}
-		if h1.closedCnt.Load() != 0 || h2.closedCnt.Load() != 0 || h3.closedCnt.Load() != 0 {
-			t.Fatalf("handles prematurely closed: %d %d %d", h1.closedCnt.Load(), h2.closedCnt.Load(), h3.closedCnt.Load())
+		if h1.closeCalls.Load() != 0 || h2.closeCalls.Load() != 0 || h3.closeCalls.Load() != 0 {
+			t.Fatalf("handles prematurely closed: %d %d %d", h1.closeCalls.Load(), h2.closeCalls.Load(), h3.closeCalls.Load())
 		}
 		hc.Close()
-		if h1.closedCnt.Load() != 1 || h2.closedCnt.Load() != 1 || h3.closedCnt.Load() != 0 {
-			t.Fatalf("dispose close counts: h1=%d h2=%d h3=%d, want 1/1/0", h1.closedCnt.Load(), h2.closedCnt.Load(), h3.closedCnt.Load())
+		if h1.closeCalls.Load() != 1 || h2.closeCalls.Load() != 1 || h3.closeCalls.Load() != 0 {
+			t.Fatalf("dispose close counts: h1=%d h2=%d h3=%d, want 1/1/0", h1.closeCalls.Load(), h2.closeCalls.Load(), h3.closeCalls.Load())
 		}
 
 		// []FileHandle MutateInPlace zero-sized pointer same-slot allowed, replacement intercepted and restored.
 		z1 := &zeroSizedFileHandle{}
-		hSlice := &testFileHandle{name: "hs"}
+		hSlice := &spyFileHandle{name: "hs"}
 		elSl, resSlPtr := mountResHost[int, []FileHandle](
 			func(ic *InitContext) *Resource[[]FileHandle] {
 				return NewResource(
@@ -2055,8 +2078,8 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 			t.Fatal("[]FileHandle not restored after MutateInPlace violation")
 		}
 		hcSl.Close()
-		if hSlice.closedCnt.Load() != 1 {
-			t.Fatalf("hSlice close count = %d, want 1", hSlice.closedCnt.Load())
+		if hSlice.closeCalls.Load() != 1 {
+			t.Fatalf("hSlice close count = %d, want 1", hSlice.closeCalls.Load())
 		}
 	})
 
@@ -2067,13 +2090,13 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		// Exact inline cap (8): stays on stack buffer (overflow == nil).
 		inline8 := make([]FileHandle, livePtrInlineCap)
 		for i := range inline8 {
-			inline8[i] = &testFileHandle{name: "in8"}
+			inline8[i] = &spyFileHandle{name: "in8"}
 		}
 		set8 := collectLiveFilePtrs(inline8)
 		if set8.overflow != nil || set8.inlineN != livePtrInlineCap {
 			t.Fatalf("cap=8 expected stack storage (overflow=%v inlineN=%d)", set8.overflow != nil, set8.inlineN)
 		}
-		if sharesLiveFileHandle(inline8, []FileHandle{&testFileHandle{name: "fresh"}}) {
+		if sharesLiveFileHandle(inline8, []FileHandle{&spyFileHandle{name: "fresh"}}) {
 			t.Fatal("cap=8 non-overlapping reported shared")
 		}
 		if !sharesLiveFileHandle(inline8, []FileHandle{inline8[0]}) || !sharesLiveFileHandle(inline8, []FileHandle{inline8[livePtrInlineCap-1]}) {
@@ -2083,7 +2106,7 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		// Exact cap+1 (9): triggers inline-to-map migration and preserves ALL first 8 items + 9th item!
 		overflow9 := make([]FileHandle, livePtrInlineCap+1)
 		for i := range overflow9 {
-			overflow9[i] = &testFileHandle{name: "ov9"}
+			overflow9[i] = &spyFileHandle{name: "ov9"}
 		}
 		set9 := collectLiveFilePtrs(overflow9)
 		if set9.overflow == nil || len(set9.overflow) != livePtrInlineCap+1 {
@@ -2094,14 +2117,14 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 				t.Fatalf("cap+1=9 migrated map missed item[%d]", i)
 			}
 		}
-		if sharesLiveFileHandle(overflow9, []FileHandle{&testFileHandle{name: "fresh9"}}) {
+		if sharesLiveFileHandle(overflow9, []FileHandle{&spyFileHandle{name: "fresh9"}}) {
 			t.Fatal("cap+1=9 non-overlapping reported shared")
 		}
 
 		// cap+2 (10) exercises steady-state overflow != nil append + duplicate detection on overflow map.
 		overflow10 := make([]FileHandle, livePtrInlineCap+2)
 		for i := range overflow10 {
-			overflow10[i] = &testFileHandle{name: "ov10"}
+			overflow10[i] = &spyFileHandle{name: "ov10"}
 		}
 		if hasDuplicateLiveFileHandle(overflow10) {
 			t.Fatal("distinct 10-element slice reported duplicate")
@@ -2138,9 +2161,9 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		}
 
 		// Partial overlap in Mutate: current=[h1], incoming=[h1, h2] -> closes ONLY unshared h2, keeps h1 intact, panics Fail-Fast!
-		h1 := &testFileHandle{name: "shared"}
-		h2 := &testFileHandle{name: "unshared"}
-		hDynUnshared := &testFileHandle{name: "dyn-sibling"}
+		h1 := &spyFileHandle{name: "shared"}
+		h2 := &spyFileHandle{name: "unshared"}
+		hDynUnshared := &spyFileHandle{name: "dyn-sibling"}
 		var dynClosed atomic.Int32
 		dynHandle := dynamicIncomparableFileHandle{tag: []int{1}, count: &dynClosed}
 
@@ -2171,8 +2194,8 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		}); !isUncatchablePanic(pv) {
 			t.Fatalf("partial overlap Mutate panic = %T (%v)", pv, pv)
 		}
-		if h1.closedCnt.Load() != 0 || h2.closedCnt.Load() != 1 {
-			t.Fatalf("partial overlap close counts: h1=%d h2=%d, want 0/1", h1.closedCnt.Load(), h2.closedCnt.Load())
+		if h1.closeCalls.Load() != 0 || h2.closeCalls.Load() != 1 {
+			t.Fatalf("partial overlap close counts: h1=%d h2=%d, want 0/1", h1.closeCalls.Load(), h2.closeCalls.Load())
 		}
 
 		// Dynamic incomparable non-pointer handle fail-closed: closes unshared handles (dynHandle + hDynUnshared), preserves h1.
@@ -2181,12 +2204,12 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		}); !isUncatchablePanic(pv) {
 			t.Fatalf("dynamic incomparable Mutate panic = %T (%v)", pv, pv)
 		}
-		if h1.closedCnt.Load() != 0 || dynClosed.Load() != 1 || hDynUnshared.closedCnt.Load() != 1 {
-			t.Fatalf("dynamic incomparable close counts: h1=%d dyn=%d sibling=%d, want 0/1/1", h1.closedCnt.Load(), dynClosed.Load(), hDynUnshared.closedCnt.Load())
+		if h1.closeCalls.Load() != 0 || dynClosed.Load() != 1 || hDynUnshared.closeCalls.Load() != 1 {
+			t.Fatalf("dynamic incomparable close counts: h1=%d dyn=%d sibling=%d, want 0/1/1", h1.closeCalls.Load(), dynClosed.Load(), hDynUnshared.closeCalls.Load())
 		}
 
 		// Active fetch returning partial overlap [h1, hFetchUnshared] settles phase, closes unshared only, panics uncatchable.
-		hFetchUnshared := &testFileHandle{name: "fetch-unshared"}
+		hFetchUnshared := &spyFileHandle{name: "fetch-unshared"}
 		fetchResult = []FileHandle{h1, hFetchUnshared}
 		keySt.Set(1)
 		hc.app.drainPost()
@@ -2202,8 +2225,8 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		if !isUncatchablePanic(fetchPanic) {
 			t.Fatalf("active fetch partial overlap panic = %T (%v)", fetchPanic, fetchPanic)
 		}
-		if h1.closedCnt.Load() != 0 || hFetchUnshared.closedCnt.Load() != 1 || res.Peek().Phase != ResourceReady {
-			t.Fatalf("after active fetch violation: h1=%d unshared=%d phase=%v", h1.closedCnt.Load(), hFetchUnshared.closedCnt.Load(), res.Peek().Phase)
+		if h1.closeCalls.Load() != 0 || hFetchUnshared.closeCalls.Load() != 1 || res.Peek().Phase != ResourceReady {
+			t.Fatalf("after active fetch violation: h1=%d unshared=%d phase=%v", h1.closeCalls.Load(), hFetchUnshared.closeCalls.Load(), res.Peek().Phase)
 		}
 
 		// Active fetch returning dynamic incomparable non-pointer handle fails closed, settles phase, closes unshared only.
@@ -2223,52 +2246,52 @@ func TestResourceBuiltinHandlesAndContainerOwnershipDE3(t *testing.T) {
 		if !isUncatchablePanic(fetchDynPanic) {
 			t.Fatalf("active fetch dynamic incomparable panic = %T (%v)", fetchDynPanic, fetchDynPanic)
 		}
-		if h1.closedCnt.Load() != 0 || fetchDynClosed.Load() != 1 || res.Peek().Phase != ResourceReady {
-			t.Fatalf("after active fetch dyn violation: h1=%d dyn=%d phase=%v", h1.closedCnt.Load(), fetchDynClosed.Load(), res.Peek().Phase)
+		if h1.closeCalls.Load() != 0 || fetchDynClosed.Load() != 1 || res.Peek().Phase != ResourceReady {
+			t.Fatalf("after active fetch dyn violation: h1=%d dyn=%d phase=%v", h1.closeCalls.Load(), fetchDynClosed.Load(), res.Peek().Phase)
 		}
 
 		// Incoming container with duplicate live pointer identities fails fast AND closes each unshared handle exactly once (P1-6).
-		hDupIn := &testFileHandle{name: "dup-in"}
+		hDupIn := &spyFileHandle{name: "dup-in"}
 		if pv := callRecover(func() {
 			res.Mutate([]FileHandle{hDupIn, hDupIn})
 		}); !isUncatchablePanic(pv) {
 			t.Fatalf("duplicate incoming Mutate panic = %T (%v), want uncatchable", pv, pv)
 		}
-		if hDupIn.closedCnt.Load() != 1 || h1.closedCnt.Load() != 0 {
-			t.Fatalf("duplicate incoming close counts: hDupIn=%d h1=%d, want 1/0", hDupIn.closedCnt.Load(), h1.closedCnt.Load())
+		if hDupIn.closeCalls.Load() != 1 || h1.closeCalls.Load() != 0 {
+			t.Fatalf("duplicate incoming close counts: hDupIn=%d h1=%d, want 1/0", hDupIn.closeCalls.Load(), h1.closeCalls.Load())
 		}
 		// Overwrite [h1] with fresh [hNext], verify overwrite closes h1 once, then zero-sized/value, then unmount closes once.
-		hNext := &testFileHandle{name: "next"}
+		hNext := &spyFileHandle{name: "next"}
 		res.Mutate([]FileHandle{hNext})
-		if h1.closedCnt.Load() != 1 || hNext.closedCnt.Load() != 0 {
-			t.Fatalf("overwrite close counts: h1=%d hNext=%d, want 1/0", h1.closedCnt.Load(), hNext.closedCnt.Load())
+		if h1.closeCalls.Load() != 1 || hNext.closeCalls.Load() != 0 {
+			t.Fatalf("overwrite close counts: h1=%d hNext=%d, want 1/0", h1.closeCalls.Load(), hNext.closeCalls.Load())
 		}
 		// Zero-sized pointer and comparable value handle replacement succeeds with 0 false positives.
 		res.Mutate([]FileHandle{z1, v1})
-		if hNext.closedCnt.Load() != 1 {
-			t.Fatalf("previous hNext not disposed on clean Mutate: %d", hNext.closedCnt.Load())
+		if hNext.closeCalls.Load() != 1 {
+			t.Fatalf("previous hNext not disposed on clean Mutate: %d", hNext.closeCalls.Load())
 		}
-		hUnmount := &testFileHandle{name: "unmount"}
+		hUnmount := &spyFileHandle{name: "unmount"}
 		res.Mutate([]FileHandle{z2, v1, hUnmount}) // zero-sized + comparable value MUST NOT false-positive!
 		hc.Close()
-		if h1.closedCnt.Load() != 1 || hNext.closedCnt.Load() != 1 || hUnmount.closedCnt.Load() != 1 {
+		if h1.closeCalls.Load() != 1 || hNext.closeCalls.Load() != 1 || hUnmount.closeCalls.Load() != 1 {
 			t.Fatalf("final close counts: h1=%d hNext=%d hUnmount=%d, want 1/1/1",
-				h1.closedCnt.Load(), hNext.closedCnt.Load(), hUnmount.closedCnt.Load())
+				h1.closeCalls.Load(), hNext.closeCalls.Load(), hUnmount.closeCalls.Load())
 		}
 
 		// Direct closeUnsharedFilesOnViolation with r.app == nil (non-mounted edge).
-		hNoApp := &testFileHandle{name: "noapp"}
+		hNoApp := &spyFileHandle{name: "noapp"}
 		bare := &Resource[[]FileHandle]{builtinKind: builtinHandleSlice}
 		bare.closeUnsharedFilesOnViolation([]FileHandle{hNoApp})
-		if hNoApp.closedCnt.Load() != 1 {
-			t.Fatalf("bare closeUnsharedFilesOnViolation count = %d, want 1", hNoApp.closedCnt.Load())
+		if hNoApp.closeCalls.Load() != 1 {
+			t.Fatalf("bare closeUnsharedFilesOnViolation count = %d, want 1", hNoApp.closeCalls.Load())
 		}
 		// All-shared incoming has len(unshared) == 0 -> early return without closing.
-		hOnlyShared := &testFileHandle{name: "only-shared"}
+		hOnlyShared := &spyFileHandle{name: "only-shared"}
 		bare.snap = ResourceSnapshot[[]FileHandle]{HasData: true, Data: []FileHandle{hOnlyShared}}
 		bare.closeUnsharedFilesOnViolation([]FileHandle{hOnlyShared})
-		if hOnlyShared.closedCnt.Load() != 0 {
-			t.Fatalf("only-shared handle was closed: %d", hOnlyShared.closedCnt.Load())
+		if hOnlyShared.closeCalls.Load() != 0 {
+			t.Fatalf("only-shared handle was closed: %d", hOnlyShared.closeCalls.Load())
 		}
 	})
 }

@@ -1807,3 +1807,131 @@ func TestAXTableWrapperRetentionAndPointerReuse(t *testing.T) {
 		t.Fatalf("cell inside elevated table = (found=%v %+v), want role=gridcell", found, u)
 	}
 }
+
+func TestAXMultiselectableRoleWhitelistAndRetainedWrapper(t *testing.T) {
+	t.Run("retained_rowgroup_and_group_elevate_host_grid_without_emitting_on_wrapper", func(t *testing.T) {
+		for _, wrapperRole := range []string{"rowgroup", "group"} {
+			t.Run(wrapperRole, func(t *testing.T) {
+				wrap := &platform.AXNode{
+					ID:              "ret-wrap",
+					Role:            wrapperRole,
+					Label:           "Body",
+					Multiselectable: true,
+					Checked:         -1,
+					Children: []*platform.AXNode{
+						{
+							ID: "r0", Role: "row", Checked: -1,
+							Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "A", Checked: -1}},
+						},
+					},
+				}
+				tbl := &platform.AXNode{
+					ID:       "host-tbl",
+					Role:     "table",
+					Label:    "Items",
+					Checked:  -1,
+					Children: []*platform.AXNode{wrap},
+				}
+				st := newActiveAXState()
+				patch, ok, ov := st.sync(&platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{tbl}})
+				if !ok || ov {
+					t.Fatalf("sync failed: ok=%v ov=%v", ok, ov)
+				}
+				if u, found := upsertBySemID(st, patch, "host-tbl"); !found || u.role != "grid" || u.attrs["aria-multiselectable"] != "true" {
+					t.Fatalf("host table = (found=%v %+v), want role=grid aria-multiselectable=true", found, u)
+				}
+				if u, found := upsertBySemID(st, patch, "ret-wrap"); !found || u.role != "rowgroup" {
+					t.Fatalf("retained wrapper = (found=%v %+v), want role=rowgroup", found, u)
+				} else if _, bad := u.attrs["aria-multiselectable"]; bad {
+					t.Fatalf("retained wrapper emitted forbidden aria-multiselectable: %v", u.attrs)
+				}
+			})
+		}
+	})
+
+	t.Run("host_multiselectable_table_suppresses_datalist_single_row_active_descendant", func(t *testing.T) {
+		tbl := &platform.AXNode{
+			ID:              "multi-tbl",
+			Role:            "table",
+			Label:           "MultiTable",
+			Multiselectable: true,
+			Checked:         -1,
+			Children: []*platform.AXNode{
+				{
+					ID:      "dl",
+					Role:    "list",
+					Focused: true,
+					Checked: -1,
+					Children: []*platform.AXNode{
+						{ID: "r0", Role: "row", Selected: true, Checked: -1},
+						{ID: "r1", Role: "row", Checked: -1},
+					},
+				},
+			},
+		}
+		st := newActiveAXState()
+		patch, ok, ov := st.sync(&platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: []*platform.AXNode{tbl}})
+		if !ok || ov {
+			t.Fatalf("sync failed: ok=%v ov=%v", ok, ov)
+		}
+		u, found := upsertBySemID(st, patch, "multi-tbl")
+		if !found || u.role != "grid" || u.attrs["aria-multiselectable"] != "true" || u.activeDescID != 0 {
+			t.Fatalf("host multiselectable table = (found=%v role=%q multi=%q active=%d), want grid/true/0",
+				found, u.role, u.attrs["aria-multiselectable"], u.activeDescID)
+		}
+	})
+
+	t.Run("wai_aria_1_2_allowed_and_disallowed_roles", func(t *testing.T) {
+		allowed := []struct {
+			id   string
+			role string
+		}{
+			{"r-grid", "grid"},
+			{"r-listbox", "listbox"},
+			{"r-tablist", "tablist"},
+			{"r-tree", "tree"},
+			{"r-treegrid", "treegrid"},
+		}
+		disallowed := []struct {
+			id    string
+			role  string
+			label string
+		}{
+			{"d-rowgroup", "rowgroup", "Rows"},
+			{"d-group", "group", "Group"},
+			{"d-button", "button", "Click"},
+		}
+		var children []*platform.AXNode
+		for _, tc := range allowed {
+			children = append(children, &platform.AXNode{ID: tc.id, Role: tc.role, Label: tc.id, Multiselectable: true, Checked: -1})
+		}
+		for _, tc := range disallowed {
+			children = append(children, &platform.AXNode{ID: tc.id, Role: tc.role, Label: tc.label, Multiselectable: true, Checked: -1})
+		}
+		st := newActiveAXState()
+		patch, ok, ov := st.sync(&platform.AXNode{ID: "win", Role: "window", Checked: -1, Children: children})
+		if !ok || ov {
+			t.Fatalf("sync failed: ok=%v ov=%v", ok, ov)
+		}
+		for _, tc := range allowed {
+			if u, found := upsertBySemID(st, patch, tc.id); !found || u.attrs["aria-multiselectable"] != "true" {
+				t.Errorf("allowed role %q = (found=%v attrs=%v), want aria-multiselectable=true", tc.role, found, u.attrs)
+			}
+		}
+		for _, tc := range disallowed {
+			if u, found := upsertBySemID(st, patch, tc.id); !found {
+				t.Errorf("disallowed role %q missing from patch", tc.role)
+			} else if _, has := u.attrs["aria-multiselectable"]; has {
+				t.Errorf("disallowed role %q unexpectedly emitted aria-multiselectable: %v", tc.role, u.attrs)
+			}
+		}
+		// Direct spec check for non-elevated table role (table.Multiselectable elevates in buildWebTablePlan).
+		spec := buildAXRenderSpec(&platform.AXNode{ID: "plain-tbl", Role: "table", Multiselectable: true, Checked: -1}, axNodeContext{})
+		if spec.role != "table" {
+			t.Fatalf("plain table role = %q, want table", spec.role)
+		}
+		if _, has := spec.attrs["aria-multiselectable"]; has {
+			t.Fatalf("non-elevated table emitted aria-multiselectable: %v", spec.attrs)
+		}
+	})
+}

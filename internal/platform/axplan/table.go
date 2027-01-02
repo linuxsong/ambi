@@ -118,12 +118,13 @@ func isTableWrapperRole(role string) bool {
 }
 
 type tablePlanBuilder struct {
-	plan          TablePlan
-	visiting      map[*platform.AXNode]struct{}
-	headerCols    int
-	realizedCols  int
-	selectedCount int
-	singleSelID   string
+	plan                 TablePlan
+	visiting             map[*platform.AXNode]struct{}
+	headerCols           int
+	realizedCols         int
+	selectedCount        int
+	singleSelID          string
+	tableMultiselectable bool
 }
 
 // PlanTable computes the flattened row/child layout, header mapping, logical
@@ -137,7 +138,8 @@ func PlanTable(table *platform.AXNode) TablePlan {
 		plan: TablePlan{
 			GridView: table.GridView,
 		},
-		visiting: map[*platform.AXNode]struct{}{table: {}},
+		visiting:             map[*platform.AXNode]struct{}{table: {}},
+		tableMultiselectable: table.Multiselectable,
 	}
 	b.scan(table.Children, false, 0)
 	return b.finalize(table)
@@ -197,7 +199,7 @@ func (b *tablePlanBuilder) visitChild(c *platform.AXNode, inDataList bool, depth
 		b.plan.DataListFocused = c.Focused
 		b.plan.DataListMultiselectable = b.plan.DataListMultiselectable || c.Multiselectable
 		b.plan.DataListActiveDescendant = c.ActiveDescendantID
-		if c.Focused && c.ActiveDescendantID == "" && !b.plan.DataListMultiselectable {
+		if c.Focused && c.ActiveDescendantID == "" && !b.tableMultiselectable && !b.plan.DataListMultiselectable {
 			b.plan.TrackSelection = true
 		}
 		b.scan(c.Children, true, depth+1)
@@ -293,7 +295,8 @@ func (b *tablePlanBuilder) finalize(table *platform.AXNode) TablePlan {
 	observedCols := max(b.headerCols, b.realizedCols)
 	b.plan.ColumnCount = b.resolveColCount(table, observedCols)
 	b.plan.RowCount = b.resolveRowCount(table, observedRows)
-	if b.plan.DataListMultiselectable {
+	multi := table.Multiselectable || b.plan.DataListMultiselectable
+	if multi {
 		b.plan.TrackSelection = false
 	}
 	switch {
@@ -303,7 +306,7 @@ func (b *tablePlanBuilder) finalize(table *platform.AXNode) TablePlan {
 	case b.plan.DataListFocused:
 		b.plan.Focused = true
 		b.plan.FocusActiveID = b.plan.DataListActiveDescendant
-		if b.plan.FocusActiveID == "" && b.plan.TrackSelection && !b.plan.DataListMultiselectable && b.selectedCount == 1 {
+		if b.plan.FocusActiveID == "" && b.plan.TrackSelection && !multi && b.selectedCount == 1 {
 			b.plan.FocusActiveID = b.singleSelID
 		}
 	}

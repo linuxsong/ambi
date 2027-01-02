@@ -717,6 +717,15 @@ func supportsARIASelected(role string) bool {
 	}
 }
 
+func supportsARIAMultiselectable(role string) bool {
+	switch role {
+	case "grid", "listbox", "tablist", "tree", "treegrid":
+		return true
+	default:
+		return false
+	}
+}
+
 func isSelectedRole(role string, n *platform.AXNode, ctx axCtx, tableElevated bool) bool {
 	switch role {
 	case "option", "row", "treeitem", "tab":
@@ -944,7 +953,7 @@ func applyStateAttrs(spec *axRenderSpec, n *platform.AXNode, role string, nc axN
 	if n.LiveAtomic {
 		spec.attrs["aria-atomic"] = "true"
 	}
-	if n.Multiselectable || nc.proxyMultiselectable {
+	if (n.Multiselectable || nc.proxyMultiselectable) && supportsARIAMultiselectable(role) {
 		spec.attrs["aria-multiselectable"] = "true"
 	}
 	if role == "heading" && n.Level > 0 {

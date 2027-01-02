@@ -922,3 +922,84 @@ func TestPlanTableRetainedAndNestedWrappers(t *testing.T) {
 		t.Fatalf("retained multiselectable wrapper plan = (kind=%v multi=%v)", retMultiPlan.WrapperKind(retMultiWrap), retMultiPlan.DataListMultiselectable)
 	}
 }
+
+func TestPlanTableHostMultiselectableFocusProjection(t *testing.T) {
+	cases := []struct {
+		name          string
+		tableMulti    bool
+		listMulti     bool
+		listActiveID  string
+		wantTrackSel  bool
+		wantFocusID   string
+		wantDescMulti bool
+	}{
+		{
+			name:          "host_multiselectable_suppresses_single_row_projection_without_polluting_descendant_flag",
+			tableMulti:    true,
+			wantTrackSel:  false,
+			wantFocusID:   "",
+			wantDescMulti: false,
+		},
+		{
+			name:          "host_multiselectable_preserves_explicit_datalist_active_descendant",
+			tableMulti:    true,
+			listActiveID:  "r1",
+			wantTrackSel:  false,
+			wantFocusID:   "r1",
+			wantDescMulti: false,
+		},
+		{
+			name:          "single_select_table_projects_sole_selected_row",
+			tableMulti:    false,
+			wantTrackSel:  true,
+			wantFocusID:   "r1",
+			wantDescMulti: false,
+		},
+		{
+			name:          "both_host_and_datalist_multiselectable_keeps_descendant_flag_true",
+			tableMulti:    true,
+			listMulti:     true,
+			wantTrackSel:  false,
+			wantFocusID:   "",
+			wantDescMulti: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			table := &platform.AXNode{
+				ID:              "tbl",
+				Role:            "table",
+				Multiselectable: tc.tableMulti,
+				Checked:         -1,
+				Children: []*platform.AXNode{
+					{
+						ID:                 "dl",
+						Role:               "list",
+						Focused:            true,
+						Multiselectable:    tc.listMulti,
+						ActiveDescendantID: tc.listActiveID,
+						Checked:            -1,
+						Children: []*platform.AXNode{
+							{ID: "r1", Role: "row", Selected: true, Checked: -1},
+							{ID: "r2", Role: "row", Checked: -1},
+						},
+					},
+				},
+			}
+			plan := axplan.PlanTable(table)
+			if !plan.Focused {
+				t.Fatalf("Focused = false, want true")
+			}
+			if plan.TrackSelection != tc.wantTrackSel {
+				t.Errorf("TrackSelection = %v, want %v", plan.TrackSelection, tc.wantTrackSel)
+			}
+			if plan.FocusActiveID != tc.wantFocusID {
+				t.Errorf("FocusActiveID = %q, want %q", plan.FocusActiveID, tc.wantFocusID)
+			}
+			if plan.DataListMultiselectable != tc.wantDescMulti {
+				t.Errorf("DataListMultiselectable = %v, want %v", plan.DataListMultiselectable, tc.wantDescMulti)
+			}
+		})
+	}
+}

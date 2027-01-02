@@ -16,8 +16,8 @@
 #   BENCHTIME=100x scripts/profile-selfcheck.sh 20
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! -d examples/hello ]]; then
-  echo "profile-selfcheck: skipping (examples/hello not present; restored in M1.7)"
+if [[ ! -d examples/hello || ! -f core/profile_on.go ]]; then
+  echo "profile-selfcheck: skipping (waiting for core/profile_on.go in M1.7b-1B)"
   exit 0
 fi
 rounds=${1:-10}

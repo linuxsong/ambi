@@ -5334,6 +5334,18 @@ esac
 		if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte("package e2e\nimport \"testing\"\nfunc TestE2EPlaceholder(t *testing.T) {}\n"), 0o644); err != nil {
 			st.Fatal(err)
 		}
+		for rel, content := range map[string]string{
+			"third_party/wgpu/windows-amd64/wgpu_native.dll":        "wgpu",
+			"third_party/webview2/windows-amd64/WebView2Loader.dll": "wv2",
+		} {
+			p := filepath.Join(e2eRepo, filepath.FromSlash(rel))
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				st.Fatal(err)
+			}
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				st.Fatal(err)
+			}
+		}
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmArm64Env); rc != 1 || !strings.Contains(out, "does not support e2e") {
 			st.Fatalf("vm-test arm64 ./e2e rc=%d, want 1\n%s", rc, out)
 		}
@@ -5442,8 +5454,63 @@ esac
 				st.Fatalf("AMBI_VM_ACCESSKIT=0 job staged unexpected AccessKit artifact %s: %v", forbidden, err)
 			}
 		}
-		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, vmNoAKEnv); rc != 1 || !strings.Contains(out, "does not support e2e") {
-			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e rc=%d, want 1\n%s", rc, out)
+		e2eNoAKRunCmdOut := filepath.Join(st.TempDir(), "run-e2e-no-ak.cmd")
+		e2eNoAKJobDir := filepath.Join(st.TempDir(), "e2e-no-ak-job")
+		e2eNoAKGoLog := filepath.Join(st.TempDir(), "e2e-no-ak-go.log")
+		e2eNoAKMockBin := filepath.Join(mockRoot, "e2e-no-ak-go-bin")
+		h.writeDir(e2eNoAKMockBin, "go", `printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
+exec "$MOCK_REAL_GO" "$@"
+`)
+		const e2eHelloPass = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
+		e2eNoAKBaseEnv := append([]string{
+			"PATH=" + e2eNoAKMockBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+			"MOCK_REAL_GO=" + goExe,
+			"MOCK_GO_LOG=" + e2eNoAKGoLog,
+			"AMBI_VM_ACCESSKIT=0",
+			"MOCK_JOB_DIR_OUT=" + e2eNoAKJobDir,
+			"MOCK_RUN_CMD_OUT=" + e2eNoAKRunCmdOut,
+		}, vmEnv...)
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"MOCK_VM_RESULT=" + e2eHelloPass,
+		}, e2eNoAKBaseEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e without packaged fixture rc=%d, want 0\n%s", rc, out)
+		}
+		e2eNoAKGoData, err := os.ReadFile(e2eNoAKGoLog)
+		if err != nil {
+			st.Fatalf("read e2e no-ak go.log: %v", err)
+		}
+		if strings.Contains(string(e2eNoAKGoData), "ambi-bundle") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e unexpectedly invoked ambi-bundle:\n%s", e2eNoAKGoData)
+		}
+		e2eNoAKRunCmd, err := os.ReadFile(e2eNoAKRunCmdOut)
+		if err != nil {
+			st.Fatalf("read e2e no-ak run.cmd: %v", err)
+		}
+		if strings.Contains(string(e2eNoAKRunCmd), "missing accesskit.dll") || !strings.Contains(string(e2eNoAKRunCmd), "echo ACCESSKIT_ABSENT=1\r\n") {
+			st.Fatalf("e2e no-ak run.cmd unexpected AccessKit requirement:\n%s", e2eNoAKRunCmd)
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
+		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "TestHelloInWindow/default-cold-start did not report PASS") {
+			st.Fatalf("vm-test ./e2e missing Hello subtest rc=%d, want 1\n%s", rc, out)
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "TestHelloInWindow skipped") {
+			st.Fatalf("vm-test ./e2e Hello SKIP rc=%d, want 1\n%s", rc, out)
+		}
+		packagedFixtureDir := filepath.Join(e2eRepo, "e2e", "testdata", "packaged")
+		if err := os.MkdirAll(packagedFixtureDir, 0o755); err != nil {
+			st.Fatal(err)
+		}
+		rcPkg, outPkg := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"MOCK_VM_RESULT=" + e2eHelloPass,
+		}, e2eNoAKBaseEnv...))
+		if err := os.RemoveAll(filepath.Join(e2eRepo, "e2e", "testdata")); err != nil {
+			st.Fatal(err)
+		}
+		if rcPkg != 1 || !strings.Contains(outPkg, "does not support e2e") {
+			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e with packaged fixture rc=%d, want 1\n%s", rcPkg, outPkg)
 		}
 		win32Repo := filepath.Join(st.TempDir(), "win32-repo")
 		if out, err := exec.Command("git", "clone", "-q", mainRepo, win32Repo).CombinedOutput(); err != nil {

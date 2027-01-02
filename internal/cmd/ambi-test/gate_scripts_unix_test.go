@@ -14,7 +14,11 @@ import (
 // Run the real gate with a stub go driver, without building or opening windows.
 func runGateScript(t *testing.T, dir, script string, want int, env ...string) {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join("..", "..", "..", "scripts", script))
+	scriptPath := script
+	if !filepath.IsAbs(scriptPath) {
+		scriptPath = filepath.Join("..", "..", "..", "scripts", script)
+	}
+	cmd := exec.CommandContext(t.Context(), "bash", scriptPath)
 	cmd.Env = append([]string{"PATH=" + dir + ":" + os.Getenv("PATH"), "TMPDIR=" + dir}, env...)
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
@@ -961,28 +965,80 @@ elif [ "$4" = "./e2e/" ]; then
   echo "e2e:$ak" >> "$CALL_LOG"
   case "$MODE" in
     pass|accesskit-missing|outer-env-isolated|ambi-metrics-fail|native-ambi-metrics-fail)
-      echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
-      echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      ;;
+    hello-missing)
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      ;;
+    hello-skip)
+      echo "    --- SKIP: TestHelloInWindow/agent (0.00s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      ;;
+    idle-missing)
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       ;;
     idle)
-      echo "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle"
-      echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
-      echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
       ;;
     onnextframe-skip)
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
       echo "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
       echo "--- PASS: TestOnNextFrameInWindow (0.02s)"
       ;;
     onnextframe-missing)
+      echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow (0.01s)"
       ;;
   esac
 fi
 `)
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptSources := map[string][]byte{}
+	for _, rel := range []string{"scripts/mac-gui-check.sh", "scripts/lib/native-deps.sh", "scripts/check-no-gpu-skip.sh"} {
+		data, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		scriptSources[rel] = data
+	}
+	makeMacFixture := func(t *testing.T, e2eFiles ...string) string {
+		t.Helper()
+		repo := t.TempDir()
+		for _, sub := range []string{"scripts/lib", "internal/platform/darwin", "e2e"} {
+			if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(sub)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for rel, data := range scriptSources {
+			if err := os.WriteFile(filepath.Join(repo, filepath.FromSlash(rel)), data, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range e2eFiles {
+			if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return filepath.Join(repo, "scripts", "mac-gui-check.sh")
+	}
+
 	for _, tc := range []struct {
 		mode                string
+		e2eFiles            []string
 		want                int
 		omitAccessKit       bool
 		invalidAccessKitEnv bool
@@ -994,23 +1050,26 @@ fi
 		wantE2E             bool
 	}{
 		{mode: "pass", want: 0, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "hello-missing", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "hello-skip", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "accesskit-missing", want: 0, omitAccessKit: true, wantTestSkip: true, wantNativeMetrics: true, wantE2E: true},
 		{mode: "invalid-accesskit-env", want: 1, invalidAccessKitEnv: true},
 		{mode: "outer-env-isolated", want: 0, outerAK: "1", wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "native-ambi-metrics-fail", want: 1, wantTestSkip: true, wantNativeMetrics: true},
 		{mode: "ambi-metrics-fail", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true},
-		{mode: "idle", want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
-		{mode: "onnextframe-skip", want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
-		{mode: "onnextframe-missing", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "idle-missing", e2eFiles: []string{"idle_window_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "idle", e2eFiles: []string{"idle_window_test.go"}, want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-skip", e2eFiles: []string{"on_next_frame_test.go"}, want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-missing", e2eFiles: []string{"on_next_frame_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "-test.list", want: 1},
 		{mode: "-test.skip", want: 1, wantTestSkip: true},
 		{mode: "-test.run", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
+			scriptPath := makeMacFixture(t, tc.e2eFiles...)
 			callLog := filepath.Join(t.TempDir(), "calls.log")
 			env := []string{
 				"AMBI_WGPU_LIB=" + bin,
-				"AMBI_MAC_GUI_FORCE_E2E=1",
 				"NATIVE=" + bin,
 				"MODE=" + tc.mode,
 				"CALL_LOG=" + callLog,
@@ -1026,7 +1085,7 @@ fi
 			default:
 				env = append(env, "AMBI_ACCESSKIT_LIB="+bin)
 			}
-			runGateScript(t, dir, "mac-gui-check.sh", tc.want, env...)
+			runGateScript(t, dir, scriptPath, tc.want, env...)
 			raw, _ := os.ReadFile(callLog)
 			calls := string(raw)
 			check := func(entry string, want bool) {
@@ -1045,6 +1104,375 @@ fi
 			}
 			if strings.Contains(calls, "install:") {
 				t.Errorf("mode=%s unexpectedly invoked ambi-dependencies install (calls=%q)", tc.mode, calls)
+			}
+		})
+	}
+}
+
+func TestX11ScriptLayeredE2E(t *testing.T) {
+	t.Parallel()
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scriptSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "linux", "x11-test.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stubDir := t.TempDir()
+	writeScript(t, stubDir, "Xorg", `sleep 10`)
+	writeScript(t, stubDir, "xauth", `exit 0`)
+	writeScript(t, stubDir, "xdpyinfo", `exit 0`)
+	writeScript(t, stubDir, "go", `printf '%s\n' "$*" >>"$GO_LOG"
+case "$*" in
+  *"^TestHelloInWindow$"*)
+    printf '%s' "${MOCK_HELLO_OUT:-}"
+    ;;
+  *"^TestOnNextFrameInWindow$"*)
+    printf '%s' "${MOCK_ONF_OUT:-}"
+    ;;
+  *)
+    printf '=== RUN   TestX11Smoke\n--- PASS: TestX11Smoke (0.01s)\nPASS\n'
+    ;;
+esac
+`)
+
+	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
+	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.01s)\nPASS\n"
+
+	makeX11Repo := func(t *testing.T, e2eFiles ...string) string {
+		t.Helper()
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "x11-test.sh"), scriptSrc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if len(e2eFiles) > 0 {
+			if err := os.MkdirAll(filepath.Join(repo, "e2e"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range e2eFiles {
+				if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return filepath.Join(repo, "scripts", "linux", "x11-test.sh")
+	}
+
+	cases := []struct {
+		name      string
+		e2eFiles  []string
+		helloOut  string
+		onfOut    string
+		wantRC    int
+		wantHello bool
+		wantONF   bool
+	}{
+		{
+			name:   "no_e2e_files_skips_both",
+			wantRC: 0,
+		},
+		{
+			name:      "hello_only_passes",
+			e2eFiles:  []string{"hello_window_test.go"},
+			helloOut:  helloPass,
+			wantRC:    0,
+			wantHello: true,
+		},
+		{
+			name:      "hello_only_missing_subtest_fails",
+			e2eFiles:  []string{"hello_window_test.go"},
+			helloOut:  "    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+		},
+		{
+			name:      "hello_only_skip_fails",
+			e2eFiles:  []string{"hello_window_test.go"},
+			helloOut:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+		},
+		{
+			name:      "hello_and_onf_both_run",
+			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			helloOut:  helloPass,
+			onfOut:    onfPass,
+			wantRC:    0,
+			wantHello: true,
+			wantONF:   true,
+		},
+		{
+			name:      "onf_missing_pass_fails",
+			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			helloOut:  helloPass,
+			onfOut:    "    --- SKIP: TestOnNextFrameInWindow/inline (0.00s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+			wantONF:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scriptPath := makeX11Repo(t, tc.e2eFiles...)
+			goLog := filepath.Join(t.TempDir(), "go.log")
+			runGateScript(t, stubDir, scriptPath, tc.wantRC,
+				"AMBI_X11_GPU=1",
+				"AMBI_GUI_TESTS=1",
+				"AMBI_X11_OPENBOX=0",
+				"GO_LOG="+goLog,
+				"MOCK_HELLO_OUT="+tc.helloOut,
+				"MOCK_ONF_OUT="+tc.onfOut,
+			)
+			raw, _ := os.ReadFile(goLog)
+			calls := string(raw)
+			if got := strings.Contains(calls, "^TestHelloInWindow$"); got != tc.wantHello {
+				t.Fatalf("hello run=%v want %v\ncalls:\n%s", got, tc.wantHello, calls)
+			}
+			if got := strings.Contains(calls, "^TestOnNextFrameInWindow$"); got != tc.wantONF {
+				t.Fatalf("onf run=%v want %v\ncalls:\n%s", got, tc.wantONF, calls)
+			}
+		})
+	}
+}
+
+func TestWaylandScriptLayeredE2E(t *testing.T) {
+	t.Parallel()
+	py, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawScript, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "linux", "wayland-test.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const icdNeedle = "icds=(/usr/share/vulkan/icd.d/lvp*json)"
+	if !strings.Contains(string(rawScript), icdNeedle) {
+		t.Fatalf("wayland-test.sh missing expected ICD glob %q", icdNeedle)
+	}
+
+	fakeICDDir := t.TempDir()
+	fakeICD := filepath.Join(fakeICDDir, "lvp_icd.json")
+	if err := os.WriteFile(fakeICD, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchedScript := strings.Replace(string(rawScript), icdNeedle, "icds=("+fakeICD+")", 1)
+
+	stubDir := t.TempDir()
+	writeScript(t, stubDir, "dpkg-query", `exit 0`)
+	writeScript(t, stubDir, "vulkaninfo", `exit 0`)
+	writeScript(t, stubDir, "wayland-info", `echo "interface: 'wp_fifo_manager_v1', version: 1, name: 1"`)
+	writeScript(t, stubDir, "vkcube", `cat >&2 <<'EOF'
+{mesa fake} wp_fifo_manager_v1#1.get_fifo(new id wp_fifo_v1#2)
+{mesa fake} wp_fifo_v1#2.set_barrier()
+{mesa fake} wp_fifo_v1#2.wait_barrier()
+EOF
+`)
+	writeScript(t, stubDir, "timeout", `shift; exec "$@"`)
+	writeScript(t, stubDir, "xvfb-run", `while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -a) shift ;;
+    -s) shift 2 ;;
+    *) break ;;
+  esac
+done
+exec "$@"
+`)
+	writeScript(t, stubDir, "weston", `if [[ ${1:-} == --version ]]; then
+  echo "weston mock 14.0"
+  exit 0
+fi
+scale=""
+for arg in "$@"; do
+  case "$arg" in
+    --scale=*) scale="${arg#--scale=}" ;;
+  esac
+done
+printf 'weston-scale=%s\n' "$scale" >>"$CALL_LOG"
+exec "`+py+`" -c '
+import os, signal, socket, sys, time
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+p = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"])
+if os.path.exists(p):
+    os.unlink(p)
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p)
+s.listen(1)
+time.sleep(30)
+' >/dev/null 2>&1
+`)
+	writeScript(t, stubDir, "go", `printf 'go %s\n' "$*" >>"$CALL_LOG"
+if [[ $1 == build ]]; then
+  out=""
+  prev=""
+  for a in "$@"; do
+    if [[ $prev == -o ]]; then out=$a; fi
+    prev=$a
+  done
+  cat >"$out" <<'EOF'
+#!/usr/bin/env bash
+printf 'frame-bench %s\n' "$*" >>"$CALL_LOG"
+EOF
+  chmod +x "$out"
+  exit 0
+fi
+case "$*" in
+  *"./e2e/"*)
+    if [[ $* == *"^TestWaylandOutputScale$"* ]]; then
+      printf '%s\n' '=== RUN   TestWaylandOutputScale' '--- PASS: TestWaylandOutputScale (0.01s)' 'PASS'
+    else
+      printf '%s' "${MOCK_E2E_OUT:-}"
+    fi
+    ;;
+  *"TestWaylandCompositor"*)
+    printf '%s\n' '--- PASS: TestWaylandCompositorClipboard (0.01s)' '--- PASS: TestWaylandCompositorCursorTheme (0.01s)' '--- PASS: TestWaylandCompositorGeometry (0.01s)' 'PASS'
+    ;;
+  *)
+    printf '%s\n' '--- PASS: TestStub (0.01s)' 'PASS'
+    ;;
+esac
+`)
+
+	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const onfPass = "--- PASS: TestOnNextFrameInWindow (0.01s)\n"
+	const wlOnfPass = "--- PASS: TestWaylandOnNextFrameInWindow (0.01s)\n"
+
+	makeWaylandRepo := func(t *testing.T, withE2E bool, files []string, withBenchDir bool) string {
+		t.Helper()
+		repo := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-test.sh"), []byte(patchedScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-frame-bench.py"), []byte("import os, sys\nwith open(os.environ['CALL_LOG'], 'a') as f:\n    f.write('bench-py ' + ' '.join(sys.argv[1:]) + '\\n')\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if withE2E {
+			if err := os.MkdirAll(filepath.Join(repo, "e2e"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for _, f := range files {
+				if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if withBenchDir {
+				if err := os.MkdirAll(filepath.Join(repo, "e2e", "testdata", "wayland"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		return filepath.Join(repo, "scripts", "linux", "wayland-test.sh")
+	}
+
+	cases := []struct {
+		name           string
+		withE2E        bool
+		e2eFiles       []string
+		withBenchDir   bool
+		e2eOut         string
+		wantRC         int
+		wantRun        string
+		wantBench      bool
+		wantScale2Test bool
+	}{
+		{
+			name:    "no_e2e_dir_skips",
+			withE2E: false,
+			wantRC:  0,
+		},
+		{
+			name:     "hello_only_passes",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go"},
+			e2eOut:   helloPass,
+			wantRC:   0,
+			wantRun:  "^Test(HelloInWindow)$",
+		},
+		{
+			name:     "hello_only_missing_subtest_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go"},
+			e2eOut:   "    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow)$",
+		},
+		{
+			name:     "hello_only_skip_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go"},
+			e2eOut:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow)$",
+		},
+		{
+			name:     "hello_plus_idle_passes",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   helloPass + idlePass,
+			wantRC:   0,
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
+		},
+		{
+			name:     "hello_plus_idle_missing_subtest_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   helloPass + "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
+		},
+		{
+			name:           "all_layers_enabled",
+			withE2E:        true,
+			e2eFiles:       []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go", "on_next_frame_wayland_test.go", "wayland_linux_test.go"},
+			withBenchDir:   true,
+			e2eOut:         helloPass + idlePass + onfPass + wlOnfPass,
+			wantRC:         0,
+			wantRun:        "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|OnNextFrameInWindow|WaylandOnNextFrameInWindow|Wayland(Backpressure|DesktopServices|TrayPanelReopen))$",
+			wantBench:      true,
+			wantScale2Test: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scriptPath := makeWaylandRepo(t, tc.withE2E, tc.e2eFiles, tc.withBenchDir)
+			callLog := filepath.Join(t.TempDir(), "calls.log")
+			// Keep TMPDIR short so macOS AF_UNIX socket paths stay under 104 bytes.
+			runGateScript(t, stubDir, scriptPath, tc.wantRC,
+				"TMPDIR=/tmp",
+				"MESA_VK_WSI_DEBUG=none",
+				"CALL_LOG="+callLog,
+				"MOCK_E2E_OUT="+tc.e2eOut,
+			)
+			raw, _ := os.ReadFile(callLog)
+			calls := string(raw)
+			if tc.wantRun != "" {
+				if !strings.Contains(calls, "-run "+tc.wantRun+" ./e2e/") {
+					t.Fatalf("missing expected -run %q in calls:\n%s", tc.wantRun, calls)
+				}
+			} else if strings.Contains(calls, "./e2e/") {
+				t.Fatalf("unexpected ./e2e/ run when e2e dir absent:\n%s", calls)
+			}
+			if got := strings.Contains(calls, "./e2e/testdata/wayland"); got != tc.wantBench {
+				t.Fatalf("frame-bench=%v want %v\ncalls:\n%s", got, tc.wantBench, calls)
+			}
+			if got := strings.Contains(calls, "weston-scale=2") && strings.Contains(calls, "^TestWaylandOutputScale$"); got != tc.wantScale2Test {
+				t.Fatalf("scale2 output test=%v want %v\ncalls:\n%s", got, tc.wantScale2Test, calls)
 			}
 		})
 	}

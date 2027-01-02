@@ -532,6 +532,41 @@ build_parallel_limit() {
 	echo "$ncpu"
 }
 
+# merge_go_tags <inherited> <variant_tag> inherits only ambi_metal_native and
+# ambi_d3d11_native from <inherited>, appends <variant_tag> if non-empty,
+# deduplicates in order, and prints a comma-separated tag list (or empty).
+merge_go_tags() {
+	local inherited=${1:-} variant_tag=${2:-}
+	local normalized tok kept="" out="" vnorm vtok
+	normalized=$(printf '%s' "$inherited" | tr ',\t\r\n' '    ')
+	for tok in $normalized; do
+		case "$tok" in
+		ambi_metal_native | ambi_d3d11_native)
+			case ",$kept," in
+			*,"$tok",*) ;;
+			*)
+				kept="${kept:+$kept,}$tok"
+				out="${out:+$out,}$tok"
+				;;
+			esac
+			;;
+		esac
+	done
+	if [[ -n $variant_tag ]]; then
+		vnorm=$(printf '%s' "$variant_tag" | tr ',\t\r\n' '    ')
+		for vtok in $vnorm; do
+			case ",$kept," in
+			*,"$vtok",*) ;;
+			*)
+				kept="${kept:+$kept,}$vtok"
+				out="${out:+$out,}$vtok"
+				;;
+			esac
+		done
+	fi
+	printf '%s\n' "$out"
+}
+
 build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local tags=()
@@ -544,7 +579,9 @@ build_job() {
 	if grep -q "^$module/e2e	" <<<"$list"; then
 		has_e2e=1
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
-		[[ $vm_accesskit == 1 ]] || die "AMBI_VM_ACCESSKIT=0 does not support e2e (packaged fixture currently requires accesskit.dll)"
+		if [[ -d e2e/testdata/packaged ]]; then
+			[[ $vm_accesskit == 1 ]] || die "AMBI_VM_ACCESSKIT=0 does not support e2e (packaged fixture currently requires accesskit.dll)"
+		fi
 		[[ $vm_wgpu == 1 ]] || die "AMBI_VM_WGPU=0 does not support e2e (packaged fixture currently requires wgpu_native.dll)"
 	fi
 	if [[ $vm_wgpu == 0 ]] && grep -q "^$module/internal/gpu/wgpunative	" <<<"$list"; then
@@ -629,58 +666,65 @@ build_job() {
 	# ones its Windows test files start are prebuilt into bin/e2e.
 	if ((has_e2e)); then
 		mkdir -p "$job/bin/e2e"
-		# The guest has no Go or network. Give it the distributable zip
-		# itself so TestWindowsPackagedApp runs the extracted application.
-		[[ -f $wgpu_src/LICENSE.MIT && -f $wgpu_src/LICENSE.APACHE ]] ||
-			die "missing wgpu license files in $wgpu_src"
-		[[ -f $webview_src/LICENSE.txt && -f $webview_src/NOTICE.txt ]] ||
-			die "missing WebView2 license files in $webview_src"
-		[[ -f $accesskit_src/LICENSE-MIT && -f $accesskit_src/LICENSE-APACHE && -f $accesskit_src/LICENSE.chromium ]] ||
-			die "missing AccessKit license files in $accesskit_src"
-		log "packaging the Windows app for e2e"
-		go run ./cmd/ambi-bundle -target windows/amd64 -exe packaged -name "Packaged fixture" \
-			-version 1.2.3 -wgpu "$dll" -accesskit "$accesskit_dll" -webview2 "$webview_dll" -icon e2e/testdata/packaged/icon.png -o "$job/bin/e2e" ./e2e/testdata/packaged
-		cp "$accesskit_dll" "$job/bin/e2e/accesskit.dll"
-		cp "$accesskit_src/VERSION" "$job/bin/e2e/accesskit.dll.VERSION"
-		files=$(GOOS=windows GOARCH=amd64 go list -f '{{join .TestGoFiles " "}}' ./e2e)
+		if [[ -d e2e/testdata/packaged ]]; then
+			# The guest has no Go or network. Give it the distributable zip
+			# itself so TestWindowsPackagedApp runs the extracted application.
+			[[ -f $wgpu_src/LICENSE.MIT && -f $wgpu_src/LICENSE.APACHE ]] ||
+				die "missing wgpu license files in $wgpu_src"
+			[[ -f $webview_src/LICENSE.txt && -f $webview_src/NOTICE.txt ]] ||
+				die "missing WebView2 license files in $webview_src"
+			[[ -f $accesskit_src/LICENSE-MIT && -f $accesskit_src/LICENSE-APACHE && -f $accesskit_src/LICENSE.chromium ]] ||
+				die "missing AccessKit license files in $accesskit_src"
+			log "packaging the Windows app for e2e"
+			go run ./cmd/ambi-bundle -target windows/amd64 -exe packaged -name "Packaged fixture" \
+				-version 1.2.3 -wgpu "$dll" -accesskit "$accesskit_dll" -webview2 "$webview_dll" -icon e2e/testdata/packaged/icon.png -o "$job/bin/e2e" ./e2e/testdata/packaged
+		fi
+		if [[ $vm_accesskit == 1 && -n $accesskit_dll ]]; then
+			cp "$accesskit_dll" "$job/bin/e2e/accesskit.dll"
+			cp "$accesskit_src/VERSION" "$job/bin/e2e/accesskit.dll.VERSION"
+		fi
+		files=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{join .TestGoFiles " "}}{{if .XTestGoFiles}} {{join .XTestGoFiles " "}}{{end}}' ./e2e)
 		local max_build_jobs e2e_pids=() e2e_logs=() e2e_log_dir="$work/e2e-build"
-		local e2e_seq=0
+		local e2e_seq=0 variant_name variant_pattern variant_tag merged_tags e2e_apps e2e_log
 		max_build_jobs=$(build_parallel_limit)
 		mkdir -p "$e2e_log_dir"
-		# shellcheck disable=SC2086 # file names without spaces
-		for app in $(cd e2e && grep -ho -E '(start|build)\(t, "[^"]+"' $files | sed -E 's/.*"(.*)"/\1/' | sort -u); do
-			if ((${#e2e_pids[@]} >= max_build_jobs)); then
-				wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
-			fi
-			log "building $app for e2e"
-			# idlecheck reads diagnostic counters, which exist only in
-			# ambi_metrics builds; the other applications stay default builds.
-			tags=()
-			if [[ $app == internal/cmd/idlecheck ]]; then
-				tags=(-tags ambi_metrics)
-			fi
-			e2e_seq=$((e2e_seq + 1))
-			local e2e_log="$e2e_log_dir/app-$e2e_seq.log"
-			GOOS=windows GOARCH=amd64 go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.exe" "./$app" >"$e2e_log" 2>&1 &
-			e2e_pids[${#e2e_pids[@]}]=$!
-			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
-			e2e_logs[${#e2e_logs[@]}]=$e2e_log
-		done
-		# buildMetrics (the load runner, the startup examples) takes
-		# ambi_metrics builds, which record profile sessions (D1170, D1177).
-		# shellcheck disable=SC2086 # file names without spaces
-		for app in $(cd e2e && grep -ho -E 'buildMetrics\(t, "[^"]+"' $files | sed -E 's/.*"(.*)"/\1/' | sort -u); do
-			if ((${#e2e_pids[@]} >= max_build_jobs)); then
-				wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
-			fi
-			log "building $app (ambi_metrics) for e2e"
-			e2e_seq=$((e2e_seq + 1))
-			local e2e_log="$e2e_log_dir/metrics-$e2e_seq.log"
-			GOOS=windows GOARCH=amd64 go build -tags ambi_metrics -o "$job/bin/e2e/${app//\//_}_metrics.exe" "./$app" >"$e2e_log" 2>&1 &
-			e2e_pids[${#e2e_pids[@]}]=$!
-			_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
-			e2e_logs[${#e2e_logs[@]}]=$e2e_log
-		done
+		if [[ -n ${files// /} ]]; then
+			for variant_name in default dev metrics; do
+				case "$variant_name" in
+				default)
+					variant_pattern='(^|[^A-Za-z0-9_])build\(t, "[^"]+"'
+					variant_tag=
+					;;
+				dev)
+					variant_pattern='(^|[^A-Za-z0-9_])buildDev\(t, "[^"]+"'
+					variant_tag=ambi_dev
+					;;
+				metrics)
+					variant_pattern='(^|[^A-Za-z0-9_])buildMetrics\(t, "[^"]+"'
+					variant_tag=ambi_metrics
+					;;
+				esac
+				# shellcheck disable=SC2086 # file names without spaces
+				e2e_apps=$(cd e2e && { grep -ho -E "$variant_pattern" $files || true; } | sed -E 's/.*"(.*)"/\1/' | sort -u)
+				merged_tags=$(merge_go_tags "${AMBI_VM_GO_TAGS:-}" "$variant_tag")
+				tags=()
+				if [[ -n $merged_tags ]]; then
+					tags=(-tags "$merged_tags")
+				fi
+				for app in $e2e_apps; do
+					if ((${#e2e_pids[@]} >= max_build_jobs)); then
+						wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
+					fi
+					log "building $app ($variant_name) for e2e"
+					e2e_seq=$((e2e_seq + 1))
+					e2e_log="$e2e_log_dir/${variant_name}-$e2e_seq.log"
+					GOOS=windows GOARCH="$vm_arch" go build ${tags[@]+"${tags[@]}"} -o "$job/bin/e2e/${app//\//_}.${variant_name}.exe" "./$app" >"$e2e_log" 2>&1 &
+					e2e_pids[${#e2e_pids[@]}]=$!
+					_vm_bg_pids[${#_vm_bg_pids[@]}]=$!
+					e2e_logs[${#e2e_logs[@]}]=$e2e_log
+				done
+			done
+		fi
 		if ((${#e2e_pids[@]} > 0)); then
 			wait_build_batch e2e_pids e2e_logs "building e2e helper failed"
 		fi
@@ -935,8 +979,30 @@ run_job() {
 		die "forbidden SKIP detected in required suite (log: $run_log)"
 	fi
 	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
-		grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
-			die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
+		local req_sub
+		if grep -qE '^[[:space:]]*--- SKIP: TestHelloInWindow(/|[[:space:]]|\(|$)' "$result"; then
+			die "TestHelloInWindow skipped in Windows VM (log: $run_log)"
+		fi
+		for req_sub in agent default-cold-start; do
+			grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
+				die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
+		done
+		if [[ -f e2e/idle_window_test.go ]]; then
+			if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
+				die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
+			fi
+			for req_sub in inline inline-redraw-control inline-alloc-control; do
+				grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
+					die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
+			done
+		fi
+		if [[ -f e2e/on_next_frame_test.go ]]; then
+			if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
+				die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
+			fi
+			grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
+				die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
+		fi
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $run_log)"
 	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then

@@ -964,6 +964,32 @@ func (p *framePipeline) drainDiscardAndUnmountSlots(discardSlots, unmountSlots [
 	}
 }
 
+func (p *framePipeline) schedulePausedCommitEffectsDrain() {
+	if p.lifecycle.hasPostEvents() || p.win == nil || p.win.closed || !p.win.isFrameLinkPaused() || !p.hasDrainableCommitEffects() {
+		return
+	}
+	app := treeApp(p.tree)
+	if app == nil {
+		return
+	}
+	app.post(func() {
+		if p.win == nil || p.win.closed || !p.hasDrainableCommitEffects() {
+			return
+		}
+		app.Batch(func() {
+			phaseTok := app.enterPhase(phaseDraining)
+			drainDone := false
+			defer func() {
+				phaseTok.leave(drainDone)
+			}()
+			baseCx := p.tree.baseCx()
+			baseCx.now = p.now
+			p.tree.drainTreeCommitEffects(baseCx)
+			drainDone = true
+		})
+	})
+}
+
 func (p *framePipeline) drainPostEvents() {
 	if p == nil || p.lifecycle.drainingPostEvents || !p.lifecycle.hasPostEvents() {
 		return
@@ -972,6 +998,7 @@ func (p *framePipeline) drainPostEvents() {
 	defer popActiveUIApp(tok)
 	l := &p.lifecycle
 	l.drainingPostEvents = true
+	completed := false
 	defer func() {
 		l.drainingPostEvents = false
 		if p.win != nil && p.win.closed {
@@ -998,6 +1025,9 @@ func (p *framePipeline) drainPostEvents() {
 			l.postHead = 0
 		}
 		p.win.wakeIfNeedsNextFrame()
+		if completed {
+			p.schedulePausedCommitEffectsDrain()
+		}
 	}()
 	drained := 0
 	p.drainPendingScrollEvents(&drained)
@@ -1013,6 +1043,7 @@ func (p *framePipeline) drainPostEvents() {
 			fn()
 		}
 	}
+	completed = true
 }
 
 func drainUnmountFinalizers(l *lifecycleHub, outerPanicking bool) any {

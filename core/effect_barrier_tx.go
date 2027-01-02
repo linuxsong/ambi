@@ -87,6 +87,16 @@ func (t *treeStore) removeVirtualScrollID(id NodeID) {
 	t.virtualScrollIDs = t.virtualScrollIDs[:last]
 }
 
+func (t *treeStore) hasPendingCommitOrPostBarrier() bool {
+	if t == nil || (t.win != nil && t.win.closed) {
+		return false
+	}
+	if t.pipeline != nil && t.pipeline.lifecycle.hasPostEvents() {
+		return true
+	}
+	return t.hasPendingCommitBarrier()
+}
+
 func (t *treeStore) hasPendingCommitBarrier() bool {
 	if t == nil || (t.win != nil && t.win.closed) {
 		return false

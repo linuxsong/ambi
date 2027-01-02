@@ -398,7 +398,7 @@ func (w *Window) flushDiscreteInputForAgent() {
 		hasDrainableCommit := pipe.hasDrainableCommitEffects()
 		hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
 		if needFrame || hasDrainableCommit || hasPost {
-			if !needFrame && hasDrainableCommit && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
+			if !needFrame && (hasDrainableCommit || hasPost) && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
 				pipe.runIdleOracleCheck()
 			}
 			pipe.runBatchedFrameWork(app, needFrame)
@@ -804,7 +804,7 @@ func (w *Window) pumpWindowOnceForAgent(app *App) (progressed bool) {
 		hasDrainableCommit := pipe.hasDrainableCommitEffects()
 		hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
 		if needFrame || hasDrainableCommit || hasPost {
-			if !needFrame && hasDrainableCommit && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
+			if !needFrame && (hasDrainableCommit || hasPost) && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
 				pipe.runIdleOracleCheck()
 			}
 			w.runPumpFrameStep(app, pipe, needFrame)

@@ -1257,7 +1257,7 @@ func (a *App) enqueueEffectNode(eff *effectNode) {
 	if tx := a.activeTx(); tx != nil {
 		tx.recordEffectState(eff)
 	}
-	if tree != nil && tree.hasPendingCommitBarrier() {
+	if tree != nil && tree.hasPendingCommitOrPostBarrier() {
 		a.parkEffectForCommitBarrier(tree, eff)
 		return
 	}
@@ -1452,7 +1452,7 @@ func (a *App) runEffectBatch(batch []pendingReaction, cx *Cx) {
 			if !eff.isLiveInQueue(effQueueApp) {
 				continue
 			}
-			if tree := eff.ownerTree(); tree != nil && tree.hasPendingCommitBarrier() {
+			if tree := eff.ownerTree(); tree != nil && tree.hasPendingCommitOrPostBarrier() {
 				a.parkEffectForCommitBarrier(tree, eff)
 				continue
 			}

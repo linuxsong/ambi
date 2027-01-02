@@ -2925,6 +2925,110 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
 		}
 	})
+
+	t.Run("virtual_scroll_row_direct_each_list_declarative_write_rollback_recovers", func(t *testing.T) {
+		t.Parallel()
+		list := NewList(1)
+		depA := NewState(1)
+		depB := NewState(2)
+		anim := &Animated[float32]{}
+		rt := NewReadTracker()
+		gen := 1
+		eachListBuilds := 0
+		var observedAnim float32
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 30,
+					BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+						return Column(
+							EachList(list, func(v int) string { return "vs-each-list-" + strconv.Itoa(v) }, func(cx *Cx, _ int, _ int) Element {
+								if !cx.app.isVerifyReadOnly() {
+									eachListBuilds++
+								}
+								if gen == 1 {
+									anim.AnimateTo(cx, 16, Timing{duration: -1})
+									rt.Replace(cx, func(rc ReadContext) { _ = depA.Get(rc) })
+								} else {
+									anim.AnimateTo(cx, 92, Timing{duration: -1})
+									rt.Replace(cx, func(rc ReadContext) { _ = depB.Get(rc) })
+								}
+								return Div().Style(NewStyle().Width(80).Height(30).Build())
+							}),
+						)
+					},
+				}).ID("vs-direct-each-list").Style(vsBoxStyle(180, 60)),
+				Func(func(cx *Cx) Element {
+					v := anim.Value(cx)
+					_ = rt.Version(cx)
+					if !cx.app.isVerifyReadOnly() {
+						observedAnim = v
+					}
+					return Div()
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		vsID, err := tree.lookupByID("vs-direct-each-list")
+		if err != nil {
+			t.Fatalf("vs-direct-each-list not found: %v", err)
+		}
+		vsNode := tree.arena.resolve(vsID)
+		vc := vsNode.virtualCold()
+		if observedAnim != 16 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("initial VS direct EachList state mismatch: anim=%v depA=%d depB=%d",
+				observedAnim, depA.src.subs.len(), depB.src.subs.len())
+		}
+
+		// Rebuild the 0-dep row with gen=2, then panic pre-PONR after commitVirtualScrollStep1.
+		gen = 2
+		vc.specDirty = true
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("vs-direct-each-list-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "vs-direct-each-list-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want vs-direct-each-list-pre-ponr-boom", caught)
+		}
+		if anim.targetRaw != 16 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("VS direct EachList rollback failed: target=%v depA=%d depB=%d",
+				anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		if vc.mountedRows[0].rowSub.state != computedDirty {
+			t.Fatalf("VS rowSub owning direct EachList was not marked computedDirty on rollback: state=%v",
+				vc.mountedRows[0].rowSub.state)
+		}
+
+		buildsBefore := eachListBuilds
+		hc.Settle()
+		if eachListBuilds <= buildsBefore {
+			t.Fatalf("recovery frame did not re-run VS direct EachList row: builds %d -> %d", buildsBefore, eachListBuilds)
+		}
+		if observedAnim != 92 || anim.targetRaw != 92 || depA.src.subs.len() != 0 || depB.src.subs.len() != 1 {
+			t.Fatalf("recovery frame failed to restore VS direct EachList targets: anim=%v target=%v depA=%d depB=%d",
+				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+	})
 }
 
 // Covers dynamic recheck in runEffectBatch, reverse-order Batch writes without racing,
@@ -3848,6 +3952,203 @@ func TestEffectCommitBarrierPostEventBudgetDispatchDepthAndExternalDragOrder(t *
 		})
 		if !slices.Equal(selOrder, []string{"1:true"}) {
 			t.Fatalf("prepareLogicalFlush with pendingSel tore Effect: selOrder=%v, want [1:true]", selOrder)
+		}
+	})
+
+	t.Run("post_event_budget_cap_blocks_background_effect_until_tail_drains", func(t *testing.T) {
+		t.Parallel()
+		bgSrc := NewState(0)
+		postsRan := 0
+		bgRuns := 0
+		var order []string
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					v := bgSrc.Get(cx)
+					if v > 0 {
+						bgRuns++
+						order = append(order, "bg-eff:"+strconv.Itoa(v))
+					}
+					return nil
+				})
+				return &barrierProbeComp{}
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Queue 260 postEvents (> maxPostCommitEventsPerBatch): first postEvent mutates a UI-free
+		// background State read by a mounted tree Effect. That Effect must NOT outrun the tail 4 postEvents
+		// via drainAppWork() at the end of Frame 1.
+		for i := range maxPostCommitEventsPerBatch + 4 {
+			idx := i + 1
+			hc.win.pipeline.enqueuePostEvent(func() {
+				postsRan++
+				if idx == 1 {
+					order = append(order, "post-first")
+					bgSrc.Set(1)
+				}
+				if idx == maxPostCommitEventsPerBatch+4 {
+					order = append(order, "post-last")
+				}
+			})
+		}
+
+		hc.Frame()
+		if postsRan != maxPostCommitEventsPerBatch || bgRuns != 0 || !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatalf("background Effect outran capped postEvents: postsRan=%d bgRuns=%d pending=%v order=%v",
+				postsRan, bgRuns, hc.win.pipeline.tree.hasPendingCommitEffects(), order)
+		}
+
+		hc.Frame()
+		if postsRan != maxPostCommitEventsPerBatch+4 || bgRuns != 1 {
+			t.Fatalf("tail drain did not run preserved background Effect: postsRan=%d bgRuns=%d", postsRan, bgRuns)
+		}
+		if !slices.Equal(order, []string{"post-first", "post-last", "bg-eff:1"}) {
+			t.Fatalf("order = %v, want [post-first post-last bg-eff:1]", order)
+		}
+	})
+
+	t.Run("dispatch_depth_blocks_background_effect_across_enqueue_and_app_batch_until_post_events_drain", func(t *testing.T) {
+		t.Parallel()
+		bgSrcA := NewState(0)
+		bgSrcB := NewState(0)
+		gateSrc := NewState(0)
+		var order []string
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					if v := bgSrcA.Get(cx); v > 0 {
+						order = append(order, "bgA")
+					}
+					return nil
+				})
+				Effect(ic, func(cx *Cx) func() {
+					if v := bgSrcB.Get(cx); v > 0 {
+						order = append(order, "bgB")
+					}
+					return nil
+				})
+				return &barrierProbeComp{}
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Path A (enqueueEffectNode): with dispatchDepth > 0 and a queued postEvent, mutating UI-free
+		// bgSrcA must park bgA in pendingCommitEffects instead of letting drainAppWork run it early.
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "post-a")
+		})
+		hc.win.input.dispatchDepth = 1
+		bgSrcA.Set(1)
+		_ = hc.win.drainAppWork()
+		hc.Frame()
+		if len(order) != 0 {
+			t.Fatalf("enqueueEffectNode ran background Effect before postEvent under dispatchDepth>0: order=%v", order)
+		}
+
+		// Clear Path A cleanly.
+		hc.win.input.dispatchDepth = 0
+		hc.Frame()
+		if !slices.Equal(order, []string{"post-a", "bgA"}) {
+			t.Fatalf("Path A order = %v, want [post-a bgA]", order)
+		}
+		order = nil
+
+		// Path B (runEffectBatch): enqueue unbound gateEff before mounted bgB while no postEvents exist;
+		// when gateEff runs inside runEffectBatch, it enqueues a window postEvent under dispatchDepth=1.
+		// runEffectBatch must then see hasPendingCommitOrPostBarrier() == true for bgB and park it.
+		unboundSlot := &componentSlot{}
+		gateH := Effect(newCx(hc.app).withScope(unboundSlot), func(cx *Cx) func() {
+			if gateSrc.Get(cx) > 0 {
+				hc.win.input.dispatchDepth = 1
+				hc.win.pipeline.enqueuePostEvent(func() {
+					order = append(order, "post-b")
+				})
+				order = append(order, "gate")
+			}
+			return nil
+		})
+		unboundSlot.commitMount(newCx(hc.app))
+		defer gateH.Dispose()
+
+		hc.app.Batch(func() {
+			gateSrc.Set(1)
+			bgSrcB.Set(1)
+		})
+		_ = hc.win.drainAppWork()
+		if !slices.Equal(order, []string{"gate"}) {
+			t.Fatalf("runEffectBatch ran bgB before newly queued postEvent: order=%v", order)
+		}
+		hc.win.input.dispatchDepth = 0
+		hc.Frame()
+		if !slices.Equal(order, []string{"gate", "post-b", "bgB"}) {
+			t.Fatalf("Path B order = %v, want [gate post-b bgB]", order)
+		}
+	})
+
+	t.Run("paused_hidden_window_drains_parked_background_effect_after_flush_post_events", func(t *testing.T) {
+		t.Parallel()
+		bgSrc := NewState(0)
+		var order []string
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					if bgSrc.Get(cx) > 0 {
+						order = append(order, "bg-eff")
+					}
+					return nil
+				})
+				return &barrierProbeComp{}
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Hide window so isFrameLinkPaused() == true (no OS VSync frame drives commit drains).
+		hc.win.hide()
+		hc.Settle()
+		if !hc.win.isFrameLinkPaused() {
+			t.Fatal("expected hidden window to report isFrameLinkPaused() == true")
+		}
+
+		// Queue two postEvents: post-1 writes UI-free bgSrc while post-2 is still pending (so bg-eff parks);
+		// once flushPostEventsIfSafe empties postEvents, drainPostEvents must schedule a microtask that
+		// drains bg-eff via drainAppWork() without waiting for a Frame().
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "post-1")
+			bgSrc.Set(1)
+		})
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "post-2")
+		})
+		hc.win.flushPostEventsIfSafe()
+		if !slices.Equal(order, []string{"post-1", "post-2"}) {
+			t.Fatalf("after flushPostEventsIfSafe order = %v, want [post-1 post-2]", order)
+		}
+		if !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatal("expected bg-eff to be parked while post-2 was still queued")
+		}
+
+		// Drain app microtasks only (no Frame()): parked bg-eff must execute without starving.
+		if !hc.win.drainAppWork() {
+			t.Fatal("drainAppWork returned false on live hidden window")
+		}
+		if !slices.Equal(order, []string{"post-1", "post-2", "bg-eff"}) {
+			t.Fatalf("paused hidden window starved parked background Effect: order=%v", order)
+		}
+		if hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatal("pendingCommitEffects remained non-empty after paused hidden window microtask drain")
 		}
 	})
 }

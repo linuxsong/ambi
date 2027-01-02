@@ -165,6 +165,7 @@ const MSG_LOCALE = 12;
 const MSG_AX_ACTIVATE = 13;
 const MSG_AX_ACTION = 14;
 const MSG_AX_SET_VALUE = 15;
+const MSG_DISPLAY = 16;
 const LIFECYCLE_SUSPEND = 1;
 const LIFECYCLE_UNLOAD = 3;
 
@@ -177,6 +178,9 @@ const LOCALE_HEADER_SIZE = 16;
 const AX_ACTIVATE_PAYLOAD_SIZE = 2;
 const AX_ACTION_PAYLOAD_SIZE = 16;
 const AX_SET_VALUE_HEADER_SIZE = 16;
+const DISPLAY_PAYLOAD_SIZE = 12;
+const DISPLAY_FLAGS_VALID_MASK = 0x01;
+const MAX_COLOR_GAMUT = 2;
 const MAX_AX_VALUE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
 const AX_ACTION_CLICK = 1;
 const AX_ACTION_DECREMENT = 6;
@@ -356,6 +360,19 @@ function isValidSystemPrefsPacket(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const scale = dv.getFloat32(2, true);
   return isFiniteRange(scale, MIN_TEXT_SCALE, MAX_TEXT_SCALE);
+}
+
+function isValidDisplayPacket(u8) {
+  if (u8.byteLength !== DISPLAY_PAYLOAD_SIZE || u8[0] !== MSG_DISPLAY) {
+    return false;
+  }
+  if ((u8[1] & ~DISPLAY_FLAGS_VALID_MASK) !== 0 || u8[2] > MAX_COLOR_GAMUT || u8[3] !== 0) {
+    return false;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const screenW = dv.getFloat32(4, true);
+  const screenH = dv.getFloat32(8, true);
+  return isFiniteRange(screenW, 0, MAX_LOGICAL) && isFiniteRange(screenH, 0, MAX_LOGICAL);
 }
 
 function isValidBCP47Basic(s) {
@@ -635,6 +652,11 @@ function validateOneMessageSize(u8, pos) {
       return isValidAXActionPacket(u8, pos);
     case MSG_AX_SET_VALUE:
       return isValidAXSetValuePacket(u8, pos);
+    case MSG_DISPLAY:
+      return u8.byteLength - pos >= DISPLAY_PAYLOAD_SIZE &&
+        isValidDisplayPacket(u8.subarray(pos, pos + DISPLAY_PAYLOAD_SIZE))
+        ? DISPLAY_PAYLOAD_SIZE
+        : 0;
     default:
       return 0;
   }
@@ -1099,6 +1121,7 @@ export function createWorkerRuntime(deps = {}) {
   let pendingPrefs = null;
   let pendingAppearance = null;
   let pendingLocale = null;
+  let pendingDisplay = null;
   let stickyUnload = null;
   const clipResultQueue = [];
   let normalClipResultCount = 0;
@@ -1131,6 +1154,7 @@ export function createWorkerRuntime(deps = {}) {
     pendingPrefs = null;
     pendingAppearance = null;
     pendingLocale = null;
+    pendingDisplay = null;
     stickyUnload = null;
     clipResultQueue.length = 0;
     normalClipResultCount = 0;
@@ -1211,6 +1235,7 @@ export function createWorkerRuntime(deps = {}) {
       pendingPrefs !== null ||
       pendingAppearance !== null ||
       pendingLocale !== null ||
+      pendingDisplay !== null ||
       (agentQueue.length > 0 && agentHandler !== null) ||
       (edgeQueue.length > 0 && (
         edgeQueue[0].kind === "ctrl" ||
@@ -1273,6 +1298,13 @@ export function createWorkerRuntime(deps = {}) {
         if (pendingLocale !== null) {
           const next = pendingLocale;
           pendingLocale = null;
+          clipResultBurst = 0;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (pendingDisplay !== null) {
+          const next = pendingDisplay;
+          pendingDisplay = null;
           clipResultBurst = 0;
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
           continue;
@@ -1463,6 +1495,13 @@ export function createWorkerRuntime(deps = {}) {
     }
     if (op === MSG_LOCALE && u8.byteLength <= MAX_LOCALE_PAYLOAD_BYTES && isValidLocalePacket(u8, 0) === u8.byteLength) {
       pendingLocale = u8;
+      scheduleDrain();
+      return;
+    }
+    if (u8.byteLength === DISPLAY_PAYLOAD_SIZE && op === MSG_DISPLAY) {
+      if (isValidDisplayPacket(u8)) {
+        pendingDisplay = u8.slice();
+      }
       scheduleDrain();
       return;
     }
@@ -2210,6 +2249,7 @@ export function createWorkerRuntime(deps = {}) {
         hasPendingPrefs: pendingPrefs !== null,
         hasPendingAppearance: pendingAppearance !== null,
         hasPendingLocale: pendingLocale !== null,
+        hasPendingDisplay: pendingDisplay !== null,
         hasStickyUnload: stickyUnload !== null,
         activeGPUExecutorsSize: activeGPUExecutors.size,
         workerFilesCount: workerFiles.size,

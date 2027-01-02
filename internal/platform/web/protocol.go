@@ -88,6 +88,7 @@ const (
 	MsgAXActivate    uint8 = 13
 	MsgAXAction      uint8 = 14
 	MsgAXSetValue    uint8 = 15
+	MsgDisplay       uint8 = 16
 )
 
 // Fixed wire sizes (including the leading opcode byte) for each message.
@@ -111,6 +112,7 @@ const (
 	AXActivatePayloadSize  = 2
 	AXActionPayloadSize    = 16
 	AXSetValueHeaderSize   = 16
+	DisplayPayloadSize     = 12
 )
 
 // Accessibility action codes carried by MsgAXAction.
@@ -157,6 +159,9 @@ const (
 		SystemPrefsFlagHighContrast |
 		SystemPrefsFlagForcedColors |
 		SystemPrefsFlagReducedTransparency
+
+	DisplayFlagHDR        uint8 = 1 << 0
+	displayFlagsValidMask uint8 = DisplayFlagHDR
 
 	modifiersValidMask uint8 = uint8(platform.ModShift | platform.ModCtrl | platform.ModAlt | platform.ModCmd)
 	buttonsValidMask   uint8 = uint8(platform.PointerButtonsPrimary |
@@ -289,6 +294,12 @@ type ControlMessage struct {
 	AXNodeID      uint32
 	AXActionEpoch uint32
 	AXValue       string
+
+	// Display fields (MsgDisplay).
+	DisplayHDR        bool
+	DisplayColorGamut platform.ColorGamut
+	DisplayScreenW    float32
+	DisplayScreenH    float32
 }
 
 func validBoolByte(b uint8) (bool, bool) {
@@ -957,6 +968,42 @@ func decodeAXSetValue(data []byte) (ControlMessage, int, error) {
 	}, total, nil
 }
 
+func decodeDisplay(data []byte) (ControlMessage, error) {
+	if len(data) < DisplayPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	flags := data[1]
+	gamut := platform.ColorGamut(data[2])
+	reserved := data[3]
+	if flags&^displayFlagsValidMask != 0 || gamut > platform.ColorGamutRec2020 || reserved != 0 {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	screenW := math.Float32frombits(binary.LittleEndian.Uint32(data[4:8]))
+	screenH := math.Float32frombits(binary.LittleEndian.Uint32(data[8:12]))
+	if !validFiniteRange32(screenW, 0, MaxLogicalSize) || !validFiniteRange32(screenH, 0, MaxLogicalSize) {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:              MsgDisplay,
+		DisplayHDR:        flags&DisplayFlagHDR != 0,
+		DisplayColorGamut: gamut,
+		DisplayScreenW:    screenW,
+		DisplayScreenH:    screenH,
+	}, nil
+}
+
+// DecodeDisplayPacket validates and decodes a standalone MsgDisplay packet,
+// requiring exact byte length with zero trailing bytes.
+func DecodeDisplayPacket(data []byte) (ControlMessage, error) {
+	if len(data) < DisplayPayloadSize {
+		return ControlMessage{}, ErrTruncatedControlMsg
+	}
+	if len(data) != DisplayPayloadSize || data[0] != MsgDisplay {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return decodeDisplay(data)
+}
+
 // DecodeControlBatch validates and decodes an entire binary control packet.
 // Empty packets, packets over MaxControlBatchBytes, unknown opcodes,
 // out-of-range field values, and batches mixing MsgPageLifecycle with any other
@@ -1031,6 +1078,9 @@ func decodeOneControl(op uint8, rest []byte) (ControlMessage, int, error) {
 		return msg, AXActionPayloadSize, err
 	case MsgAXSetValue:
 		return decodeAXSetValue(rest)
+	case MsgDisplay:
+		msg, err := decodeDisplay(rest)
+		return msg, DisplayPayloadSize, err
 	default:
 		return ControlMessage{}, 0, ErrUnknownControlMsg
 	}
@@ -1316,6 +1366,34 @@ func EncodeAXSetValue(nodeID, actionEpoch uint32, value string) []byte {
 	binary.LittleEndian.PutUint32(buf[4:8], nodeID)
 	binary.LittleEndian.PutUint32(buf[8:12], actionEpoch)
 	copy(buf[AXSetValueHeaderSize:], value)
+	return buf
+}
+
+// EncodeDisplay encodes a MsgDisplay wire packet. It returns nil if gamut
+// exceeds ColorGamutRec2020 or screenW/screenH is outside [0, MaxLogicalSize].
+func EncodeDisplay(hdr bool, gamut platform.ColorGamut, screenW, screenH float32) []byte {
+	if gamut > platform.ColorGamutRec2020 ||
+		!validFiniteRange32(screenW, 0, MaxLogicalSize) ||
+		!validFiniteRange32(screenH, 0, MaxLogicalSize) {
+		return nil
+	}
+	if screenW == 0 {
+		screenW = 0
+	}
+	if screenH == 0 {
+		screenH = 0
+	}
+	var flags uint8
+	if hdr {
+		flags |= DisplayFlagHDR
+	}
+	buf := make([]byte, DisplayPayloadSize)
+	buf[0] = MsgDisplay
+	buf[1] = flags
+	buf[2] = uint8(gamut)
+	buf[3] = 0
+	binary.LittleEndian.PutUint32(buf[4:8], math.Float32bits(screenW))
+	binary.LittleEndian.PutUint32(buf[8:12], math.Float32bits(screenH))
 	return buf
 }
 

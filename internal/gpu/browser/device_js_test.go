@@ -326,10 +326,19 @@ func installNodeExecutorHarness(t *testing.T) {
       const memGetter = opts.useFakeMemory
         ? () => opts.fakeMemoryObj
         : () => ({ buffer: g.__ambiCapturedBuf });
-      lastExec = g.__ambiRealCreateGPUExecutor({
+      const execOpts = {
         canvases,
         getWasmMemory: memGetter,
-      });
+      };
+      if (opts.supportsDisplayP3 !== undefined) {
+        execOpts.supportsDisplayP3 = opts.supportsDisplayP3;
+      } else if (opts.failP3Configure) {
+        execOpts.supportsDisplayP3 = true;
+      }
+      if (opts.supportsExtendedLinearSRGB !== undefined) {
+        execOpts.supportsExtendedLinearSRGB = opts.supportsExtendedLinearSRGB;
+      }
+      lastExec = g.__ambiRealCreateGPUExecutor(execOpts);
       if (opts.rgba16FloatSupported !== undefined) {
         const origOpen = lastExec.open;
         lastExec.open = function(reqID, cb) {
@@ -1234,5 +1243,139 @@ func TestPanicsCloseDisposeErrorScopesAndWriteDirect(t *testing.T) {
 	}
 	if _, err := dBuf.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1}); !errors.Is(err, ErrDeviceClosed) {
 		t.Fatalf("CreateSurface after Close = %v, want ErrDeviceClosed", err)
+	}
+}
+
+func TestSurfaceHDRAndInvalidColorPairGuard(t *testing.T) {
+	// 1. Default device (extended linear sRGB unsupported):
+	//    - Invalid (format, colorSpace) pairs fail before syncCall (0 IPC, 0 Fault).
+	//    - SurfaceCapabilities omits RGBA16Float and ExtendedLinearSRGB.
+	//    - Valid HDR pair on unsupported device returns non-fatal ErrSurfaceConfigRejected.
+	envNoHDR := newMockEnv(t, map[string]any{
+		"preferredFormat":            "rgba8unorm",
+		"supportsDisplayP3":          true,
+		"supportsExtendedLinearSRGB": false,
+	})
+	dNoHDR := openMockDevice(t)
+	defer dNoHDR.Close()
+
+	sNoHDR, err := dNoHDR.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsNoHDR := dNoHDR.SurfaceCapabilities(sNoHDR)
+	for _, f := range capsNoHDR.Formats {
+		if f == webgpu.TextureFormatRGBA16Float {
+			t.Fatalf("unsupported HDR device advertised RGBA16Float: %+v", capsNoHDR)
+		}
+	}
+	for _, cs := range capsNoHDR.ColorSpaces {
+		if cs == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+			t.Fatalf("unsupported HDR device advertised ExtendedLinearSRGB: %+v", capsNoHDR)
+		}
+	}
+
+	invalidPairs := []struct {
+		format webgpu.TextureFormat
+		cs     webgpu.SurfaceColorSpace
+	}{
+		{webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
+		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3},
+		{webgpu.TextureFormatR8Unorm, webgpu.SurfaceColorSpaceSRGB},
+	}
+	for _, pair := range invalidPairs {
+		err := dNoHDR.ConfigureSurfaceColor(sNoHDR, webgpu.SurfaceConfiguration{
+			Format:     pair.format,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     64,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: pair.cs,
+		})
+		if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("invalid pair (%v, %v) err = %v, want ErrSurfaceConfigRejected", pair.format, pair.cs, err)
+		}
+		if dNoHDR.Fault() != nil || dNoHDR.DeviceLost() {
+			t.Fatalf("invalid pair (%v, %v) poisoned device: fault=%v lost=%v", pair.format, pair.cs, dNoHDR.Fault(), dNoHDR.DeviceLost())
+		}
+	}
+	if calls := envNoHDR.Get("stats").Get("configureCalls").Int(); calls != 0 {
+		t.Fatalf("invalid pairs issued %d configureCalls, want 0 (zero IPC)", calls)
+	}
+
+	// Valid HDR pair on device without srgb-linear returns non-fatal rejection with 0 configureCalls.
+	err = dNoHDR.ConfigureSurfaceColor(sNoHDR, webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatRGBA16Float,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      64,
+		Height:     64,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+	})
+	if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || dNoHDR.Fault() != nil {
+		t.Fatalf("unsupported HDR err=%v fault=%v", err, dNoHDR.Fault())
+	}
+	if calls := envNoHDR.Get("stats").Get("configureCalls").Int(); calls != 0 {
+		t.Fatalf("unsupported HDR issued %d configureCalls, want 0", calls)
+	}
+
+	// 2. HDR-capable device advertises RGBA16Float + ExtendedLinearSRGB, configures
+	//    toneMapping:"extended" for HDR and toneMapping:"standard" when switching back to SDR.
+	envHDR := newMockEnv(t, map[string]any{
+		"preferredFormat":            "rgba8unorm",
+		"supportsDisplayP3":          true,
+		"supportsExtendedLinearSRGB": true,
+	})
+	dHDR := openMockDevice(t)
+	defer dHDR.Close()
+
+	sHDR, err := dHDR.CreateSurface(platform.SurfaceTarget{Kind: platform.SurfaceCanvas, CanvasID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	capsHDR := dHDR.SurfaceCapabilities(sHDR)
+	if len(capsHDR.Formats) != 2 || capsHDR.Formats[0] != webgpu.TextureFormatRGBA8Unorm || capsHDR.Formats[1] != webgpu.TextureFormatRGBA16Float {
+		t.Fatalf("HDR caps.Formats = %v, want [RGBA8Unorm, RGBA16Float]", capsHDR.Formats)
+	}
+	if len(capsHDR.ColorSpaces) != 3 ||
+		capsHDR.ColorSpaces[0] != webgpu.SurfaceColorSpaceSRGB ||
+		capsHDR.ColorSpaces[1] != webgpu.SurfaceColorSpaceDisplayP3 ||
+		capsHDR.ColorSpaces[2] != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		t.Fatalf("HDR caps.ColorSpaces = %v, want [srgb, display-p3, extended-linear-srgb]", capsHDR.ColorSpaces)
+	}
+
+	hdrCfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatRGBA16Float,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      128,
+		Height:     96,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+	}
+	if err := dHDR.ConfigureSurfaceColor(sHDR, hdrCfg); err != nil {
+		t.Fatalf("HDR ConfigureSurfaceColor failed: %v", err)
+	}
+	if dHDR.Fault() != nil {
+		t.Fatalf("unexpected fault after HDR configure: %v", dHDR.Fault())
+	}
+	if envHDR.Get("stats").Get("configureCalls").Int() != 1 {
+		t.Fatalf("configureCalls = %d, want 1", envHDR.Get("stats").Get("configureCalls").Int())
+	}
+
+	sdrCfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatRGBA8Unorm,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      128,
+		Height:     96,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+	}
+	if err := dHDR.ConfigureSurfaceColor(sHDR, sdrCfg); err != nil {
+		t.Fatalf("SDR fallback ConfigureSurfaceColor failed: %v", err)
+	}
+	if dHDR.Fault() != nil {
+		t.Fatalf("unexpected fault after SDR fallback configure: %v", dHDR.Fault())
 	}
 }

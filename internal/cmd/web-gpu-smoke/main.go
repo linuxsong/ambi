@@ -22,6 +22,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/gpu"
 	"github.com/linuxsong/ambi/internal/gpu/browser"
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/sha256"
@@ -184,6 +185,35 @@ func buildQuadClipScene() *scene.Scene {
 		Fill:   scene.Color{R: 1, G: 1, B: 0, A: 1},
 	})
 	sc.PopClip()
+	return &sc
+}
+
+// buildHDRPrecisionScene renders 4 solid quadrants in Extended sRGB for
+// end-to-end verification of WebGPU rgba16float + colorSpace:"srgb-linear" +
+// toneMapping:"extended":
+//   - Top-left:     sRGB 0.5 mid-gray -> linear 0.214041 -> sRGB [128,128,128]
+//   - Top-right:    sRGB pure red (1,0,0) -> sRGB [255,0,0], P3 [234,51,35]
+//   - Bottom-left:  Display P3 pure red in Extended sRGB -> linear (1.22494,-0.04206,-0.01964) -> P3 [255,0,0]
+//   - Bottom-right: HDR >1.0 in Extended sRGB -> linear (2.0,0.5,0.25) -> sRGB [255,188,137]
+func buildHDRPrecisionScene() *scene.Scene {
+	var sc scene.Scene
+	sc.Reset(smokeWidth, smokeHeight, scene.Color{R: 0, G: 0, B: 0, A: 1})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 0, Y: 0, W: 128, H: 128},
+		Fill:   scene.Color{R: 0.5, G: 0.5, B: 0.5, A: 1},
+	})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 128, Y: 0, W: 128, H: 128},
+		Fill:   scene.Color{R: 1.0, G: 0.0, B: 0.0, A: 1},
+	})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 0, Y: 128, W: 128, H: 128},
+		Fill:   scene.Color{R: 1.0931003, G: -0.2268409, B: -0.1500797, A: 1},
+	})
+	sc.AddQuad(scene.Quad{
+		Bounds: scene.Rect{X: 128, Y: 128, W: 128, H: 128},
+		Fill:   scene.Color{R: 1.3532561, G: 0.7353569, B: 0.5370987, A: 1},
+	})
 	return &sc
 }
 
@@ -453,6 +483,51 @@ func run() error {
 		return fmt.Errorf("steady-state flushes = %d for %d frames, want 1/frame", deltaFlushes, steadyFrames)
 	}
 	fmt.Printf("SMOKE_STEP steady_surface frames=%d flushes=%d PASS\n", steadyFrames, deltaFlushes)
+
+	// Stage 4D-web HDR surface capability & precision check (default non-destructive
+	// rejection, or full rgba16float + srgb-linear + toneMapping:"extended" path
+	// when AMBI_SMOKE_HDR_MODE=1).
+	origFmt := surf.Format()
+	origCS := surf.ColorSpace()
+	hdrMode := os.Getenv("AMBI_SMOKE_HDR_MODE") == "1"
+	hdrErr := surf.ConfigureColor(webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+	if !hdrMode {
+		if !errors.Is(hdrErr, gpu.ErrUnsupportedSurfaceColor) {
+			return fmt.Errorf("default HDR ConfigureColor err = %w, want ErrUnsupportedSurfaceColor", hdrErr)
+		}
+		if dev.Fault() != nil || dev.DeviceLost() {
+			return fmt.Errorf("default HDR rejection poisoned device (lost=%v): %w", dev.DeviceLost(), dev.Fault())
+		}
+		if surf.Format() != origFmt || surf.ColorSpace() != origCS {
+			return fmt.Errorf("default HDR rejection mutated surface: fmt=%v cs=%v", surf.Format(), surf.ColorSpace())
+		}
+		fmt.Println("SMOKE_STEP hdr_default_rejected PASS")
+	} else {
+		if hdrErr != nil {
+			return fmt.Errorf("HDR ConfigureColor(RGBA16Float, ExtendedLinearSRGB) failed: %w", hdrErr)
+		}
+		if surf.Format() != webgpu.TextureFormatRGBA16Float || surf.ColorSpace() != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+			return fmt.Errorf("HDR surface state mismatch: fmt=%v cs=%v", surf.Format(), surf.ColorSpace())
+		}
+		if err := surf.Render(buildHDRPrecisionScene(), raster); err != nil {
+			return fmt.Errorf("HDR surf.Render failed: %w", err)
+		}
+		// Sample the presented WebGPU OffscreenCanvas synchronously before WaitIdle
+		// yields the task (WebGPU clears the swapchain texture at task end).
+		fmt.Println("SMOKE_STEP hdr_frame_ready")
+		dev.WaitIdle()
+		if err := surf.ConfigureColor(origFmt, webgpu.SurfaceColorSpaceSRGB); err != nil {
+			return fmt.Errorf("HDR->SDR fallback ConfigureColor failed: %w", err)
+		}
+		if surf.Format() != origFmt || surf.ColorSpace() != webgpu.SurfaceColorSpaceSRGB {
+			return fmt.Errorf("HDR->SDR state mismatch: fmt=%v cs=%v", surf.Format(), surf.ColorSpace())
+		}
+		if err := surf.Render(quadClipScene, raster); err != nil {
+			return fmt.Errorf("HDR->SDR quadClip surf.Render failed: %w", err)
+		}
+		dev.WaitIdle()
+		fmt.Println("SMOKE_STEP hdr_fallback_srgb_ready")
+	}
 
 	// Render final asymmetric 4-quadrant + PushClip frame to default canvas for screenshot verification.
 	if err := surf.Render(quadClipScene, raster); err != nil {

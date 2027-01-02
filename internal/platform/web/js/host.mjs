@@ -32,6 +32,7 @@ const MSG_LOCALE = 12;
 const MSG_AX_ACTIVATE = 13;
 const MSG_AX_ACTION = 14;
 const MSG_AX_SET_VALUE = 15;
+const MSG_DISPLAY = 16;
 
 const AX_ACTION_CLICK = 1;
 const AX_ACTION_FOCUS = 2;
@@ -83,6 +84,11 @@ const TEXT_PREEDIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_HEADER_SIZE = 24;
 const TEXT_COMMIT_FLAG_FROM_COMPOSITION = 1;
 const SYSTEM_PREFS_PAYLOAD_SIZE = 6;
+const DISPLAY_PAYLOAD_SIZE = 12;
+const DISPLAY_FLAG_HDR = 1 << 0;
+const COLOR_GAMUT_SRGB = 0;
+const COLOR_GAMUT_DISPLAY_P3 = 1;
+const COLOR_GAMUT_REC2020 = 2;
 const LOCALE_HEADER_SIZE = 16;
 const MAX_LOCALE_PAYLOAD_BYTES = 4096;
 const MAX_LOCALE_LANGUAGES = 32;
@@ -753,6 +759,11 @@ const MEDIA_PREFS_QUERIES = [
   "(forced-colors: active)",
   "(prefers-reduced-transparency: reduce)",
 ];
+const DISPLAY_MEDIA_QUERIES = [
+  "(color-gamut: p3)",
+  "(color-gamut: rec2020)",
+  "(dynamic-range: high)",
+];
 const RESERVED_CLIPBOARD_PREFIXES = ["public.", "com.apple.", "dyn.", "org.nspasteboard."];
 const RESERVED_CLIPBOARD_KEYS = new Set([
   "text/plain", "text/html", "text/uri-list", "text/x-moz-url",
@@ -1408,6 +1419,29 @@ export function encodeSystemPrefs(flags, textScale = 1.0) {
   dv.setUint8(0, MSG_SYSTEM_PREFS);
   dv.setUint8(1, Number(flags) & 0x1f);
   dv.setFloat32(2, scale, true);
+  return buf;
+}
+
+function normalizeDisplayDim(raw) {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  return Math.fround(Math.min(raw, MAX_LOGICAL));
+}
+
+export function encodeDisplay(hdr, colorGamut, screenW, screenH) {
+  const gamut =
+    colorGamut === COLOR_GAMUT_REC2020
+      ? COLOR_GAMUT_REC2020
+      : (colorGamut === COLOR_GAMUT_DISPLAY_P3 ? COLOR_GAMUT_DISPLAY_P3 : COLOR_GAMUT_SRGB);
+  const buf = new ArrayBuffer(DISPLAY_PAYLOAD_SIZE);
+  const dv = new DataView(buf);
+  dv.setUint8(0, MSG_DISPLAY);
+  dv.setUint8(1, hdr ? DISPLAY_FLAG_HDR : 0);
+  dv.setUint8(2, gamut);
+  dv.setUint8(3, 0);
+  dv.setFloat32(4, normalizeDisplayDim(screenW), true);
+  dv.setFloat32(8, normalizeDisplayDim(screenH), true);
   return buf;
 }
 
@@ -4979,8 +5013,10 @@ export function createHostController(env = {}) {
   let inputAbortCtrl = null;
   let resizeObserver = null;
   let mediaQueries = [];
+  let displayMediaQueries = [];
   let lastSentPrefs = null;
   let lastSentLocale = null;
+  let lastSentDisplay = null;
   let activeDpr = 0;
   let activeDprMql = null;
   let errorNode = null;
@@ -5203,6 +5239,26 @@ export function createHostController(env = {}) {
       return;
     }
     lastSentLocale = u8.slice();
+    sendControl(buf);
+  }
+
+  function sampleCurrentDisplayBuffer() {
+    const p3 = Boolean(displayMediaQueries[0]?.matches);
+    const rec2020 = Boolean(displayMediaQueries[1]?.matches);
+    const hdr = Boolean(displayMediaQueries[2]?.matches);
+    const gamut = rec2020 ? COLOR_GAMUT_REC2020 : (p3 ? COLOR_GAMUT_DISPLAY_P3 : COLOR_GAMUT_SRGB);
+    const scr = win?.screen;
+    return encodeDisplay(hdr, gamut, scr?.width, scr?.height);
+  }
+
+  function sendDisplayIfChanged(force = false) {
+    if (finalized || fatalShown) return;
+    const buf = sampleCurrentDisplayBuffer();
+    const u8 = new Uint8Array(buf);
+    if (!force && lastSentDisplay && sameByteArrays(lastSentDisplay, u8)) {
+      return;
+    }
+    lastSentDisplay = u8.slice();
     sendControl(buf);
   }
 
@@ -6157,8 +6213,10 @@ export function createHostController(env = {}) {
   function detachInputs() {
     activeDprMql = null;
     mediaQueries = [];
+    displayMediaQueries = [];
     lastSentPrefs = null;
     lastSentLocale = null;
+    lastSentDisplay = null;
     clearSuppressedTransientKeys();
     bumpPasteTargetEpoch();
     lastStrictPasteTarget = null;
@@ -7170,6 +7228,7 @@ export function createHostController(env = {}) {
           }
           handleResize();
         }
+        sendDisplayIfChanged();
         watchDPR(signal);
       },
       { once: true, signal },
@@ -7291,6 +7350,7 @@ export function createHostController(env = {}) {
         hostBridge?.syncLayerGeom();
         agentBridge?.resume();
         sendControl(encodePageLifecycle(LIFECYCLE_RESUME, visible));
+        sendDisplayIfChanged();
         focusArbiter?.runFocusTxn("pageshow", (txn) => {
           hostBridge?.prepareVisibilityChange(txn);
           txn.observePageshow();
@@ -7380,6 +7440,7 @@ export function createHostController(env = {}) {
             textBridge?.clearComposingSuppression();
           } else {
             sendLocaleIfChanged();
+            sendDisplayIfChanged();
           }
           sendControl(encodeVisibility(visible));
         },
@@ -7402,6 +7463,13 @@ export function createHostController(env = {}) {
       const mql = mediaQueries[i];
       if (mql && typeof mql.addEventListener === "function") {
         mql.addEventListener("change", onPrefsChange, { signal });
+      }
+    }
+    const onDisplayChange = () => sendDisplayIfChanged();
+    for (let i = 0; i < displayMediaQueries.length; i += 1) {
+      const mql = displayMediaQueries[i];
+      if (mql && typeof mql.addEventListener === "function") {
+        mql.addEventListener("change", onDisplayChange, { signal });
       }
     }
   }
@@ -7709,6 +7777,9 @@ export function createHostController(env = {}) {
     lastSentPrefs = new Uint8Array(prefsBuf).slice();
     const localeBuf = sampleCurrentLocaleBuffer();
     lastSentLocale = new Uint8Array(localeBuf).slice();
+    displayMediaQueries = DISPLAY_MEDIA_QUERIES.map((q) => queryMedia(q));
+    const displayBuf = sampleCurrentDisplayBuffer();
+    lastSentDisplay = new Uint8Array(displayBuf).slice();
 
     const initGeom = sampleInitGeometry();
     lastGeom = initGeom;
@@ -7728,6 +7799,7 @@ export function createHostController(env = {}) {
       reducedMotion: Boolean(mediaQueries[1]?.matches),
       prefsPacket: new Uint8Array(prefsBuf),
       localePacket: new Uint8Array(localeBuf),
+      displayPacket: new Uint8Array(displayBuf),
     };
 
     const bundleAssets = resolveBundleAssets(doc);

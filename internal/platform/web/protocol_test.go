@@ -773,3 +773,137 @@ func TestAXProtocolGoldenVectors(t *testing.T) {
 		}
 	}
 }
+
+func TestDisplayProtocol(t *testing.T) {
+	// Shared Go<->JS golden byte vector (mirrored in scripts/web/test_js_runtime.mjs):
+	// opcode=16, flags=1 (HDR), gamut=1 (DisplayP3), reserved=0, w=1440.0, h=900.0.
+	golden := EncodeDisplay(true, platform.ColorGamutDisplayP3, 1440, 900)
+	wantGolden := []byte{16, 1, 1, 0, 0, 0, 180, 68, 0, 0, 97, 68}
+	if !bytes.Equal(golden, wantGolden) {
+		t.Fatalf("EncodeDisplay golden = %v, want %v", golden, wantGolden)
+	}
+
+	// Roundtrip across valid gamuts, zero dimensions, and -0.0 normalization.
+	negZero := float32(math.Copysign(0, -1))
+	zeroWire := EncodeDisplay(false, platform.ColorGamutSRGB, negZero, negZero)
+	posZeroWire := EncodeDisplay(false, platform.ColorGamutSRGB, 0, 0)
+	if !bytes.Equal(zeroWire, posZeroWire) {
+		t.Fatalf("EncodeDisplay(-0.0) = %v, want +0.0 bytes %v", zeroWire, posZeroWire)
+	}
+
+	for _, tc := range []struct {
+		hdr   bool
+		gamut platform.ColorGamut
+		w, h  float32
+	}{
+		{false, platform.ColorGamutSRGB, 0, 0},
+		{true, platform.ColorGamutDisplayP3, 1440, 900},
+		{true, platform.ColorGamutRec2020, 3840, 2160},
+		{false, platform.ColorGamutRec2020, MaxLogicalSize, MaxLogicalSize},
+	} {
+		pkt := EncodeDisplay(tc.hdr, tc.gamut, tc.w, tc.h)
+		if len(pkt) != DisplayPayloadSize {
+			t.Fatalf("len(EncodeDisplay) = %d, want %d", len(pkt), DisplayPayloadSize)
+		}
+		got, err := DecodeDisplayPacket(pkt)
+		if err != nil {
+			t.Fatalf("DecodeDisplayPacket(%+v) failed: %v", tc, err)
+		}
+		want := ControlMessage{
+			Type:              MsgDisplay,
+			DisplayHDR:        tc.hdr,
+			DisplayColorGamut: tc.gamut,
+			DisplayScreenW:    tc.w,
+			DisplayScreenH:    tc.h,
+		}
+		if got != want {
+			t.Fatalf("DecodeDisplayPacket mismatch:\ngot:  %+v\nwant: %+v", got, want)
+		}
+		batch, err := DecodeControlBatch(pkt)
+		if err != nil || len(batch) != 1 || batch[0] != want {
+			t.Fatalf("DecodeControlBatch(display) = (%+v, %v), want [%+v]", batch, err, want)
+		}
+	}
+
+	// Mixed batch with MsgResize decodes cleanly; mixing with MsgPageLifecycle fails.
+	multi := append(EncodeResize(800, 600, 2, 1600, 1200), golden...)
+	msgs, err := DecodeControlBatch(multi)
+	if err != nil || len(msgs) != 2 || msgs[0].Type != MsgResize || msgs[1].Type != MsgDisplay {
+		t.Fatalf("DecodeControlBatch(resize+display) = (%+v, %v)", msgs, err)
+	}
+	mixedLife := append(EncodePageLifecycle(LifecycleResume, true), golden...)
+	if _, err := DecodeControlBatch(mixedLife); !errors.Is(err, ErrLifecycleMixedBatch) {
+		t.Fatalf("mixed lifecycle+display err = %v, want ErrLifecycleMixedBatch", err)
+	}
+
+	// EncodeDisplay rejects invalid gamut and out-of-range/non-finite dimensions.
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	for i, bad := range [][]byte{
+		EncodeDisplay(false, platform.ColorGamut(3), 100, 100),
+		EncodeDisplay(false, platform.ColorGamutSRGB, -1, 100),
+		EncodeDisplay(false, platform.ColorGamutSRGB, 100, -1),
+		EncodeDisplay(false, platform.ColorGamutSRGB, nan, 100),
+		EncodeDisplay(false, platform.ColorGamutSRGB, 100, posInf),
+		EncodeDisplay(false, platform.ColorGamutSRGB, negInf, 100),
+		EncodeDisplay(false, platform.ColorGamutSRGB, MaxLogicalSize+1, 100),
+		EncodeDisplay(false, platform.ColorGamutSRGB, 100, MaxLogicalSize+1),
+	} {
+		if bad != nil {
+			t.Fatalf("EncodeDisplay bad case %d returned non-nil: %v", i, bad)
+		}
+	}
+
+	// DecodeDisplayPacket / decodeDisplay domain rejection cases.
+	if _, err := DecodeDisplayPacket(golden[:DisplayPayloadSize-1]); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("truncated packet err = %v, want ErrTruncatedControlMsg", err)
+	}
+	if _, err := DecodeControlBatch(golden[:DisplayPayloadSize-1]); !errors.Is(err, ErrTruncatedControlMsg) {
+		t.Fatalf("truncated batch err = %v, want ErrTruncatedControlMsg", err)
+	}
+	if _, err := DecodeDisplayPacket(append(append([]byte(nil), golden...), 0)); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("trailing byte err = %v, want ErrInvalidControlValue", err)
+	}
+	wrongOp := append([]byte(nil), golden...)
+	wrongOp[0] = MsgSystemPrefs
+	if _, err := DecodeDisplayPacket(wrongOp); !errors.Is(err, ErrInvalidControlValue) {
+		t.Fatalf("wrong opcode err = %v, want ErrInvalidControlValue", err)
+	}
+
+	mutate := func(fn func(b []byte)) []byte {
+		cp := append([]byte(nil), golden...)
+		fn(cp)
+		return cp
+	}
+	putF32 := func(b []byte, off int, v float32) {
+		bits := math.Float32bits(v)
+		b[off] = byte(bits)
+		b[off+1] = byte(bits >> 8)
+		b[off+2] = byte(bits >> 16)
+		b[off+3] = byte(bits >> 24)
+	}
+	badPackets := [][]byte{
+		mutate(func(b []byte) { b[1] = 0x02 }),
+		mutate(func(b []byte) { b[1] = 0xff }),
+		mutate(func(b []byte) { b[2] = 3 }),
+		mutate(func(b []byte) { b[2] = 255 }),
+		mutate(func(b []byte) { b[3] = 1 }),
+		mutate(func(b []byte) { putF32(b, 4, nan) }),
+		mutate(func(b []byte) { putF32(b, 4, posInf) }),
+		mutate(func(b []byte) { putF32(b, 4, -0.5) }),
+		mutate(func(b []byte) { putF32(b, 4, MaxLogicalSize+1) }),
+		mutate(func(b []byte) { putF32(b, 8, nan) }),
+		mutate(func(b []byte) { putF32(b, 8, negInf) }),
+		mutate(func(b []byte) { putF32(b, 8, -1) }),
+		mutate(func(b []byte) { putF32(b, 8, MaxLogicalSize+1) }),
+	}
+	for i, pkt := range badPackets {
+		if _, err := DecodeDisplayPacket(pkt); !errors.Is(err, ErrInvalidControlValue) {
+			t.Fatalf("bad display packet %d err = %v, want ErrInvalidControlValue", i, err)
+		}
+		if _, err := DecodeControlBatch(pkt); !errors.Is(err, ErrInvalidControlValue) {
+			t.Fatalf("bad display batch %d err = %v, want ErrInvalidControlValue", i, err)
+		}
+	}
+}

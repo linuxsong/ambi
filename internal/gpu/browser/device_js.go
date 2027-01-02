@@ -1234,6 +1234,9 @@ func (d *Device) ConfigureSurfaceColor(s webgpu.Surface, cfg webgpu.SurfaceConfi
 	if s == 0 {
 		return errors.New("gpu/browser: zero surface handle")
 	}
+	if !webgpu.IsValidSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
+		return fmt.Errorf("%w: invalid format=%v colorSpace=%v", webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
+	}
 	n := encodeSyncConfigureSurface((*[syncSurfaceConfigSize]byte)(d.syncArgBuf[:syncSurfaceConfigSize]), s, cfg)
 	outLen, err := d.syncCall(syncOpConfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:])
 	if err != nil {

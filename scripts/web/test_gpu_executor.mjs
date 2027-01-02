@@ -3435,6 +3435,7 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
       canvases: new Map([[1, fakeCanvas]]),
       getWasmMemory: () => mem,
       supportsDisplayP3: true,
+      supportsExtendedLinearSRGB: false,
     });
     const fb = makeFakeCB();
     exec.open(1, fb.cb);
@@ -3599,6 +3600,8 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
     // validation error degrades to [srgb] with zero uncapturederror events.
     const prevOffscreenDesc = Object.getOwnPropertyDescriptor(globalThis, "OffscreenCanvas");
     let probeScopeErr = { message: "invalid colorSpace" };
+    let probeRejectExtended = false;
+    let probeDropToneMode = false;
     let uncapturedCount = 0;
     let scopeBalance = 0;
     let devUncapturedListener = null;
@@ -3610,13 +3613,22 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
           let pCfg = null;
           return {
             configure(cfg) {
+              if (probeRejectExtended && cfg.colorSpace === "srgb-linear") {
+                throw new TypeError("srgb-linear not supported");
+              }
               pCfg = { ...cfg };
               // Mirror W3C WebGPU: emit uncapturederror if no validation scope is active.
               if (probeScopeErr && scopeBalance === 0 && devUncapturedListener) {
                 devUncapturedListener({ error: probeScopeErr });
               }
             },
-            getConfiguration() { return pCfg ? { ...pCfg } : null; },
+            getConfiguration() {
+              if (!pCfg) return null;
+              if (probeDropToneMode && pCfg.colorSpace === "srgb-linear") {
+                return { ...pCfg, toneMapping: { mode: "standard" } };
+              }
+              return { ...pCfg };
+            },
             unconfigure() { pCfg = null; },
           };
         }
@@ -3661,23 +3673,233 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
       assert.equal(syncOutDV.getUint32(16, true), 1); // degraded to [srgb]
       execScopeErr.dispose();
 
+      // Default Chromium without srgb-linear: P3 succeeds, extended linear sRGB rejected -> [bgra8][opaque][srgb, display-p3].
       probeScopeErr = null;
-      const execScopeOK = gpuExecMod.createGPUExecutor({
+      probeRejectExtended = true;
+      const execScopeNoHDR = gpuExecMod.createGPUExecutor({
         canvases: new Map([[1, fakeCanvas]]),
         getWasmMemory: () => mem,
       });
       const fbSO = makeFakeCB();
-      execScopeOK.open(4, fbSO.cb);
+      execScopeNoHDR.open(4, fbSO.cb);
       await flushMicrotasks();
       await flushMicrotasks();
       assert.equal(fbSO.async[0].ok, true);
       assert.equal(scopeBalance, 0);
       writeU64(syncArgDV, 0, 13); writeU64(syncArgDV, 8, 1);
-      assert.equal(execScopeOK.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      assert.equal(execScopeNoHDR.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
       writeU64(syncArgDV, 0, 13);
-      assert.equal(execScopeOK.syncCall(2, syncArgOff, 8, syncOutOff, 128), 28);
+      assert.equal(execScopeNoHDR.syncCall(2, syncArgOff, 8, syncOutOff, 128), 28);
+      assert.equal(syncOutDV.getUint32(0, true), 1); // [bgra8unorm]
       assert.equal(syncOutDV.getUint32(16, true), 2); // [srgb, display-p3]
-      execScopeOK.dispose();
+      execScopeNoHDR.dispose();
+
+      // If srgb-linear configures but toneMapping.mode stays "standard", HDR probe must degrade cleanly.
+      probeRejectExtended = false;
+      probeDropToneMode = true;
+      const execToneDrop = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+      });
+      const fbTD = makeFakeCB();
+      execToneDrop.open(5, fbTD.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbTD.async[0].ok, true);
+      writeU64(syncArgDV, 0, 14); writeU64(syncArgDV, 8, 1);
+      assert.equal(execToneDrop.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      writeU64(syncArgDV, 0, 14);
+      assert.equal(execToneDrop.syncCall(2, syncArgOff, 8, syncOutOff, 128), 28);
+      execToneDrop.dispose();
+
+      // Real srgb-linear + toneMapping: "extended" probe succeeds -> [bgra8, rgba16f][opaque][srgb, display-p3, srgb-linear].
+      probeDropToneMode = false;
+      const execScopeHDR = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+      });
+      const fbHDR = makeFakeCB();
+      execScopeHDR.open(6, fbHDR.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbHDR.async[0].ok, true);
+      assert.equal(scopeBalance, 0);
+      writeU64(syncArgDV, 0, 15); writeU64(syncArgDV, 8, 1);
+      assert.equal(execScopeHDR.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      writeU64(syncArgDV, 0, 15);
+      assert.equal(execScopeHDR.syncCall(2, syncArgOff, 8, syncOutOff, 128), 36);
+      assert.equal(syncOutDV.getUint32(0, true), 2); // [bgra8unorm, rgba16float]
+      assert.equal(syncOutDV.getUint32(4, true), 3); // FORMAT_BGRA8UNORM
+      assert.equal(syncOutDV.getUint32(8, true), 5); // FORMAT_RGBA16FLOAT
+      assert.equal(syncOutDV.getUint32(20, true), 3); // [srgb, display-p3, srgb-linear]
+      assert.equal(syncOutDV.getUint32(32, true), 2); // COLOR_SPACE_EXTENDED_LINEAR_SRGB
+      execScopeHDR.dispose();
+
+      // Async supportsExtendedLinearSRGB function (throw -> false, resolve -> true, cancelOpen race).
+      const execFnThrow = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+        supportsDisplayP3: false,
+        supportsExtendedLinearSRGB: async () => { throw new Error("probe boom"); },
+      });
+      const fbFT = makeFakeCB();
+      execFnThrow.open(7, fbFT.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbFT.async[0].ok, true);
+      writeU64(syncArgDV, 0, 16); writeU64(syncArgDV, 8, 1);
+      assert.equal(execFnThrow.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+      writeU64(syncArgDV, 0, 16);
+      assert.equal(execFnThrow.syncCall(2, syncArgOff, 8, syncOutOff, 128), 24);
+      // Unsupported HDR pair rejected non-fatally with zero configure calls.
+      const cfgBeforeUnsup = configureCalls;
+      writeConfigure(16, 5, 1, 0x10, 64, 64, 2);
+      const unsupLen = execFnThrow.syncCall(3, syncArgOff, 36, syncOutOff, 128);
+      assert.ok(unsupLen >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1); // SYNC_CONFIG_REJECTED
+      assert.equal(configureCalls, cfgBeforeUnsup);
+      execFnThrow.dispose();
+
+      // cancelOpen while supportsExtendedLinearSRGB promise is pending stays silent.
+      let resolvePendingHDR;
+      const execRace = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, fakeCanvas]]),
+        getWasmMemory: () => mem,
+        supportsDisplayP3: false,
+        supportsExtendedLinearSRGB: () => new Promise((r) => { resolvePendingHDR = r; }),
+      });
+      const fbRace = makeFakeCB();
+      execRace.open(8, fbRace.cb);
+      await flushMicrotasks();
+      execRace.cancelOpen();
+      resolvePendingHDR(true);
+      await flushMicrotasks();
+      assert.equal(fbRace.async.length, 0);
+
+      // WebGPU HDR configure, toneMapping verification (extended <-> standard),
+      // format/toneMapping mismatch rollback, and restore verification failure (code 2).
+      let hdrCanvasMode = "ok";
+      let hdrCfg = null;
+      let hdrConfigured = false;
+      let hdrRestoreMismatch = false;
+      const hdrCanvas = {
+        width: 0,
+        height: 0,
+        getContext(kind) {
+          if (kind !== "webgpu") return null;
+          return {
+            configure(cfg) {
+              hdrConfigured = true;
+              hdrCfg = { ...cfg, toneMapping: cfg.toneMapping ? { ...cfg.toneMapping } : undefined };
+            },
+            getConfiguration() {
+              if (!hdrConfigured || !hdrCfg) return null;
+              if (hdrRestoreMismatch && hdrCfg.colorSpace === "srgb") {
+                return { ...hdrCfg, toneMapping: { mode: "extended" } };
+              }
+              if (hdrCanvasMode === "bad_fmt_16f" && hdrCfg.format === "rgba16float") {
+                return { ...hdrCfg, format: "bgra8unorm" };
+              }
+              if (hdrCanvasMode === "bad_fmt_8bit" && hdrCfg.format === "bgra8unorm") {
+                return { ...hdrCfg, format: "rgba8unorm" };
+              }
+              if (hdrCanvasMode === "bad_tone_ext" && hdrCfg.colorSpace === "srgb-linear") {
+                return { ...hdrCfg, toneMapping: { mode: "standard" } };
+              }
+              if (hdrCanvasMode === "bad_tone_std" && hdrCfg.colorSpace === "srgb") {
+                return { ...hdrCfg, toneMapping: { mode: "extended" } };
+              }
+              return { ...hdrCfg };
+            },
+            unconfigure() {
+              hdrConfigured = false;
+              hdrCfg = null;
+            },
+            getCurrentTexture() {
+              if (!hdrConfigured) throw new Error("not configured");
+              return { createView: () => ({}) };
+            },
+          };
+        },
+      };
+      const execHDR = gpuExecMod.createGPUExecutor({
+        canvases: new Map([[1, hdrCanvas]]),
+        getWasmMemory: () => mem,
+        supportsDisplayP3: true,
+        supportsExtendedLinearSRGB: async () => true,
+      });
+      const fbH = makeFakeCB();
+      execHDR.open(9, fbH.cb);
+      await flushMicrotasks();
+      await flushMicrotasks();
+      assert.equal(fbH.async[0].ok, true);
+      writeU64(syncArgDV, 0, 17); writeU64(syncArgDV, 8, 1);
+      assert.equal(execHDR.syncCall(1, syncArgOff, 16, syncOutOff, 128), 0);
+
+      // Invalid pair (RGBA16Float, SRGB) rejected before configure.
+      writeConfigure(17, 5, 1, 0x10, 100, 80, 0);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1);
+
+      // Initial sRGB sets toneMapping: { mode: "standard" }.
+      writeConfigure(17, 3, 1, 0x10, 100, 80, 0);
+      assert.equal(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+      assert.equal(hdrCfg.toneMapping.mode, "standard");
+
+      // HDR format mismatch rolls back to sRGB.
+      hdrCanvasMode = "bad_fmt_16f";
+      writeConfigure(17, 5, 1, 0x10, 100, 80, 2);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1);
+      assert.equal(hdrCfg.colorSpace, "srgb");
+
+      // HDR toneMapping mismatch rolls back to sRGB.
+      hdrCanvasMode = "bad_tone_ext";
+      writeConfigure(17, 5, 1, 0x10, 100, 80, 2);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1);
+      assert.equal(hdrCfg.colorSpace, "srgb");
+
+      // HDR switch succeeds with format="rgba16float", colorSpace="srgb-linear", toneMapping.mode="extended".
+      hdrCanvasMode = "ok";
+      writeConfigure(17, 5, 1, 0x10, 100, 80, 2);
+      assert.equal(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+      assert.equal(hdrCfg.format, "rgba16float");
+      assert.equal(hdrCfg.colorSpace, "srgb-linear");
+      assert.equal(hdrCfg.toneMapping.mode, "extended");
+
+      // Switching back to 8-bit sRGB catches stale toneMapping:"extended" and rolls back to HDR.
+      hdrCanvasMode = "bad_tone_std";
+      writeConfigure(17, 3, 1, 0x10, 100, 80, 0);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1);
+      assert.equal(hdrCfg.colorSpace, "srgb-linear");
+      assert.equal(hdrCfg.toneMapping.mode, "extended");
+
+      // Switching back to 8-bit sRGB catches applied format mismatch and rolls back to HDR.
+      hdrCanvasMode = "bad_fmt_8bit";
+      writeConfigure(17, 3, 1, 0x10, 100, 80, 0);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 1);
+      assert.equal(hdrCfg.format, "rgba16float");
+
+      // Clean switch back to 8-bit sRGB sets toneMapping:"standard".
+      hdrCanvasMode = "ok";
+      writeConfigure(17, 3, 1, 0x10, 100, 80, 0);
+      assert.equal(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
+      assert.equal(hdrCfg.colorSpace, "srgb");
+      assert.equal(hdrCfg.toneMapping.mode, "standard");
+
+      // Failed HDR switch + failed restore verification returns SYNC_CONFIG_RECOVERY_FAILED (2)
+      // and marks the surface unconfigured so CurrentTexture refuses to present mismatched pixels.
+      hdrCanvasMode = "bad_tone_ext";
+      hdrRestoreMismatch = true;
+      writeConfigure(17, 5, 1, 0x10, 100, 80, 2);
+      assert.ok(execHDR.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+      assert.equal(syncOutDV.getUint32(0, true), 2);
+      writeU64(syncArgDV, 0, 17); writeU64(syncArgDV, 8, 999);
+      assert.ok(execHDR.syncCall(5, syncArgOff, 16, syncOutOff, 128) < 0);
+      execHDR.dispose();
     } finally {
       fakeGPU.requestAdapter = prevGPU;
       if (prevOffscreenDesc) {
@@ -3766,10 +3988,26 @@ async function testSurfaceColorSpaceContracts(gpuExecMod, gl2ExecMod, shadersMod
     writeConfigure(30, 2, 1, 0x10, 64, 48, 1);
     assert.equal(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128), 0);
     assert.equal(backingCS, "display-p3");
-    // Unknown colorSpace returns non-fatal SYNC_CONFIG_REJECTED = 1.
-    writeConfigure(30, 2, 1, 0x10, 64, 48, 2);
+    // Invalid (format, colorSpace) pairs, RGBA16Float HDR, and BGRA8Unorm return non-fatal SYNC_CONFIG_REJECTED = 1.
+    writeConfigure(30, 2, 1, 0x10, 64, 48, 2); // invalid pair: RGBA8 + ExtendedLinearSRGB
     assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
     assert.equal(syncOutDV.getUint32(0, true), 1);
+    writeConfigure(30, 5, 1, 0x10, 64, 48, 0); // invalid pair: RGBA16F + SRGB
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1);
+    writeConfigure(30, 5, 1, 0x10, 64, 48, 2); // valid HDR pair unsupported by WebGL2
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1);
+    writeConfigure(30, 3, 1, 0x10, 64, 48, 0); // BGRA8 unsupported by WebGL2 surface
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) >= 4);
+    assert.equal(syncOutDV.getUint32(0, true), 1);
+    // Fatal structural errors still throw (negative code): unknown handle, bad alphaMode, out-of-range size.
+    writeConfigure(9999, 2, 1, 0x10, 64, 48, 0);
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) < 0);
+    writeConfigure(30, 2, 9, 0x10, 64, 48, 0);
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) < 0);
+    writeConfigure(30, 2, 1, 0x10, 0, 48, 0);
+    assert.ok(glExec.syncCall(3, syncArgOff, 36, syncOutOff, 128) < 0);
     glExec.dispose();
   }
 
@@ -4220,6 +4458,7 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     assert.equal(gpuFacade.flush(128, cmd.len - 128, 0, 0), "");
     const callsBeforeInvalid = copyCalls.length;
     const wgpuInvalid = [
+      [[firstBitmap, 10, 0, 0, 0, 2, 1, 0, 0, 0, 1, 1, 1], /unsupported texture color space code: 2/],
       [[firstBitmap, 10, 0, 0, 0, 9, 1, 0, 0, 0, 1, 1, 1], /unsupported texture color space code: 9/],
       [[firstBitmap, 10, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1], /requires premultiplied alpha/],
       [[firstBitmap, 999, 0, 0, 0, 0, 1, 0, 0, 0, 1, 1, 1], /unknown texture handle/],
@@ -4370,6 +4609,7 @@ async function testExternalBitmapExecutors(gpuExecMod, gl2ExecMod, shadersMod) {
     const glInvalid = [
       [[glBitmap, 20, 0, 0, 1, 0, 1, 0, 0, 0, 4, 4, 1], /cannot flip Y/],
       [[glBitmap, 20, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 1], /requires premultiplied alpha/],
+      [[glBitmap, 20, 0, 0, 0, 2, 1, 0, 0, 0, 4, 4, 1], /unsupported texture color space code: 2/],
       [[glBitmap, 20, 0, 0, 0, 7, 1, 0, 0, 0, 4, 4, 1], /unsupported texture color space code: 7/],
       [[glBitmap, 21, 0, 0, 0, 0, 1, 0, 0, 0, 4, 4, 1], /lacks CopyDestination\|RenderAttachment usage/],
       [[glBitmap, 21, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1], /lacks CopyDestination\|RenderAttachment usage/],
@@ -4566,7 +4806,7 @@ async function main() {
     external_orientation_fallback_payload: assertHit(gpuCov, gpuSrc, "external:orientation_fallback_payload", "const fallback = err instanceof OrientationUnsupportedError;", "async function runDecode(reqID, entry, blob, preserveOrientation) {"),
     external_uncaptured_closes_wgpu: assertHit(gpuCov, gpuSrc, "external:uncaptured_closes_wgpu", "\n            if (kind === 1 || kind === 2) closeExternalBitmaps();", "export function createGPUExecutor(opts = {}) {", "closeExternalBitmaps();"),
     external_uncaptured_closes_gl2: assertHit(gpuCov, gpuSrc, "external:uncaptured_closes_gl2", "\n          if (kind === 1 || kind === 2) closeExternalBitmaps();", "async function openWebGL2(gen, reqID, cb, primaryErr, reportGL2Err) {", "closeExternalBitmaps();"),
-    external_copy_bad_color_space: assertHit(gpuCov, gpuSrc, "external:copy_bad_color_space", "if (!COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
+    external_copy_bad_color_space: assertHit(gpuCov, gpuSrc, "external:copy_bad_color_space", "if (!EXTERNAL_BITMAP_COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_copy_unpremultiplied: assertHit(gpuCov, gpuSrc, "external:copy_unpremultiplied", "if (!premultiply) return \"external bitmap upload requires premultiplied alpha\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_copy_bad_usage: assertHit(gpuCov, gpuSrc, "external:copy_bad_usage", "return \"external bitmap destination lacks CopyDestination|RenderAttachment usage\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
     external_copy_bad_format: assertHit(gpuCov, gpuSrc, "external:copy_bad_format", "return \"external bitmap destination must be rgba8unorm\";", "function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {"),
@@ -4688,9 +4928,25 @@ async function main() {
     gpu_cs_rollback_ok: assertHit(gpuCov, gpuSrc, "gpu:cs_rollback_ok", "surf.configured = true;\n      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gpu_cs_recovery_failed: assertHit(gpuCov, gpuSrc, "gpu:cs_recovery_failed", "return writeSyncConfigRejection(\n        outPtr,\n        outCap,\n        SYNC_CONFIG_RECOVERY_FAILED,", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gpu_cs_init_p3_reject: assertHit(gpuCov, gpuSrc, "gpu:cs_init_p3_reject", 'if (wantCS !== "srgb") {\n        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, applyErr);', "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
-    gpu_cs_probe_scope: assertHit(gpuCov, gpuSrc, "gpu:cs_probe_scope", "scopeErr = await dev.popErrorScope();", "async function probeSupportedColorSpaces(dev, fmt, gen) {"),
+    gpu_cs_probe_scope: assertHit(gpuCov, gpuSrc, "gpu:cs_probe_scope", "scopeErr = await dev.popErrorScope();", "async function probeCanvasConfigure(dev, cfg, checkApplied, gen) {"),
+    gpu_hdr_probe_bool: assertHit(gpuCov, gpuSrc, "gpu:hdr_probe_bool", 'if (typeof supportsExtendedLinearSRGB === "boolean") {\n      return supportsExtendedLinearSRGB;', "async function probeExtendedLinearSRGB(dev, gen) {", "return supportsExtendedLinearSRGB;"),
+    gpu_hdr_probe_fn: assertHit(gpuCov, gpuSrc, "gpu:hdr_probe_fn", "return Boolean(await supportsExtendedLinearSRGB(dev));", "async function probeExtendedLinearSRGB(dev, gen) {"),
+    gpu_hdr_probe_fn_catch: assertHit(gpuCov, gpuSrc, "gpu:hdr_probe_fn_catch", "} catch {\n        return false;", "async function probeExtendedLinearSRGB(dev, gen) {", "return false;"),
+    gpu_hdr_probe_canvas: assertHit(gpuCov, gpuSrc, "gpu:hdr_probe_canvas", 'applied.toneMapping.mode === "extended"', "async function probeExtendedLinearSRGB(dev, gen) {"),
+    gpu_hdr_caps_append: assertHit(gpuCov, gpuSrc, "gpu:hdr_caps_append", "fmts.push(FORMAT_RGBA16FLOAT);", "function handleSyncSurfaceCaps(argDV, outPtr, outCap) {"),
+    gpu_hdr_invalid_pair: assertHit(gpuCov, gpuSrc, "gpu:hdr_invalid_pair", "if (!wantCS || !isValidSurfaceColorPair(format, colorSpace)) {\n      const msg = `unsupported surface format/colorSpace pair: format=${format} colorSpace=${colorSpace}`;\n      return rejectSurfaceConfig(surf, outPtr, outCap, msg);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {", "return rejectSurfaceConfig(surf, outPtr, outCap, msg);"),
+    gpu_hdr_unsupported_cap: assertHit(gpuCov, gpuSrc, "gpu:hdr_unsupported_cap", "if (!capSupported) {\n      const msg = `surface color space ${wantCS} is unsupported on this browser`;\n      return rejectSurfaceConfig(surf, outPtr, outCap, msg);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {", "return rejectSurfaceConfig(surf, outPtr, outCap, msg);"),
+    gpu_hdr_tone_extended: assertHit(gpuCov, gpuSrc, "gpu:hdr_tone_extended", 'const wantToneMode = colorSpace === COLOR_SPACE_EXTENDED_LINEAR_SRGB ? "extended" : "standard";', "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gpu_hdr_verify_fmt_16f: assertHit(gpuCov, gpuSrc, "gpu:hdr_verify_fmt_16f", 'if (wantFmt === "rgba16float") {\n      if (applied.format !== wantFmt) {\n        return `applied format ${String(applied.format)} != ${wantFmt}`;', "function verifyConfiguredSurface(ctx, wantFmt, wantCS, wantToneMode) {", "return `applied format ${String(applied.format)} != ${wantFmt}`;"),
+    gpu_hdr_verify_fmt_8bit: assertHit(gpuCov, gpuSrc, "gpu:hdr_verify_fmt_8bit", "else if (applied.format !== undefined && applied.format !== wantFmt) {\n      return `applied format ${String(applied.format)} != ${wantFmt}`;", "function verifyConfiguredSurface(ctx, wantFmt, wantCS, wantToneMode) {", "return `applied format ${String(applied.format)} != ${wantFmt}`;"),
+    gpu_hdr_verify_tone_ext: assertHit(gpuCov, gpuSrc, "gpu:hdr_verify_tone_ext", 'if (wantToneMode !== "standard") {\n      if (appliedToneMode !== wantToneMode) {\n        return `applied toneMapping.mode ${String(appliedToneMode)} != ${wantToneMode}`;', "function verifyConfiguredSurface(ctx, wantFmt, wantCS, wantToneMode) {", "return `applied toneMapping.mode ${String(appliedToneMode)} != ${wantToneMode}`;"),
+    gpu_hdr_verify_tone_std: assertHit(gpuCov, gpuSrc, "gpu:hdr_verify_tone_std", 'else if (appliedToneMode !== undefined && appliedToneMode !== "standard") {\n      return `applied toneMapping.mode ${String(appliedToneMode)} != standard`;', "function verifyConfiguredSurface(ctx, wantFmt, wantCS, wantToneMode) {", "return `applied toneMapping.mode ${String(appliedToneMode)} != standard`;"),
+    gpu_hdr_restore_verify_fail: assertHit(gpuCov, gpuSrc, "gpu:hdr_restore_verify_fail", 'if (restoreErr !== "") {\n        throw new Error(restoreErr);', "function handleSyncConfigureSurface(argDV, outPtr, outCap) {", "throw new Error(restoreErr);"),
     gl2_cs_readback_reject: assertHit(gl2Cov, gl2Src, "gl2:cs_readback_reject", "return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, csErr);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gl2_cs_recovery_failed: assertHit(gl2Cov, gl2Src, "gl2:cs_recovery_failed", "surf.configured = false;\n          return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED,", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gl2_hdr_invalid_pair: assertHit(gl2Cov, gl2Src, "gl2:hdr_invalid_pair", "if (!isValidSurfaceColorPair(format, colorSpace)) {\n      const msg = `invalid webgl2 surface format/colorSpace pair: format=${format} colorSpace=${colorSpace}`;\n      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {", "return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);"),
+    gl2_hdr_reject_rgba16f: assertHit(gl2Cov, gl2Src, "gl2:hdr_reject_rgba16f", '"webgl2 surface does not support rgba16float HDR presentation"', "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
+    gl2_hdr_reject_non_rgba8: assertHit(gl2Cov, gl2Src, "gl2:hdr_reject_non_rgba8", "`webgl2 surface supports only rgba8unorm, got format ${format}`", "function handleSyncConfigureSurface(argDV, outPtr, outCap) {"),
     gl2_cs_probe_p3: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_p3", "return [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3];", "function probeWebGL2ColorSpaces(glCtx) {"),
     gl2_cs_probe_fn: assertHit(gl2Cov, gl2Src, "gl2:cs_probe_fn", 'if (typeof supportsDisplayP3 === "function") {', "function probeWebGL2ColorSpaces(glCtx) {"),
     gpu_rgba16float_map: assertHit(gpuCov, gpuSrc, "gpu:rgba16float_map", "const fmt = TEXTURE_FORMAT[code];", "function mapTextureFormat(code) {"),

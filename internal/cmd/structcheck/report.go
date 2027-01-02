@@ -120,6 +120,9 @@ func analyzeTestCandidates(ctx context.Context, repoRoot, baseSHA string, candid
 		parsed = append(parsed, pc)
 	}
 	comparePackageTestHygiene(repoRoot, parsed, rep)
+	if err := checkDuplicateTopLevelTests(repoRoot, parsed, rep); err != nil {
+		return err
+	}
 	return nil
 }
 

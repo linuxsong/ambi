@@ -19,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -488,7 +489,9 @@ func (c *managerConfig) installPackage(ctx context.Context, pkg nativedeps.Packa
 		defer wsRoot.Close()
 
 		if existingRoot, found, checkErr := openExistingNoSymlinkSubdir(wsRoot, installSubdir); checkErr != nil {
-			return checkErr
+			if !c.Force || !errors.Is(checkErr, os.ErrPermission) {
+				return checkErr
+			}
 		} else if found {
 			verifyErr := nativedeps.VerifyRootDirectory(pkg, existingRoot)
 			_ = existingRoot.Close()
@@ -547,7 +550,9 @@ func (c *managerConfig) installPackage(ctx context.Context, pkg nativedeps.Packa
 	// Double-check after acquiring the component lock so concurrent installs
 	// do not duplicate work once the winner has published atomically.
 	if existingRoot, found, checkErr := openExistingNoSymlinkSubdir(wsRoot, installSubdir); checkErr != nil {
-		return checkErr
+		if !c.Force || !errors.Is(checkErr, os.ErrPermission) {
+			return checkErr
+		}
 	} else if found {
 		verifyErr := nativedeps.VerifyRootDirectory(pkg, existingRoot)
 		_ = existingRoot.Close()
@@ -875,6 +880,10 @@ func (c *managerConfig) downloadPackage(ctx context.Context, pkg nativedeps.Pack
 }
 
 func checkExistingOutputFile(outDir, relSubdir, fileName string, src nativedeps.Source) (bool, error) {
+	cleanName, err := validateSingleEntryName(fileName)
+	if err != nil {
+		return false, err
+	}
 	info, err := os.Stat(outDir)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -896,7 +905,7 @@ func checkExistingOutputFile(outDir, relSubdir, fileName string, src nativedeps.
 	}
 	defer subRoot.Close()
 
-	fi, err := subRoot.Lstat(fileName)
+	fi, err := subRoot.Lstat(cleanName)
 	if errors.Is(err, os.ErrNotExist) {
 		return false, nil
 	}
@@ -904,7 +913,7 @@ func checkExistingOutputFile(outDir, relSubdir, fileName string, src nativedeps.
 		return false, err
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return false, fmt.Errorf("refusing symlink output file %q", path.Join(relSubdir, fileName))
+		return false, fmt.Errorf("refusing symlink output file %q", path.Join(relSubdir, cleanName))
 	}
 	if !fi.Mode().IsRegular() {
 		return false, nil
@@ -912,7 +921,7 @@ func checkExistingOutputFile(outDir, relSubdir, fileName string, src nativedeps.
 	if src.Size > 0 && fi.Size() != src.Size {
 		return false, nil
 	}
-	f, err := subRoot.Open(fileName)
+	f, err := subRoot.Open(cleanName)
 	if err != nil {
 		return false, nil
 	}
@@ -931,12 +940,16 @@ func (c *managerConfig) fromCandidates(pkg nativedeps.Package, fileName string) 
 	if err != nil {
 		return nil, fmt.Errorf("-from %q: %w", c.FromPath, err)
 	}
+	base := c.FromPath
+	if resolved, rerr := filepath.EvalSymlinks(c.FromPath); rerr == nil {
+		base = resolved
+	}
 	if !info.IsDir() {
-		return []string{c.FromPath}, nil
+		return []string{base}, nil
 	}
 	return []string{
-		filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
-		filepath.Join(c.FromPath, fileName),
+		filepath.Join(base, pkg.Component, pkg.Version, fileName),
+		filepath.Join(base, fileName),
 	}, nil
 }
 
@@ -1015,6 +1028,9 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	cachePath := filepath.Join(c.CacheDir, pkg.Component, pkg.Version, cleanName)
 	in, err := cacheSubRoot.Open(cleanName)
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			c.removeUnusableCacheEntry(cacheSubRoot, pkg, cleanName, cachePath, fi, fromPaths, err)
+		}
 		return nil, 0, "", false, nil
 	}
 	f, n, snapErr := copyOpenFileToVerifiedSnapshot(in, fi, cachePath, src, snapRoot, snapName)
@@ -1025,24 +1041,134 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	if !errors.Is(snapErr, errSourceCorrupt) {
 		return nil, 0, "", false, nil
 	}
-	if c.aliasesFromPath(c.CacheDir, pkg, cleanName) || matchesAnyPathFileInfo(fi, fromPaths...) {
-		return nil, 0, "", false, nil
-	}
-	// Re-check identity before warning so a concurrently installed replacement
-	// inode is neither logged as corrupt nor deleted.
-	if _, same, checkErr := verifySameRegularFileInRoot(cacheSubRoot, cleanName, fi); checkErr != nil || !same {
-		return nil, 0, "", false, nil
-	}
-	c.warnf("ambi-dependencies: removing corrupt cache %s: %v", cachePath, snapErr)
-	if rmErr := removeCorruptCacheFileInRoot(cacheSubRoot, cleanName, fi); rmErr != nil {
-		c.warnf("ambi-dependencies: failed to remove corrupt cache %s: %v", cachePath, rmErr)
-	}
+	c.removeUnusableCacheEntry(cacheSubRoot, pkg, cleanName, cachePath, fi, fromPaths, snapErr)
 	return nil, 0, "", false, nil
 }
 
-// aliasesFromPath reports whether any existing directory along baseDir/<comp>/<ver>
-// or the target file itself refers to the same filesystem entry as c.FromPath
-// or its derived candidates (checked via os.SameFile).
+func (c *managerConfig) removeUnusableCacheEntry(cacheSubRoot *os.Root, pkg nativedeps.Package, cleanName, cachePath string, expectedFI os.FileInfo, fromPaths []string, reason error) {
+	if c.aliasesFromPath(c.CacheDir, pkg, cleanName) || matchesAnyPathFileInfo(expectedFI, fromPaths...) {
+		return
+	}
+	// Re-check identity before warning so a concurrently installed replacement
+	// inode is neither logged as corrupt nor deleted.
+	if _, same, checkErr := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); checkErr != nil || !same {
+		return
+	}
+	c.warnf("ambi-dependencies: removing corrupt cache %s: %v", cachePath, reason)
+	if rmErr := removeCorruptCacheFileInRoot(cacheSubRoot, cleanName, expectedFI); rmErr != nil {
+		c.warnf("ambi-dependencies: failed to remove corrupt cache %s: %v", cachePath, rmErr)
+	}
+}
+
+func trimTrailingPathSeparators(p string) string {
+	volLen := len(filepath.VolumeName(p))
+	for len(p) > volLen+1 && os.IsPathSeparator(p[len(p)-1]) {
+		p = p[:len(p)-1]
+	}
+	return p
+}
+
+func splitLastRawPathSegment(p string) (parent, seg string, ok bool) {
+	volLen := len(filepath.VolumeName(p))
+	p = trimTrailingPathSeparators(p)
+	if len(p) <= volLen {
+		return "", "", false
+	}
+	if len(p) == volLen+1 && os.IsPathSeparator(p[volLen]) {
+		return "", "", false
+	}
+	for i := len(p) - 1; i >= volLen; i-- {
+		if os.IsPathSeparator(p[i]) {
+			if i == volLen {
+				return p[:i+1], p[i+1:], true
+			}
+			return trimTrailingPathSeparators(p[:i]), p[i+1:], true
+		}
+	}
+	return "", "", false
+}
+
+// resolveCanonicalPath resolves p to an absolute canonical path without first
+// applying lexical Clean/Join (which would collapse "symlink/.." before OS
+// symlink evaluation). It locates the longest existing prefix, evaluates its
+// symlinks and absolute path, and re-attaches any non-existent trailing segments.
+func resolveCanonicalPath(p string) (string, bool) {
+	if p == "" {
+		return "", false
+	}
+	cur := p
+	if !filepath.IsAbs(cur) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", false
+		}
+		cur = wd + string(filepath.Separator) + cur
+	}
+	cur = trimTrailingPathSeparators(cur)
+
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			absPrefix, absErr := filepath.Abs(resolved)
+			if absErr != nil {
+				return "", false
+			}
+			if len(tail) == 0 {
+				return absPrefix, true
+			}
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, absPrefix)
+			for _, seg := range slices.Backward(tail) {
+				parts = append(parts, seg)
+			}
+			return filepath.Join(parts...), true
+		}
+		parent, seg, ok := splitLastRawPathSegment(cur)
+		if !ok {
+			return "", false
+		}
+		tail = append(tail, seg)
+		cur = parent
+	}
+}
+
+func isSameOrWithinDir(candidate, dir string) bool {
+	if candidate == "" || dir == "" {
+		return false
+	}
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func resolveExistingCanonicalDir(dirPath string) (string, bool) {
+	info, err := os.Stat(dirPath)
+	if err != nil || !info.IsDir() {
+		return "", false
+	}
+	return resolveCanonicalPath(dirPath)
+}
+
+func matchesAnyProtectedDir(candidates, protectedDirs []string) bool {
+	for _, cand := range candidates {
+		for _, dir := range protectedDirs {
+			if isSameOrWithinDir(cand, dir) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// aliasesFromPath reports whether writing under baseDir for (pkg, fileName)
+// would create or modify anything inside c.FromPath (including descendant
+// non-existent subtrees, symlinked -from/<comp>/<ver> dirs, raw "symlink/.."
+// paths, or hardlinked target files).
 func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, fileName string) bool {
 	if c.FromPath == "" || baseDir == "" {
 		return false
@@ -1051,25 +1177,44 @@ func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, 
 	if err != nil {
 		return false
 	}
-	compDir := filepath.Join(baseDir, pkg.Component)
-	verDir := filepath.Join(compDir, pkg.Version)
-	targetFile := filepath.Join(verDir, fileName)
-
-	if fromFI.IsDir() {
-		if matchesAnyPathFileInfo(fromFI, baseDir, compDir, verDir) {
-			return true
-		}
-		targetFI, terr := os.Stat(targetFile)
-		if terr != nil {
-			return false
-		}
-		return matchesAnyPathFileInfo(
-			targetFI,
-			filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
-			filepath.Join(c.FromPath, fileName),
-		)
+	canonFrom, ok := resolveCanonicalPath(c.FromPath)
+	if !ok {
+		return false
 	}
-	return matchesAnyPathFileInfo(fromFI, targetFile)
+	canonBase, ok := resolveCanonicalPath(baseDir)
+	if !ok {
+		return false
+	}
+	compPath := filepath.Join(canonBase, pkg.Component)
+	verPath := filepath.Join(compPath, pkg.Version)
+	targetPath := filepath.Join(verPath, fileName)
+	canonComp, _ := resolveCanonicalPath(compPath)
+	canonVer, _ := resolveCanonicalPath(verPath)
+	canonTarget, _ := resolveCanonicalPath(targetPath)
+
+	if !fromFI.IsDir() {
+		return (canonTarget != "" && canonTarget == canonFrom) || matchesAnyPathFileInfo(fromFI, targetPath)
+	}
+
+	protectedDirs := []string{canonFrom}
+	if canonFromComp, exists := resolveExistingCanonicalDir(filepath.Join(canonFrom, pkg.Component)); exists {
+		protectedDirs = append(protectedDirs, canonFromComp)
+	}
+	if canonFromVer, exists := resolveExistingCanonicalDir(filepath.Join(canonFrom, pkg.Component, pkg.Version)); exists {
+		protectedDirs = append(protectedDirs, canonFromVer)
+	}
+	if matchesAnyProtectedDir([]string{canonBase, canonComp, canonVer, canonTarget}, protectedDirs) {
+		return true
+	}
+	targetFI, terr := os.Stat(targetPath)
+	if terr != nil {
+		return false
+	}
+	return matchesAnyPathFileInfo(
+		targetFI,
+		filepath.Join(canonFrom, pkg.Component, pkg.Version, fileName),
+		filepath.Join(canonFrom, fileName),
+	)
 }
 
 func matchesAnyPathFileInfo(target os.FileInfo, paths ...string) bool {
@@ -1082,11 +1227,17 @@ func matchesAnyPathFileInfo(target os.FileInfo, paths ...string) bool {
 }
 
 func isSameRegularFile(expected, actual os.FileInfo) bool {
-	return actual.Mode()&os.ModeSymlink == 0 && actual.Mode().IsRegular() && os.SameFile(expected, actual)
+	if actual.Mode()&os.ModeSymlink != 0 || !actual.Mode().IsRegular() {
+		return false
+	}
+	return runtime.GOOS == "js" || os.SameFile(expected, actual)
 }
 
 func isSameDirectory(expected, actual os.FileInfo) bool {
-	return actual.Mode()&os.ModeSymlink == 0 && actual.IsDir() && os.SameFile(expected, actual)
+	if actual.Mode()&os.ModeSymlink != 0 || !actual.IsDir() {
+		return false
+	}
+	return runtime.GOOS == "js" || os.SameFile(expected, actual)
 }
 
 func verifySameRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.FileInfo) (os.FileInfo, bool, error) {
@@ -1103,11 +1254,51 @@ func verifySameRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.
 	return curFI, true, nil
 }
 
+func ensureCacheDirWritableInRoot(cacheSubRoot *os.Root) error {
+	dotFI, err := cacheSubRoot.Stat(".")
+	if err != nil {
+		return err
+	}
+	if dotFI.Mode().Perm()&0o200 != 0 {
+		return os.ErrPermission
+	}
+	return cacheSubRoot.Chmod(".", dotFI.Mode().Perm()|0o700)
+}
+
+func unlockAndRetryRemoveCacheFile(cacheSubRoot *os.Root, cleanName string, expectedFI os.FileInfo) (done bool, chmodErr, finalErr error) {
+	if err := chmodReadOnlyRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil {
+		_, same, verr := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI)
+		if verr != nil {
+			return true, nil, verr
+		}
+		if !same {
+			return true, nil, nil
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			return true, nil, err
+		}
+		return false, err, nil
+	}
+	if _, same, err := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
+		return true, nil, err
+	}
+	retryErr := removeInRootFn(cacheSubRoot, cleanName)
+	if retryErr == nil || errors.Is(retryErr, os.ErrNotExist) {
+		return true, nil, nil
+	}
+	if !errors.Is(retryErr, os.ErrPermission) {
+		return true, nil, retryErr
+	}
+	return false, nil, nil
+}
+
 // removeCorruptCacheFileInRoot removes a single corrupt regular cache file
 // inside cacheSubRoot only while it still matches expectedFI (same inode,
-// non-symlink regular file). It never calls RemoveAll and re-verifies identity
-// before every permission unlock or Remove retry so a concurrently written
-// replacement inode is never deleted.
+// non-symlink regular file). CacheDir is a best-effort volatile cache without
+// a cross-process lock: concurrent writers publish via atomic rename, and this
+// helper never calls RemoveAll and re-verifies Lstat + os.SameFile before
+// every unlock or Remove retry so a concurrently installed replacement inode
+// is never deleted.
 func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string, expectedFI os.FileInfo) error {
 	cleanName, err := validateSingleEntryName(fileName)
 	if err != nil {
@@ -1129,27 +1320,20 @@ func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string, expect
 	if err != nil || !same {
 		return err
 	}
+	var fileChmodErr error
 	if curFI.Mode().Perm()&0o200 == 0 {
-		if chmodErr := chmodReadOnlyRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); chmodErr != nil {
-			return chmodErr
-		}
-		if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
-			return err
-		}
-		retryErr := removeInRootFn(cacheSubRoot, cleanName)
-		if retryErr == nil || errors.Is(retryErr, os.ErrNotExist) {
-			return nil
-		}
-		if !errors.Is(retryErr, os.ErrPermission) {
+		retryDone, chmodErr, retryErr := unlockAndRetryRemoveCacheFile(cacheSubRoot, cleanName, expectedFI)
+		if retryDone {
 			return retryErr
 		}
+		fileChmodErr = chmodErr
 	}
 
 	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
 		return err
 	}
-	if chmodErr := cacheSubRoot.Chmod(".", 0o700); chmodErr != nil {
-		return rmErr
+	if dirChmodErr := ensureCacheDirWritableInRoot(cacheSubRoot); dirChmodErr != nil {
+		return errors.Join(rmErr, fileChmodErr, dirChmodErr)
 	}
 	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
 		return err
@@ -1602,6 +1786,7 @@ var (
 	swapDirsFn         = swapDirsAtomic
 	renameWithinRootFn = func(r *os.Root, oldname, newname string) error { return r.Rename(oldname, newname) }
 	removeInRootFn     = func(r *os.Root, name string) error { return r.Remove(name) }
+	removeAllInRootFn  = func(r *os.Root, name string) error { return r.RemoveAll(name) }
 )
 
 // validateSingleEntryName ensures name is a literal single directory entry with
@@ -1672,49 +1857,120 @@ func chmodReadOnlyRegularFileInRoot(root *os.Root, cleanName string, expectedFI 
 	return nil
 }
 
-// openWritableSubdirInRoot opens cleanName inside parent pinned to expectedFI
-// and restores 0o700 owner permissions on the opened directory handle when
-// needed. When OpenRoot fails with os.ErrPermission (e.g. a 0o000 directory),
-// it re-verifies identity via Lstat, restores 0o700 via parent.Chmod inside
-// *os.Root, and re-opens with os.SameFile verification. All operations stay
-// confined inside *os.Root under the single-writer component lock trust model.
-func openWritableSubdirInRoot(parent *os.Root, cleanName string, expectedFI os.FileInfo) (*os.Root, error) {
-	childRoot, err := parent.OpenRoot(cleanName)
+// chmodOpenDirectory opens cleanName via parent.Open, confirms via f.Stat
+// (fstat(fd), which does not require +x) and isSameDirectory that the fd still
+// refers to expectedFI, and applies f.Chmod(0o700) (fchmod(fd), zero symlink
+// traversal). Returns done=false when Open fails with os.ErrPermission (e.g. a
+// 0o000 or 0o111 directory) so the caller can fall back to Lstat+Chmod.
+func chmodOpenDirectory(parent *os.Root, cleanName string, expectedFI os.FileInfo) (bool, error) {
+	f, err := parent.Open(cleanName)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return true, nil
 		}
-		if !errors.Is(err, os.ErrPermission) {
-			return nil, err
+		if errors.Is(err, os.ErrPermission) {
+			return false, nil
 		}
-		curFI, lerr := parent.Lstat(cleanName)
-		if errors.Is(lerr, os.ErrNotExist) {
-			return nil, nil
-		}
-		if lerr != nil {
-			return nil, lerr
-		}
-		if !isSameDirectory(expectedFI, curFI) {
-			return nil, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
-		}
-		if chmodErr := parent.Chmod(cleanName, 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
-			return nil, chmodErr
-		}
-		childRoot, err = parent.OpenRoot(cleanName)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
-		}
-		if err != nil {
-			return nil, err
+		return true, err
+	}
+	defer f.Close()
+	fstat, serr := f.Stat()
+	if serr != nil {
+		return true, serr
+	}
+	if !isSameDirectory(expectedFI, fstat) {
+		return true, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
+	}
+	return true, f.Chmod(0o700)
+}
+
+func chmodDirectoryForOpenInRoot(parent *os.Root, cleanName string, expectedFI os.FileInfo) error {
+	if runtime.GOOS != "windows" {
+		if done, err := chmodOpenDirectory(parent, cleanName, expectedFI); done {
+			return err
 		}
 	}
+	curFI, lerr := parent.Lstat(cleanName)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return nil
+	}
+	if lerr != nil {
+		return lerr
+	}
+	if !isSameDirectory(expectedFI, curFI) {
+		return fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
+	}
+	if chmodErr := parent.Chmod(cleanName, 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+		return chmodErr
+	}
+	return nil
+}
+
+func reopenUnlockedSubdirInRoot(parent *os.Root, cleanName string, expectedFI os.FileInfo) (*os.Root, error) {
+	if err := chmodDirectoryForOpenInRoot(parent, cleanName, expectedFI); err != nil {
+		return nil, err
+	}
+	childRoot, err := parent.OpenRoot(cleanName)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 	dotFI, serr := childRoot.Stat(".")
-	if serr != nil || (runtime.GOOS != "js" && !os.SameFile(expectedFI, dotFI)) {
+	if serr != nil {
+		_ = childRoot.Close()
+		return nil, serr
+	}
+	if !isSameDirectory(expectedFI, dotFI) {
+		_ = childRoot.Close()
+		return nil, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
+	}
+	return childRoot, nil
+}
+
+// openWritableSubdirInRoot opens cleanName inside parent pinned to expectedFI
+// and restores 0o700 owner permissions on the opened directory handle when
+// needed. On Unix, directories lacking +x (such as 0o444 or 0o600) can be
+// opened by OpenRoot (+r only) but fail Stat(".") with EACCES; they are
+// unlocked via fd-pinned parent.Open + f.Stat + f.Chmod(0o700) first. Only
+// when Open also fails with os.ErrPermission (e.g. 0o000/0o111) or on Windows
+// does it fall back to Lstat + parent.Chmod inside *os.Root. All operations
+// remain confined to *os.Root under the single-writer component lock model.
+func openWritableSubdirInRoot(parent *os.Root, cleanName string, expectedFI os.FileInfo) (*os.Root, error) {
+	if runtime.GOOS != "windows" && expectedFI.Mode().Perm()&0o100 == 0 {
+		return reopenUnlockedSubdirInRoot(parent, cleanName, expectedFI)
+	}
+	childRoot, err := parent.OpenRoot(cleanName)
+	if errors.Is(err, os.ErrPermission) {
+		return reopenUnlockedSubdirInRoot(parent, cleanName, expectedFI)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	dotFI, serr := childRoot.Stat(".")
+	if errors.Is(serr, os.ErrPermission) {
+		_ = childRoot.Close()
+		return reopenUnlockedSubdirInRoot(parent, cleanName, expectedFI)
+	}
+	if serr != nil {
+		_ = childRoot.Close()
+		return nil, serr
+	}
+	if !isSameDirectory(expectedFI, dotFI) {
 		_ = childRoot.Close()
 		return nil, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
 	}
 	if dotFI.Mode().Perm()&0o700 != 0o700 {
-		if chmodErr := childRoot.Chmod(".", 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+		chmodErr := childRoot.Chmod(".", 0o700)
+		if errors.Is(chmodErr, os.ErrPermission) {
+			_ = childRoot.Close()
+			return reopenUnlockedSubdirInRoot(parent, cleanName, expectedFI)
+		}
+		if chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
 			_ = childRoot.Close()
 			return nil, chmodErr
 		}
@@ -1733,14 +1989,14 @@ func removeAllWritableInRoot(parent *os.Root, name string) error {
 	if err != nil {
 		return fmt.Errorf("invalid removal target %q", name)
 	}
-	err = parent.RemoveAll(cleanName)
+	err = removeAllInRootFn(parent, cleanName)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if unlockErr := makeWritableInRoot(parent, cleanName); unlockErr != nil {
 		return unlockErr
 	}
-	if retryErr := parent.RemoveAll(cleanName); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
+	if retryErr := removeAllInRootFn(parent, cleanName); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
 		return retryErr
 	}
 	return nil
@@ -1791,22 +2047,23 @@ func makeWritableInRoot(parent *os.Root, name string) error {
 }
 
 func publishPackageAtomically(compRoot *os.Root, targetDirName string, stageRoot *os.Root, pkg nativedeps.Package) error {
-	if _, parts, err := validateRelativeSubpath(targetDirName); err != nil || len(parts) != 1 {
+	cleanTarget, err := validateSingleEntryName(targetDirName)
+	if err != nil {
 		return fmt.Errorf("invalid target component directory %q", targetDirName)
 	}
-	if existingFI, lerr := compRoot.Lstat(targetDirName); lerr == nil {
+	if existingFI, lerr := compRoot.Lstat(cleanTarget); lerr == nil {
 		if existingFI.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("refusing symlink target directory %q", targetDirName)
+			return fmt.Errorf("refusing symlink target directory %q", cleanTarget)
 		}
 		if !existingFI.IsDir() {
-			return fmt.Errorf("target path %q exists and is not a directory", targetDirName)
+			return fmt.Errorf("target path %q exists and is not a directory", cleanTarget)
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
 		return lerr
 	}
 
 	// Stage the complete new package on the destination filesystem before swapping.
-	stagingName := ".staging-" + targetDirName + "-" + randomHexSuffix()
+	stagingName := ".staging-" + cleanTarget + "-" + randomHexSuffix()
 	if err := compRoot.Mkdir(stagingName, 0o755); err != nil {
 		return err
 	}
@@ -1839,12 +2096,12 @@ func publishPackageAtomically(compRoot *os.Root, targetDirName string, stageRoot
 		return err
 	}
 
-	// Atomically promote stagingName into targetDirName with zero empty-window
+	// Atomically promote stagingName into cleanTarget with zero empty-window
 	// downtime via RENAME_SWAP / RENAME_EXCHANGE where supported, falling back
 	// to verified backup-and-rollback promotion on platforms/FS without exchange.
-	_, lerr := compRoot.Lstat(targetDirName)
+	_, lerr := compRoot.Lstat(cleanTarget)
 	if errors.Is(lerr, os.ErrNotExist) {
-		if err := renameWithinRootFn(compRoot, stagingName, targetDirName); err != nil {
+		if err := renameWithinRootFn(compRoot, stagingName, cleanTarget); err != nil {
 			return err
 		}
 		keepStaging = true
@@ -1854,27 +2111,27 @@ func publishPackageAtomically(compRoot *os.Root, targetDirName string, stageRoot
 		return lerr
 	}
 
-	swapped, swapErr := swapDirsFn(compRoot, stagingName, targetDirName)
+	swapped, swapErr := swapDirsFn(compRoot, stagingName, cleanTarget)
 	if swapErr == nil && swapped {
 		// stagingName now holds the replaced directory; remove it explicitly.
 		keepStaging = true
 		return removeAllWritableInRoot(compRoot, stagingName)
 	}
 	if !errors.Is(swapErr, errAtomicSwapUnsupported) {
-		return fmt.Errorf("atomic directory exchange %q: %w", targetDirName, swapErr)
+		return fmt.Errorf("atomic directory exchange %q: %w", cleanTarget, swapErr)
 	}
 
 	// Two-step fallback under the component lock for Windows / non-exchange FS:
 	// if aborted between rename steps, recoverInterruptedPackageBackup restores the unique backup.
-	backupName := ".backup-" + targetDirName + "-" + randomHexSuffix()
-	if err := renameWithinRootFn(compRoot, targetDirName, backupName); err != nil {
-		return fmt.Errorf("cannot safely replace %q (existing directory preserved): %w", targetDirName, err)
+	backupName := ".backup-" + cleanTarget + "-" + randomHexSuffix()
+	if err := renameWithinRootFn(compRoot, cleanTarget, backupName); err != nil {
+		return fmt.Errorf("cannot safely replace %q (existing directory preserved): %w", cleanTarget, err)
 	}
-	if err := renameWithinRootFn(compRoot, stagingName, targetDirName); err != nil {
-		if rbErr := renameWithinRootFn(compRoot, backupName, targetDirName); rbErr != nil {
-			return fmt.Errorf("promote %q failed (%w); rollback of %q also failed (%v)", targetDirName, err, backupName, rbErr)
+	if err := renameWithinRootFn(compRoot, stagingName, cleanTarget); err != nil {
+		if rbErr := renameWithinRootFn(compRoot, backupName, cleanTarget); rbErr != nil {
+			return fmt.Errorf("promote %q failed (%w); rollback of %q also failed (%w)", cleanTarget, err, backupName, rbErr)
 		}
-		return fmt.Errorf("promote %q failed (existing directory restored): %w", targetDirName, err)
+		return fmt.Errorf("promote %q failed (existing directory restored): %w", cleanTarget, err)
 	}
 	keepStaging = true
 	if rmErr := removeAllWritableInRoot(compRoot, backupName); rmErr != nil {
@@ -1945,8 +2202,12 @@ func copyFileBetweenRoots(srcRoot, dstRoot *os.Root, f nativedeps.File, mode os.
 }
 
 func writeReaderToRootVerified(dirRoot *os.Root, fileName string, src io.Reader, wantSHA256 string, wantSize int64, mode os.FileMode) error {
+	cleanName, err := validateSingleEntryName(fileName)
+	if err != nil {
+		return err
+	}
 	if wantSize > maxArchiveDownloadBytes {
-		return fmt.Errorf("%w: file %q size %d exceeds limit %d", errArchiveLimit, fileName, wantSize, maxArchiveDownloadBytes)
+		return fmt.Errorf("%w: file %q size %d exceeds limit %d", errArchiveLimit, cleanName, wantSize, maxArchiveDownloadBytes)
 	}
 	tmpName := ".tmp-install-" + randomHexSuffix()
 	tmp, err := dirRoot.OpenFile(tmpName, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
@@ -1970,17 +2231,17 @@ func writeReaderToRootVerified(dirRoot *os.Root, fileName string, src io.Reader,
 	}
 	if n > limit {
 		cleanup()
-		return fmt.Errorf("%w: %q exceeded size limit %d", errArchiveLimit, fileName, limit)
+		return fmt.Errorf("%w: %q exceeded size limit %d", errArchiveLimit, cleanName, limit)
 	}
 	if wantSize > 0 && n != wantSize {
 		cleanup()
-		return fmt.Errorf("%q size mismatch: expected %d, got %d", fileName, wantSize, n)
+		return fmt.Errorf("%q size mismatch: expected %d, got %d", cleanName, wantSize, n)
 	}
 	if wantSHA256 != "" {
 		got := hex.EncodeToString(h.Sum(nil))
 		if !strings.EqualFold(got, wantSHA256) {
 			cleanup()
-			return fmt.Errorf("%q SHA-256 mismatch: expected %s, got %s", fileName, wantSHA256, got)
+			return fmt.Errorf("%q SHA-256 mismatch: expected %s, got %s", cleanName, wantSHA256, got)
 		}
 	}
 	if err := tmp.Chmod(mode); err != nil {
@@ -1995,14 +2256,14 @@ func writeReaderToRootVerified(dirRoot *os.Root, fileName string, src io.Reader,
 	if wantSHA256 != "" {
 		if _, err := nativedeps.VerifyReader(tmp, wantSHA256, wantSize); err != nil {
 			cleanup()
-			return fmt.Errorf("destination verify %q: %w", fileName, err)
+			return fmt.Errorf("destination verify %q: %w", cleanName, err)
 		}
 	}
 	if err := tmp.Close(); err != nil {
 		_ = dirRoot.Remove(tmpName)
 		return err
 	}
-	if err := replaceRegularFileInRoot(dirRoot, tmpName, fileName); err != nil {
+	if err := replaceRegularFileInRoot(dirRoot, tmpName, cleanName); err != nil {
 		_ = dirRoot.Remove(tmpName)
 		return err
 	}
@@ -2052,7 +2313,7 @@ func replaceRegularFileInRoot(dirRoot *os.Root, tmpName, fileName string) error 
 		return renameErr
 	}
 	if chmodErr := chmodReadOnlyRegularFileInRoot(dirRoot, cleanName, fi); chmodErr != nil {
-		return renameErr
+		return errors.Join(renameErr, chmodErr)
 	}
 	return renameWithinRootFn(dirRoot, tmpName, cleanName)
 }

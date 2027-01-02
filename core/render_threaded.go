@@ -621,6 +621,12 @@ func (exec *threadedRenderExecutor) beginExecWait(h *realAppHost) {
 
 func (exec *threadedRenderExecutor) endExecWait(h *realAppHost, completed bool) {
 	exec.uiWaitDepth--
+	signalDone := false
+	if h != nil {
+		defer func() {
+			h.endSyncWaitWithStatus(completed && signalDone)
+		}()
+	}
 	if exec.uiWaitDepth > 0 {
 		exec.signalWake()
 	} else if exec.destroyAbandoned {
@@ -637,9 +643,7 @@ func (exec *threadedRenderExecutor) endExecWait(h *realAppHost, completed bool) 
 		}
 		exec.closeSignalOnce()
 	}
-	if h != nil {
-		h.endSyncWaitWithStatus(completed)
-	}
+	signalDone = true
 }
 
 func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindowHost, targetGen uint64) {
@@ -831,11 +835,22 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	defer func() {
 		waitPanic = mergePanic(waitPanic, recover())
 		if !stopped && !exec.isAbandonedOrTimedOut() {
-			waitPanic = mergePanic(waitPanic, callRecover(func() {
-				h.orphanThreadedExecutor(exec, "window surface close aborted")
-			}))
+			exec.mu.Lock()
+			timedOut := exec.waitTimedOut
+			cur := exec.slots[wh]
+			done := cur == nil || cur.state == slotStateClosed || exec.runState == rtStopped
+			exec.mu.Unlock()
+			if !timedOut && done {
+				stopped = true
+			} else if !timedOut {
+				waitPanic = mergePanic(waitPanic, callRecover(func() {
+					h.orphanThreadedExecutor(exec, "window surface close aborted")
+				}))
+			}
 		}
-		exec.endExecWait(h, completed && waitPanic == nil)
+		waitPanic = mergePanic(waitPanic, callRecover(func() {
+			exec.endExecWait(h, completed && waitPanic == nil)
+		}))
 		if stopped && !exec.isAbandonedOrTimedOut() {
 			deliverRetired()
 		}
@@ -1092,29 +1107,37 @@ func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason
 }
 
 func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Duration) bool {
+	stopped, waitPanic := exec.shutdownBounded(h, timeout)
+	if waitPanic != nil {
+		panic(waitPanic)
+	}
+	return stopped
+}
+
+func (exec *threadedRenderExecutor) shutdownBounded(h *realAppHost, timeout time.Duration) (stoppedOK bool, waitPanic any) {
 	if exec == nil {
-		return true
+		return true, nil
 	}
 	if exec.destroyAbandoned {
-		return false
+		return false, nil
 	}
 	exec.mu.Lock()
 	if exec.waitTimedOut {
 		exec.mu.Unlock()
-		return false
+		return false, nil
 	}
 	switch exec.runState {
 	case rtIdle:
 		exec.runState = rtStopped
 		exec.mu.Unlock()
-		return true
+		return true, nil
 	case rtStopped:
 		done := exec.done
 		exec.mu.Unlock()
 		if done != nil {
 			<-done
 		}
-		return true
+		return true, nil
 	case rtRunning:
 		exec.runState = rtStopping
 		exec.cond.Broadcast()
@@ -1127,10 +1150,24 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	exec.beginExecWait(h)
 	completed := false
 	defer func() {
-		exec.endExecWait(h, completed)
+		waitPanic = mergePanic(waitPanic, recover())
+		if !stoppedOK && !exec.isAbandonedOrTimedOut() {
+			exec.mu.Lock()
+			timedOut := exec.waitTimedOut
+			stopped := exec.runState == rtStopped
+			exec.mu.Unlock()
+			if !timedOut && stopped {
+				if done != nil {
+					<-done
+				}
+				stoppedOK = true
+			}
+		}
+		waitPanic = mergePanic(waitPanic, callRecover(func() {
+			exec.endExecWait(h, completed && waitPanic == nil)
+		}))
 	}()
 	deadline := time.Now().Add(timeout)
-	stoppedOK := false
 	for !exec.isAbandonedOrTimedOut() {
 		if exec.wakeSig != nil {
 			exec.wakeSig.Reset()
@@ -1158,7 +1195,7 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 		}
 	}
 	completed = true
-	return stoppedOK
+	return stoppedOK, waitPanic
 }
 
 // ---------------------------------------------------------------------------
@@ -1616,6 +1653,14 @@ func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
 		exec.mu.Unlock()
 		return
 	}
+	for _, slot := range exec.slots {
+		if slot.isStaleForDeviceEpoch(cmd.deviceEpoch) && slot.state == slotStateLive {
+			// cmdResetDevice is only legal at zero-window settle; never destroy
+			// surfaces or the shared GPU device underneath a live window slot.
+			exec.mu.Unlock()
+			return
+		}
+	}
 	for wh, slot := range exec.slots {
 		if !slot.isStaleForDeviceEpoch(cmd.deviceEpoch) {
 			continue
@@ -1674,7 +1719,13 @@ func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
 	}()
 
 	for _, s := range staleSurfs {
-		destroySurfaceOutsideLock(s.surf, s.abandon)
+		abandon := s.abandon
+		if !abandon {
+			exec.mu.Lock()
+			abandon = exec.waitTimedOut
+			exec.mu.Unlock()
+		}
+		destroySurfaceOutsideLock(s.surf, abandon)
 	}
 	if exec.gpu != nil {
 		g := exec.gpu

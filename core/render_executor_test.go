@@ -708,9 +708,7 @@ func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *test
 			a.setPlatformLocked(plat)
 
 			h := a.host.Load()
-			a.postMu.Lock()
-			state := h.terminalQuit
-			a.postMu.Unlock()
+			state := h.terminalQuitValue()
 			if state != terminalQuitNone {
 				t.Fatalf("App.Quit while plat==nil mutated terminalQuit to %d, want %d", state, terminalQuitNone)
 			}

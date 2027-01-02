@@ -1350,7 +1350,7 @@ func (p *outboundSpyPlatform) WatchAppearance(fn func()) {
 // acquire* vs admit* outbound primitives and fail-closed zero outboundDenied:
 //  1. Zero outboundPermit == outboundDenied; nil App/Window return outboundDenied;
 //     headless App/Window return outboundHeadless.
-//  2. While realAppHost is stopping (hostTerminateDeferred / hostStopping / fatalShown),
+//  2. While realAppHost is stopping (hostTerminateDeferred / hostStopping / terminalQuitFatal),
 //     acquire* still resolves outboundNative so canonical teardown reaches native
 //     (Quit, watcher detach, closeNativeAndCore), while admit* returns outboundDenied
 //     and never falls back to outboundHeadless or invokes native backends.
@@ -1504,8 +1504,9 @@ func TestHostOutboundAcquireVsAdmitDuringStopping(t *testing.T) {
 
 // TestRealAppHostStopPhaseAndFatalShownConcurrentRace verifies that concurrent
 // readers of isStopping / admitPlatformOutbound / canAdmitHostOutbound /
-// stopPhaseValue / fatalShown are race-free while the UI thread transitions
-// stopPhase and fatalShown across normal and fatal shutdown paths.
+// stopPhaseValue / terminalQuitValue / isFatalClaimed are race-free while the
+// UI thread transitions stopPhase and terminalQuit across normal and fatal
+// shutdown paths.
 func TestRealAppHostStopPhaseAndFatalShownConcurrentRace(t *testing.T) {
 	plat := newFakeRealPlatform()
 	gpuBE := &fakeGPUBackend{}
@@ -1524,7 +1525,8 @@ func TestRealAppHostStopPhaseAndFatalShownConcurrentRace(t *testing.T) {
 				for i := range 2000 {
 					_ = h.isStopping()
 					_ = h.stopPhaseValue()
-					_ = h.fatalShown.Load()
+					_ = h.terminalQuitValue()
+					_ = h.isFatalClaimed()
 					_, _ = a.admitPlatformOutbound()
 					_ = a.canAdmitHostOutbound()
 					if i%64 == 0 {
@@ -1537,7 +1539,7 @@ func TestRealAppHostStopPhaseAndFatalShownConcurrentRace(t *testing.T) {
 		runtime.Gosched()
 		h.requestDeferredTerminate()
 		runtime.Gosched()
-		h.fatalShown.Store(true)
+		h.terminalQuit.Store(uint32(terminalQuitFatal))
 		runtime.Gosched()
 		h.shutdownSync()
 		return nil

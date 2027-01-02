@@ -3657,7 +3657,7 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 
 			// Re-open window and verify all 4 platform inbound callbacks (WatchClipboard,
 			// WatchSystemPreferences, WatchLocale, AsyncClipboard write result) are blocked
-			// across hostTerminateDeferred and fatalShown states.
+			// across hostTerminateDeferred and terminalQuitFatal states.
 			if _, werr = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Div()); werr != nil {
 				return werr
 			}
@@ -3691,9 +3691,9 @@ func TestR2ShutdownSyncMultiWindowPanicAndSurfacePanicG_P1_3(t *testing.T) {
 			h.requestDeferredTerminate()
 			fireAllInbound()
 
-			// 2. fatalShown
+			// 2. terminalQuitFatal
 			h.setStopPhase(hostRunning)
-			h.fatalShown.Store(true)
+			h.terminalQuit.Store(uint32(terminalQuitFatal))
 			fireAllInbound()
 
 			if clipEvents != 0 || prefEvents != 0 || localeEvents != 0 || errEvents != 0 {

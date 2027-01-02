@@ -140,7 +140,7 @@ const (
 	hostStopped
 )
 
-type terminalQuitState uint8
+type terminalQuitState uint32
 
 const (
 	terminalQuitNone terminalQuitState = iota
@@ -178,9 +178,10 @@ type realAppHost struct {
 	orphanedExecutors  []renderExecutor
 	terminalStartupErr error
 
-	// Protected by L1 (App.postMu): linearizes App.Quit() against modal fatal
-	// error presentation without blocking or introducing new lock order edges.
-	terminalQuit terminalQuitState
+	// Writes are linearized under L1 (App.postMu); lock-free readers use Load().
+	// Linearizes App.Quit() against modal fatal error presentation without
+	// blocking or introducing new lock order edges.
+	terminalQuit atomic.Uint32
 
 	// UI-thread exclusive persistent effect queue and global fatal barrier.
 	pendingEffects    []renderEffect
@@ -188,7 +189,6 @@ type realAppHost struct {
 	fatalBarrier      bool
 
 	stopPhase         atomic.Uint32
-	fatalShown        atomic.Bool
 	zeroWinSettling   bool
 	zeroWinSettle     zeroWinSettleReq
 	gpuOpDepth        int
@@ -380,18 +380,12 @@ func (h *realAppHost) isWindowsPlatform() bool {
 	return h != nil && (h.testForceWindowsSyncWndProc || isWindowsRuntimePlatform())
 }
 
-func (h *realAppHost) abandonExecutor(oldExec *threadedRenderExecutor) {
-	if h == nil || oldExec == nil {
-		return
-	}
-	oldExec.destroyAbandoned = true
-	if h.app != nil {
-		if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
-			if ss, ok := plat.(platform.ShutdownSafety); ok {
-				ss.MarkRenderThreadAbandoned()
-			}
-		}
-	}
+type abandonedExecutorPlan struct {
+	pinned         []abandonedSlotPin
+	boundWins      []*realWindowHost
+	abandonedSurfs []renderSurface
+	canCloseSig    bool
+	loopDone       bool
 }
 
 func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
@@ -406,48 +400,46 @@ func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
 	h.orphanedExecutors = append(h.orphanedExecutors, oldExec)
 }
 
-// detachAbandonedExecutor atomically detaches oldExec under L3, stops its
-// watchdog, safely unpins completed receipts, performs symmetric NativeSignal
-// close, and records oldExec in orphanedExecutors without running any external
-// surface or user callbacks. Callers must invoke Abandon() on returned surfaces
-// only after completing all pure-memory state transitions.
-func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) ([]abandonedSlotPin, []*realWindowHost, []renderSurface) {
+// detachAbandonedExecutorMemory atomically detaches oldExec under L3, stops
+// its watchdog, unpins completed receipts, and records oldExec in
+// orphanedExecutors strictly in memory without invoking any external platform,
+// NativeSignal, GPU surface, or user callbacks. Callers must finish all
+// remaining pure-memory state transitions before invoking
+// finishAbandonedExecutorOutbound.
+func (h *realAppHost) detachAbandonedExecutorMemory(oldExec *threadedRenderExecutor) abandonedExecutorPlan {
 	if h == nil || oldExec == nil {
-		return nil, nil, nil
+		return abandonedExecutorPlan{}
 	}
-	h.abandonExecutor(oldExec)
+	oldExec.destroyAbandoned = true
 
-	var abandonedSurfs []renderSurface
+	var plan abandonedExecutorPlan
 	var staleReceipts []renderReceipt
-	var pinned []abandonedSlotPin
-	var boundWins []*realWindowHost
 	oldExec.mu.Lock()
 	if oldExec.runState == rtRunning {
 		oldExec.runState = rtStopping
 		oldExec.cond.Broadcast()
 	}
 	oldExec.waitTimedOut = true
-	canCloseSig := oldExec.uiWaitDepth == 0
-	loopDone := false
-	if canCloseSig {
+	plan.canCloseSig = oldExec.uiWaitDepth == 0
+	if plan.canCloseSig {
 		oldExec.uiWaitAbandoned = true
-		loopDone = oldExec.signalLoopDone
+		plan.loopDone = oldExec.signalLoopDone
 	}
 	for _, slot := range oldExec.slots {
 		if slot == nil {
 			continue
 		}
 		if slot.wh != nil {
-			boundWins = append(boundWins, slot.wh)
+			plan.boundWins = append(plan.boundWins, slot.wh)
 			if slot.hasPending && slot.pending.sceneSlot >= 0 {
-				pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
+				plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
 			}
 			if slot.inFlight && slot.inFlightSub.sceneSlot >= 0 {
-				pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
+				plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
 			}
 		}
 		if slot.surf != nil {
-			abandonedSurfs = append(abandonedSurfs, slot.surf)
+			plan.abandonedSurfs = append(plan.abandonedSurfs, slot.surf)
 			slot.surf = nil
 		}
 		slot.pending = renderSubmission{}
@@ -465,17 +457,34 @@ func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) (
 	for i := range staleReceipts {
 		unpinReceiptScene(&staleReceipts[i])
 	}
-	if canCloseSig {
-		if loopDone {
-			oldExec.closeSignalOnce()
+	h.recordOrphanedExecutor(oldExec)
+	return plan
+}
+
+// finishAbandonedExecutorOutbound runs external platform, NativeSignal, and
+// GPU surface abandonment calls after all pure-memory state transitions have
+// committed, isolating every external call so a panic never leaves torn state
+// or skips subsequent teardown steps.
+func (h *realAppHost) finishAbandonedExecutorOutbound(oldExec *threadedRenderExecutor, plan abandonedExecutorPlan) any {
+	var firstPanic any
+	if h != nil && h.app != nil {
+		if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+			if ss, ok := plat.(platform.ShutdownSafety); ok {
+				firstPanic = mergePanic(firstPanic, callRecover(ss.MarkRenderThreadAbandoned))
+			}
+		}
+	}
+	if plan.canCloseSig {
+		if plan.loopDone {
+			firstPanic = mergePanic(firstPanic, callRecover(oldExec.closeSignalOnce))
 		}
 	} else {
 		// An outer WaitOnUIThread on oldExec is still active; keep wakeSig open
 		// until the outermost endExecWait exits and signal it immediately.
-		oldExec.signalWake()
+		firstPanic = mergePanic(firstPanic, callRecover(oldExec.signalWake))
 	}
-	h.recordOrphanedExecutor(oldExec)
-	return pinned, boundWins, abandonedSurfs
+	firstPanic = mergePanic(firstPanic, abandonSurfacesRecover(plan.abandonedSurfs))
+	return firstPanic
 }
 
 func abandonSurfacesRecover(surfs []renderSurface) any {
@@ -495,12 +504,12 @@ func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecuto
 	if h == nil || oldExec == nil {
 		return nil
 	}
-	_, _, abandonedSurfs := h.detachAbandonedExecutor(oldExec)
+	plan := h.detachAbandonedExecutorMemory(oldExec)
 	if h.exec.impl == oldExec {
 		h.exec = renderExecutorHandle{}
 	}
 
-	firstPanic := abandonSurfacesRecover(abandonedSurfs)
+	firstPanic := h.finishAbandonedExecutorOutbound(oldExec, plan)
 	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
 	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 	return firstPanic
@@ -528,46 +537,50 @@ type abandonedSlotPin struct {
 	slotIdx int
 }
 
+func markWindowOrphanedIfThreaded(wh *realWindowHost) {
+	if wh == nil || !wh.isOpen() || wh.surface != nil || wh.surfaceState == realSurfaceNone || wh.surfaceState == realSurfaceOrphaned {
+		return
+	}
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceOrphaned
+	wh.animBackpressured = false
+}
+
 // orphanThreadedExecutor is the single runtime abandonment transaction shared
 // by stopWindowBounded timeout and fallbackToInline timeout. All pure-memory
-// state transitions complete before any external surface Abandon() or user
-// screenshot-cancel callbacks run, and any panic from callbacks is preserved.
+// state transitions complete before any external platform, NativeSignal,
+// surface Abandon(), or user screenshot-cancel callbacks run, and any panic
+// from callbacks is preserved.
 func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, reason string) {
 	if h == nil || oldExec == nil {
 		return
 	}
-	pinned, boundWins, abandonedSurfs := h.detachAbandonedExecutor(oldExec)
+	plan := h.detachAbandonedExecutorMemory(oldExec)
 
-	for _, p := range pinned {
+	for _, p := range plan.pinned {
 		if p.wh != nil && p.wh.win != nil {
 			p.wh.win.pipeline.render.markSlotAbandoned(p.slotIdx)
 		}
 	}
-	// Mark all windows bound to oldExec as orphaned BEFORE running callbacks so
-	// any new inline window opened inside a callback is never corrupted.
-	for _, wh := range boundWins {
-		if wh == nil || !wh.isOpen() || wh.surfaceState == realSurfaceNone {
-			continue
-		}
-		wh.surfaceGen++
-		wh.surfaceState = realSurfaceOrphaned
-		wh.animBackpressured = false
+	// Mark windows bound to oldExec as orphaned BEFORE running external
+	// callbacks, skipping any window that already owns an inline surface.
+	for _, wh := range plan.boundWins {
+		markWindowOrphanedIfThreaded(wh)
 	}
-	if h.app != nil {
-		for _, w := range h.app.windows {
-			if !isOpenRealWindow(w) || w.host.surfaceState == realSurfaceNone || w.host.surfaceState == realSurfaceOrphaned {
-				continue
+	if h.exec.impl == oldExec {
+		if h.app != nil {
+			for _, w := range h.app.windows {
+				if w != nil {
+					markWindowOrphanedIfThreaded(w.host)
+				}
 			}
-			w.host.surfaceGen++
-			w.host.surfaceState = realSurfaceOrphaned
-			w.host.animBackpressured = false
 		}
+		h.deviceEpoch++
+		h.fatalBarrier = false
+		h.exec = renderExecutorHandle{}
 	}
-	h.deviceEpoch++
-	h.fatalBarrier = false
-	h.exec = renderExecutorHandle{}
 
-	firstPanic := abandonSurfacesRecover(abandonedSurfs)
+	firstPanic := h.finishAbandonedExecutorOutbound(oldExec, plan)
 	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
 	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 	if firstPanic != nil {
@@ -583,20 +596,26 @@ func (h *realAppHost) fallbackToInline() {
 	if !ok || oldExec == nil {
 		return
 	}
-	stopped := oldExec.shutdown(h, oldExec.getFallbackTimeout())
+	stopped, firstPanic := oldExec.shutdownBounded(h, oldExec.getFallbackTimeout())
 	if !stopped {
 		if !oldExec.isDestroyAbandoned() {
-			h.orphanThreadedExecutor(oldExec, "render executor fallback timed out")
-			return
-		}
-		// Already orphaned by a nested timeout inside shutdown; preserve
-		// realSurfaceOrphaned on live windows without duplicating orphan work.
-		if h.exec.impl == oldExec {
+			firstPanic = mergePanic(firstPanic, callRecover(func() {
+				h.orphanThreadedExecutor(oldExec, "render executor fallback timed out")
+			}))
+		} else if h.exec.impl == oldExec {
+			// Already orphaned by a nested timeout inside shutdown; preserve
+			// realSurfaceOrphaned on live windows without duplicating orphan work.
 			h.exec = renderExecutorHandle{}
+		}
+		if firstPanic != nil {
+			panic(firstPanic)
 		}
 		return
 	}
 	if h.exec.impl != oldExec {
+		if firstPanic != nil {
+			panic(firstPanic)
+		}
 		return
 	}
 	// Stage 1: detach host and open windows from oldExec before running any
@@ -605,7 +624,6 @@ func (h *realAppHost) fallbackToInline() {
 	h.fatalBarrier = false
 	h.exec = renderExecutorHandle{}
 
-	var firstPanic any
 	defer func() {
 		firstPanic = mergePanic(firstPanic, recover())
 		firstPanic = mergePanic(firstPanic, h.wakeVisibleOpenWindows())
@@ -699,8 +717,19 @@ func (h *realAppHost) casStopPhase(oldPhase, newPhase hostStopPhase) bool {
 	return h.stopPhase.CompareAndSwap(uint32(oldPhase), uint32(newPhase))
 }
 
+func (h *realAppHost) terminalQuitValue() terminalQuitState {
+	if h == nil {
+		return terminalQuitNone
+	}
+	return terminalQuitState(h.terminalQuit.Load())
+}
+
+func (h *realAppHost) isFatalClaimed() bool {
+	return h != nil && h.terminalQuitValue() == terminalQuitFatal
+}
+
 func (h *realAppHost) isStopping() bool {
-	return h == nil || h.stopPhaseValue() != hostRunning || h.fatalShown.Load()
+	return h == nil || h.stopPhaseValue() != hostRunning || h.isFatalClaimed()
 }
 
 // closePumpGateLocked closes pumpOpen under caller-held a.postMu
@@ -823,7 +852,7 @@ func (h *realAppHost) hasResourceLease() bool {
 }
 
 func (h *realAppHost) isBusyForAgent() bool {
-	return h == nil || h.hasResourceLease() || h.agentBusyDepth > 0 || h.fatalShown.Load()
+	return h == nil || h.hasResourceLease() || h.agentBusyDepth > 0 || h.isFatalClaimed()
 }
 
 func (h *realAppHost) enterAgentBusy() {
@@ -1398,13 +1427,12 @@ func (h *realAppHost) claimFatalOwner() (claimed bool, showDialogAndQuit bool) {
 	}
 	a := h.app
 	a.postMu.Lock()
-	prev := h.terminalQuit
+	prev := h.terminalQuitValue()
 	if prev == terminalQuitFatal {
 		a.postMu.Unlock()
 		return false, false
 	}
-	h.terminalQuit = terminalQuitFatal
-	h.fatalShown.Store(true)
+	h.terminalQuit.Store(uint32(terminalQuitFatal))
 	a.closeStoppingChLocked()
 	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
@@ -1917,7 +1945,9 @@ func (h *realAppHost) shutdownSync() {
 
 	firstPanic := h.closeAllWindowsForShutdown()
 	if oldExec, ok := h.exec.impl.(*threadedRenderExecutor); ok && oldExec != nil {
-		if oldExec.shutdown(h, oldExec.getShutdownTimeout()) {
+		stopped, shutdownPanic := oldExec.shutdownBounded(h, oldExec.getShutdownTimeout())
+		firstPanic = mergePanic(firstPanic, shutdownPanic)
+		if stopped {
 			firstPanic = mergePanic(firstPanic, oldExec.finalizeStopped(h, "application shutting down"))
 			firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 			if !h.hasAbandonedExecutor() {
@@ -2019,12 +2049,13 @@ func (a *App) Quit() {
 	}
 	a.postMu.Lock()
 	plat := a.plat
-	if plat == nil || h.terminalQuit == terminalQuitFatal {
+	prev := h.terminalQuitValue()
+	if plat == nil || prev == terminalQuitFatal {
 		a.postMu.Unlock()
 		return
 	}
-	if h.terminalQuit == terminalQuitNone {
-		h.terminalQuit = terminalQuitOrdinary
+	if prev == terminalQuitNone {
+		h.terminalQuit.Store(uint32(terminalQuitOrdinary))
 	}
 	a.postMu.Unlock()
 	plat.Quit()

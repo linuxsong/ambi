@@ -34,10 +34,20 @@ type spyNativeSignal struct {
 	waitCalls    atomic.Int32
 	closeCalls   atomic.Int32
 	onWait       func()
+	hookMu       sync.Mutex
+	onSignal     func()
+	onClose      func()
 }
 
 func newSpyNativeSignal() *spyNativeSignal {
 	return &spyNativeSignal{inner: newChanSignal()}
+}
+
+func (s *spyNativeSignal) setSignalHooks(onSignal, onClose func()) {
+	s.hookMu.Lock()
+	s.onSignal = onSignal
+	s.onClose = onClose
+	s.hookMu.Unlock()
 }
 
 func (s *spyNativeSignal) Signal() {
@@ -46,6 +56,12 @@ func (s *spyNativeSignal) Signal() {
 	}
 	s.signalCalls.Add(1)
 	s.inner.Signal()
+	s.hookMu.Lock()
+	cb := s.onSignal
+	s.hookMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 func (s *spyNativeSignal) Reset() {
@@ -74,6 +90,12 @@ func (s *spyNativeSignal) Close() {
 	s.closed.Store(true)
 	s.closeCalls.Add(1)
 	s.inner.Close()
+	s.hookMu.Lock()
+	cb := s.onClose
+	s.hookMu.Unlock()
+	if cb != nil {
+		cb()
+	}
 }
 
 type threadedFakePlatform struct {
@@ -91,6 +113,7 @@ type threadedFakePlatform struct {
 	syncPostOnUIThread bool
 	uiApp              *App
 	onPost             func()
+	onMarkAbandoned    func()
 }
 
 func newThreadedFakePlatform() *threadedFakePlatform {
@@ -102,6 +125,9 @@ func newThreadedFakePlatform() *threadedFakePlatform {
 
 func (p *threadedFakePlatform) MarkRenderThreadAbandoned() {
 	p.abandonedCalls.Add(1)
+	if p.onMarkAbandoned != nil {
+		p.onMarkAbandoned()
+	}
 }
 
 func (p *threadedFakePlatform) FlushPendingDestroys() {
@@ -995,7 +1021,7 @@ func TestThreadedRenderStartupNegotiationAndCapabilities(t *testing.T) {
 				return werr
 			}
 			plat.drainUntil(t, time.Second, func() bool {
-				return a.host.Load().fatalShown.Load()
+				return a.host.Load().isFatalClaimed()
 			})
 			return nil
 		})
@@ -1054,9 +1080,9 @@ func TestThreadedRenderCloseWhileSurfaceCreatingMatrix(t *testing.T) {
 			if wins[1].holdReleaseCalls.Load() != 1 {
 				t.Fatalf("HoldDestroy release calls = %d, want 1", wins[1].holdReleaseCalls.Load())
 			}
-			if a.host.Load().fatalShown.Load() || !w1.host.isOpen() {
+			if a.host.Load().isFatalClaimed() || !w1.host.isOpen() {
 				t.Fatalf("closing w2 while creating killed sibling w1: fatal=%v w1Open=%v",
-					a.host.Load().fatalShown.Load(), w1.host.isOpen())
+					a.host.Load().isFatalClaimed(), w1.host.isOpen())
 			}
 			return nil
 		})
@@ -1097,7 +1123,7 @@ func TestThreadedRenderCloseWhileSurfaceCreatingMatrix(t *testing.T) {
 			plat.drainUntil(t, time.Second, func() bool {
 				return exec.pendingAsyncCloses() == 0
 			})
-			if a.host.Load().fatalShown.Load() {
+			if a.host.Load().isFatalClaimed() {
 				t.Fatal("closing window during failing ensureBackend must not trigger fatal dialog")
 			}
 			if fw.holdReleaseCalls.Load() != 1 {
@@ -1148,7 +1174,7 @@ func TestThreadedRenderCloseWhileSurfaceCreatingMatrix(t *testing.T) {
 				})
 			}
 			w.Close()
-			if a.host.Load().fatalShown.Load() {
+			if a.host.Load().isFatalClaimed() {
 				t.Fatal("X11 close during missing validator triggered fatal dialog")
 			}
 			return nil
@@ -1192,7 +1218,7 @@ func TestThreadedRenderCloseWhileSurfaceCreatingMatrix(t *testing.T) {
 			fw.h.Frame(platform.FrameInfo{})
 			close(release)
 			plat.drainUntil(t, time.Second, func() bool {
-				return a.host.Load().fatalShown.Load()
+				return a.host.Load().isFatalClaimed()
 			})
 			// Slot was deleted on create failure, and its pending frame must have retired with presented=false.
 			fw.mu.Lock()
@@ -2147,22 +2173,29 @@ func TestThreadedRenderAnimOnlyBackpressureAndOracleEquivalence(t *testing.T) {
 		w.pipeline.verifyIncremental = true
 		plat.drainUntil(t, time.Second, func() bool { return w.host.surfaceState == realSurfaceReady })
 
+		checkVerify := func(step string) {
+			t.Helper()
+			if err := w.pipeline.lastVerifyErr; err != nil {
+				t.Fatalf("incremental oracle mismatch at %s: %v", step, err)
+			}
+		}
+
 		// Frame 1 enters render thread and blocks.
 		fw.h.Frame(platform.FrameInfo{})
 		<-renderEntered
-		if w.pipeline.lastVerifyErr != nil {
-			t.Fatalf("incremental oracle mismatch on frame 1: %v", w.pipeline.lastVerifyErr)
-		}
+		checkVerify("frame 1")
 
 		// Frame 2 occupies slot.pending.
 		w.host.presentDirty |= presentDirtyFrame
 		fw.h.Frame(platform.FrameInfo{})
+		checkVerify("frame 2")
 
 		// Simulate pure animation-frame tick while slot.pending is full.
 		w.pipeline.tree.anim.active = true
 		reqBefore := fw.requestFrameCnt
 		paintsBefore := w.pipeline.counters.Paints
 		fw.h.Frame(platform.FrameInfo{})
+		checkVerify("anim backpressured tick")
 		if !w.host.animBackpressured {
 			t.Fatal("animOnly frame with full pending slot did not enter animBackpressured")
 		}
@@ -2179,6 +2212,12 @@ func TestThreadedRenderAnimOnlyBackpressureAndOracleEquivalence(t *testing.T) {
 		if fw.requestFrameCnt <= reqBefore {
 			t.Fatal("receiptSlotFreed did not wake animation after lifting backpressure")
 		}
+		// Run a follow-up dirty frame after backpressure lifts and verify oracle equivalence remains clean.
+		w.host.presentDirty |= presentDirtyFrame
+		fw.h.Frame(platform.FrameInfo{})
+		checkVerify("post-backpressure frame")
+		plat.drainUntil(t, time.Second, func() bool { return w.host.presentedFrames >= 3 })
+		checkVerify("post-backpressure settled")
 		w.pipeline.tree.anim.active = false
 		return nil
 	})
@@ -4937,11 +4976,15 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 							if !closedSibling.CompareAndSwap(false, true) {
 								return
 							}
-							<-w2SurfCreated
+							select {
+							case <-w2SurfCreated:
+							case <-time.After(time.Second):
+								t.Fatal("timed out waiting for w2 surface creation")
+							}
 							deadline := time.Now().Add(time.Second)
+							hasReady := false
 							for time.Now().Before(deadline) {
 								exec.mu.Lock()
-								hasReady := false
 								for _, r := range exec.receipts {
 									if r.kind == receiptSurfaceReady {
 										hasReady = true
@@ -4953,6 +4996,9 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 									break
 								}
 								time.Sleep(time.Millisecond)
+							}
+							if !hasReady {
+								t.Fatal("timed out waiting for receiptSurfaceReady in exec.receipts")
 							}
 							// Closing sibling w1 synchronously drains exec.receipts while w2 is still realWinOpening.
 							w1.Close()
@@ -5027,11 +5073,15 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 							if !closedSibling.CompareAndSwap(false, true) {
 								return
 							}
-							<-w2Failed
+							select {
+							case <-w2Failed:
+							case <-time.After(time.Second):
+								t.Fatal("timed out waiting for w2 surface create failure")
+							}
 							deadline := time.Now().Add(time.Second)
+							hasFail := false
 							for time.Now().Before(deadline) {
 								exec.mu.Lock()
-								hasFail := false
 								for _, r := range exec.receipts {
 									if r.kind == receiptSurfaceCreateFailed {
 										hasFail = true
@@ -5043,6 +5093,9 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 									break
 								}
 								time.Sleep(time.Millisecond)
+							}
+							if !hasFail {
+								t.Fatal("timed out waiting for receiptSurfaceCreateFailed in exec.receipts")
 							}
 							w1.Close()
 						},
@@ -5113,11 +5166,15 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 							if !closedSibling.CompareAndSwap(false, true) {
 								return
 							}
-							<-w2Failed
+							select {
+							case <-w2Failed:
+							case <-time.After(time.Second):
+								t.Fatal("timed out waiting for w2 surface create failure")
+							}
 							deadline := time.Now().Add(time.Second)
+							hasFail := false
 							for time.Now().Before(deadline) {
 								exec.mu.Lock()
-								hasFail := false
 								for _, r := range exec.receipts {
 									if r.kind == receiptSurfaceCreateFailed {
 										hasFail = true
@@ -5129,6 +5186,9 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 									break
 								}
 								time.Sleep(time.Millisecond)
+							}
+							if !hasFail {
+								t.Fatal("timed out waiting for receiptSurfaceCreateFailed in exec.receipts")
 							}
 							w1.Close()
 							// Abort w2 during opening so Phase B must ignore its StageSurface fatal.
@@ -5236,6 +5296,530 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 			}
 			if w2.host.surfaceState != realSurfaceOrphaned {
 				t.Fatalf("pre-existing sibling w2 surfaceState = %d, want realSurfaceOrphaned", w2.host.surfaceState)
+			}
+			close(renderRelease)
+			select {
+			case <-oldExec.done:
+			case <-time.After(time.Second):
+				t.Fatal("abandoned render thread did not exit after release")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("orphan_external_platform_panics_preserve_inline_state_and_run_all_cleanup", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		renderEntered := make(chan struct{})
+		renderRelease := make(chan struct{})
+		gpuBE := &threadedFakeGPUBackend{
+			onNewSurface: func(seq int, s *threadedFakeSurface) error {
+				if seq == 1 {
+					s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						select {
+						case <-renderEntered:
+						default:
+							close(renderEntered)
+						}
+						<-renderRelease
+						return nil
+					}
+				}
+				return nil
+			},
+		}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			w2, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool {
+				return w1.host.surfaceState == realSurfaceReady && w2.host.surfaceState == realSurfaceReady
+			})
+			h := a.host.Load()
+			oldExec := requireThreadedExec(t, h)
+			oldExec.stopWindowTimeout = 10 * time.Millisecond
+			sig := plat.lastSignal()
+			epochBefore := h.deviceEpoch
+
+			wins[1].h.Frame(platform.FrameInfo{})
+			plat.drainUntil(t, time.Second, func() bool { return w2.host.presentedFrames >= 1 })
+
+			// Block render thread on w1 and queue an async screenshot so cancelAllPendingShots is exercised too.
+			wins[0].h.Frame(platform.FrameInfo{})
+			<-renderEntered
+			wins[0].holdDestroyNil = true
+			var shotCanceled atomic.Bool
+			w2.screenshotRealWindowForAgent(false, func(_ *image.RGBA, aerr *corebridge.AgentError) {
+				if aerr != nil {
+					shotCanceled.Store(true)
+				}
+			})
+
+			var abandonCalls atomic.Int32
+			gpuBE.surfaces[0].onAbandon = func() { abandonCalls.Add(1) }
+			gpuBE.surfaces[1].onAbandon = func() { abandonCalls.Add(1) }
+			var sawInlineInMarkAbandoned atomic.Bool
+			plat.onMarkAbandoned = func() {
+				if !h.executor().isThreadedActive() && h.deviceEpoch > epochBefore && w2.host.surfaceState == realSurfaceOrphaned {
+					sawInlineInMarkAbandoned.Store(true)
+				}
+				panic("mark-abandoned-boom")
+			}
+			var sigPanicOnce atomic.Bool
+			sig.setSignalHooks(func() {
+				if a.isSameGoroutineAsCreator() && sigPanicOnce.CompareAndSwap(false, true) {
+					panic("signal-wake-boom")
+				}
+			}, nil)
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				w1.Close()
+			}()
+			sig.setSignalHooks(nil, nil)
+			plat.onMarkAbandoned = nil
+
+			if recovered != "mark-abandoned-boom" {
+				t.Fatalf("orphanThreadedExecutor lost first external panic: got %v", recovered)
+			}
+			if !sawInlineInMarkAbandoned.Load() {
+				t.Fatal("pure-memory orphan/inline transitions were not committed before MarkRenderThreadAbandoned()")
+			}
+			if !oldExec.isDestroyAbandoned() || h.executor().isThreadedActive() || h.syncWaitDepth != 0 {
+				t.Fatalf("post-panic orphan state torn: abandoned=%v threadedActive=%v syncWaitDepth=%d",
+					oldExec.isDestroyAbandoned(), h.executor().isThreadedActive(), h.syncWaitDepth)
+			}
+			if abandonCalls.Load() != 2 || !shotCanceled.Load() {
+				t.Fatalf("external platform panic skipped downstream teardown: abandonCalls=%d shotCanceled=%v",
+					abandonCalls.Load(), shotCanceled.Load())
+			}
+			close(renderRelease)
+			select {
+			case <-oldExec.done:
+			case <-time.After(time.Second):
+				t.Fatal("abandoned render thread did not exit after release")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("stop_window_bounded_wait_panic_after_slot_closed_skips_orphan", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		renderEntered := make(chan struct{})
+		renderRelease := make(chan struct{})
+		gpuBE := &threadedFakeGPUBackend{
+			onNewSurface: func(seq int, s *threadedFakeSurface) error {
+				if seq == 1 {
+					s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						select {
+						case <-renderEntered:
+						default:
+							close(renderEntered)
+						}
+						<-renderRelease
+						return nil
+					}
+				}
+				return nil
+			},
+		}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			w2, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool {
+				return w1.host.surfaceState == realSurfaceReady && w2.host.surfaceState == realSurfaceReady
+			})
+			h := a.host.Load()
+			exec := requireThreadedExec(t, h)
+			sig := plat.lastSignal()
+
+			wins[0].h.Frame(platform.FrameInfo{})
+			<-renderEntered
+			wins[0].holdDestroyNil = true
+
+			var triggered atomic.Bool
+			sig.onWait = func() {
+				if !triggered.CompareAndSwap(false, true) {
+					return
+				}
+				close(renderRelease)
+				deadline := time.Now().Add(time.Second)
+				slotGone := false
+				for time.Now().Before(deadline) {
+					exec.mu.Lock()
+					cur := exec.slots[w1.host]
+					slotGone = cur == nil || cur.state == slotStateClosed
+					exec.mu.Unlock()
+					if slotGone {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if !slotGone {
+					t.Fatal("timed out waiting for render thread to close w1 slot before wait panic")
+				}
+				panic("wait-after-slot-closed-boom")
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				w1.Close()
+			}()
+			sig.onWait = nil
+
+			if recovered != "wait-after-slot-closed-boom" {
+				t.Fatalf("stopWindowBounded lost wait panic: got %v", recovered)
+			}
+			if exec.isDestroyAbandoned() || plat.abandonedCalls.Load() != 0 || !h.executor().isThreadedActive() {
+				t.Fatalf("wait panic after slot closed falsely orphaned executor: abandoned=%v calls=%d threadedActive=%v",
+					exec.isDestroyAbandoned(), plat.abandonedCalls.Load(), h.executor().isThreadedActive())
+			}
+			if w2.host.surfaceState != realSurfaceReady || h.syncWaitDepth != 0 {
+				t.Fatalf("sibling w2 or syncWaitDepth corrupted: w2State=%d syncWaitDepth=%d",
+					w2.host.surfaceState, h.syncWaitDepth)
+			}
+			wins[0].mu.Lock()
+			w1OffHist := slices.Clone(wins[0].offThreadHistory)
+			wins[0].mu.Unlock()
+			if !slices.Equal(w1OffHist, []bool{true, false}) {
+				t.Fatalf("closed w1 SetOffThreadSurface history = %v, want [true false]", w1OffHist)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("orphan_stale_executor_does_not_corrupt_inline_host_or_inline_windows", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			if len(wins) == 2 {
+				fw.requiresInline = true
+			}
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		gpuBE := &threadedFakeGPUBackend{}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			w2, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool {
+				return w1.host.surfaceState == realSurfaceReady && w2.host.surfaceState == realSurfaceReady
+			})
+			h := a.host.Load()
+			oldExec := requireThreadedExec(t, h)
+
+			// Switch cleanly to inline via w3 and recreate inline surfaces on w1/w2.
+			w3, werr := a.OpenWindow(WindowOptions{Width: 100, Height: 60}, Div())
+			if werr != nil {
+				return werr
+			}
+			wins[0].h.Frame(platform.FrameInfo{})
+			wins[1].h.Frame(platform.FrameInfo{})
+			if w1.host.surface == nil || w2.host.surface == nil || w3.host.surface == nil {
+				t.Fatalf("inline surfaces not created: w1=%v w2=%v w3=%v", w1.host.surface, w2.host.surface, w3.host.surface)
+			}
+
+			// Re-attach a stale slot entry on oldExec while h.exec is already inline, then call orphanThreadedExecutor.
+			oldExec.mu.Lock()
+			oldExec.slots[w1.host] = &renderWindowSlot{wh: w1.host, state: slotStateLive}
+			oldExec.mu.Unlock()
+			epochBefore := h.deviceEpoch
+			h.fatalBarrier = true
+
+			h.orphanThreadedExecutor(oldExec, "stale-old-exec-orphan")
+
+			if h.deviceEpoch != epochBefore || !h.fatalBarrier {
+				t.Fatalf("stale orphanThreadedExecutor mutated inline host state: epoch=%d->%d fatalBarrier=%v",
+					epochBefore, h.deviceEpoch, h.fatalBarrier)
+			}
+			for i, w := range []*Window{w1, w2, w3} {
+				if w.host.surface == nil || w.host.surfaceState != realSurfaceReady {
+					t.Fatalf("inline window %d corrupted by stale orphanThreadedExecutor: surf=%v state=%d",
+						i, w.host.surface, w.host.surfaceState)
+				}
+			}
+			h.fatalBarrier = false
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("fallback_shutdown_wait_panic_still_orphans_and_propagates", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			if len(wins) == 1 {
+				fw.requiresInline = true
+			}
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		renderEntered := make(chan struct{})
+		renderRelease := make(chan struct{})
+		gpuBE := &threadedFakeGPUBackend{
+			onNewSurface: func(seq int, s *threadedFakeSurface) error {
+				if seq == 1 {
+					s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						select {
+						case <-renderEntered:
+						default:
+							close(renderEntered)
+						}
+						<-renderRelease
+						return nil
+					}
+				}
+				return nil
+			},
+		}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+			h := a.host.Load()
+			oldExec := requireThreadedExec(t, h)
+			sig := plat.lastSignal()
+
+			wins[0].h.Frame(platform.FrameInfo{})
+			<-renderEntered
+
+			var panicked atomic.Bool
+			sig.onWait = func() {
+				if panicked.CompareAndSwap(false, true) {
+					panic("fallback-shutdown-wait-boom")
+				}
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{Width: 100, Height: 60}, Div())
+			}()
+			sig.onWait = nil
+
+			if recovered != "fallback-shutdown-wait-boom" {
+				t.Fatalf("fallbackToInline lost shutdown wait panic: got %v", recovered)
+			}
+			if !oldExec.isDestroyAbandoned() || h.executor().isThreadedActive() || w1.host.surfaceState != realSurfaceOrphaned || h.syncWaitDepth != 0 {
+				t.Fatalf("fallback shutdown wait panic did not orphan cleanly: abandoned=%v threadedActive=%v w1State=%d syncWaitDepth=%d",
+					oldExec.isDestroyAbandoned(), h.executor().isThreadedActive(), w1.host.surfaceState, h.syncWaitDepth)
+			}
+			close(renderRelease)
+			select {
+			case <-oldExec.done:
+			case <-time.After(time.Second):
+				t.Fatal("abandoned render thread did not exit after release")
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("fallback_shutdown_wait_panic_after_rt_stopped_completes_inline_switch", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			if len(wins) == 1 {
+				fw.requiresInline = true
+			}
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		renderEntered := make(chan struct{})
+		renderRelease := make(chan struct{})
+		gpuBE := &threadedFakeGPUBackend{
+			onNewSurface: func(seq int, s *threadedFakeSurface) error {
+				if seq == 1 {
+					s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						select {
+						case <-renderEntered:
+						default:
+							close(renderEntered)
+						}
+						<-renderRelease
+						return nil
+					}
+				}
+				return nil
+			},
+		}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+			h := a.host.Load()
+			oldExec := requireThreadedExec(t, h)
+			sig := plat.lastSignal()
+
+			wins[0].h.Frame(platform.FrameInfo{})
+			<-renderEntered
+
+			var triggered atomic.Bool
+			sig.onWait = func() {
+				if !triggered.CompareAndSwap(false, true) {
+					return
+				}
+				close(renderRelease)
+				select {
+				case <-oldExec.done:
+				case <-time.After(time.Second):
+					t.Fatal("timed out waiting for render thread stop before wait panic")
+				}
+				panic("fallback-wait-after-stopped-boom")
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{Width: 100, Height: 60}, Div())
+			}()
+			sig.onWait = nil
+
+			if recovered != "fallback-wait-after-stopped-boom" {
+				t.Fatalf("fallbackToInline lost post-stop wait panic: got %v", recovered)
+			}
+			if oldExec.isDestroyAbandoned() || h.executor().isThreadedActive() || w1.host.surfaceState != realSurfaceNone || h.syncWaitDepth != 0 {
+				t.Fatalf("post-stop fallback wait panic mishandled switch: abandoned=%v threadedActive=%v w1State=%d syncWaitDepth=%d",
+					oldExec.isDestroyAbandoned(), h.executor().isThreadedActive(), w1.host.surfaceState, h.syncWaitDepth)
+			}
+			wins[0].mu.Lock()
+			w1OffHist := slices.Clone(wins[0].offThreadHistory)
+			wins[0].mu.Unlock()
+			if !slices.Equal(w1OffHist, []bool{true, false}) {
+				t.Fatalf("w1 offThreadHistory after post-stop fallback wait panic = %v, want [true false]", w1OffHist)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("shutdown_sync_wait_panic_still_completes_abandon_and_close_app", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		renderEntered := make(chan struct{})
+		renderRelease := make(chan struct{})
+		gpuBE := &threadedFakeGPUBackend{
+			onNewSurface: func(seq int, s *threadedFakeSurface) error {
+				if seq == 1 {
+					s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+						select {
+						case <-renderEntered:
+						default:
+							close(renderEntered)
+						}
+						<-renderRelease
+						return nil
+					}
+				}
+				return nil
+			},
+		}
+
+		app := NewApp()
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+			h := a.host.Load()
+			oldExec := requireThreadedExec(t, h)
+			sig := plat.lastSignal()
+
+			wins[0].h.Frame(platform.FrameInfo{})
+			<-renderEntered
+
+			var waitPanicked atomic.Bool
+			sig.onWait = func() {
+				if waitPanicked.CompareAndSwap(false, true) {
+					panic("shutdown-sync-wait-boom")
+				}
+			}
+			plat.onMarkAbandoned = func() {
+				panic("shutdown-mark-abandoned-secondary-boom")
+			}
+
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				h.shutdownSync()
+			}()
+			sig.onWait = nil
+			plat.onMarkAbandoned = nil
+
+			if recovered != "shutdown-sync-wait-boom" {
+				t.Fatalf("shutdownSync lost primary wait panic: got %v", recovered)
+			}
+			if !oldExec.isDestroyAbandoned() || h.exec.impl != nil || h.stopPhaseValue() != hostStopped || a.lifeState != appClosed || h.syncWaitDepth != 0 {
+				t.Fatalf("shutdownSync left incomplete teardown after wait panic: abandoned=%v exec=%v stopPhase=%d lifeState=%d syncWaitDepth=%d",
+					oldExec.isDestroyAbandoned(), h.exec.impl, h.stopPhaseValue(), a.lifeState, h.syncWaitDepth)
 			}
 			close(renderRelease)
 			select {
@@ -5810,6 +6394,7 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 		}
 
 		app := NewApp()
+		app.SetQuitOnLastWindowClosed(false)
 		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
 			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
 			if werr != nil {
@@ -5826,10 +6411,21 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 			exec := requireThreadedExec(t, h)
 			sig := plat.lastSignal()
 
-			var frame2CompleteCalls atomic.Int32
+			// Step 1: verify fail-fast when any stale slot is still slotStateLive.
+			exec.handleResetDeviceCmd(renderCommand{kind: cmdResetDevice, deviceEpoch: h.deviceEpoch + 1})
+			gpuBE.mu.Lock()
+			liveResetGPUCloses := gpuBE.closeCnt
+			liveResetSurfCloses := gpuBE.surfaces[0].closeCnt + gpuBE.surfaces[1].closeCnt
+			gpuBE.mu.Unlock()
+			if liveResetGPUCloses != 0 || liveResetSurfCloses != 0 {
+				t.Fatalf("handleResetDeviceCmd did not fail-fast on slotStateLive: gpuCloses=%d surfCloses=%d",
+					liveResetGPUCloses, liveResetSurfCloses)
+			}
+
+			var pendingCompleteCalls atomic.Int32
 			wins[0].completePresentFn = func(_ platform.PresentationFrame, presented bool) {
 				if !presented {
-					frame2CompleteCalls.Add(1)
+					pendingCompleteCalls.Add(1)
 					record("CompletePresent(false)")
 				}
 			}
@@ -5842,18 +6438,46 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 				record("HoldRelease")
 			}
 
-			// Frame 1 blocks render thread; Frame 2 queues in w1.slot.pending under old deviceEpoch.
+			// Step 2: Frame 1 blocks render thread; close both w1 and w2 so both become legal
+			// slotStateClosing stale slots under old deviceEpoch (len(a.windows) == 0), then
+			// enqueue cmdResetDevice ahead of cmdCloseWindow and attach an unretired pending
+			// submission on closing w1 so handleResetDeviceCmd settles both pending + closeLease.
 			wins[0].h.Frame(platform.FrameInfo{})
 			<-renderEntered
-			w1.host.presentDirty |= presentDirtyFrame
-			wins[0].h.Frame(platform.FrameInfo{})
-			frame2Gen := w1.host.submittedGen
+			w1.Close()
+			w2.Close()
 
-			// Queue cmdResetDevice BEFORE w2's close command so handleResetDeviceCmd itself settles
-			// both w1's pending submission and w2's closing hold lease after destroying stale surfaces.
 			h.deviceEpoch++
 			exec.resetDevice(h, h.deviceEpoch)
-			w2.Close()
+			staleGen := w1.host.submittedGen + 1
+			exec.mu.Lock()
+			if s1 := exec.slots[w1.host]; s1 != nil {
+				s1.pending = renderSubmission{
+					submitGen:    staleGen,
+					surfaceGen:   w1.host.surfaceGen,
+					deviceEpoch:  s1.deviceEpoch,
+					sceneSlot:    -1,
+					presentCtrl:  wins[0],
+					presentFrame: sharedThreadedPresFrame,
+				}
+				s1.hasPending = true
+			}
+			resetIdx := -1
+			for i, c := range exec.cmds {
+				if c.kind == cmdResetDevice {
+					resetIdx = i
+					break
+				}
+			}
+			if resetIdx > 0 {
+				resetCmd := exec.cmds[resetIdx]
+				copy(exec.cmds[1:resetIdx+1], exec.cmds[:resetIdx])
+				exec.cmds[0] = resetCmd
+			}
+			exec.mu.Unlock()
+			if resetIdx < 0 {
+				t.Fatal("resetDevice did not enqueue cmdResetDevice")
+			}
 
 			// Release Frame 1 and wait until handleResetDeviceCmd is blocked inside Surface1.Close().
 			close(renderRelease)
@@ -5863,12 +6487,12 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 				t.Fatal("handleResetDeviceCmd did not enter stale Surface1.Close()")
 			}
 
-			// Drain Frame 1's prior receipts cleanly; neither Frame 2 retirement nor w2's hold lease
-			// may be exposed or settled before Surface.Close() + GPU.Close() finish.
+			// Drain Frame 1's prior receipts cleanly; neither closing pending retirement nor w2's
+			// hold lease may be exposed or settled before Surface.Close() + GPU.Close() finish.
 			plat.drainPosts()
-			if frame2CompleteCalls.Load() != 0 || wins[1].holdReleaseCalls.Load() != 0 || w1.host.lastAckedGen >= frame2Gen {
-				t.Fatalf("reset leaked retired callbacks before Surface.Close completed: complete=%d hold=%d acked=%d frame2=%d",
-					frame2CompleteCalls.Load(), wins[1].holdReleaseCalls.Load(), w1.host.lastAckedGen, frame2Gen)
+			if pendingCompleteCalls.Load() != 0 || wins[1].holdReleaseCalls.Load() != 0 || w1.host.lastAckedGen >= staleGen {
+				t.Fatalf("reset leaked retired callbacks before Surface.Close completed: complete=%d hold=%d acked=%d staleGen=%d",
+					pendingCompleteCalls.Load(), wins[1].holdReleaseCalls.Load(), w1.host.lastAckedGen, staleGen)
 			}
 
 			// Capture fresh wakeSig baseline strictly after Frame 1 settled and release Surface1.Close().
@@ -5881,7 +6505,8 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 					sigBefore, sig.signalCalls.Load())
 			}
 			plat.drainUntil(t, time.Second, func() bool {
-				return w1.host.lastAckedGen >= frame2Gen && wins[1].holdReleaseCalls.Load() == 1 && exec.pendingAsyncCloses() == 0
+				return w1.host.lastAckedGen >= staleGen && wins[0].holdReleaseCalls.Load() == 1 &&
+					wins[1].holdReleaseCalls.Load() == 1 && exec.pendingAsyncCloses() == 0
 			})
 
 			orderMu.Lock()
@@ -5904,6 +6529,102 @@ func TestThreadedRenderReceiptWakeOrderingAndPanicSurvival(t *testing.T) {
 			wins[1].mu.Unlock()
 			if !slices.Equal(w2OffHist, []bool{true, false}) {
 				t.Fatalf("async deferred close w2 offThreadHistory = %v, want [true false]", w2OffHist)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatformWithMode: %v", err)
+		}
+	})
+
+	t.Run("reset_device_mid_destroy_timeout_abandons_remaining_stale_surfaces", func(t *testing.T) {
+		plat := newThreadedFakePlatform()
+		var wins []*threadedFakeWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := newThreadedTestWindow(plat, opts, h)
+			wins = append(wins, fw)
+			return fw, nil
+		}
+		gpuBE := &threadedFakeGPUBackend{}
+
+		app := NewApp()
+		app.SetQuitOnLastWindowClosed(false)
+		err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+			w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			w2, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			plat.drainUntil(t, time.Second, func() bool {
+				return w1.host.surfaceState == realSurfaceReady && w2.host.surfaceState == realSurfaceReady
+			})
+			h := a.host.Load()
+			exec := requireThreadedExec(t, h)
+
+			// Seed two legal closing stale surfaces and simulate waitTimedOut flipping during the
+			// first surface's Close(); the remaining stale surface must switch to Abandon().
+			s1 := newThreadedFakeSurface(nil)
+			s2 := newThreadedFakeSurface(nil)
+			var firstClosed atomic.Bool
+			abandonedCh := make(chan struct{})
+			flipTimeout := func() {
+				if firstClosed.CompareAndSwap(false, true) {
+					exec.mu.Lock()
+					exec.waitTimedOut = true
+					exec.mu.Unlock()
+				}
+			}
+			onAbandonDone := func() {
+				select {
+				case <-abandonedCh:
+				default:
+					close(abandonedCh)
+				}
+			}
+			s1.onClose = flipTimeout
+			s2.onClose = flipTimeout
+			s1.onAbandon = onAbandonDone
+			s2.onAbandon = onAbandonDone
+
+			oldEpoch := h.deviceEpoch
+			exec.mu.Lock()
+			if sl1 := exec.slots[w1.host]; sl1 != nil {
+				sl1.state = slotStateClosing
+				sl1.surf = s1
+				sl1.deviceEpoch = oldEpoch
+			}
+			if sl2 := exec.slots[w2.host]; sl2 != nil {
+				sl2.state = slotStateClosing
+				sl2.surf = s2
+				sl2.deviceEpoch = oldEpoch
+			}
+			exec.cmds = append(exec.cmds, renderCommand{kind: cmdResetDevice, deviceEpoch: oldEpoch + 1})
+			exec.cond.Signal()
+			exec.mu.Unlock()
+
+			select {
+			case <-abandonedCh:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for mid-destroy timeout Abandon() on remaining stale surface")
+			}
+			select {
+			case <-exec.done:
+			case <-time.After(time.Second):
+				t.Fatal("render thread did not exit after waitTimedOut during reset")
+			}
+
+			s1.mu.Lock()
+			c1, a1 := s1.closeCnt, s1.abandonCnt
+			s1.mu.Unlock()
+			s2.mu.Lock()
+			c2, a2 := s2.closeCnt, s2.abandonCnt
+			s2.mu.Unlock()
+			if c1+c2 != 1 || a1+a2 != 1 {
+				t.Fatalf("mid-destroy timeout did not switch remaining stale surface to Abandon: close=%d abandon=%d",
+					c1+c2, a1+a2)
 			}
 			return nil
 		})

@@ -51,6 +51,11 @@ func configureCallCount(calls []webgputest.Call) int {
 func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	c, d := recordingContext(t)
 	d.Strict = true
+	d.SurfaceFormats = []webgpu.TextureFormat{
+		webgpu.TextureFormatUndefined,
+		webgpu.TextureFormatBGRA8Unorm,
+		webgpu.TextureFormatRGBA16Float,
+	}
 	d.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{
 		webgpu.SurfaceColorSpaceSRGB,
 		webgpu.SurfaceColorSpaceDisplayP3,
@@ -84,6 +89,8 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 		caps []webgpu.SurfaceColorSpace
 	}{
 		{"8bit_with_linear_hdr", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
+		{"rgba16_with_srgb", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
+		{"rgba16_with_display_p3", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3, webgpu.SurfaceColorSpaceExtendedLinearSRGB}},
 		{"undefined_format", webgpu.TextureFormatUndefined, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
 		{"unsupported_format", webgpu.TextureFormatRGBA8Unorm, webgpu.SurfaceColorSpaceSRGB, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}},
 		{"unsupported_colorspace", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceDisplayP3, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}},
@@ -180,6 +187,26 @@ func TestSurfaceConfigureColorDefense1PrecheckAndDeferredApply(t *testing.T) {
 	}
 	if !sawP3 {
 		t.Fatalf("Configure did not send deferred DisplayP3 colorSpace: %+v", d.Calls)
+	}
+}
+
+func TestSurfaceConfigureColorScRGBRoundTrip(t *testing.T) {
+	c, d := recordingContext(t)
+	d.Strict = true
+	d.SurfaceFormats = []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA16Float}
+	d.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB}
+	s := recordingSurface(t, c, 64, 48)
+	for _, i := range []int{1, 0} {
+		format, cs := d.SurfaceFormats[i], d.SurfaceColorSpaces[i]
+		if err := s.ConfigureColor(format, cs); err != nil {
+			t.Fatal(err)
+		}
+		if s.Format() != format || s.ColorSpace() != cs {
+			t.Fatalf("got %v/%v, want %v/%v", s.Format(), s.ColorSpace(), format, cs)
+		}
+		if err := s.Render(surfaceFrame(), nil); err != nil {
+			t.Fatalf("render %v/%v: %v", format, cs, err)
+		}
 	}
 }
 

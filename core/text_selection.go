@@ -218,6 +218,7 @@ type pendingReadOnlyLink struct {
 	startPos         Point
 	clicks           int
 	crossedThreshold bool
+	preserveFocus    bool
 }
 
 type resolvedTextSelectionNodeRange struct {

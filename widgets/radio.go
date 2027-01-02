@@ -51,6 +51,9 @@ func (c *radioGroupComp[T]) selectOption(cx *core.Cx, value T) {
 
 func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
+	fc := ReadFieldContext(cx)
+	p.readOnly = fieldReadOnly(cx, p.readOnly)
+	p.invalid = p.invalid || fc.Invalid
 	if !core.IsComparable(p.selected) {
 		return core.Fail(ErrRadioUncomparableValue)
 	}
@@ -70,6 +73,7 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 	if p.hasLabel {
 		sem.Label(p.label)
 	}
+	fc.ApplyTo(sem, p.hasLabel)
 
 	roving := core.RovingGroup(core.RovingOptions{
 		Orientation:    core.RovingBoth,
@@ -87,7 +91,9 @@ func (c *radioGroupComp[T]) Build(cx *core.Cx) core.Element {
 		readOnly:    p.readOnly,
 		invalid:     p.invalid,
 	}
-	return core.WithEnvironment[any](radioGroupEnvKey, binding, roving)
+	// The group root owns the Field association; clear it once here so no
+	// descendant (options or arbitrary custom children) re-publishes it.
+	return core.WithEnvironment[any](radioGroupEnvKey, binding, ClearFieldContext(roving))
 }
 
 // RadioGroupElement configures a roving-focus group of controlled Radio[T]

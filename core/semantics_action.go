@@ -157,6 +157,12 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	}
 	var targetOvBuf [maxActiveOverlays]NodeID
 	targetOvs := walkOverlayAncestors(t, target, &targetOvBuf)
+	var skipModalID NodeID
+	if enclosingActiveTopOverlay(target) != nil {
+		if topModal := activeModalNode(t); topModal != nil {
+			skipModalID = topModal.id
+		}
+	}
 	var lifoBuf [maxActiveOverlays]NodeID
 	lifo := collectActiveOverlaysLIFO(t, &lifoBuf)
 
@@ -167,6 +173,9 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	anyConsume := false
 
 	for _, ovID := range lifo {
+		if ovID == skipModalID {
+			continue
+		}
 		if slices.Contains(targetOvs, ovID) {
 			continue
 		}

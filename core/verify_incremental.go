@@ -698,6 +698,53 @@ func canMapSemanticSelectionToRef(src *semanticTextSelection, idMap map[NodeID]N
 	return true
 }
 
+func clonePreFrameFocusSnapshot(src preFrameFocusSnapshot) preFrameFocusSnapshot {
+	dst := src
+	dst.tabOrder = slices.Clone(src.tabOrder)
+	dst.prevFocusOverlays = slices.Clone(src.prevFocusOverlays)
+	dst.prevFocusedDelegates = slices.Clone(src.prevFocusedDelegates)
+	dst.rovingScopes = slices.Clone(src.rovingScopes)
+	for i, scope := range src.rovingScopes {
+		dst.rovingScopes[i].items = slices.Clone(scope.items)
+	}
+	return dst
+}
+
+func cloneFocusSettlementInput(src focusSettlementInput) focusSettlementInput {
+	dst := src
+	dst.overlayStack = slices.Clone(src.overlayStack)
+	dst.snap = clonePreFrameFocusSnapshot(src.snap)
+	return dst
+}
+
+func mapFocusSettlementInput(src focusSettlementInput, idMap map[NodeID]NodeID) focusSettlementInput {
+	dst := cloneFocusSettlementInput(src)
+	dst.startFocus = mapOptionalNodeID(src.startFocus, idMap)
+	if dst.pending.kind == focusIntentNode {
+		dst.pending.nodeID = mapOptionalNodeID(src.pending.nodeID, idMap)
+	}
+	for i := range dst.overlayStack {
+		dst.overlayStack[i].overlayID = mapOptionalNodeID(src.overlayStack[i].overlayID, idMap)
+		dst.overlayStack[i].returnFocus = mapOptionalNodeID(src.overlayStack[i].returnFocus, idMap)
+		dst.overlayStack[i].triggerRovingGroup = mapOptionalNodeID(src.overlayStack[i].triggerRovingGroup, idMap)
+	}
+	dst.snap.tabOrder = mapNodeIDSlice(src.snap.tabOrder, idMap)
+	dst.snap.prevFocusOverlays = mapNodeIDSlice(src.snap.prevFocusOverlays, idMap)
+	for i := range dst.snap.prevFocusedDelegates {
+		dst.snap.prevFocusedDelegates[i].id = mapOptionalNodeID(src.snap.prevFocusedDelegates[i].id, idMap)
+	}
+	dst.snap.tabAnchor = mapOptionalNodeID(src.snap.tabAnchor, idMap)
+	dst.snap.prevActiveModalID = mapOptionalNodeID(src.snap.prevActiveModalID, idMap)
+	dst.snap.prevFocusedID = mapOptionalNodeID(src.snap.prevFocusedID, idMap)
+	dst.snap.focusedRestoreGroup = mapOptionalNodeID(src.snap.focusedRestoreGroup, idMap)
+	for i := range dst.snap.rovingScopes {
+		dst.snap.rovingScopes[i].groupID = mapOptionalNodeID(src.snap.rovingScopes[i].groupID, idMap)
+		dst.snap.rovingScopes[i].items = mapNodeIDSlice(src.snap.rovingScopes[i].items, idMap)
+		dst.snap.rovingScopes[i].lostSlot = mapOptionalNodeID(src.snap.rovingScopes[i].lostSlot, idMap)
+	}
+	return dst
+}
+
 func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap map[NodeID]NodeID) {
 	if mainTree == nil || refTree == nil {
 		return
@@ -723,62 +770,23 @@ func freezeOracleSelectionAndFocusBaselines(mainTree, refTree *treeStore, idMap 
 				strictMidHash: w.textSel.strictMidHash,
 			}
 		}
-		pend := w.focus.pending
-		if pend.kind == focusIntentNode {
-			pend.nodeID = mapOptionalNodeID(pend.nodeID, idMap)
-		}
-		var stack []overlayFocusEntry
-		if len(w.focus.overlayStack) > 0 {
-			stack = make([]overlayFocusEntry, len(w.focus.overlayStack))
-			for i, e := range w.focus.overlayStack {
-				e.overlayID = mapOptionalNodeID(e.overlayID, idMap)
-				e.returnFocus = mapOptionalNodeID(e.returnFocus, idMap)
-				e.triggerRovingGroup = mapOptionalNodeID(e.triggerRovingGroup, idMap)
-				stack[i] = e
-			}
-		}
 		srcSnap := &w.focus.snap
 		var tmpSnap preFrameFocusSnapshot
 		if !srcSnap.hasSnapshot {
 			fillPreFrameFocusSnapshot(w, mainTree, &tmpSnap)
 			srcSnap = &tmpSnap
 		}
-		snap := preFrameFocusSnapshot{
-			hasSnapshot:         srcSnap.hasSnapshot,
-			tabOrder:            mapNodeIDSlice(srcSnap.tabOrder, idMap),
-			prevFocusOverlays:   mapNodeIDSlice(srcSnap.prevFocusOverlays, idMap),
-			tabAnchor:           mapOptionalNodeID(srcSnap.tabAnchor, idMap),
-			tabAnchorInsertIdx:  srcSnap.tabAnchorInsertIdx,
-			prevActiveModalID:   mapOptionalNodeID(srcSnap.prevActiveModalID, idMap),
-			prevFocusedID:       mapOptionalNodeID(srcSnap.prevFocusedID, idMap),
-			prevFocusedRef:      srcSnap.prevFocusedRef,
-			focusedRestoreGroup: mapOptionalNodeID(srcSnap.focusedRestoreGroup, idMap),
-		}
-		if len(srcSnap.prevFocusedDelegates) > 0 {
-			snap.prevFocusedDelegates = make([]prevFocusDelegateHost, len(srcSnap.prevFocusedDelegates))
-			for i, d := range srcSnap.prevFocusedDelegates {
-				snap.prevFocusedDelegates[i] = prevFocusDelegateHost{id: mapOptionalNodeID(d.id, idMap), ref: d.ref}
-			}
-		}
-		if len(srcSnap.rovingScopes) > 0 {
-			snap.rovingScopes = make([]prevRovingScope, len(srcSnap.rovingScopes))
-			for i, rs := range srcSnap.rovingScopes {
-				snap.rovingScopes[i] = prevRovingScope{
-					groupID:       mapOptionalNodeID(rs.groupID, idMap),
-					items:         mapNodeIDSlice(rs.items, idMap),
-					lostSlot:      mapOptionalNodeID(rs.lostSlot, idMap),
-					lostInsertIdx: rs.lostInsertIdx,
-				}
-			}
-		}
-		refTree.verifyFocusInput = focusSettlementInput{
-			startFocus:        mapOptionalNodeID(w.focus.nodeID, idMap),
+		mainInput := cloneFocusSettlementInput(focusSettlementInput{
+			startFocus:        w.focus.nodeID,
 			startVisible:      w.focus.focusVisible,
 			lastInputKeyboard: w.focus.lastInputKeyboard,
-			pending:           pend,
-			overlayStack:      stack,
-			snap:              snap,
-		}
+			pending:           w.focus.pending,
+			overlayStack:      w.focus.overlayStack,
+			snap:              *srcSnap,
+		})
+		refTree.verifyMainFocusInput = mainInput
+		refTree.verifyFocusInput = mapFocusSettlementInput(mainInput, idMap)
+		refTree.verifyHasFocusInput = true
 	}
 	if mainTree.sem.tree != nil {
 		base := verifyPreSemBaseline{
@@ -1003,6 +1011,14 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		for _, mid := range mainTree.overlays {
 			if rid, ok := idMap[mid]; ok {
 				refTree.overlays = append(refTree.overlays, rid)
+			}
+		}
+	}
+	if len(mainTree.overlayPlacedOrder) > 0 {
+		refTree.overlayPlacedOrder = make([]NodeID, 0, len(mainTree.overlayPlacedOrder))
+		for _, mid := range mainTree.overlayPlacedOrder {
+			if rid, ok := idMap[mid]; ok {
+				refTree.overlayPlacedOrder = append(refTree.overlayPlacedOrder, rid)
 			}
 		}
 	}
@@ -1864,6 +1880,12 @@ func compareTreesAndScenesFull(
 	if err := compareOverlayLists(mainTree.overlays, refTree.overlays, mainToRef); err != nil {
 		return err
 	}
+	if err := compareOverlayPlacedOrders(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
+	if err := compareFocusSettlementPlans(mainTree, refTree, mainToRef); err != nil {
+		return err
+	}
 	if err := compareOverflowRowIDs(mainTree, refTree, mv, mainToRef); err != nil {
 		return err
 	}
@@ -2716,6 +2738,154 @@ func compareOverlayLists(mainOvs, refOvs []NodeID, mainToRef map[NodeID]NodeID) 
 		}
 	}
 	return nil
+}
+
+func validateOverlayPlacedOrder(t *treeStore) error {
+	if t == nil {
+		return nil
+	}
+	if len(t.overlayPlacedOrder) != len(t.overlays) {
+		return mismatchf("overlayPlacedOrder len=%d overlays len=%d", len(t.overlayPlacedOrder), len(t.overlays))
+	}
+	indices := make(map[NodeID]int, len(t.overlayPlacedOrder))
+	for i, id := range t.overlayPlacedOrder {
+		if _, exists := indices[id]; exists {
+			return mismatchf("overlayPlacedOrder contains duplicate node %d", id)
+		}
+		indices[id] = i
+	}
+	visual := make(map[NodeID]struct{}, len(t.overlays))
+	for _, id := range t.overlays {
+		if _, exists := visual[id]; exists {
+			return mismatchf("overlays contains duplicate node %d", id)
+		}
+		visual[id] = struct{}{}
+	}
+	for i, id := range t.overlays {
+		_, visualInPlaced := indices[id]
+		_, placedInVisual := visual[t.overlayPlacedOrder[i]]
+		if !visualInPlaced || !placedInVisual {
+			return mismatchf("overlayPlacedOrder and overlays differ at index %d", i)
+		}
+	}
+	for i, id := range t.overlayPlacedOrder {
+		node := t.arena.resolve(id)
+		if node == nil {
+			return mismatchf("overlayPlacedOrder contains dead node %d", id)
+		}
+		if parent := enclosingOverlay(node.parentPtr); parent != nil {
+			if parentIdx, ok := indices[parent.id]; ok && parentIdx >= i {
+				return mismatchf("overlayPlacedOrder parent %d does not precede child %d", parent.id, id)
+			}
+		}
+		if ov := node.overlayCold(); ov != nil && ov.anchorHostOverlay.Valid() {
+			if anchorIdx, ok := indices[ov.anchorHostOverlay]; ok && anchorIdx >= i {
+				return mismatchf("overlayPlacedOrder anchor host %d does not precede child %d", ov.anchorHostOverlay, id)
+			}
+		}
+	}
+	return nil
+}
+
+func compareOverlayPlacedOrders(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if err := validateOverlayPlacedOrder(mainTree); err != nil {
+		return err
+	}
+	if err := validateOverlayPlacedOrder(refTree); err != nil {
+		return err
+	}
+	if len(mainTree.overlayPlacedOrder) != len(refTree.overlayPlacedOrder) {
+		return mismatchf("overlayPlacedOrder len main=%d ref=%d", len(mainTree.overlayPlacedOrder), len(refTree.overlayPlacedOrder))
+	}
+	for i, mainID := range mainTree.overlayPlacedOrder {
+		mapped, ok := mainToRef[mainID]
+		if !ok || mapped != refTree.overlayPlacedOrder[i] {
+			return mismatchf("overlayPlacedOrder[%d] mismatch: main=%d mapped=%d ok=%v ref=%d", i, mainID, mapped, ok, refTree.overlayPlacedOrder[i])
+		}
+	}
+	return nil
+}
+
+func compareFocusPlanNodeID(label string, mainTree, refTree *treeStore, mainID, refID NodeID, mainToRef map[NodeID]NodeID, strict bool) error {
+	if mainID == 0 && refID == 0 {
+		return nil
+	}
+	mainNode := mainTree.arena.resolve(mainID)
+	refNode := refTree.arena.resolve(refID)
+	mainLive := mainID.Valid() && mainNode != nil && mainNode.flags&flagDead == 0
+	refLive := refID.Valid() && refNode != nil && refNode.flags&flagDead == 0
+	if !strict && mainID.Valid() && !mainLive {
+		if refLive {
+			return mismatchf("%s dead main target %d mapped to live ref target %d", label, mainID, refID)
+		}
+		return nil
+	}
+	if mainID == 0 || refID == 0 {
+		if !strict && !mainLive && !refLive {
+			return nil
+		}
+		return mismatchf("%s mismatch: main=%d ref=%d", label, mainID, refID)
+	}
+	if !mainLive || !refLive {
+		return mismatchf("%s liveness mismatch: main=%d(live=%v) ref=%d(live=%v)", label, mainID, mainLive, refID, refLive)
+	}
+	mapped, ok := mainToRef[mainID]
+	if !ok || mapped != refID {
+		return mismatchf("%s mismatch: main=%d mapped=%d ok=%v ref=%d", label, mainID, mapped, ok, refID)
+	}
+	return nil
+}
+
+func compareFocusSettlementPlanValues(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID, mainPlan, refPlan focusSettlementPlan) error {
+	if err := compareFocusPlanNodeID("focus plan nextFocus", mainTree, refTree, mainPlan.nextFocus, refPlan.nextFocus, mainToRef, true); err != nil {
+		return err
+	}
+	if mainPlan.nextVisible != refPlan.nextVisible {
+		return mismatchf("focus plan nextVisible mismatch: main=%v ref=%v", mainPlan.nextVisible, refPlan.nextVisible)
+	}
+	if mainPlan.intentHandled != refPlan.intentHandled {
+		return mismatchf("focus plan intentHandled mismatch: main=%v ref=%v", mainPlan.intentHandled, refPlan.intentHandled)
+	}
+	if err := compareFocusPlanNodeID("focus plan intentFocus", mainTree, refTree, mainPlan.intentFocus, refPlan.intentFocus, mainToRef, false); err != nil {
+		return err
+	}
+	if len(mainPlan.nextStack) != len(refPlan.nextStack) {
+		return mismatchf("focus plan nextStack len main=%d ref=%d", len(mainPlan.nextStack), len(refPlan.nextStack))
+	}
+	for i := range mainPlan.nextStack {
+		mainEntry := mainPlan.nextStack[i]
+		refEntry := refPlan.nextStack[i]
+		if err := compareFocusPlanNodeID("focus plan overlayID", mainTree, refTree, mainEntry.overlayID, refEntry.overlayID, mainToRef, true); err != nil {
+			return mismatchf("focus plan nextStack[%d]: %v", i, err)
+		}
+		if err := compareFocusPlanNodeID("focus plan returnFocus", mainTree, refTree, mainEntry.returnFocus, refEntry.returnFocus, mainToRef, false); err != nil {
+			return mismatchf("focus plan nextStack[%d]: %v", i, err)
+		}
+		if err := compareFocusPlanNodeID("focus plan triggerRovingGroup", mainTree, refTree, mainEntry.triggerRovingGroup, refEntry.triggerRovingGroup, mainToRef, false); err != nil {
+			return mismatchf("focus plan nextStack[%d]: %v", i, err)
+		}
+		if mainEntry.returnVisible != refEntry.returnVisible ||
+			mainEntry.restoreFocus != refEntry.restoreFocus ||
+			mainEntry.isModal != refEntry.isModal ||
+			mainEntry.triggerRef != refEntry.triggerRef ||
+			mainEntry.triggerNode != refEntry.triggerNode {
+			return mismatchf("focus plan nextStack[%d] scalar mismatch: main=%+v ref=%+v", i, mainEntry, refEntry)
+		}
+	}
+	return nil
+}
+
+func compareFocusSettlementPlans(mainTree, refTree *treeStore, mainToRef map[NodeID]NodeID) error {
+	if !refTree.verifyHasFocusInput {
+		return nil
+	}
+	mainInput := refTree.verifyMainFocusInput
+	refInput := refTree.verifyFocusInput
+	mainStack := slices.Clone(mainInput.overlayStack)
+	refStack := slices.Clone(refInput.overlayStack)
+	mainPlan := computeFocusSettlementPlan(mainTree, mainTree.rootNode(), &mainInput, mainStack, nil, nil)
+	refPlan := computeFocusSettlementPlan(refTree, refTree.rootNode(), &refInput, refStack, nil, nil)
+	return compareFocusSettlementPlanValues(mainTree, refTree, mainToRef, mainPlan, refPlan)
 }
 
 func compareMappedNodeID(label string, mainTree, refTree *treeStore, mainID, refID NodeID, mainToRef map[NodeID]NodeID) error {

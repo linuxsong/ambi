@@ -220,6 +220,7 @@ const (
 )
 
 type win32Display struct {
+	hmon    uintptr
 	device  string
 	primary bool
 	bounds  rect
@@ -446,6 +447,9 @@ type win32DisplayMeta struct {
 	friendlyName  string
 	refreshRateHz float32
 	hdr           bool
+	colorGamut    platform.ColorGamut
+	sdrWhiteNits  float32
+	hdrHeadroom   float32
 }
 
 func win32DisplaysUniformDPI(displays []win32Display) (uint32, bool) {
@@ -522,6 +526,9 @@ func win32LogicalDisplays(displays []win32Display, meta map[string]win32DisplayM
 			Scale:         scale,
 			RefreshRateHz: m.refreshRateHz,
 			HDR:           m.hdr,
+			ColorGamut:    m.colorGamut,
+			SDRWhiteNits:  m.sdrWhiteNits,
+			HDRHeadroom:   m.hdrHeadroom,
 		})
 	}
 	return platform.NormalizeDisplays(raw)

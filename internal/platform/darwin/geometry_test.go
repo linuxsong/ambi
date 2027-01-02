@@ -116,6 +116,40 @@ func TestWindowMaxSizeDarwinHelpers(t *testing.T) {
 	})
 }
 
+func TestResolveMacDisplayColorCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		canP3             bool
+		potentialHeadroom float64
+		currentHeadroom   float64
+		wantGamut         platform.ColorGamut
+		wantHDR           bool
+		wantHeadroom      float32
+	}{
+		{"potential_hdr_before_edr_active", true, 4, 1, platform.ColorGamutDisplayP3, true, 1},
+		{"sdr_display", false, 1, 1, platform.ColorGamutSRGB, false, 1},
+		{"potential_and_current_hdr", true, 8, 2.5, platform.ColorGamutDisplayP3, true, 2.5},
+		{"current_hdr_only", false, 1, 4, platform.ColorGamutSRGB, true, 4},
+		{"nan_potential_and_current", true, math.NaN(), math.NaN(), platform.ColorGamutDisplayP3, false, 1},
+		{"infinite_potential", false, math.Inf(1), 1, platform.ColorGamutSRGB, false, 1},
+		{"infinite_current", false, 1, math.Inf(1), platform.ColorGamutSRGB, false, 1},
+		{"negative_infinite_potential", false, math.Inf(-1), 1, platform.ColorGamutSRGB, false, 1},
+		{"negative_infinite_current", false, 1, math.Inf(-1), platform.ColorGamutSRGB, false, 1},
+		{"potential_above_float32", false, 1e40, 1, platform.ColorGamutSRGB, false, 1},
+		{"current_above_float32", false, 1, 1e40, platform.ColorGamutSRGB, false, 1},
+		{"negative_values", false, -1, -2, platform.ColorGamutSRGB, false, 1},
+		{"zero_current", false, 0, 0, platform.ColorGamutSRGB, false, 1},
+		{"below_one_current", false, 1, 0.5, platform.ColorGamutSRGB, false, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gamut, hdr, headroom := resolveMacDisplayColorCapabilities(tc.canP3, tc.potentialHeadroom, tc.currentHeadroom)
+			if gamut != tc.wantGamut || hdr != tc.wantHDR || headroom != tc.wantHeadroom {
+				t.Fatalf("resolveMacDisplayColorCapabilities() = (%v, %v, %v), want (%v, %v, %v)", gamut, hdr, headroom, tc.wantGamut, tc.wantHDR, tc.wantHeadroom)
+			}
+		})
+	}
+}
+
 func TestWindowStateDarwinHelpers(t *testing.T) {
 	t.Run("phase and restoreFrame state precedence ignores isZoomed", func(t *testing.T) {
 		cases := []struct {

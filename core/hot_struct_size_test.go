@@ -314,6 +314,13 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 48 {
 		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 48", got)
 	}
+	// FocusDelegate adds exactly one *Ref slot to each cold interaction struct.
+	if got := unsafe.Sizeof(divInteract{}); got != 168 {
+		t.Fatalf("sizeof(divInteract) = %d, want 168", got)
+	}
+	if got := unsafe.Sizeof(interactCold{}); got != 272 {
+		t.Fatalf("sizeof(interactCold) = %d, want 272", got)
+	}
 	if got := unsafe.Sizeof(ScrollInfo{}); got != 40 {
 		t.Fatalf("sizeof(ScrollInfo) = %d, want 40", got)
 	}

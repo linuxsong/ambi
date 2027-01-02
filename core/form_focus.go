@@ -17,17 +17,27 @@ package core
 // focus: dead, hidden, physically disabled and focus-excluded nodes are skipped
 // (a SemanticsBuilder.Disabled declaration alone does not prune a node).
 //
-// An invalid composite root that cannot take focus itself resolves, in order, to
-// its first invalid descendant that resolves to a legal target, then to the first
-// legal plain target inside it (focusable nodes before merely focus-eligible
-// ones such as selectable text). A composite root without any legal target counts
-// as a miss and the search continues with its following siblings. Targets that
-// live in a roving group resolve to the group's current stop, but only inside the
-// invalid root's own boundary: an invalid target is replaced only by the stop of
-// its nearest roving group when that group and stop are invalid as well, and a
-// plain fallback is replaced only by the stop of a nearest group inside the
-// invalid root. A stop that would leave the scope, enter a nested overlay or
-// enter a nested [RoleForm] is rejected and the original target is kept.
+// An invalid composite root that cannot take focus itself resolves as follows:
+//   - If it declares a [DivElement.FocusDelegate], it follows the focus-delegate
+//     chain instead of scanning arbitrary descendants. A pruned root, a dangling
+//     or unfocusable delegate target, or a delegated target that crosses out of
+//     the scope, into a nested [RoleForm] or into a nested overlay counts as a
+//     miss without falling back to unrelated plain children, and the search
+//     continues with the root's following siblings.
+//   - Otherwise it resolves, in order, to its first invalid descendant that
+//     resolves to a legal target, then to the first legal plain target inside it
+//     (focusable nodes before merely focus-eligible ones such as selectable
+//     text). A composite root without any legal target counts as a miss and the
+//     search continues with its following siblings.
+//
+// Targets that live in a roving group resolve to the group's current stop, but
+// only inside the invalid root's own boundary: an invalid target (the root
+// itself or an invalid delegated target) is replaced only by the stop of its
+// nearest roving group when that group and stop are invalid as well, and a
+// non-invalid descendant candidate (non-invalid delegated target or plain
+// fallback) is replaced only by the stop of a nearest group inside the invalid
+// root. A stop that would leave the scope, enter a nested overlay or enter a
+// nested [RoleForm] is rejected and the original target is kept.
 //
 // A true result only means that a legal target was queued; it does not mean that
 // focus has settled, and a later focus request may still supersede it. The
@@ -154,6 +164,16 @@ func resolveFormFocusRoot(t *treeStore, scope, root *RenderNode) *RenderNode {
 	if formFocusLegal(root) {
 		return normalizeFormFocusTarget(t, scope, root, root)
 	}
+	if nodeFocusDelegate(root) != nil {
+		if nodeFocusPruned(root) {
+			return nil
+		}
+		target := resolveFocusTargetUnblockedByModal(t, root, nil)
+		if target == nil || !formFocusReachable(scope, target) {
+			return nil
+		}
+		return normalizeFormFocusTarget(t, scope, root, target)
+	}
 	var fallback formFocusFallback
 	if target := scanFormFocusRoot(t, scope, root, &fallback); target != nil {
 		return target
@@ -189,16 +209,18 @@ func scanFormFocusRoot(t *treeStore, scope, cur *RenderNode, fallback *formFocus
 
 // normalizeFormFocusTarget replaces cand by the current roving stop of its
 // nearest roving group when that keeps the result inside the invalid root's
-// boundary. The root itself is an invalid candidate: only an invalid group with an
-// invalid stop may replace it. A plain fallback may be replaced only by the stop
-// of a group located inside root. In every other case, and whenever the stop
-// leaves the scope, a nested overlay or a nested RoleForm, cand is kept.
+// boundary. An invalid target (the root itself or an invalid delegated target)
+// may be replaced only by the invalid stop of an invalid nearest roving group.
+// A non-invalid descendant candidate (non-invalid delegated target or plain
+// fallback) may be replaced only by the stop of a group located inside root. In
+// every other case, and whenever the stop leaves the scope, a nested overlay or
+// a nested RoleForm, cand is kept.
 func normalizeFormFocusTarget(t *treeStore, scope, root, cand *RenderNode) *RenderNode {
 	g := rovingDirectOwner(cand)
 	if g == nil {
 		return cand
 	}
-	invalidCand := cand == root
+	invalidCand := nodeSemanticInvalid(cand)
 	if invalidCand && !nodeSemanticInvalid(g) {
 		return cand
 	}

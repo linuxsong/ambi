@@ -184,16 +184,24 @@ func normalizeTriggerNodeID(t *treeStore, triggerNode NodeID) (NodeID, bool) {
 	return triggerNode, true
 }
 
-func resolveTriggerNodeForOverlay(
+type triggerResolveStatus uint8
+
+const (
+	triggerResolved triggerResolveStatus = iota
+	triggerMissing
+	triggerRejected
+)
+
+func resolveTriggerNodeForOverlayStatus(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
 	excludeOverlay *RenderNode,
 	allowHidden bool,
 	resolveRef func(*Ref) NodeID,
-) *RenderNode {
+) (*RenderNode, triggerResolveStatus) {
 	if t == nil {
-		return nil
+		return nil, triggerMissing
 	}
 	var targetID NodeID
 	if triggerRef != nil {
@@ -202,19 +210,30 @@ func resolveTriggerNodeForOverlay(
 		targetID = rid
 	}
 	if !targetID.Valid() {
-		return nil
+		return nil, triggerMissing
 	}
 	trig := t.arena.resolve(targetID)
-	blocked := flagDead | flagHidden
-	if allowHidden {
-		blocked = flagDead
+	if trig == nil || trig.flags&flagDead != 0 {
+		return nil, triggerMissing
 	}
-	if trig == nil || trig.flags&blocked != 0 || trig.isOverlayHost() {
-		return nil
+	if trig.isOverlayHost() || (excludeOverlay != nil && isDescendantOrSelf(trig, excludeOverlay)) {
+		return nil, triggerRejected
 	}
-	if excludeOverlay != nil && isDescendantOrSelf(trig, excludeOverlay) {
-		return nil
+	if !allowHidden && trig.flags&flagHidden != 0 {
+		return nil, triggerMissing
 	}
+	return trig, triggerResolved
+}
+
+func resolveTriggerNodeForOverlay(
+	t *treeStore,
+	triggerRef *Ref,
+	triggerNode NodeID,
+	excludeOverlay *RenderNode,
+	allowHidden bool,
+	resolveRef func(*Ref) NodeID,
+) *RenderNode {
+	trig, _ := resolveTriggerNodeForOverlayStatus(t, triggerRef, triggerNode, excludeOverlay, allowHidden, resolveRef)
 	return trig
 }
 
@@ -228,14 +247,14 @@ func resolveTriggerTargetNode(
 	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, false, resolveRef)
 }
 
-func resolveOverlayTriggerOriginNode(
+func resolveOverlayTriggerOriginNodeStatus(
 	t *treeStore,
 	triggerRef *Ref,
 	triggerNode NodeID,
 	excludeOverlay *RenderNode,
 	resolveRef func(*Ref) NodeID,
-) *RenderNode {
-	return resolveTriggerNodeForOverlay(t, triggerRef, triggerNode, excludeOverlay, true, resolveRef)
+) (*RenderNode, triggerResolveStatus) {
+	return resolveTriggerNodeForOverlayStatus(t, triggerRef, triggerNode, excludeOverlay, true, resolveRef)
 }
 
 func resolveOverlayTriggerNode(t *treeStore, ovNode *RenderNode) *RenderNode {

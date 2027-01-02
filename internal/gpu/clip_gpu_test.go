@@ -790,7 +790,8 @@ func TestRenderLargeCoordRoundedClips(t *testing.T) {
 		for _, tc := range masks {
 			// Layer 1 CPU classification skips the mask cleanly.
 			assertAllColor(t, renderMaskScene(64, 64, tc.mask, fullRect), W)
-			// With skip disabled, the huge mask evaluates in GPU WGSL via safe_length / ellipse_corner_dist.
+			// With skip disabled, hugeBox uploads its clamped safe box while insideHugeArc and
+			// insideHugeInsetEllipse preserve their 2.5e20 radii and execute WGSL safe_length / ellipse_corner_dist.
 			assertAllColor(t, renderMaskSceneNoSkip(64, 64, tc.mask, fullRect), W)
 		}
 	})
@@ -896,15 +897,16 @@ func TestRenderLargeCoordRoundedClips(t *testing.T) {
 	t.Run("hugeRadiusArcCrossingViewportEvaluatedByWGSL", func(t *testing.T) {
 		fullRect := scene.Rect{W: 64, H: 64}
 		// Case 1: Radius > clipSafeCoordLimit (1<<20) diagonally slicing through (32, 32):
-		// CPU leaves the huge arc unclamped and WGSL safe_length renders a crisp 45-degree diagonal.
+		// CPU rebases inactive far edges while preserving the exact rDiag arc with zero insets,
+		// and WGSL safe_length renders a crisp 45-degree diagonal.
 		const center = 1_000_000.0
 		rDiag := float32(math.Hypot(center-32.0, center-32.0))
 		x0 := float32(center - float64(rDiag))
 		imgDiag := renderMaskScene(64, 64, scene.ClipMask{
 			Rect: scene.Rect{X: x0, Y: x0, W: 2e20, H: 2e20}, Radii: [4]float32{rDiag, 0, 0, 0}, Parent: -1,
 		}, fullRect)
-		if len(c.clipMasks) != 1 || c.clipMasks[0].radii[0] != rDiag {
-			t.Fatalf("diagonal huge arc should reach GPU unclamped: masks=%+v", c.clipMasks)
+		if len(c.clipMasks) != 1 || c.clipMasks[0].radii[0] != rDiag || c.clipMasks[0].insets != [4]float32{} {
+			t.Fatalf("diagonal huge arc should preserve rDiag with zero insets: masks=%+v", c.clipMasks)
 		}
 		expect(t, imgDiag, 0, map[[2]int]color.RGBA{
 			{4, 4}:   K, // outside the TL arc
@@ -972,5 +974,79 @@ func TestRenderLargeCoordRoundedClips(t *testing.T) {
 			{10, 96}: K, {40, 96}: W,
 			{40, 56}: K,
 		})
+	})
+
+	t.Run("highEccentricityEllipseAndRebasedLargeRadiusAndBarrierCull", func(t *testing.T) {
+		// 1. High-eccentricity inner ellipse tip (ax=200000, ay=0.5): visible edge pixel at (0,0)
+		// must not be falsely culled by CPU outsideScissor and must match no-skip rendering.
+		eccMask := scene.ClipMask{
+			Rect:   scene.Rect{X: 0.45, Y: -199998.921875, W: 2e6, H: 2e6},
+			Radii:  [4]float32{200000, 0, 0, 0},
+			Insets: [4]float32{199999.5, 0, 0, 0},
+			Parent: -1,
+		}
+		gotEcc := renderMaskScene(4, 4, eccMask, scene.Rect{W: 1, H: 1})
+		refEcc := renderMaskSceneNoSkip(4, 4, eccMask, scene.Rect{W: 1, H: 1})
+		if p, a, b := firstDifference(gotEcc, refEcc); p != nil {
+			t.Fatalf("high-eccentricity ellipse pixel %v = %v, no-skip ref %v", p, a, b)
+		}
+		if gotEcc.RGBAAt(0, 0).R < 3 {
+			t.Fatalf("high-eccentricity tip pixel (0,0) = %v, want visible edge coverage", gotEcc.RGBAAt(0, 0))
+		}
+
+		// 2. Pure rounded clip clamped on far edges with r=250 > clipClampPad keeps zero insets
+		// and matches the exact local reference pixel-for-pixel.
+		gotZeroIns := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: -50, Y: -50, W: 2e20, H: 2e20}, Radii: [4]float32{250, 0, 0, 0}, Parent: -1,
+		}, scene.Rect{W: 64, H: 64})
+		if len(c.clipMasks) != 1 || c.clipMasks[0].insets != [4]float32{} {
+			t.Fatalf("pure rounded clip synthesized non-zero insets: %+v", c.clipMasks)
+		}
+		refZeroIns := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: -50, Y: -50, W: 250, H: 250}, Radii: [4]float32{250, 0, 0, 0}, Parent: -1,
+		}, scene.Rect{W: 64, H: 64})
+		if p, a, b := firstDifference(gotZeroIns, refZeroIns); p != nil {
+			t.Fatalf("pure rounded clamped clip pixel %v = %v, ref %v", p, a, b)
+		}
+
+		// 3. Large radius (>1<<20) with distant -1e9 origin rebases to -1049936 so the right edge
+		// at x=64 renders cleanly without a 45px f32 quantization gray band.
+		gotRebase := renderMaskScene(128, 64, scene.ClipMask{
+			Rect: scene.Rect{X: -1e9, Y: -1049936, W: 1000000064, H: 2000000}, Radii: [4]float32{0, 1050000, 0, 0}, Parent: -1,
+		}, scene.Rect{W: 128, H: 64})
+		refRebase := renderMaskScene(128, 64, scene.ClipMask{
+			Rect: scene.Rect{X: -1049936, Y: -1049936, W: 1050000, H: 1050064}, Radii: [4]float32{0, 1050000, 0, 0}, Parent: -1,
+		}, scene.Rect{W: 128, H: 64})
+		if p, a, b := firstDifference(gotRebase, refRebase); p != nil {
+			t.Fatalf("rebased large TR radius pixel %v = %v, ref %v", p, a, b)
+		}
+		expect(t, gotRebase, 0, map[[2]int]color.RGBA{
+			{32, 32}:  W,
+			{60, 32}:  W,
+			{65, 32}:  K,
+			{100, 32}: K,
+		})
+
+		// 4. Oversized barrier quad under an empty large mask must be culled cleanly (all black, no 50% gray leak).
+		scBarrier := scene.Scene{
+			Width: 64, Height: 64, Clear: black,
+			Quads:     []scene.Quad{{Bounds: scene.Rect{X: -2e20, Y: -2e20, W: 4e20, H: 4e20}, Fill: white}},
+			Clips:     []scene.Clip{{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: 0}},
+			ClipMasks: []scene.ClipMask{{Rect: scene.Rect{X: -2e20, Y: -2e20, W: 1e20, H: 1e20}, Radii: scene.UniformRadii(16), Parent: -1}},
+			Cmds:      []scene.Cmd{{Kind: scene.CmdClip, Start: 0, End: 1}, {Kind: scene.CmdQuads, Start: 0, End: 1}},
+		}
+		assertAllColor(t, render(t, c, &scBarrier, nil), K)
+
+		// 5. Large-radius ellipse axis endpoint (er=(1e8, 59171596), toward=(1e8, ~11840), exact dist ~= +2px):
+		// on a 2x2 target (pt.x in [0.625, 2.375] < 0.5*ulp32(1e8)=4.0), all RGSS taps evaluate exact
+		// toward.x == 1e8f and must render strictly black with no pre-rounded k*toward sign inversion.
+		ellipseSignMask := scene.ClipMask{
+			Rect:   scene.Rect{X: -0.5, Y: -99988160, W: 2e8, H: 2e8},
+			Radii:  [4]float32{1e8, 0, 0, 0},
+			Insets: [4]float32{40828404, 0, 0, 0},
+			Parent: -1,
+		}
+		assertAllColor(t, renderMaskSceneNoSkip(2, 2, ellipseSignMask, scene.Rect{W: 2, H: 2}), K)
+		assertAllColor(t, renderMaskScene(2, 2, ellipseSignMask, scene.Rect{W: 2, H: 2}), K)
 	})
 }

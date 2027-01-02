@@ -309,28 +309,40 @@ fn sd_round_rect4(pt: vec2<f32>, size: vec2<f32>, radii_in: vec4<f32>) -> f32 {
 }
 
 // First-order signed distance to an inner-border ellipse corner with semi-axes
-// er and offset toward > 0 from the ellipse center. Scaling by k = min(er)/er
-// in (0, 1]^2 keeps all intermediates bounded without toward/er overflow,
-// (d-1)*d squaring overflow, or q/er gradient underflow at huge radii.
+// er and offset toward > 0 from the ellipse center. Evaluates q = toward / er
+// directly (with per-axis power-of-two scaling only when toward/er would
+// overflow f32) so toward.i == er.i stays exact without pre-rounded k*toward
+// sign inversion, uses Sterbenz exact (toward - er) + rationalized b^2/(d+a)
+// near the contour, and scales grad = ||q*k|| / r_min via safe_length to avoid
+// squaring overflow or FTZ underflow across [1e-5, 3.4e38].
 fn ellipse_corner_dist(toward: vec2<f32>, er: vec2<f32>, dist: f32) -> f32 {
 	let valid = all(
 		vec4<f32>(er.x, er.y, toward.x, toward.y) >
 		vec4<f32>(1e-5, 1e-5, 0.0, 0.0)
 	);
 	let cap = vec2<f32>(3.4e38);
+	let overflow_toward = any(toward > cap);
 	let safe_er = select(vec2<f32>(1.0), min(er, cap), valid);
 	let safe_toward = select(vec2<f32>(1.0), min(toward, cap), valid);
 	let r_min = min(safe_er.x, safe_er.y);
+	let use_q_scale = any((safe_toward > vec2<f32>(0x1p100)) & (safe_er < vec2<f32>(0x1p20)));
+	let q_scale = select(1.0, 0x1p-32, use_q_scale);
+	let q = (safe_toward * q_scale) / safe_er;
+	let d_s = safe_length(q);
 	let k = vec2<f32>(r_min) / safe_er;
-	let v1 = safe_toward * k;
-	let v2 = v1 * k;
-	let scale = select(1.0, 0.5, max(v1.x, v1.y) > 0x1p126);
-	let len1 = safe_length(v1 * scale);
-	let len2 = safe_length(v2 * scale);
-	let take = select(false, len2 > 0.0, valid);
-	let safe_len2 = select(1.0, len2, take);
-	let diff = len1 - r_min * scale;
-	let delta = select((diff / scale) * (len1 / safe_len2), 0.0, diff == 0.0);
+	let g_s = safe_length(q * k);
+	let take = select(false, g_s > 0.0, valid);
+	let safe_g_s = select(1.0, g_s, take);
+	let q_x_dom = q.x >= q.y;
+	let a = select(q.y, q.x, q_x_dom);
+	let b = select(q.x, q.y, q_x_dom);
+	let dom_diff = select((safe_toward.y - safe_er.y) * k.y, (safe_toward.x - safe_er.x) * k.x, q_x_dom);
+	let near = (!use_q_scale) & (a >= 0.5) & (a <= 2.0);
+	let d_r_near = dom_diff + b * ((b / max(d_s + a, 1.0)) * r_min);
+	let d_r_far = (d_s - q_scale) * (r_min / q_scale);
+	let d_r = select(d_r_far, d_r_near, near);
+	let delta_fin = select(d_r * (d_s / safe_g_s), 0.0, d_r == 0.0);
+	let delta = select(delta_fin, 3.4e38, overflow_toward);
 	let candidate = max(dist, delta);
 	return select(dist, candidate, take);
 }

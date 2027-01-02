@@ -676,6 +676,9 @@ func (c *Context) clipForBatch(t *drawTarget, b clipBox, extraSlack float64, bar
 		if t.clip.n == 0 {
 			return -1, true
 		}
+		if !disableClipSkip && c.hasEmptyClip(&t.clip) {
+			return 0, false
+		}
 		all := uint64(1)<<t.clip.n - 1
 		if all == t.clip.lastKeep {
 			return t.clip.lastIndex, true

@@ -19,10 +19,10 @@ var ambiMSLSource string
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
 	// shaderSource that matches the embedded ambiMSLSource.
-	ExpectedWGSLSHA256 = "99ba5bc2fd9f96e67a9111d5b4632ca29b1e2b9d1229e03b073a0ddca0b1b18f"
+	ExpectedWGSLSHA256 = "57d2ae2fc514897281790954892ecc7f93471a6b020a6f1b453be8d4ea530f87"
 
 	// ExpectedMSLSHA256 is the exact SHA-256 digest of the embedded shader_ambi.metal.
-	ExpectedMSLSHA256 = "6d04916e2321a80e3a4e88365326bdd135063d3e1ccd804f5f4167be00ae6957"
+	ExpectedMSLSHA256 = "559ea2a5aeb15487b0c7ff9137b69ca0d4c244abe4d49d7741905f34e4a5bad2"
 )
 
 // EmbeddedMSLSHA256 returns the lowercase hex SHA-256 digest of the embedded MSL source.

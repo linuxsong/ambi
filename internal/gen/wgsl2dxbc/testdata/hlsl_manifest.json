@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "99ba5bc2fd9f96e67a9111d5b4632ca29b1e2b9d1229e03b073a0ddca0b1b18f",
-  "expected_spirv_sha256": "9c6951b4822c21640b9b4e75f6a5e5ef3c9979c757b603ae2c117cacd4487b40",
+  "expected_wgsl_sha256": "57d2ae2fc514897281790954892ecc7f93471a6b020a6f1b453be8d4ea530f87",
+  "expected_spirv_sha256": "ce66af3ebb260b9adc8c653690aaa24051fafebbe97c49753a42770f0ee6b9c5",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "reflect_args": [
@@ -40,7 +40,7 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.hlsl",
-      "sha256": "9c982d8d0ee6ccd7e05b89cfed247581146546d206dafc0548125ffddeeb2514",
+      "sha256": "3c9519e422cc0daf92658e335d20a605d68de24fc4da5d604b944277d3d58f9f",
       "registers": [
         "t0",
         "t1"
@@ -65,13 +65,13 @@
           "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "88f62494d1ff91cf64dbfaadf2fb8e9aade4bdb34834a077c5c3411505e69afe"
+      "reflect_sha256": "6b5ead7ee00b38346a1a280624f56123b6a8c78b04228f46d5cf556a2c4dc390"
     },
     {
       "stage": "fragment",
       "entry": "fs_grad_mask",
       "file": "fragment_fs_grad_mask.hlsl",
-      "sha256": "0e93931f19340181990ab5ee8084545fcf4ed8d5723daf3dbc923a887fc9c714",
+      "sha256": "a8185fbb0e446bcae5ed9a3d841270df7c1397aef01900e6bcd740419dfcbd97",
       "registers": [
         "t0",
         "t1"
@@ -96,13 +96,13 @@
           "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "7d1d16f2c381fbaef664297c88b230394308b47852aa2c11483bcd45e8d89a53"
+      "reflect_sha256": "cfbf6bebdb7040d585bcfdcbfc1fc81e074ba1534966ce04c0b15fb52761041c"
     },
     {
       "stage": "fragment",
       "entry": "fs_image",
       "file": "fragment_fs_image.hlsl",
-      "sha256": "53b921e700d211b64320d9b0a527778720dce343414b3150d112f4a68884a6de",
+      "sha256": "844c82d2c40d87e49dfc8120cb2e649458b86765186540abf3837ac5b6a8eecd",
       "registers": [
         "s1",
         "t0",
@@ -137,13 +137,13 @@
           "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "79b35cc9856d8c5f07b809758442191218a646d339f532f7769e0cc21a08e129"
+      "reflect_sha256": "e770b382a567ef10a58a1d1488adbc01aba80ea6f44c12f12d478343613a095d"
     },
     {
       "stage": "fragment",
       "entry": "fs_layer",
       "file": "fragment_fs_layer.hlsl",
-      "sha256": "6f3986fbc3b031b11269f683fe663f29aabb9715bec999b59da8ba37e68eb0b6",
+      "sha256": "00a20577a77929f86e513cefdfed828fca7a097fb2a0579466be2a520d642bf9",
       "registers": [
         "s1",
         "t0",
@@ -178,13 +178,13 @@
           "reflect_name": "_16"
         }
       ],
-      "reflect_sha256": "53eb9261986c002b9613e04145e875196f208646107c1a70f19c94ed228d3fc9"
+      "reflect_sha256": "7ba5cc440ee4314050180a01ac8495bd7a3ce43d7772fbcdc48d8da7aea7643f"
     },
     {
       "stage": "fragment",
       "entry": "fs_quad",
       "file": "fragment_fs_quad.hlsl",
-      "sha256": "8688755e62743cbd93dd032c2260fc0c303bbea26d1eb83e5f2b2faf5538e22f",
+      "sha256": "09706713b454d9d84ca08bb11a9a6e8a786c449d097d9955027aab51de8c0b8f",
       "registers": [
         "t1"
       ],
@@ -199,13 +199,13 @@
           "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "4ae76e0578ad961f162443c1b0bca78518ca6bb60a719fbe962dcde4580bac70"
+      "reflect_sha256": "0f09214a5c568b0d44ba1f42a9f64c2d94486afe274401420cfb5ddedbcff2f0"
     },
     {
       "stage": "fragment",
       "entry": "fs_shadow",
       "file": "fragment_fs_shadow.hlsl",
-      "sha256": "30b5eff350a59f98ab48913acb9223f3a538dc8e31436f4df6d9ce24ded5a3ac",
+      "sha256": "d5f9032eaf6cd70a1887de4ec2ed2562de1a26dde466757ac046912ba7764996",
       "registers": [
         "t1"
       ],
@@ -220,7 +220,7 @@
           "reflect_name": "_14"
         }
       ],
-      "reflect_sha256": "0fb3910eb99d9d0f08936f4aa6dae48785b8841b80d2a07f50b08b499c534383"
+      "reflect_sha256": "fbf9200710e4fc90c531e481c86772afa6c3dc77aad892769a9f09ab0599f21c"
     },
     {
       "stage": "vertex",

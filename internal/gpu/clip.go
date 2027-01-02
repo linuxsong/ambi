@@ -287,12 +287,13 @@ func initClipCorners64(g *clipGeom64) {
 	}
 }
 
-// boxCorner returns the corner of b either closest to (nearest=false) or
-// farthest from (nearest=true) mask corner i (TL, TR, BR, BL).
-func boxCorner(b clipBox, corner int, nearest bool) (float64, float64) {
+// boxCorner returns the corner of b either nearest to (nearestCenter=true) or
+// farthest from (nearestCenter=false, i.e. nearest the mask corner) mask corner
+// i (TL, TR, BR, BL).
+func boxCorner(b clipBox, corner int, nearestCenter bool) (float64, float64) {
 	pickMaxX := corner == 1 || corner == 2
 	pickMaxY := corner >= 2
-	if nearest {
+	if nearestCenter {
 		pickMaxX = !pickMaxX
 		pickMaxY = !pickMaxY
 	}
@@ -331,7 +332,12 @@ func (g *clipGeom64) outsideScissor(s clipBox) bool {
 			}
 			continue
 		}
-		uxm, uym := max(ux-c.margin, 0), max(uy-c.margin, 0)
+		// First-order ellipse SDF (ellipse_corner_dist) can underestimate true
+		// Euclidean distance by up to 2x near high-eccentricity tips: to guarantee
+		// every RGSS tap (|o_x|, |o_y| <= 0.375) stays past the +0.125 ramp cutoff,
+		// require outer exclusion margin M >= 0.375 + 2*0.125 = 0.625 (+ slack/ULP).
+		mOut := c.margin + (0.625 - clipFullMargin)
+		uxm, uym := max(ux-mOut, 0), max(uy-mOut, 0)
 		if math.Hypot(uxm/c.ax, uym/c.ay) >= 1.0 {
 			return true
 		}
@@ -389,17 +395,42 @@ func clampAxisRange(
 		nx0, nx1, nIns0, nIns1 = nbx0, nbx1, 0, 0
 	case change0:
 		nx0 = max(x0, min(nbx0, nx1-minSpan))
-		nIns0 = max(0, nbx0-nx0)
+		if clamp0 {
+			nIns0 = 0
+		} else {
+			nIns0 = max(0, nbx0-nx0)
+		}
 	case change1:
 		nx1 = min(x1, max(nbx1, nx0+minSpan))
-		nIns1 = max(0, nx1-nbx1)
+		if clamp1 {
+			nIns1 = 0
+		} else {
+			nIns1 = max(0, nx1-nbx1)
+		}
 	}
 	return nx0, nx1, nIns0, nIns1
 }
 
+// clampedAxisSpan32 converts [x0, x1] to float32 (origin, span) without
+// letting origin rounding shrink span below minSpan on a clamped far edge.
+func clampedAxisSpan32(x0, x1 float64, clamp0, clamp1 bool, minSpan float32) (origin, span float32) {
+	origin = float32(x0)
+	span = float32(x1 - float64(origin))
+	if !(span < minSpan) {
+		return origin, span
+	}
+	if clamp0 && !clamp1 {
+		origin = math.Nextafter32(origin, float32(math.Inf(-1)))
+		span = float32(x1 - float64(origin))
+	} else if clamp1 && !clamp0 {
+		span = minSpan
+	}
+	return origin, span
+}
+
 // tryClampLargeClip pulls distant edges that cannot affect scissor into a
 // lossless safe box and zeroes the discarded corner radii. Returns false when
-// a huge corner arc intersects scissor and must be evaluated directly by WGSL.
+// clamping cannot produce a finite valid box that improves coordinate health.
 func tryClampLargeClip(e *clipElement, g *clipGeom64, s clipBox) bool {
 	var arcActive [4]bool
 	var nr [4]float64
@@ -414,9 +445,6 @@ func tryClampLargeClip(e *clipElement, g *clipGeom64, s clipBox) bool {
 			nr[i] = g.rr[i]
 			maxKeptR = max(maxKeptR, nr[i])
 		}
-	}
-	if maxKeptR > clipSafeCoordLimit {
-		return false
 	}
 
 	safeL, safeT := math.Floor(s.x0)-clipClampPad, math.Floor(s.y0)-clipClampPad
@@ -473,13 +501,19 @@ func tryClampLargeClip(e *clipElement, g *clipGeom64, s clipBox) bool {
 		}
 	}
 
-	nw, nh := float32(nx1-nx0), float32(ny1-ny0)
-	if !(nw > 0 && nh > 0) || math.IsInf(float64(nw), 0) || math.IsInf(float64(nh), 0) {
-		e.outer = clipBoxNone
-		return true
+	maxKeptR32 := float32(maxKeptR)
+	nx0f, nw := clampedAxisSpan32(nx0, nx1, clampL, clampR, maxKeptR32)
+	ny0f, nh := clampedAxisSpan32(ny0, ny1, clampT, clampB, maxKeptR32)
+	if !(nw > 0 && nh > 0) || math.IsInf(float64(nw), 0) || math.IsInf(float64(nh), 0) || min(nw, nh) < maxKeptR32 {
+		return false
+	}
+	oldBig := max(math.Abs(g.x0), math.Abs(g.y0), math.Abs(g.x1), math.Abs(g.y1), g.x1-g.x0, g.y1-g.y0, g.ins[0], g.ins[1], g.ins[2], g.ins[3])
+	newBig := max(math.Abs(float64(nx0f)), math.Abs(float64(ny0f)), math.Abs(float64(nx0f)+float64(nw)), math.Abs(float64(ny0f)+float64(nh)), float64(nw), float64(nh), nTop, nRight, nBottom, nLeft)
+	if newBig > clipSafeCoordLimit && !(newBig < oldBig) {
+		return false
 	}
 	e.mask = clipMaskGPU{
-		rect:   [4]float32{float32(nx0), float32(ny0), nw, nh},
+		rect:   [4]float32{nx0f, ny0f, nw, nh},
 		radii:  [4]float32{float32(nr[0]), float32(nr[1]), float32(nr[2]), float32(nr[3])},
 		insets: [4]float32{float32(nTop), float32(nRight), float32(nBottom), float32(nLeft)},
 	}
@@ -487,11 +521,8 @@ func tryClampLargeClip(e *clipElement, g *clipGeom64, s clipBox) bool {
 	return true
 }
 
-func populateClipRegions(e *clipElement, big float64) {
+func populateClipRegions(e *clipElement, x0, y0, w, h, x1, y1, big float64) {
 	r := e.mask.rect
-	x0, y0 := float64(r[0]), float64(r[1])
-	w, h := float64(r[2]), float64(r[3])
-	x1, y1 := x0+w, y0+h
 	mg := clipFullMargin + 1.0/64 + 8*ulp32(big)
 	var rr [4]float64
 	for i, v := range e.mask.radii {
@@ -553,8 +584,11 @@ func classifyAndClampLargeClip(e *clipElement, m scene.ClipMask, dx, dy float32,
 		r := e.mask.rect
 		cx0, cy0 := float64(r[0]), float64(r[1])
 		cw, ch := float64(r[2]), float64(r[3])
-		cbig := max(math.Abs(cx0), math.Abs(cy0), math.Abs(cx0+cw), math.Abs(cy0+ch), cw, ch, 1<<14)
-		populateClipRegions(e, cbig)
+		cx1, cy1 := cx0+cw, cy0+ch
+		cbig := max(math.Abs(cx0), math.Abs(cy0), math.Abs(cx1), math.Abs(cy1), cw, ch, 1<<14)
+		if cbig < 1<<60 {
+			populateClipRegions(e, cx0, cy0, cw, ch, cx1, cy1, cbig)
+		}
 	}
 }
 
@@ -583,7 +617,9 @@ func newClipElement(src int32, m scene.ClipMask, dx, dy float32, scissor clipBox
 		classifyAndClampLargeClip(&e, m, dx, dy, scissor)
 		return e
 	}
-	populateClipRegions(&e, big)
+	r := e.mask.rect
+	rx0, ry0 := float64(r[0]), float64(r[1])
+	populateClipRegions(&e, rx0, ry0, w, h, rx0+w, ry0+h, big)
 	return e
 }
 
@@ -599,9 +635,10 @@ type clipState struct {
 	lastIndex float32
 }
 
-type clipNodeKey struct {
+type clipNodeKey struct{ layer, src, parent int32 }
+
+type clampedClipNodeKey struct {
 	layer, src, parent int32
-	clamped            bool
 	rect               [4]float32
 	radii              [4]float32
 	insets             [4]float32
@@ -637,6 +674,17 @@ func (c *Context) selectClip(sc *scene.Scene, t *drawTarget, head int32, scissor
 	if n == 0 {
 		cs.head = -1
 	}
+}
+
+// hasEmptyClip reports whether any mask in cs is proven empty over cs.scissor.
+func (c *Context) hasEmptyClip(cs *clipState) bool {
+	elems := c.clipElems[cs.base : cs.base+cs.n]
+	for i := range elems {
+		if elems[i].outer.empty() {
+			return true
+		}
+	}
+	return false
 }
 
 // clipFor returns the chain index for a draw shading at most the pixel
@@ -679,6 +727,40 @@ func (c *Context) clipFor(t *drawTarget, b clipBox) (float32, bool) {
 	return idx, true
 }
 
+// internClipNode returns the mask table index of e under parent, keeping the
+// hot unclamped path on the compact 12-byte clipNodeKey while keying clamped
+// scissor-dependent masks by their rewritten geometry.
+func (c *Context) internClipNode(layer int32, e *clipElement, parent int32) int32 {
+	if !e.clamped {
+		nk := clipNodeKey{layer, e.src, parent}
+		if idx, ok := c.clipNodes[nk]; ok {
+			return idx
+		}
+		idx := int32(len(c.clipMasks))
+		m := e.mask
+		m.meta[0] = float32(parent)
+		c.clipMasks = append(c.clipMasks, m)
+		c.clipNodes[nk] = idx
+		return idx
+	}
+	if c.clampedClipNodes == nil {
+		c.clampedClipNodes = map[clampedClipNodeKey]int32{}
+	}
+	ck := clampedClipNodeKey{
+		layer: layer, src: e.src, parent: parent,
+		rect: e.mask.rect, radii: e.mask.radii, insets: e.mask.insets,
+	}
+	if idx, ok := c.clampedClipNodes[ck]; ok {
+		return idx
+	}
+	idx := int32(len(c.clipMasks))
+	m := e.mask
+	m.meta[0] = float32(parent)
+	c.clipMasks = append(c.clipMasks, m)
+	c.clampedClipNodes[ck] = idx
+	return idx
+}
+
 // clipChain returns the index of the chain of t's current masks in keep.
 func (c *Context) clipChain(t *drawTarget, keep uint64) float32 {
 	cs := &t.clip
@@ -690,26 +772,12 @@ func (c *Context) clipChain(t *drawTarget, keep uint64) float32 {
 		}
 	}
 	parent := int32(-1)
-	for k, e := range c.clipElems[cs.base : cs.base+cs.n] {
+	elems := c.clipElems[cs.base : cs.base+cs.n]
+	for k := range elems {
 		if keep&(1<<k) == 0 {
 			continue
 		}
-		nk := clipNodeKey{layer: t.layer, src: e.src, parent: parent}
-		if e.clamped {
-			nk.clamped = true
-			nk.rect = e.mask.rect
-			nk.radii = e.mask.radii
-			nk.insets = e.mask.insets
-		}
-		idx, ok := c.clipNodes[nk]
-		if !ok {
-			idx = int32(len(c.clipMasks))
-			m := e.mask
-			m.meta[0] = float32(parent)
-			c.clipMasks = append(c.clipMasks, m)
-			c.clipNodes[nk] = idx
-		}
-		parent = idx
+		parent = c.internClipNode(t.layer, &elems[k], parent)
 	}
 	if useChainCache {
 		c.clipChains[key] = float32(parent)
@@ -726,6 +794,7 @@ func (c *Context) resetClips() {
 		c.clipChains = map[clipChainKey]float32{}
 	}
 	clear(c.clipNodes)
+	clear(c.clampedClipNodes)
 	clear(c.clipChains)
 }
 

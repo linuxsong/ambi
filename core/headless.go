@@ -935,7 +935,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	committed := false
 	defer func() {
 		if !committed {
-			hc.Close()
+			hc.closeInternalWithMode(hc.ownsApp, true)
 		}
 	}()
 
@@ -961,13 +961,14 @@ func (hc *headlessCore) Close() {
 type windowDestroyHooks struct {
 	closeOwnedApp       bool
 	deferModalPostClose bool
+	rollback            bool
 	modalPostCloseOut   *modalPostCloseState
 	beforeCollectSlots  func(tree *treeStore)
 	beforeRemoveWindow  func()
 	afterFinalize       func(unwinding bool)
 }
 
-func (hc *headlessCore) commitCloseDestroy(closeOwnedApp bool) {
+func (hc *headlessCore) commitCloseDestroy(closeOwnedApp, rollback bool) {
 	hc.closed = true
 	win := hc.win
 	app := hc.app
@@ -979,6 +980,7 @@ func (hc *headlessCore) commitCloseDestroy(closeOwnedApp bool) {
 	}
 	win.destroyCore(windowDestroyHooks{
 		closeOwnedApp: closeOwnedApp,
+		rollback:      rollback,
 		beforeCollectSlots: func(tree *treeStore) {
 			if tree.ids.dirty && tree.rootNode() != nil {
 				tree.rebuildIDIndex()
@@ -997,6 +999,10 @@ func (hc *headlessCore) commitCloseDestroy(closeOwnedApp bool) {
 }
 
 func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
+	hc.closeInternalWithMode(closeOwnedApp, false)
+}
+
+func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 	if hc == nil || hc.closed {
 		return
 	}
@@ -1031,7 +1037,7 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 		return
 	}
 	committed = true
-	hc.commitCloseDestroy(closeOwnedApp)
+	hc.commitCloseDestroy(closeOwnedApp, rollback)
 }
 
 func (hc *headlessCore) closeForCloseRequest() {
@@ -1066,7 +1072,7 @@ func (hc *headlessCore) closeForCloseRequest() {
 		return
 	}
 	committed = true
-	hc.commitCloseDestroy(hc.ownsApp)
+	hc.commitCloseDestroy(hc.ownsApp, false)
 }
 
 func (w *Window) destroyCore(hooks windowDestroyHooks) {
@@ -1074,7 +1080,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	if win == nil || win.closed {
 		return
 	}
-	isRollback := win.host != nil && win.host.rollbackInProgress
+	isRollback := hooks.rollback || (win.host != nil && win.host.rollbackInProgress)
 	postClose := win.captureModalPostClose(isRollback)
 	if hooks.modalPostCloseOut != nil {
 		*hooks.modalPostCloseOut = postClose

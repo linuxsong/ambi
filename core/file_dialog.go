@@ -621,26 +621,14 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		if handedOff {
 			return
 		}
-		entry.state = filePanelClosed
-		if entry.stopWatch != nil {
-			entry.stopWatch()
-			entry.stopWatch = nil
-		}
-		entry.cancelPanel()
-		a.removeFilePanel(entry)
+		a.releasePendingFilePanel(entry)
 	}()
 
 	a.syncModalState()
 
 	if cause := a.recheckFilePanelBeforeLaunch(entry); cause != cancelNone {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cause))
-		entry.state = filePanelClosed
-		if entry.stopWatch != nil {
-			entry.stopWatch()
-			entry.stopWatch = nil
-		}
-		entry.cancelPanel()
-		a.removeFilePanel(entry)
+		a.releasePendingFilePanel(entry)
 		handedOff = true
 		if a.canAcceptWindow() && cause != cancelByAppClose {
 			a.postFileDialogImmediateResult(entry, ErrCanceled)
@@ -648,8 +636,28 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		return
 	}
 
+	if entry.parentWin != nil && entry.parentWin.isModalBlockedExcludingFilePanel(entry) {
+		a.releasePendingFilePanel(entry)
+		handedOff = true
+		if a.canAcceptWindow() {
+			a.syncModalState()
+			a.postFileDialogImmediateResult(entry, ErrUnavailable)
+		}
+		return
+	}
+
 	a.launchFileDialogBackend(entry, reqDTO)
 	handedOff = true
+}
+
+func (a *App) releasePendingFilePanel(entry *activeFilePanel) {
+	entry.state = filePanelClosed
+	if entry.stopWatch != nil {
+		entry.stopWatch()
+		entry.stopWatch = nil
+	}
+	entry.cancelPanel()
+	a.removeFilePanel(entry)
 }
 
 func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCancelCause {

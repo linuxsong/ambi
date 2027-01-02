@@ -547,10 +547,11 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		w.meta.modalFlags &^= winModalClosingTree
-		if !committed && !w.closed {
+		if !committed && w.isLiveRealWindowForClose() && w.meta.modalFlags&winModalUnblockingForClose != 0 {
 			w.meta.modalFlags &^= winModalUnblockingForClose
 			if w.app != nil {
-				w.app.syncModalState()
+				w.app.modalSyncDirty = true
+				w.app.scheduleModalSyncSafepoint()
 			}
 		}
 	}()

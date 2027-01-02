@@ -1186,17 +1186,20 @@ func (w *Window) activateNested(permit outboundPermit) {
 	if w.closed || w.isHiddenTarget() {
 		return
 	}
-	if permit == outboundNative {
-		// Unconditionally record native op (never gated on !w.isModalBlocked()),
-		// so an outer Hide->Activate reversal whose w.show() became modal-blocked
-		// never leaves pendingNativeOp stuck on imeNativeOpHide and drops restored
-		// children or skips canceling macOS full-screen pendingHide.
+	if permit == outboundNative || permit == outboundHeadless {
+		// Unconditionally record pending reveal/activate op (never gated on
+		// !w.isModalBlocked()), so an outer Hide->Activate reversal whose w.show()
+		// became modal-blocked or revealed a modal window always runs
+		// syncModalState() at flushPendingNativeWindowOp() and never leaves
+		// pendingNativeOp stuck on imeNativeOpHide.
 		if wasHidden || wasPendingHide || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
 			w.ime.pendingNativeOp = imeNativeOpRevealAndActivate
 		} else {
 			w.ime.pendingNativeOp = imeNativeOpActivate
 		}
-		return
+		if permit == outboundNative {
+			return
+		}
 	}
 	if permit == outboundHeadless && !w.isModalBlocked() {
 		if w.meta.geometry.tuple.state == WindowStateMinimized ||
@@ -1259,7 +1262,7 @@ func (w *Window) Hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
-	if _, permit := w.admitWindowOutbound(); permit == outboundNative {
+	if _, permit := w.admitWindowOutbound(); permit == outboundNative || permit == outboundHeadless {
 		w.ime.pendingNativeOp = imeNativeOpHide
 	}
 	completed := false

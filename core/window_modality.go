@@ -396,9 +396,9 @@ func (src *Window) isAnchoredInDirectNativeSheetOf(w *Window) bool {
 	return false
 }
 
-func (w *Window) scanFilePanelBlock(st *modalBlockState) {
+func (w *Window) scanFilePanelBlock(st *modalBlockState, exclude *activeFilePanel) {
 	for _, fp := range w.app.filePanels {
-		if fp == nil || fp.state == filePanelClosed {
+		if fp == nil || fp == exclude || fp.state == filePanelClosed {
 			continue
 		}
 		p := fp.parentWin
@@ -426,7 +426,7 @@ func (w *Window) scanFilePanelBlock(st *modalBlockState) {
 	}
 }
 
-func (w *Window) modalBlock() modalBlockState {
+func (w *Window) modalBlockExcluding(exclude *activeFilePanel) modalBlockState {
 	if w == nil || w.app == nil || w.isExcludedFromModalGraph() {
 		return modalBlockState{}
 	}
@@ -435,7 +435,7 @@ func (w *Window) modalBlock() modalBlockState {
 		return modalBlockState{}
 	}
 	var st modalBlockState
-	w.scanFilePanelBlock(&st)
+	w.scanFilePanelBlock(&st, exclude)
 	if mApp := a.activeAppModal(); mApp != nil && !w.isSelfOrDescendantOf(mApp) {
 		st.blocker = a.topmostModalTarget(mApp)
 		st.appExternalBlock = true
@@ -465,8 +465,16 @@ func (w *Window) modalBlock() modalBlockState {
 	return st
 }
 
+func (w *Window) modalBlock() modalBlockState {
+	return w.modalBlockExcluding(nil)
+}
+
 func (w *Window) isModalBlocked() bool {
 	return w.modalBlock().blocked()
+}
+
+func (w *Window) isModalBlockedExcludingFilePanel(exclude *activeFilePanel) bool {
+	return w.modalBlockExcluding(exclude).blocked()
 }
 
 func (w *Window) platModalBlockScope() platform.ModalBlockScope {

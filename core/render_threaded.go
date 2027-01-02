@@ -1099,9 +1099,9 @@ func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason
 	firstPanic := exec.drainTerminalPhaseA(h)
 	firstPanic = mergePanic(firstPanic, exec.cancelAllPendingShots(shotReleaseUnpin, cancelReason))
 	if exec.uiWaitDepth == 0 {
-		exec.closeSignalOnce()
+		firstPanic = mergePanic(firstPanic, callRecover(exec.closeSignalOnce))
 	} else {
-		exec.signalWake()
+		firstPanic = mergePanic(firstPanic, callRecover(exec.signalWake))
 	}
 	return firstPanic
 }
@@ -1225,9 +1225,9 @@ func (exec *threadedRenderExecutor) loop() {
 		exec.cond.Broadcast()
 		exec.mu.Unlock()
 
-		exec.signalWake()
+		_ = callRecover(exec.signalWake)
 		if !timedOut && exec.host != nil {
-			exec.host.enqueueRenderReceiptWake()
+			_ = callRecover(exec.host.enqueueRenderReceiptWake)
 		}
 		close(exec.done)
 
@@ -1236,7 +1236,7 @@ func (exec *threadedRenderExecutor) loop() {
 		abandoned := exec.uiWaitAbandoned
 		exec.mu.Unlock()
 		if abandoned {
-			exec.closeSignalOnce()
+			_ = callRecover(exec.closeSignalOnce)
 		}
 	}()
 

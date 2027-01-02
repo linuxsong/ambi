@@ -5834,6 +5834,303 @@ func TestThreadedRenderFallbackCallbacksSeeInlineExecutor(t *testing.T) {
 		}
 	})
 
+	t.Run("finalize_stopped_signal_panics_still_complete_shutdown_and_fallback", func(t *testing.T) {
+		t.Run("shutdown_sync_signal_close_panic", func(t *testing.T) {
+			plat := newThreadedFakePlatform()
+			var wins []*threadedFakeWindow
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw := newThreadedTestWindow(plat, opts, h)
+				wins = append(wins, fw)
+				return fw, nil
+			}
+			gpuBE := &threadedFakeGPUBackend{}
+
+			app := NewApp()
+			err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+				w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+				if werr != nil {
+					return werr
+				}
+				plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+				h := a.host.Load()
+				oldExec := requireThreadedExec(t, h)
+				sig := plat.lastSignal()
+
+				// Stop render thread directly so shutdownBounded takes the rtStopped fast path
+				// (leaving sigCloseOnce unconsumed for finalizeStopped to execute closeSignalOnce).
+				oldExec.mu.Lock()
+				oldExec.runState = rtStopping
+				oldExec.cond.Broadcast()
+				oldExec.mu.Unlock()
+				select {
+				case <-oldExec.done:
+				case <-time.After(time.Second):
+					t.Fatal("render thread did not reach rtStopped")
+				}
+
+				var pendingShotCanceled atomic.Bool
+				h.pendingEffects = append(h.pendingEffects, renderEffect{
+					kind: effectScreenshotDone,
+					ticket: &pendingScreenshot{
+						done: func(_ *image.RGBA, aerr *corebridge.AgentError) {
+							if aerr != nil {
+								pendingShotCanceled.Store(true)
+							}
+						},
+					},
+				})
+				sig.setSignalHooks(nil, func() {
+					panic("finalize-signal-close-boom")
+				})
+
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					h.shutdownSync()
+				}()
+				sig.setSignalHooks(nil, nil)
+
+				if recovered != "finalize-signal-close-boom" {
+					t.Fatalf("shutdownSync lost finalizeStopped closeSignalOnce panic: got %v", recovered)
+				}
+				if !pendingShotCanceled.Load() || plat.flushDestroyCnt.Load() != 1 || a.lifeState != appClosed || h.stopPhaseValue() != hostStopped {
+					t.Fatalf("finalizeStopped closeSignalOnce panic skipped shutdown steps: shotCanceled=%v flushDestroy=%d lifeState=%d stopPhase=%d",
+						pendingShotCanceled.Load(), plat.flushDestroyCnt.Load(), a.lifeState, h.stopPhaseValue())
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatformWithMode: %v", err)
+			}
+		})
+
+		t.Run("nested_fallback_signal_wake_panic", func(t *testing.T) {
+			plat := newThreadedFakePlatform()
+			var wins []*threadedFakeWindow
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw := newThreadedTestWindow(plat, opts, h)
+				if len(wins) == 1 {
+					fw.requiresInline = true
+				}
+				wins = append(wins, fw)
+				return fw, nil
+			}
+			gpuBE := &threadedFakeGPUBackend{}
+
+			app := NewApp()
+			err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+				w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+				if werr != nil {
+					return werr
+				}
+				plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+				wins[0].h.Frame(platform.FrameInfo{})
+				plat.drainUntil(t, time.Second, func() bool { return w1.host.presentedFrames >= 1 })
+				h := a.host.Load()
+				oldExec := requireThreadedExec(t, h)
+				sig := plat.lastSignal()
+
+				// Simulate an active outer wait on oldExec so finalizeStopped takes the uiWaitDepth > 0
+				// signalWake() branch and isolates a NativeSignal.Signal() panic during fallbackToInline.
+				oldExec.mu.Lock()
+				oldExec.runState = rtStopping
+				oldExec.cond.Broadcast()
+				oldExec.mu.Unlock()
+				select {
+				case <-oldExec.done:
+				case <-time.After(time.Second):
+					t.Fatal("render thread did not reach rtStopped")
+				}
+
+				oldExec.uiWaitDepth = 1
+				var wokeW1 atomic.Bool
+				wins[0].onRequestFrame = func() { wokeW1.Store(true) }
+				sig.setSignalHooks(func() {
+					if a.isSameGoroutineAsCreator() {
+						panic("finalize-signal-wake-boom")
+					}
+				}, nil)
+
+				var recovered any
+				func() {
+					defer func() { recovered = recover() }()
+					h.fallbackToInline()
+				}()
+				sig.setSignalHooks(nil, nil)
+				wins[0].onRequestFrame = nil
+				oldExec.uiWaitDepth = 0
+				oldExec.closeSignalOnce()
+
+				if recovered != "finalize-signal-wake-boom" {
+					t.Fatalf("fallbackToInline lost finalizeStopped signalWake panic: got %v", recovered)
+				}
+				if h.executor().isThreadedActive() || !wokeW1.Load() {
+					t.Fatalf("finalizeStopped signalWake panic broke fallback completion: threadedActive=%v wokeW1=%v",
+						h.executor().isThreadedActive(), wokeW1.Load())
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatformWithMode: %v", err)
+			}
+		})
+	})
+
+	t.Run("render_loop_exit_defer_isolates_signal_and_wake_panics", func(t *testing.T) {
+		t.Run("normal_exit_signal_and_post_panics", func(t *testing.T) {
+			plat := newThreadedFakePlatform()
+			var wins []*threadedFakeWindow
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw := newThreadedTestWindow(plat, opts, h)
+				wins = append(wins, fw)
+				return fw, nil
+			}
+			var inExitDefer atomic.Bool
+			gpuBE := &threadedFakeGPUBackend{
+				onClose: func() {
+					inExitDefer.Store(true)
+				},
+			}
+
+			app := NewApp()
+			err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+				w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+				if werr != nil {
+					return werr
+				}
+				plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+				h := a.host.Load()
+				oldExec := requireThreadedExec(t, h)
+				sig := plat.lastSignal()
+
+				var sigPanicked, postPanicked atomic.Bool
+				sig.setSignalHooks(func() {
+					if !a.isSameGoroutineAsCreator() && inExitDefer.Load() && sigPanicked.CompareAndSwap(false, true) {
+						panic("loop-exit-signal-boom")
+					}
+				}, nil)
+				plat.onPost = func() {
+					if !a.isSameGoroutineAsCreator() && inExitDefer.Load() && postPanicked.CompareAndSwap(false, true) {
+						panic("loop-exit-post-boom")
+					}
+				}
+
+				stopped, stopPanic := oldExec.shutdownBounded(h, time.Second)
+				sig.setSignalHooks(nil, nil)
+				plat.onPost = nil
+
+				if !stopped || stopPanic != nil {
+					t.Fatalf("shutdownBounded = (%v, %v), want (true, nil)", stopped, stopPanic)
+				}
+				if !sigPanicked.Load() || !postPanicked.Load() {
+					t.Fatalf("loop exit hooks did not trigger: sigPanicked=%v postPanicked=%v",
+						sigPanicked.Load(), postPanicked.Load())
+				}
+				select {
+				case <-oldExec.done:
+				default:
+					t.Fatal("render thread done channel was not closed after exit defer panics")
+				}
+				oldExec.mu.Lock()
+				loopDone := oldExec.signalLoopDone
+				oldExec.mu.Unlock()
+				if !loopDone {
+					t.Fatal("render thread signalLoopDone was not set after exit defer panics")
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatformWithMode: %v", err)
+			}
+		})
+
+		t.Run("abandoned_exit_signal_close_panic", func(t *testing.T) {
+			plat := newThreadedFakePlatform()
+			var wins []*threadedFakeWindow
+			plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+				fw := newThreadedTestWindow(plat, opts, h)
+				wins = append(wins, fw)
+				return fw, nil
+			}
+			renderEntered := make(chan struct{})
+			renderRelease := make(chan struct{})
+			gpuBE := &threadedFakeGPUBackend{
+				onNewSurface: func(seq int, s *threadedFakeSurface) error {
+					if seq == 1 {
+						s.onRender = func(*scene.Scene, scene.GlyphRasterizer) error {
+							select {
+							case <-renderEntered:
+							default:
+								close(renderEntered)
+							}
+							<-renderRelease
+							return nil
+						}
+					}
+					return nil
+				},
+			}
+
+			app := NewApp()
+			err := app.runWithPlatformWithMode(plat, func() (gpuBackend, error) { return gpuBE, nil }, renderExecThreaded, func(a *App) error {
+				w1, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+				if werr != nil {
+					return werr
+				}
+				plat.drainUntil(t, time.Second, func() bool { return w1.host.surfaceState == realSurfaceReady })
+				h := a.host.Load()
+				oldExec := requireThreadedExec(t, h)
+				sig := plat.lastSignal()
+
+				wins[0].h.Frame(platform.FrameInfo{})
+				<-renderEntered
+
+				// Abandon with uiWaitDepth == 0 while render thread is still blocked so
+				// canCloseSig && !loopDone hands final closeSignalOnce() to loop() exit defer.
+				h.orphanThreadedExecutor(oldExec, "abandoned-before-render-exit")
+
+				var sigPanicked, closePanicked atomic.Bool
+				sig.setSignalHooks(func() {
+					if !a.isSameGoroutineAsCreator() && sigPanicked.CompareAndSwap(false, true) {
+						panic("abandoned-loop-signal-boom")
+					}
+				}, func() {
+					if !a.isSameGoroutineAsCreator() && closePanicked.CompareAndSwap(false, true) {
+						panic("abandoned-loop-close-boom")
+					}
+				})
+
+				close(renderRelease)
+				select {
+				case <-oldExec.done:
+				case <-time.After(time.Second):
+					t.Fatal("abandoned render thread did not close done channel")
+				}
+				deadline := time.Now().Add(time.Second)
+				loopDone := false
+				for time.Now().Before(deadline) {
+					oldExec.mu.Lock()
+					loopDone = oldExec.signalLoopDone
+					oldExec.mu.Unlock()
+					if loopDone && closePanicked.Load() {
+						break
+					}
+					time.Sleep(time.Millisecond)
+				}
+				sig.setSignalHooks(nil, nil)
+
+				if !loopDone || !sigPanicked.Load() || !closePanicked.Load() || sig.closeCalls.Load() != 1 {
+					t.Fatalf("abandoned render loop exit defer did not isolate signal/close panics: loopDone=%v sigPanic=%v closePanic=%v closeCalls=%d",
+						loopDone, sigPanicked.Load(), closePanicked.Load(), sig.closeCalls.Load())
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("runWithPlatformWithMode: %v", err)
+			}
+		})
+	})
+
 	t.Run("reset_off_thread_reentrant_close_and_open_preserves_siblings_and_new_inline_window", func(t *testing.T) {
 		plat := newThreadedFakePlatform()
 		var wins []*threadedFakeWindow

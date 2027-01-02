@@ -2579,6 +2579,9 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 
 		// 3. Single read-only file failing first Remove with ErrPermission (e.g.
 		// Windows FILE_ATTRIBUTE_READONLY) unlocks file mode and removes on retry.
+		origUnlock := needsReadOnlyFileUnlock
+		needsReadOnlyFileUnlock = true
+		t.Cleanup(func() { needsReadOnlyFileUnlock = origUnlock })
 		unlockPath := filepath.Join(dir, "readonly-corrupt.tar.gz")
 		if err := os.WriteFile(unlockPath, []byte("corrupt-ro"), 0o444); err != nil {
 			t.Fatal(err)
@@ -2693,6 +2696,48 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 			outFI, err := os.Stat(outsideFile)
 			if err != nil || outFI.Mode().Perm() != 0o444 {
 				t.Fatalf("outside symlink target permissions changed: err=%v perm=%o", err, outFI.Mode().Perm())
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("unix_cache_removal_preserves_external_hardlink_mode", func(t *testing.T) {
+			externalDir := t.TempDir()
+			externalFile := filepath.Join(externalDir, "external.tar.gz")
+			if err := os.WriteFile(externalFile, []byte("shared-readonly-inode"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(externalFile, 0o644) })
+
+			cacheSubdir := t.TempDir()
+			linkedCache := filepath.Join(cacheSubdir, "corrupt.tar.gz")
+			if err := os.Link(externalFile, linkedCache); err != nil {
+				t.Skipf("hard links unsupported on temp filesystem: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(cacheSubdir, 0o755) })
+			if err := os.Chmod(cacheSubdir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+
+			root, err := os.OpenRoot(cacheSubdir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			expectedFI, err := root.Lstat("corrupt.tar.gz")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if err := removeCorruptCacheFileInRoot(root, "corrupt.tar.gz", expectedFI); err != nil {
+				t.Fatalf("removeCorruptCacheFileInRoot on hardlinked cache failed: %v", err)
+			}
+			if _, err := os.Lstat(linkedCache); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("hardlinked cache entry still exists: %v", err)
+			}
+			extFI, err := os.Stat(externalFile)
+			if err != nil || extFI.Mode().Perm() != 0o444 {
+				t.Fatalf("external hardlink permissions changed on Unix cache removal: err=%v perm=%o", err, extFI.Mode().Perm())
 			}
 		})
 	}
@@ -3129,8 +3174,9 @@ func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
 					t.Fatal(err)
 				}
 				belowLocked := filepath.Join(lockedDir, "sub")
-				if !cfgDL.aliasesFromPath(belowLocked, pkg, "demo.tar.gz") {
-					t.Fatalf("aliasesFromPath(%q) = false, want true through intermediate 0o000 dir", belowLocked)
+				aliased, aliasErr := cfgDL.aliasesFromPath(belowLocked, pkg, "demo.tar.gz")
+				if aliasErr != nil || !aliased {
+					t.Fatalf("aliasesFromPath(%q) = (%v, %v), want (true, nil) through intermediate 0o000 dir", belowLocked, aliased, aliasErr)
 				}
 				cfgLockedInstall := managerConfig{
 					RootDir:    belowLocked,
@@ -3206,6 +3252,504 @@ func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
 			t.Fatalf("installPackage with -from dir == destDir = %v, want -from refusal", err)
 		}
 	})
+
+	t.Run("install_refuses_raw_root_traversal_and_lockfile_overlap", func(t *testing.T) {
+		parent := t.TempDir()
+		fromDir := filepath.Join(parent, "from-source")
+		if err := os.MkdirAll(fromDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		sep := string(filepath.Separator)
+
+		// 1. Raw RootDir traversal "<from>/new/../../outside" must be blocked
+		// before filepath.Join collapses the leading <from> prefix.
+		rawEscapeRoot := fromDir + sep + "new" + sep + ".." + sep + ".." + sep + "outside"
+		cfgRawEscape := managerConfig{
+			RootDir:    rawEscapeRoot,
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfgRawEscape.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage(%q) = %v, want -from refusal", rawEscapeRoot, err)
+		}
+		if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 0 {
+			t.Fatalf("refused raw traversal install created entries in -from: %v (err=%v)", entries, err)
+		}
+
+		// 2. Raw symlink/.. RootDir resolving back into -from must be blocked.
+		if runtime.GOOS != "windows" {
+			inside := filepath.Join(fromDir, "inside")
+			if err := os.MkdirAll(inside, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			linkToInside := filepath.Join(parent, "link-inside")
+			if err := os.Symlink(inside, linkToInside); err != nil {
+				t.Fatal(err)
+			}
+			symlinkParentRoot := linkToInside + sep + ".."
+			cfgSymlinkParent := managerConfig{
+				RootDir:    symlinkParentRoot,
+				CacheDir:   t.TempDir(),
+				FromPath:   fromDir,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+				HTTPClient: client,
+			}
+			if err := cfgSymlinkParent.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage(%q) = %v, want -from refusal", symlinkParentRoot, err)
+			}
+			if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 1 || entries[0].Name() != "inside" {
+				t.Fatalf("refused symlink/.. install modified -from: %v (err=%v)", entries, err)
+			}
+		}
+
+		// 3. Single-file -from pointing directly to the component lock file.
+		lockRoot := t.TempDir()
+		locksDir := filepath.Join(lockRoot, "third_party", ".locks")
+		if err := os.MkdirAll(locksDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		lockFile := filepath.Join(locksDir, "wgpu-linux-amd64.lock")
+		if err := os.WriteFile(lockFile, tarBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgLockFrom := managerConfig{
+			RootDir:    lockRoot,
+			CacheDir:   t.TempDir(),
+			FromPath:   lockFile,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgLockFrom.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with -from == lock file = %v, want -from refusal", err)
+		}
+		if got, err := os.ReadFile(lockFile); err != nil || !bytes.Equal(got, tarBytes) {
+			t.Fatalf("lock file -from source was altered: err=%v len=%d", err, len(got))
+		}
+
+		// 4. Unconditional reverse check catches -from inside a 0o000 destDir.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			lockedRoot := t.TempDir()
+			destDir := nativedeps.InstallDir(lockedRoot, pkg)
+			if err := os.MkdirAll(destDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fromInsideLocked := filepath.Join(destDir, "demo.tar.gz")
+			if err := os.WriteFile(fromInsideLocked, tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(destDir, 0o755) })
+			if err := os.Chmod(destDir, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			cfgLockedReverse := managerConfig{
+				RootDir:    lockedRoot,
+				CacheDir:   t.TempDir(),
+				FromPath:   fromInsideLocked,
+				Force:      true,
+				DisableNet: true,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+			}
+			if err := cfgLockedReverse.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from inside 0o000 destDir = %v, want -from refusal", err)
+			}
+			if err := os.Chmod(destDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := os.ReadFile(fromInsideLocked); err != nil || !bytes.Equal(got, tarBytes) {
+				t.Fatalf("-from file inside 0o000 destDir was altered: err=%v len=%d", err, len(got))
+			}
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("install_refuses_from_subdirs_and_extra_download_symlinks_into_dest", func(t *testing.T) {
+			extraBytes := []byte("extra-download-payload")
+			pkgWithExtra := pkg
+			pkgWithExtra.Files = append(append([]nativedeps.File(nil), pkg.Files...), nativedeps.File{
+				Path:        "extra.txt",
+				DownloadURL: "https://heal.test/dl/extra.txt",
+				SHA256:      sha256Hex(extraBytes),
+				Size:        int64(len(extraBytes)),
+			})
+
+			newDestRoot := func(t *testing.T) (string, string) {
+				t.Helper()
+				r := t.TempDir()
+				d := nativedeps.InstallDir(r, pkgWithExtra)
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return r, d
+			}
+
+			// 1. -from/<comp> symlink pointing to destDir.
+			r1, d1 := newDestRoot(t)
+			fromCompLink := t.TempDir()
+			if err := os.Symlink(d1, filepath.Join(fromCompLink, pkgWithExtra.Component)); err != nil {
+				t.Fatal(err)
+			}
+			cfg1 := managerConfig{RootDir: r1, CacheDir: t.TempDir(), FromPath: fromCompLink, Force: true, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg1.installPackage(context.Background(), pkgWithExtra); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from/<comp> symlink -> destDir = %v, want -from refusal", err)
+			}
+
+			// 2. -from/<comp>/<ver> symlink pointing to destDir.
+			r2, d2 := newDestRoot(t)
+			fromVerLink := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(fromVerLink, pkgWithExtra.Component), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(d2, filepath.Join(fromVerLink, pkgWithExtra.Component, pkgWithExtra.Version)); err != nil {
+				t.Fatal(err)
+			}
+			cfg2 := managerConfig{RootDir: r2, CacheDir: t.TempDir(), FromPath: fromVerLink, Force: true, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg2.installPackage(context.Background(), pkgWithExtra); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from/<comp>/<ver> symlink -> destDir = %v, want -from refusal", err)
+			}
+
+			// 3. -from/<extra.txt> dangling symlink pointing inside destDir
+			// exercises extra DownloadURL collection and resolveSymlinkStep.
+			r3, d3 := newDestRoot(t)
+			fromExtraLink := t.TempDir()
+			if err := os.Symlink(filepath.Join(d3, "missing", "extra.txt"), filepath.Join(fromExtraLink, "extra.txt")); err != nil {
+				t.Fatal(err)
+			}
+			cfg3 := managerConfig{RootDir: r3, CacheDir: t.TempDir(), FromPath: fromExtraLink, Force: true, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg3.installPackage(context.Background(), pkgWithExtra); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from/extra.txt dangling symlink into destDir = %v, want -from refusal", err)
+			}
+
+			// 4. Nested -from/<comp>/<ver>/demo.tar.gz existing file inside destDir.
+			r4, d4 := newDestRoot(t)
+			fromNestedVer := t.TempDir()
+			verDir := filepath.Join(fromNestedVer, pkgWithExtra.Component, pkgWithExtra.Version)
+			if err := os.MkdirAll(verDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			destArchive := filepath.Join(d4, "demo.tar.gz")
+			if err := os.WriteFile(destArchive, tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(destArchive, filepath.Join(verDir, "demo.tar.gz")); err != nil {
+				t.Fatal(err)
+			}
+			cfg4 := managerConfig{RootDir: r4, CacheDir: t.TempDir(), FromPath: fromNestedVer, Force: true, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfg4.installPackage(context.Background(), pkgWithExtra); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from/<comp>/<ver>/demo.tar.gz symlink -> destDir = %v, want -from refusal", err)
+			}
+
+			// 5. Flat -from containing a regular file named after pkg.Component
+			// must NOT trigger false ENOTDIR and must install cleanly.
+			flatFrom := t.TempDir()
+			if err := os.WriteFile(filepath.Join(flatFrom, pkg.Component), []byte("marker"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(flatFrom, "demo.tar.gz"), tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			flatRoot := t.TempDir()
+			cfgFlat := managerConfig{RootDir: flatRoot, CacheDir: t.TempDir(), FromPath: flatFrom, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := cfgFlat.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("flat -from with component-named regular file failed: %v", err)
+			}
+			if err := nativedeps.VerifyInstalled(flatRoot, pkg); err != nil {
+				t.Fatalf("VerifyInstalled after flat -from install failed: %v", err)
+			}
+		})
+	}
+
+	t.Run("recover_backup_refuses_from_overlap", func(t *testing.T) {
+		// 1. Unique .backup-<target>-* equals -from directory itself.
+		root1 := t.TempDir()
+		compDir1 := filepath.Join(root1, "third_party", pkg.Component)
+		backupDir1 := filepath.Join(compDir1, ".backup-linux-amd64-aaa")
+		if err := os.MkdirAll(backupDir1, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(backupDir1, "demo.tar.gz"), tarBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg1 := managerConfig{
+			RootDir:    root1,
+			CacheDir:   t.TempDir(),
+			FromPath:   backupDir1,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		err := cfg1.installPackage(context.Background(), pkg)
+		if err == nil || !strings.Contains(err.Error(), "recover backup") || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with -from == .backup dir = %v, want recover backup -from refusal", err)
+		}
+		if _, serr := os.Lstat(backupDir1); serr != nil {
+			t.Fatalf("backup directory was moved despite -from overlap refusal: %v", serr)
+		}
+		if _, serr := os.Lstat(nativedeps.InstallDir(root1, pkg)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("target install dir was created despite backup refusal: %v", serr)
+		}
+
+		// 2. Unique 0o000 .backup-<target>-* contains -from source file.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			root2 := t.TempDir()
+			compDir2 := filepath.Join(root2, "third_party", pkg.Component)
+			backupDir2 := filepath.Join(compDir2, ".backup-linux-amd64-bbb")
+			if err := os.MkdirAll(backupDir2, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fromInsideBackup := filepath.Join(backupDir2, "demo.tar.gz")
+			if err := os.WriteFile(fromInsideBackup, tarBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(backupDir2, 0o755) })
+			if err := os.Chmod(backupDir2, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			cfg2 := managerConfig{
+				RootDir:    root2,
+				CacheDir:   t.TempDir(),
+				FromPath:   fromInsideBackup,
+				DisableNet: true,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+			}
+			err := cfg2.installPackage(context.Background(), pkg)
+			if err == nil || !strings.Contains(err.Error(), "recover backup") || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with -from inside 0o000 .backup dir = %v, want recover backup -from refusal", err)
+			}
+			if _, serr := os.Lstat(backupDir2); serr != nil {
+				t.Fatalf("0o000 backup directory was moved despite -from overlap refusal: %v", serr)
+			}
+			if _, serr := os.Lstat(nativedeps.InstallDir(root2, pkg)); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("target install dir was created despite 0o000 backup refusal: %v", serr)
+			}
+		}
+	})
+
+	t.Run("path_resolution_errors_fail_closed_without_misreporting_from", func(t *testing.T) {
+		fromDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(fromDir, "demo.tar.gz"), tarBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. ENAMETOOLONG directly under an existing directory fails closed on
+		// installPackage and skips writeVerifiedCache without creating entries
+		// inside -from or misreporting a -from overlap error.
+		tooLongPath := filepath.Join(fromDir, strings.Repeat("a", 300), "sub")
+		cfgTooLongInstall := managerConfig{
+			RootDir:    tooLongPath,
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgTooLongInstall.installPackage(context.Background(), pkg); err == nil || strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with overlong path = %v, want non-from resolution error", err)
+		}
+		snapPath := filepath.Join(t.TempDir(), "snap.tar.gz")
+		if err := os.WriteFile(snapPath, tarBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		snapF, err := os.Open(snapPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snapF.Close()
+		cfgTooLongCache := managerConfig{
+			CacheDir: tooLongPath,
+			FromPath: fromDir,
+			Stdout:   io.Discard,
+			Stderr:   io.Discard,
+		}
+		cfgTooLongCache.writeVerifiedCache(pkg, pkg.Archive, snapF, int64(len(tarBytes)))
+		if entries, rerr := os.ReadDir(fromDir); rerr != nil || len(entries) != 1 || entries[0].Name() != "demo.tar.gz" {
+			t.Fatalf("overlong path unexpectedly modified -from dir: %v (err=%v)", entries, rerr)
+		}
+
+		// 2. Existing regular file as RootDir / outDir / ENOTDIR preserves
+		// underlying non-directory error and never misreports -from.
+		regFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(regFile, []byte("file"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgRegRoot := managerConfig{
+			RootDir:    regFile,
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgRegRoot.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "is not a directory") || strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with regular-file RootDir = %v, want is-not-a-directory error", err)
+		}
+		cfgRegDL := managerConfig{
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if aliased, aerr := cfgRegDL.aliasesFromPath(regFile, pkg, "demo.tar.gz"); aerr != nil || aliased {
+			t.Fatalf("aliasesFromPath(regularFile) = (%v, %v), want (false, nil)", aliased, aerr)
+		}
+		if err := cfgRegDL.downloadPackage(context.Background(), pkg, regFile); err == nil || !strings.Contains(err.Error(), "is not a directory") || strings.Contains(err.Error(), "-from") {
+			t.Fatalf("downloadPackage with regular-file outDir = %v, want is-not-a-directory error", err)
+		}
+		cfgENOTDIR := managerConfig{
+			RootDir:    filepath.Join(regFile, "child"),
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgENOTDIR.installPackage(context.Background(), pkg); err == nil || strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with ENOTDIR RootDir = %v, want underlying ENOTDIR error", err)
+		}
+
+		// 3. Injected evalSymlinksFn failures fail closed across downloadPackage,
+		// installPackage, removeUnusableCacheEntry, and checkBackupFromOverlap.
+		simEvalErr := errors.New("simulated eval failure")
+		t.Run("eval_symlinks_failure_fails_closed", func(t *testing.T) {
+			origEval := evalSymlinksFn
+			t.Cleanup(func() { evalSymlinksFn = origEval })
+
+			evalSymlinksFn = func(string) (string, error) { return "", simEvalErr }
+			dlOut := t.TempDir()
+			cfgDL := managerConfig{
+				CacheDir:   t.TempDir(),
+				FromPath:   fromDir,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+				HTTPClient: client,
+			}
+			if err := cfgDL.downloadPackage(context.Background(), pkg, dlOut); !errors.Is(err, simEvalErr) || !strings.Contains(err.Error(), "resolve output path") || strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage with evalSymlinks failure = %v, want wrapped resolve output path error", err)
+			}
+
+			cfgInst := managerConfig{
+				RootDir:    t.TempDir(),
+				CacheDir:   t.TempDir(),
+				FromPath:   fromDir,
+				DisableNet: true,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+			}
+			if err := cfgInst.installPackage(context.Background(), pkg); !errors.Is(err, simEvalErr) || strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with evalSymlinks failure = %v, want simulated eval failure without -from", err)
+			}
+
+			// Conservative cache removal skips deletion when aliasesFromPath errors.
+			cacheSubdir := t.TempDir()
+			cacheFile := filepath.Join(cacheSubdir, "demo.tar.gz")
+			if err := os.WriteFile(cacheFile, []byte("corrupt"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cacheSubRoot, err := os.OpenRoot(cacheSubdir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cacheSubRoot.Close()
+			cFI, err := cacheSubRoot.Lstat("demo.tar.gz")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var warnBuf bytes.Buffer
+			cfgCacheErr := managerConfig{CacheDir: cacheSubdir, FromPath: fromDir, Stderr: &warnBuf}
+			cfgCacheErr.removeUnusableCacheEntry(cacheSubRoot, pkg, "demo.tar.gz", cacheFile, cFI, nil, errSourceCorrupt)
+			if _, serr := os.Lstat(cacheFile); serr != nil {
+				t.Fatalf("corrupt cache file was deleted despite aliasesFromPath error: %v", serr)
+			}
+			if warnBuf.Len() != 0 {
+				t.Fatalf("unexpected removal warning when aliasesFromPath erred: %q", warnBuf.String())
+			}
+
+			// evalSymlinksFn failing specifically on backup path fails closed in checkBackupFromOverlap.
+			backupRoot := t.TempDir()
+			backupDir := filepath.Join(backupRoot, "third_party", pkg.Component, ".backup-linux-amd64-eval")
+			if err := os.MkdirAll(backupDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			evalSymlinksFn = func(p string) (string, error) {
+				if strings.Contains(p, ".backup-linux-amd64-eval") {
+					return "", simEvalErr
+				}
+				return origEval(p)
+			}
+			cfgBackupEval := managerConfig{
+				RootDir:    backupRoot,
+				CacheDir:   t.TempDir(),
+				FromPath:   fromDir,
+				DisableNet: true,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+			}
+			if err := cfgBackupEval.installPackage(context.Background(), pkg); !errors.Is(err, simEvalErr) || strings.Contains(err.Error(), "-from") {
+				t.Fatalf("installPackage with backup evalSymlinks failure = %v, want simulated eval failure", err)
+			}
+			if _, serr := os.Lstat(backupDir); serr != nil {
+				t.Fatalf("backup directory was moved despite evalSymlinks failure: %v", serr)
+			}
+		})
+
+		// 4. Symlink cycle (ELOOP) and bounded dangling hop limit fail closed.
+		if runtime.GOOS != "windows" {
+			t.Run("symlink_cycle_and_hop_limit_fail_closed", func(t *testing.T) {
+				symDir := t.TempDir()
+				loopA := filepath.Join(symDir, "loopA")
+				loopB := filepath.Join(symDir, "loopB")
+				if err := os.Symlink(loopB, loopA); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(loopA, loopB); err != nil {
+					t.Fatal(err)
+				}
+				cfgLoop := managerConfig{
+					RootDir:    loopA,
+					CacheDir:   t.TempDir(),
+					FromPath:   fromDir,
+					DisableNet: true,
+					Stdout:     io.Discard,
+					Stderr:     io.Discard,
+				}
+				if err := cfgLoop.installPackage(context.Background(), pkg); err == nil || strings.Contains(err.Error(), "-from") {
+					t.Fatalf("installPackage with cyclic symlink RootDir = %v, want ELOOP without -from", err)
+				}
+
+				// Dangling 3-hop symlink chain exceeds temporary maxResolveSymlinkHops = 2.
+				origHops := maxResolveSymlinkHops
+				maxResolveSymlinkHops = 2
+				t.Cleanup(func() { maxResolveSymlinkHops = origHops })
+				if err := os.Symlink("missing-target", filepath.Join(symDir, "hop3")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("hop3", filepath.Join(symDir, "hop2")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("hop2", filepath.Join(symDir, "hop1")); err != nil {
+					t.Fatal(err)
+				}
+				cfgHops := managerConfig{
+					RootDir:    filepath.Join(symDir, "hop1"),
+					CacheDir:   t.TempDir(),
+					FromPath:   fromDir,
+					DisableNet: true,
+					Stdout:     io.Discard,
+					Stderr:     io.Discard,
+				}
+				if err := cfgHops.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "too many symbolic links") || strings.Contains(err.Error(), "-from") {
+					t.Fatalf("installPackage exceeding maxResolveSymlinkHops = %v, want hop-limit error", err)
+				}
+			})
+		}
+	})
 }
 
 func TestSplitLastRawPathSegment(t *testing.T) {
@@ -3224,15 +3768,21 @@ func TestSplitLastRawPathSegment(t *testing.T) {
 		{"unix_root", "/", 0, unixSep, "", "", false},
 		{"unix_multi_root", "///", 0, unixSep, "", "", false},
 		{"dot", ".", 0, unixSep, "", "", false},
+		{"dot_trailing_slash_stop", "./", 0, unixSep, "", "", false},
+		{"dotdot_relative", "..", 0, unixSep, ".", "..", true},
 		{"bare_relative", "foo", 0, unixSep, ".", "foo", true},
 		{"unix_root_child", "/foo", 0, unixSep, "/", "foo", true},
 		{"unix_preserves_raw_dotdot", "/tmp/link/../a///", 0, unixSep, "/tmp/link/..", "a", true},
 		{"win_vol_root_child", `\foo`, 0, winSep, `\`, "foo", true},
 		{"win_vol_root_stop", `\`, 0, winSep, "", "", false},
+		{"win_drive_only_stop", `C:`, 2, winSep, "", "", false},
 		{"win_drive_relative", `C:foo`, 2, winSep, `C:.`, "foo", true},
 		{"win_drive_dot_stop", `C:.`, 2, winSep, "", "", false},
 		{"win_drive_root_child", `C:\foo`, 2, winSep, `C:\`, "foo", true},
 		{"win_drive_root_stop", `C:\`, 2, winSep, "", "", false},
+		{"win_mixed_separators", `C:/a\b`, 2, winSep, `C:/a`, "b", true},
+		{"win_mixed_root_separators", `C:\/foo`, 2, winSep, `C:\`, "foo", true},
+		{"win_unc_bare_stop", `\\srv\share`, 11, winSep, "", "", false},
 		{"win_unc_root_child", `\\srv\share\foo`, 11, winSep, `\\srv\share\`, "foo", true},
 		{"win_unc_root_stop", `\\srv\share\`, 11, winSep, "", "", false},
 	} {
@@ -3255,6 +3805,40 @@ func TestSplitLastRawPathSegment(t *testing.T) {
 				cur = next
 			}
 			t.Fatalf("split did not terminate within 16 steps starting from %q (stopped at %q)", tc.path, cur)
+		})
+	}
+}
+
+func TestResolveSymlinkTarget(t *testing.T) {
+	unixSep := func(c byte) bool { return c == '/' }
+	unixAbs := func(p string) bool { return strings.HasPrefix(p, "/") }
+	winSep := func(c byte) bool { return c == '\\' || c == '/' }
+	winAbs := func(p string) bool { return len(p) >= 3 && p[1] == ':' && winSep(p[2]) }
+
+	for _, tc := range []struct {
+		name      string
+		linkPath  string
+		target    string
+		linkVol   string
+		targetVol string
+		sep       byte
+		isAbs     func(string) bool
+		isSep     func(byte) bool
+		want      string
+	}{
+		{"unix_abs_target", "/tmp/a/link", "/var/dest", "", "", '/', unixAbs, unixSep, "/var/dest"},
+		{"win_drive_target", `C:\a\link`, `D:\dest`, "C:", "D:", '\\', winAbs, winSep, `D:\dest`},
+		{"win_volume_root_relative_target", `C:\a\link`, `\foo\bar`, "C:", "", '\\', winAbs, winSep, `C:\foo\bar`},
+		{"unix_relative_target", "/tmp/a/link", "../from/missing", "", "", '/', unixAbs, unixSep, "/tmp/a/../from/missing"},
+		{"unix_root_parent_relative_target", "/link", "sub/file", "", "", '/', unixAbs, unixSep, "/sub/file"},
+		{"win_drive_root_parent_relative_target", `C:\link`, `sub\file`, "C:", "", '\\', winAbs, winSep, `C:\sub\file`},
+		{"bare_dot_link_fallback", ".", "sub", "", "", '/', unixAbs, unixSep, "sub"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := resolveSymlinkTargetWith(tc.linkPath, tc.target, tc.linkVol, tc.targetVol, tc.sep, tc.isAbs, tc.isSep)
+			if got != tc.want {
+				t.Fatalf("resolveSymlinkTargetWith(%q, %q) = %q, want %q", tc.linkPath, tc.target, got, tc.want)
+			}
 		})
 	}
 }
@@ -3624,6 +4208,10 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 	}
 
 	t.Run("injected_remove_all_failure_exercises_make_writable_fallback", func(t *testing.T) {
+		origUnlock := needsReadOnlyFileUnlock
+		needsReadOnlyFileUnlock = true
+		t.Cleanup(func() { needsReadOnlyFileUnlock = origUnlock })
+
 		parentDir := t.TempDir()
 		victimDir := filepath.Join(parentDir, "victim")
 		subDir := filepath.Join(victimDir, "sub")
@@ -3680,6 +4268,47 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 			t.Fatalf("victim directory still exists after injected retry: %v", err)
 		}
 	})
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		t.Run("unix_hardlink_readonly_mode_preserved_on_removal", func(t *testing.T) {
+			externalDir := t.TempDir()
+			externalFile := filepath.Join(externalDir, "external.bin")
+			if err := os.WriteFile(externalFile, []byte("shared-readonly-payload"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(externalFile, 0o644) })
+
+			parentDir := t.TempDir()
+			victimDir := filepath.Join(parentDir, "victim")
+			if err := os.MkdirAll(victimDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Link(externalFile, filepath.Join(victimDir, "linked.bin")); err != nil {
+				t.Skipf("hard links unsupported on temp filesystem: %v", err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(victimDir, 0o755) })
+			if err := os.Chmod(victimDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+
+			parentRoot, err := os.OpenRoot(parentDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer parentRoot.Close()
+
+			if err := removeAllWritableInRoot(parentRoot, "victim"); err != nil {
+				t.Fatalf("removeAllWritableInRoot on Unix hardlink dir failed: %v", err)
+			}
+			if _, err := os.Lstat(victimDir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("victim directory still exists: %v", err)
+			}
+			extFI, err := os.Stat(externalFile)
+			if err != nil || extFI.Mode().Perm() != 0o444 {
+				t.Fatalf("external hardlink permissions mutated on Unix removal: err=%v perm=%o", err, extFI.Mode().Perm())
+			}
+		})
+	}
 }
 
 func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T) {
@@ -3712,6 +4341,10 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 	})
 
 	t.Run("retries_after_permission_error_unlocks_readonly_file", func(t *testing.T) {
+		origUnlock := needsReadOnlyFileUnlock
+		needsReadOnlyFileUnlock = true
+		t.Cleanup(func() { needsReadOnlyFileUnlock = origUnlock })
+
 		cases := []struct {
 			name string
 			mode os.FileMode
@@ -3856,6 +4489,10 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 	}
 
 	t.Run("does_not_chmod_or_retry_on_mismatched_error_or_writable_file", func(t *testing.T) {
+		origUnlock := needsReadOnlyFileUnlock
+		needsReadOnlyFileUnlock = true
+		t.Cleanup(func() { needsReadOnlyFileUnlock = origUnlock })
+
 		dir := t.TempDir()
 		root, err := os.OpenRoot(dir)
 		if err != nil {
@@ -3959,4 +4596,42 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 			t.Fatalf("rename attempts after swap to dir = %d, want 1", attempts)
 		}
 	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("unix_default_does_not_chmod_readonly_file_on_permission_error", func(t *testing.T) {
+			if needsReadOnlyFileUnlock {
+				t.Fatalf("needsReadOnlyFileUnlock = true on %s, want false", runtime.GOOS)
+			}
+			dir := t.TempDir()
+			target := filepath.Join(dir, "readonly.bin")
+			if err := os.WriteFile(target, oldBytes, 0o444); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(target, 0o644) })
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			origRename := renameWithinRootFn
+			t.Cleanup(func() { renameWithinRootFn = origRename })
+			attempts := 0
+			renameWithinRootFn = func(_ *os.Root, _, _ string) error {
+				attempts++
+				return os.ErrPermission
+			}
+
+			if err := writeReaderToRootVerified(root, "readonly.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); !errors.Is(err, os.ErrPermission) {
+				t.Fatalf("writeReaderToRootVerified err = %v, want os.ErrPermission", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("rename attempts on Unix default = %d, want 1", attempts)
+			}
+			fi, err := os.Stat(target)
+			if err != nil || fi.Mode().Perm() != 0o444 {
+				t.Fatalf("readonly file permissions mutated on Unix permission error: err=%v perm=%o", err, fi.Mode().Perm())
+			}
+		})
+	}
 }

@@ -33,6 +33,9 @@ type HeadlessConfig struct {
 	State                uint8
 	Identity             AppIdentityDTO
 	OnGeometryChange     any
+	Parent               any
+	Kind                 uint8
+	Modal                uint8
 }
 
 // HeadlessHandle is the core M1.2 headless window bridge contract backed by
@@ -61,6 +64,7 @@ type HeadlessHandle interface {
 	FocusVisible() bool
 	FocusOrder() []uint64
 	ModalActive() bool
+	Blocked() bool
 	Focus(id uint64)
 	Blur()
 	Settle()

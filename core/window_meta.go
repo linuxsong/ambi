@@ -85,6 +85,10 @@ type windowMeta struct {
 	minSize            Size
 	maxSize            Size
 	lastReportedActive bool
+	kind               WindowKind
+	modality           WindowModality
+	modalFlags         windowModalFlags
+	parent             *Window
 	onActiveChange     func(cx *Cx, active bool)
 	onGeometryChange   func(cx *Cx)
 	onCloseRequest     func(cx *Cx) bool

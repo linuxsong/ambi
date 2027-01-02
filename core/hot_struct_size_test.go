@@ -550,7 +550,7 @@ func TestGeometryStructSizes(t *testing.T) {
 		ptrData uintptr
 	}{
 		{name: "windowGeometryState", typ: reflect.TypeFor[windowGeometryState](), size: 56, ptrData: 24},
-		{name: "windowMeta", typ: reflect.TypeFor[windowMeta](), size: 128, ptrData: 96},
+		{name: "windowMeta", typ: reflect.TypeFor[windowMeta](), size: 136, ptrData: 104},
 		{name: "WindowGeometryDTO", typ: reflect.TypeFor[corebridge.WindowGeometryDTO](), size: 32, ptrData: 8},
 		{name: "WindowOptions", typ: reflect.TypeFor[WindowOptions](), size: 112, ptrData: 112},
 	}
@@ -564,6 +564,49 @@ func TestGeometryStructSizes(t *testing.T) {
 	}
 	t.Logf("sizeof(Window) = %d, ptrdata(Window) = %d",
 		unsafe.Sizeof(Window{}), typePtrData(reflect.TypeFor[Window]()))
+}
+
+func TestWindowModalityStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(WindowKind(0)); got != 1 {
+		t.Fatalf("sizeof(WindowKind) = %d, want 1", got)
+	}
+	if got := unsafe.Sizeof(WindowModality(0)); got != 1 {
+		t.Fatalf("sizeof(WindowModality) = %d, want 1", got)
+	}
+	if got := unsafe.Sizeof(windowModalFlags(0)); got != 1 {
+		t.Fatalf("sizeof(windowModalFlags) = %d, want 1", got)
+	}
+	if got := unsafe.Sizeof(imeNativeOp(0)); got != 1 {
+		t.Fatalf("sizeof(imeNativeOp) = %d, want 1", got)
+	}
+	if got, ptr := unsafe.Sizeof(windowMeta{}), typePtrData(reflect.TypeFor[windowMeta]()); got != 136 || ptr != 104 {
+		t.Fatalf("windowMeta size/ptrdata = %d/%d, want 136/104", got, ptr)
+	}
+	if got, ptr := unsafe.Sizeof(WindowOptions{}), typePtrData(reflect.TypeFor[WindowOptions]()); got != 112 || ptr != 112 {
+		t.Fatalf("WindowOptions size/ptrdata = %d/%d, want 112/112", got, ptr)
+	}
+	appType := reflect.TypeFor[App]()
+	sysEnvField, ok := appType.FieldByName("sysEnv")
+	if !ok {
+		t.Fatal("App.sysEnv field not found")
+	}
+	wantAppPtrData := sysEnvField.Offset + sysEnvField.Type.Size()
+	if got := typePtrData(appType); got != wantAppPtrData {
+		t.Fatalf("ptrdata(App) = %d, want %d (pointer-free scalar tail invariant)", got, wantAppPtrData)
+	}
+	for _, name := range []string{"modalCandidateCount"} {
+		f, found := appType.FieldByName(name)
+		if !found {
+			t.Fatalf("App.%s field not found", name)
+		}
+		if f.Offset < wantAppPtrData {
+			t.Fatalf("App.%s offset %d < ptrdata %d; must stay in pointer-free tail", name, f.Offset, wantAppPtrData)
+		}
+	}
 }
 
 func TestGeometrySteadyFrameAllocs(t *testing.T) {

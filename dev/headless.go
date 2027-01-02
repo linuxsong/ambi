@@ -144,6 +144,35 @@ func WithOnGeometryChange(fn func(*core.Cx)) HeadlessOption {
 	}
 }
 
+// WithParent associates the headless window with an owning parent window in the
+// same App. Passing nil clears any previously configured parent.
+func WithParent(parent *core.Window) HeadlessOption {
+	return func(c *headlessConfig) {
+		if parent == nil {
+			c.cfg.Parent = nil
+			return
+		}
+		c.cfg.Parent = parent
+	}
+}
+
+// WithWindowKind selects the semantic role of the headless window
+// (default core.WindowKindRegular).
+func WithWindowKind(kind core.WindowKind) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.Kind = uint8(kind)
+	}
+}
+
+// WithWindowModality sets the cross-window modality of the headless window
+// (default core.WindowModalityNone). core.WindowModalityWindow requires a
+// non-nil parent configured via WithParent.
+func WithWindowModality(modal core.WindowModality) HeadlessOption {
+	return func(c *headlessConfig) {
+		c.cfg.Modal = uint8(modal)
+	}
+}
+
 func toBridgeEdgeInsets(in core.EdgeInsets) corebridge.EdgeInsets {
 	return corebridge.EdgeInsets{Top: in.Top, Right: in.Right, Bottom: in.Bottom, Left: in.Left}
 }
@@ -390,6 +419,16 @@ func (h *Headless) ModalActive() bool {
 		return false
 	}
 	return h.handle.ModalActive()
+}
+
+// Blocked reports whether this headless window is currently blocked by an
+// active cross-window modal dialog or modal file panel. It returns false for
+// nil, zero-value, or closed windows.
+func (h *Headless) Blocked() bool {
+	if h.isNil() {
+		return false
+	}
+	return h.handle.Blocked()
 }
 
 // Focus queues a programmatic focus request (with focusVisible=true) without

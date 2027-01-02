@@ -426,6 +426,7 @@ type App struct {
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
+	modalCandidateCount    uint32
 	quitOnLast             bool
 	closingFinalized       bool
 }

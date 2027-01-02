@@ -143,18 +143,28 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	pipe.verifyIncremental = os.Getenv("AMBI_VERIFY_INCREMENTAL") == "1"
 
 	initState := normalizeInitialWindowState(uint8(opts.State))
+	inheritHidden := opts.Parent != nil && opts.Parent.effectiveHidden() && !opts.Hidden
+	initialHidden := opts.Hidden || inheritHidden
+	var initialModalFlags windowModalFlags
+	if inheritHidden {
+		initialModalFlags = winModalHiddenByParent
+	}
 
 	w := &Window{
 		id:       nextWindowID.Add(1),
 		app:      a,
 		pipeline: pipe,
 		active:   false,
-		hidden:   opts.Hidden,
+		hidden:   initialHidden,
 		headless: false,
 		meta: windowMeta{
 			title:            opts.Title,
 			minSize:          Size{Width: minW, Height: minH},
 			maxSize:          Size{Width: maxW, Height: maxH},
+			kind:             opts.Kind,
+			modality:         opts.Modal,
+			modalFlags:       initialModalFlags,
+			parent:           opts.Parent,
 			onActiveChange:   opts.OnActiveChange,
 			onGeometryChange: opts.OnGeometryChange,
 			onCloseRequest:   opts.OnCloseRequest,
@@ -181,7 +191,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		appHost:     h,
 		win:         w,
 		state:       realWinOpening,
-		platVisible: !opts.Hidden,
+		platVisible: !initialHidden,
 	}
 	w.host = wh
 
@@ -194,7 +204,9 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		MaxWidth:  maxW,
 		MaxHeight: maxH,
 		Resizable: !opts.FixedSize,
-		Hidden:    opts.Hidden,
+		Hidden:    initialHidden,
+		Kind:      platform.WindowKind(opts.Kind),
+		Modal:     platform.WindowModality(opts.Modal),
 		State:     platform.WindowState(initState),
 		Placement: opts.Placement,
 	}
@@ -280,6 +292,10 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	w.setOnNeedsFrame(wh.onNeedsFrame)
 	w.closeSelf = wh.requestForceClose
 
+	if opts.Parent != nil && !isValidRealWindowParent(a, opts.Parent) {
+		return nil, errInvalidWindowParent
+	}
+
 	wh.state = realWinOpen
 	h.winOpenGen++
 	h.zeroWinSettle = zeroWinSettleReq{}
@@ -287,7 +303,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	w.async.countedDrainable = true
 	a.drainableWinCount++
 	a.postMu.Unlock()
-	a.windows = append(a.windows, w)
+	a.appendWindow(w)
 	handedOff = true
 
 	committed := false
@@ -303,7 +319,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 	committed = true
 
-	if !opts.Hidden && wh.platVisible {
+	if !w.effectiveHidden() && wh.platVisible {
 		wh.requestNativeFrame()
 	}
 	return w, nil

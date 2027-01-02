@@ -792,9 +792,48 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	initState := normalizeInitialWindowState(cfg.State)
 	w, h := platform.ClampContentSize(rawW, rawH, minW, minH, maxW, maxH)
 
+	var existingApp *App
+	if cfg.App != nil {
+		typed, ok := cfg.App.(*App)
+		if !ok || typed == nil {
+			panic("core: HeadlessConfig.App must be a non-nil *core.App")
+		}
+		if !typed.canAcceptWindow() {
+			panic(errAppClosed)
+		}
+		existingApp = typed
+	}
+
+	var parentWin *Window
+	if cfg.Parent != nil {
+		typed, ok := cfg.Parent.(*Window)
+		if !ok || typed == nil {
+			panic("core: HeadlessConfig.Parent must be a non-nil *core.Window")
+		}
+		if existingApp == nil || !isValidHeadlessWindowParent(existingApp, typed) {
+			panic(errInvalidWindowParent)
+		}
+		parentWin = typed
+	}
+
+	kind := WindowKind(cfg.Kind)
+	modal := WindowModality(cfg.Modal)
+	if err := validateWindowCreationMeta(kind, modal, parentWin); err != nil {
+		panic(err)
+	}
+
+	var rootEl Element
+	if cfg.Root != nil {
+		typed, ok := cfg.Root.(Element)
+		if !ok {
+			panic("core: HeadlessConfig.Root must implement core.Element")
+		}
+		rootEl = typed
+	}
+
 	var app *App
 	ownsApp := false
-	if cfg.App == nil {
+	if existingApp == nil {
 		app = newInitializedApp()
 		ownsApp = true
 		if cfg.Identity != (corebridge.AppIdentityDTO{}) {
@@ -805,28 +844,12 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 			}
 		}
 	} else {
-		typed, ok := cfg.App.(*App)
-		if !ok || typed == nil {
-			panic("core: HeadlessConfig.App must be a non-nil *core.App")
-		}
-		if !typed.canAcceptWindow() {
-			panic(errAppClosed)
-		}
-		app = typed
+		app = existingApp
 	}
 
 	app.ensureHeadlessSystemLocaleSeeded()
 	if !app.canAcceptWindow() {
 		panic(errAppClosed)
-	}
-
-	var rootEl Element
-	if cfg.Root != nil {
-		typed, ok := cfg.Root.(Element)
-		if !ok {
-			panic("core: HeadlessConfig.Root must implement core.Element")
-		}
-		rootEl = typed
 	}
 
 	verifyInc := cfg.VerifyIncremental
@@ -858,16 +881,28 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		pipe.now = time.Unix(0, 0).UTC()
 	}
 
+	inheritHidden := parentWin != nil && parentWin.effectiveHidden()
+	initialActive := !inheritHidden
+	var initialModalFlags windowModalFlags
+	if inheritHidden {
+		initialModalFlags = winModalHiddenByParent
+	}
+
 	win := &Window{
 		id:       nextWindowID.Add(1),
 		app:      app,
 		pipeline: pipe,
-		active:   true,
+		active:   initialActive,
+		hidden:   inheritHidden,
 		headless: true,
 		meta: windowMeta{
 			title:            cfg.Title,
 			minSize:          Size{Width: minW, Height: minH},
 			maxSize:          Size{Width: maxW, Height: maxH},
+			kind:             kind,
+			modality:         modal,
+			modalFlags:       initialModalFlags,
+			parent:           parentWin,
 			onGeometryChange: onGeometryChange,
 			geometry: windowGeometryState{
 				tuple: windowStateTuple{
@@ -877,7 +912,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 				},
 			},
 		},
-		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, true),
+		env: newWindowEnvValues(app, fromBridgeWindowInsets(cfg.Insets), scale, initialActive),
 	}
 	win.input.win = win
 	win.input.actionEpoch = 1
@@ -904,7 +939,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		}
 	}()
 
-	app.windows = append(app.windows, win)
+	app.appendWindow(win)
+	if win.active && win.isModalBlocked() {
+		win.active = false
+		win.env.active.value = false
+	}
 	app.notifyWindowAdded(win)
 	hc.Frame()
 	committed = true
@@ -1650,6 +1689,13 @@ func (hc *headlessCore) ModalActive() bool {
 		return false
 	}
 	return activeModalNode(hc.win.pipeline.tree) != nil
+}
+
+func (hc *headlessCore) Blocked() bool {
+	if hc.isClosed() {
+		return false
+	}
+	return hc.win.isModalBlocked()
 }
 
 func (hc *headlessCore) Focus(id uint64) {

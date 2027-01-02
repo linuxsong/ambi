@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -16,11 +17,14 @@ import (
 )
 
 var (
-	errRealHostNotRunning     = errors.New("core: app is not running with a native window host")
-	errRealHostAlreadyRunning = errors.New("core: app is already running")
-	errNilPlatform            = errors.New("core: platform must not be nil")
-	errInvalidWindowParent    = errors.New("core: invalid parent window")
-	errWindowClosedDuringOpen = errors.New("core: window was closed during OpenWindow")
+	errRealHostNotRunning        = errors.New("core: app is not running with a native window host")
+	errRealHostAlreadyRunning    = errors.New("core: app is already running")
+	errNilPlatform               = errors.New("core: platform must not be nil")
+	errInvalidWindowParent       = fmt.Errorf("%w: invalid parent window", ErrInvalidInput)
+	errInvalidWindowKind         = fmt.Errorf("%w: invalid window kind", ErrInvalidInput)
+	errInvalidWindowModality     = fmt.Errorf("%w: invalid window modality", ErrInvalidInput)
+	errWindowModalRequiresParent = fmt.Errorf("%w: WindowModalityWindow requires a non-nil Parent", ErrInvalidInput)
+	errWindowClosedDuringOpen    = errors.New("core: window was closed during OpenWindow")
 )
 
 // AppOptions configures a real-window application launched by Run.
@@ -30,19 +34,26 @@ type AppOptions struct {
 
 // WindowOptions configures a native window created by App.OpenWindow.
 type WindowOptions struct {
-	Title           string
-	Width, Height   float32
-	MinWidth        float32
-	MinHeight       float32
-	MaxWidth        float32
-	MaxHeight       float32
-	FixedSize       bool
-	Hidden          bool
+	Title         string
+	Width, Height float32
+	MinWidth      float32
+	MinHeight     float32
+	MaxWidth      float32
+	MaxHeight     float32
+	FixedSize     bool
+	Hidden        bool
+	// Parent associates this window with an owning parent window in the same App.
+	// Parent declares ownership only; it does not define a document scope.
 	Parent          *Window
 	LayoutDirection LayoutDirection
 	// State is the initial presentation state. WindowStateMinimized and
 	// unknown values are treated as WindowStateNormal.
 	State WindowState
+	// Kind selects the window's semantic role (default WindowKindRegular).
+	Kind WindowKind
+	// Modal restricts input to other windows while this window is visible
+	// (default WindowModalityNone). WindowModalityWindow requires a non-nil Parent.
+	Modal WindowModality
 	// Placement is an opaque placement string previously reported by the same
 	// backend. Core passes it through without parsing or validating it.
 	Placement string
@@ -1070,7 +1081,7 @@ func (a *App) Windows() []*Window {
 }
 
 func isValidRealWindowParent(a *App, p *Window) bool {
-	return p != nil && p.app == a && !p.closed && !p.headless && p.plat != nil && p.host != nil && p.host.state == realWinOpen
+	return p != nil && p.app == a && !p.closed && !p.isClosingForModal() && !p.headless && p.plat != nil && p.host != nil && p.host.state == realWinOpen
 }
 
 // OpenWindow creates and attaches a real native window belonging to a.
@@ -1082,7 +1093,8 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 	a.checkUIThread("App.OpenWindow")
 	checkWriteAllowed(a, "App.OpenWindow")
 
-	// Validation order per D4663 #G1: App alive -> opts.Parent -> host == nil.
+	// Validation order per D4663 #G1:
+	// App alive -> opts.Parent -> host == nil -> Kind -> Modal -> WindowModalRequiresParent.
 	if !a.canAcceptWindow() {
 		return nil, errAppClosed
 	}
@@ -1092,6 +1104,9 @@ func (a *App) OpenWindow(opts WindowOptions, root Element) (*Window, error) {
 	h := a.host.Load()
 	if h == nil || a.plat == nil || h.isStopping() || h.zeroWinSettling {
 		return nil, errRealHostNotRunning
+	}
+	if err := validateWindowCreationMeta(opts.Kind, opts.Modal, opts.Parent); err != nil {
+		return nil, err
 	}
 	return h.openWindow(opts, root)
 }

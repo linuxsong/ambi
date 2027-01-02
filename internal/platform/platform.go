@@ -781,6 +781,9 @@ type Announcer interface {
 // native cross-window modality (for example Win32 EnableWindow on blocked
 // ancestors and native attention feedback when a blocked window is clicked).
 // Platforms without multi-window modality (Android, iOS, Web) omit it.
+// Implementations MUST be idempotent and roll back their local dedup state if
+// an outbound callback panics before side effects complete so core's retry
+// reliably replays all unfinished effects.
 type ModalWindow interface {
 	// SetModalBlocked updates whether native input to this window is blocked
 	// by an active modal child window or owned file panel.
@@ -788,6 +791,55 @@ type ModalWindow interface {
 	// ModalAttention signals the user (such as a system beep or window flash)
 	// when a primary click hits a modal-blocked window.
 	ModalAttention()
+}
+
+// ModalBlockScope classifies why core has marked a window modal-blocked.
+// Backends whose native sheet host participates in window-server key routing
+// or sheet queuing (such as AppKit) consume this authoritative 4-state scope
+// instead of guessing blocker causes from local state.
+type ModalBlockScope uint8
+
+const (
+	// ModalBlockNone (00): window is not modal-blocked.
+	ModalBlockNone ModalBlockScope = iota
+	// ModalBlockDirectSheetHost (01): every active blocker of this window is
+	// anchored exclusively at the window itself (its own file panel) or within
+	// a contiguous direct native-sheet modal child chain attached to this window.
+	// Native key routing may allow the host to forward key focus to an actively
+	// attached direct native sheet; queued native sheets are NOT externally blocked.
+	ModalBlockDirectSheetHost
+	// ModalBlockDescendantNonSheet (10): no application-modal window or unowned
+	// file panel blocks this window, and at least one blocker is a non-sheet
+	// descendant modal or descendant file panel (for example A->P->M(Sheet) on A,
+	// P->U(Utility, WindowModal) on P, or R->{M(Sheet), P->fp(P)} on R).
+	// Native key routing MUST refuse key/main; queued native sheets on this
+	// window are NOT blocked by app-level external modality.
+	ModalBlockDescendantNonSheet
+	// ModalBlockAppExternal (11): blocked by an active application-modal window
+	// outside this window's subtree or an unowned file panel.
+	// Native key routing MUST refuse key/main, queued native sheets MUST stay
+	// queued until core leaves AppExternal, and floating utility panels MUST
+	// temporarily demote window level to stay beneath the blocker.
+	ModalBlockAppExternal
+)
+
+// ModalBlockScopeWindow is optionally implemented by a ModalWindow to receive
+// core's authoritative 4-state blocker classification in a single outbound call.
+// When implemented, core calls SetModalBlockScope in place of SetModalBlocked.
+// Implementations (including ModalWindow.SetModalBlocked) MUST be idempotent and
+// roll back their local dedup state if an outbound callback panics before side
+// effects complete so core's retry reliably replays all unfinished effects.
+type ModalBlockScopeWindow interface {
+	SetModalBlockScope(scope ModalBlockScope)
+}
+
+// NonActivatingShowWindow is optionally implemented by a Window that can reveal
+// a hidden window without taking keyboard focus (used when restoring a parent
+// subtree so only the final focus target is activated once without flicker).
+// Backends that omit this interface degrade to Activate() followed by final
+// target Activate().
+type NonActivatingShowWindow interface {
+	ShowWithoutActivating()
 }
 
 // HostSupport is optionally implemented by a Window that reports whether a

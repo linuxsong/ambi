@@ -296,6 +296,7 @@ func TestTimeFieldZeroTearSingleFrameExternalUpdates(t *testing.T) {
 	if imagesEqual(shot2, shot3) {
 		t.Fatal("expected rendered pixels to update in the same single Frame() on HourCycle change")
 	}
+	h.Settle()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
@@ -340,15 +341,17 @@ func TestTimeFieldSyncedDraftAcrossABA(t *testing.T) {
 	h.Frame()
 	assertSegValueText(t, h, "tf/hour", "21")
 	assertSegValueText(t, h, "tf/minute", "45")
+	h.Settle()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after A->B: %v", err)
 	}
 
-	// External reset B(21:45) -> A(09:15) must detect change via synced snapshot and stay clean.
+	// External reset B(21:45) -> A(09:15) must detect change via reconciled state and stay clean.
 	val.Set(calendar.TimeOf(9, 15, 0))
 	h.Frame()
 	assertSegValueText(t, h, "tf/hour", "09")
 	assertSegValueText(t, h, "tf/minute", "15")
+	h.Settle()
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental after B->A: %v", err)
 	}

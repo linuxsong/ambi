@@ -11,7 +11,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var _ platform.ModalWindow = (*window)(nil)
+var (
+	_ platform.ModalWindow             = (*window)(nil)
+	_ platform.NonActivatingShowWindow = (*window)(nil)
+)
 
 func (w *window) isLive() bool {
 	return w != nil && !w.closed && !w.destroyed
@@ -164,10 +167,20 @@ func (w *window) SetModalBlocked(blocked bool) {
 	if !w.isLiveRegular() || w.modalBlocked == blocked {
 		return
 	}
+	prevBlocked := w.modalBlocked
 	w.modalBlocked = blocked
+	done := false
+	defer func() {
+		// Roll back local dedup state on callback panic so core's retry reliably
+		// replays unfinished pointer-cancel / EnableWindow / deferred-state effects.
+		if !done && w.isLiveRegular() && w.modalBlocked == blocked {
+			w.modalBlocked = prevBlocked
+		}
+	}()
 	if blocked {
 		w.cancelAllPointers(false)
 		if !w.isLiveRegular() || !w.modalBlocked {
+			done = true
 			return
 		}
 		if w.p != nil && w.p.menuWindow == w {
@@ -176,6 +189,32 @@ func (w *window) SetModalBlocked(blocked bool) {
 	}
 	w.syncModalEnabled()
 	w.syncAccessibilityWindowState()
+	if !blocked && w.isLiveVisible() && !w.effectiveModalBlocked() &&
+		w.hasPendingInitialState() && w.p != nil {
+		w.p.Post(w.applyPendingInitialStateIfSafe)
+	}
+	done = true
+}
+
+func (w *window) hasPendingInitialState() bool {
+	return w != nil && (w.geomPhase == win32PhasePendingMaximized || w.geomPhase == win32PhasePendingFullScreen)
+}
+
+func (w *window) applyPendingInitialStateIfSafe() {
+	if !w.isLiveVisible() || w.hwnd == 0 || w.effectiveModalBlocked() ||
+		(w.p != nil && w.p.higherPriorityModalBlockerFor(w) != nil) ||
+		!w.hasPendingInitialState() {
+		return
+	}
+	isFg := call(procGetForegroundWindow) == w.hwnd
+	iconic := call(procIsIconic, w.hwnd) != 0
+	if !win32ShouldApplyDeferredInitialState(w.geomPhase, isFg, w.canMaximize(), iconic, w.inSizeMove) {
+		return
+	}
+	w.applyPendingInitialState()
+	if w.isLiveVisible() {
+		w.refreshPlacement()
+	}
 }
 
 func (w *window) effectiveModalBlocked() bool {
@@ -243,9 +282,20 @@ func (p *plat) activeAppModal(exclude *window) *window {
 		return nil
 	}
 	for _, c := range slices.Backward(p.order) {
-		if c != exclude && c.isLiveVisible() && c.modality == platform.WindowModalityApplication {
+		if c != exclude && c.isLiveVisible() && c.modality == platform.WindowModalityApplication && !c.hasHiddenModalAncestor() {
 			return c
 		}
+	}
+	return nil
+}
+
+func (p *plat) higherPriorityModalBlockerFor(w *window) *window {
+	if p == nil || w == nil {
+		return nil
+	}
+	mApp := p.activeAppModal(nil)
+	if mApp != nil && !w.isSelfOrDescendantOf(mApp) {
+		return p.topmostModalTarget(mApp, w)
 	}
 	return nil
 }

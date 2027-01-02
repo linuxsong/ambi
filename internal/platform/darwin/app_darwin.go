@@ -114,6 +114,7 @@ var (
 	// objects never hold Go pointers.
 	viewWindows     = map[objc.ID]*window{}
 	delegateWindows = map[objc.ID]*window{}
+	nsWindows       = map[objc.ID]*window{}
 )
 
 var _ platform.Platform = (*app)(nil)
@@ -710,6 +711,7 @@ const (
 
 type filePanelSlot struct {
 	panel         objc.ID
+	sheetParentID objc.ID
 	state         atomic.Int32
 	deferCancel   atomic.Bool
 	cancel        func(deferCallback bool)
@@ -865,7 +867,7 @@ func (a *app) beginNativeFilePanel(
 		if a.filePanels == nil {
 			a.filePanels = make(map[objc.ID]*filePanelSlot)
 		}
-		slot := &filePanelSlot{panel: panel, deliverCancel: deliverCancel}
+		slot := &filePanelSlot{panel: panel, sheetParentID: sheetParentID, deliverCancel: deliverCancel}
 		a.filePanels[ownerID] = slot
 
 		var stopAfter func() bool

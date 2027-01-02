@@ -349,3 +349,101 @@ func TestWin32ModalPredicatesDialogOwnershipAndEmptyFlush(t *testing.T) {
 		t.Fatal("parent should be destroyable once child hold releases")
 	}
 }
+
+type win32PanicPointerHandler struct {
+	recorder
+	panicOnce bool
+	cancels   int
+}
+
+func (h *win32PanicPointerHandler) Pointer(e platform.PointerEvent) {
+	if e.Phase == platform.PointerCancel {
+		h.cancels++
+		if h.panicOnce {
+			h.panicOnce = false
+			panic("win32_pointer_cancel_boom")
+		}
+	}
+}
+
+func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
+	var _ platform.NonActivatingShowWindow = (*window)(nil)
+
+	p := &plat{running: true, windows: make(map[uintptr]*window)}
+	rootHidden := &window{p: p, hwnd: 0x3001, hidden: true}
+	hiddenAncModal := &window{
+		p: p, hwnd: 0x3002, parent: rootHidden,
+		kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication,
+	}
+	q0 := &window{p: p, hwnd: 0x3003, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+	q1 := &window{p: p, hwnd: 0x3004, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+	q1Child := &window{p: p, hwnd: 0x3005, parent: q1, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow}
+	plain := &window{p: p, hwnd: 0x3006}
+
+	// activeAppModal skips an application-modal window whose continuous modal ancestor is hidden.
+	p.order = []*window{rootHidden, hiddenAncModal}
+	if got := p.activeAppModal(nil); got != nil {
+		t.Fatalf("activeAppModal with hidden ancestor = %v, want nil", got)
+	}
+
+	// Dual AppModal [q0, q1] ordering: q0 is blocked by q1 (descending to q1Child), q1 has no higher blocker.
+	p.order = []*window{plain, q0, q1, q1Child}
+	if got := p.higherPriorityModalBlockerFor(q0); got != q1Child {
+		t.Fatalf("higherPriorityModalBlockerFor(q0) = %v, want q1Child", got)
+	}
+	if got := p.higherPriorityModalBlockerFor(plain); got != q1Child {
+		t.Fatalf("higherPriorityModalBlockerFor(plain) = %v, want q1Child", got)
+	}
+	if got := p.higherPriorityModalBlockerFor(q1); got != nil {
+		t.Fatalf("higherPriorityModalBlockerFor(q1) = %v, want nil", got)
+	}
+	if got := p.higherPriorityModalBlockerFor(q1Child); got != nil {
+		t.Fatalf("higherPriorityModalBlockerFor(q1Child) = %v, want nil", got)
+	}
+
+	// hasPendingInitialState reports true only for PendingMaximized and PendingFullScreen.
+	if (&window{geomPhase: win32PhaseIdle}).hasPendingInitialState() {
+		t.Fatal("win32PhaseIdle must not report pending initial state")
+	}
+	if !(&window{geomPhase: win32PhasePendingMaximized}).hasPendingInitialState() {
+		t.Fatal("win32PhasePendingMaximized must report pending initial state")
+	}
+	if !(&window{geomPhase: win32PhasePendingFullScreen}).hasPendingInitialState() {
+		t.Fatal("win32PhasePendingFullScreen must report pending initial state")
+	}
+
+	// SetModalBlocked panic rollback: if pointer cancel panics mid-call, modalBlocked rolls back
+	// so retry reliably executes; unblocking with nil p does not panic.
+	h := &win32PanicPointerHandler{panicOnce: true}
+	pw := &window{
+		p:         p,
+		h:         h,
+		geomPhase: win32PhasePendingMaximized,
+	}
+	pw.pointers.entries = []win32PointerEntry{{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true}}
+	var pv any
+	func() {
+		defer func() { pv = recover() }()
+		pw.SetModalBlocked(true)
+	}()
+	if pv != "win32_pointer_cancel_boom" {
+		t.Fatalf("expected win32_pointer_cancel_boom, got %v", pv)
+	}
+	if pw.modalBlocked {
+		t.Fatal("SetModalBlocked failed to roll back modalBlocked on panic")
+	}
+	pw.pointers.entries = []win32PointerEntry{{osID: 1, pointerID: 1, typ: platform.PointerTouch, primary: true, inContact: true}}
+	pw.SetModalBlocked(true)
+	if !pw.modalBlocked || h.cancels != 2 {
+		t.Fatalf("SetModalBlocked retry mismatch: blocked=%v cancels=%d", pw.modalBlocked, h.cancels)
+	}
+	// Unblocking with w.p == nil and pending initial state must not panic.
+	pwNil := &window{
+		modalBlocked: true,
+		geomPhase:    win32PhasePendingMaximized,
+	}
+	pwNil.SetModalBlocked(false)
+	if pwNil.modalBlocked {
+		t.Fatal("SetModalBlocked(false) with nil plat did not clear modalBlocked")
+	}
+}

@@ -49,6 +49,9 @@ type window struct {
 	pendingReveal             bool
 	pendingHideNotify         bool
 	modalBlocked              bool
+	modalBlockScope           platform.ModalBlockScope
+	windowLevelDemoted        bool
+	savedWindowLevel          int32
 	parent                    *window
 	children                  []*window
 	normalWidth, normalHeight float64              // last normal user content size
@@ -139,11 +142,11 @@ func newWindow(a *app, opts platform.WindowOptions, h platform.Handler) (*window
 		return nil, err
 	}
 	cw, ch, _, _, _, _ := macNormalizeInitialWindowGeometry(opts)
-	winClass := class("NSWindow")
+	winClass := objc.ID(clsWindow)
 	style := uint64(styleTitled | styleClosable)
 	switch opts.Kind {
 	case platform.WindowKindUtility:
-		winClass = class("NSPanel")
+		winClass = objc.ID(clsUtilityPanel)
 		style |= styleUtilityWindow
 	case platform.WindowKindDialog:
 		// Dialog omits miniaturize by default.
@@ -247,6 +250,7 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 	w.registerExternalDragTypes()
 	send(nsWin, "setDelegate:", w.delegate)
 	if panel == nil {
+		nsWindows[nsWin] = w
 		send(nsWin, "setTitle:", nsString(opts.Title))
 		beh := uint64(send(nsWin, "collectionBehavior"))
 		beh &^= collectionFullScreenMask
@@ -323,8 +327,16 @@ func initWindow(a *app, nsWin objc.ID, rect nsRect, opts platform.WindowOptions,
 		w.reconcileNativeAttachment()
 	} else {
 		w.applyRestorePlacementBeforeShow(opts.Placement, false)
-		send(nsWin, "makeKeyAndOrderFront:", objc.ID(0))
-		activateApp(a.nsApp)
+		if blocker := a.higherPriorityModalBlockerFor(w); blocker != nil {
+			w.syncUtilityLevelForModalScope(platform.ModalBlockAppExternal)
+			w.orderNonActivatingBelow(blocker)
+		} else if a.filePanels[0] != nil {
+			w.syncUtilityLevelForModalScope(platform.ModalBlockAppExternal)
+			send(nsWin, "orderFront:", objc.ID(0))
+		} else {
+			send(nsWin, "makeKeyAndOrderFront:", objc.ID(0))
+			activateApp(a.nsApp)
+		}
 		w.reconcileNativeAttachment()
 		switch macNormalizeInitialState(opts) {
 		case platform.WindowStateMaximized:
@@ -577,21 +589,29 @@ func (w *window) Activate() {
 		w.panel.ShowAtTray(nil)
 		return
 	}
-	if w.closed {
+	w.showWindow(true)
+}
+
+// ShowWithoutActivating implements platform.NonActivatingShowWindow.
+func (w *window) ShowWithoutActivating() {
+	assertMain("Window.ShowWithoutActivating")
+	if w.panel != nil {
 		return
 	}
-	if w.pendingAction == pendingHide {
-		w.pendingAction = pendingNone
+	w.showWindow(false)
+}
+
+func (w *window) showNativeSheetWindow(activate bool) {
+	if w.hasHiddenModalAncestor() {
+		return
 	}
-	if w.usesNativeSheet() {
-		if w.hasHiddenModalAncestor() {
-			return
-		}
-		wasHidden := w.hidden
-		w.hidden = false
-		if wasHidden {
-			w.pendingReveal = true
-		}
+	wasHidden := w.hidden
+	w.hidden = false
+	if wasHidden {
+		w.pendingReveal = true
+	}
+	allowActivate := activate && !w.modalBlocked && !w.isSheetAttachBlockedByExternalModal()
+	if allowActivate {
 		if host := w.miniaturizedSheetHostAncestor(); host != nil {
 			withPool(func() { send(host.nsWindow, "deminiaturize:", objc.ID(0)) })
 			if !w.live() || w.hidden {
@@ -604,25 +624,51 @@ func (w *window) Activate() {
 				}
 			}
 		}
-		withPool(func() {
-			w.applySizeLimits()
-			w.reconcileNativeAttachment()
-			if !w.live() || w.hidden {
-				return
-			}
+	}
+	withPool(func() {
+		w.applySizeLimits()
+		w.reconcileNativeAttachment()
+		if !w.live() || w.hidden {
+			return
+		}
+		if allowActivate {
 			if target := w.activeSheetFocusTarget(); target != 0 {
 				send(target, "makeKeyAndOrderFront:", objc.ID(0))
 			}
 			activateApp(w.app.nsApp)
-		})
-		if !w.live() || w.hidden {
-			return
 		}
-		w.syncOcclusion()
-		w.queueDisplayOwnershipSync()
-		if w.attach == attachSheetActive {
-			w.reportStateIfChanged()
-		}
+	})
+	if !w.live() || w.hidden {
+		return
+	}
+	w.syncOcclusion()
+	w.queueDisplayOwnershipSync()
+	if w.attach == attachSheetActive {
+		w.reportStateIfChanged()
+	}
+}
+
+func (w *window) orderNonActivatingVisible() {
+	if blocker := w.app.higherPriorityModalBlockerFor(w); blocker != nil {
+		w.syncUtilityLevelForModalScope(platform.ModalBlockAppExternal)
+		w.orderNonActivatingBelow(blocker)
+		return
+	}
+	if w.modalBlockScope == platform.ModalBlockAppExternal || (w.app != nil && w.app.filePanels[0] != nil) {
+		w.syncUtilityLevelForModalScope(platform.ModalBlockAppExternal)
+	}
+	send(w.nsWindow, "orderFront:", objc.ID(0))
+}
+
+func (w *window) showWindow(activate bool) {
+	if w.closed {
+		return
+	}
+	if w.pendingAction == pendingHide {
+		w.pendingAction = pendingNone
+	}
+	if w.usesNativeSheet() {
+		w.showNativeSheetWindow(activate)
 		return
 	}
 	if w.isNativeSheetClosingOrHeld() {
@@ -653,20 +699,29 @@ func (w *window) Activate() {
 			return
 		}
 	}
+	allowActivate := activate && !w.modalBlocked
 	withPool(func() {
-		if sendBool(w.nsWindow, "isMiniaturized") {
-			send(w.nsWindow, "deminiaturize:", objc.ID(0))
+		if allowActivate {
+			if sendBool(w.nsWindow, "isMiniaturized") {
+				send(w.nsWindow, "deminiaturize:", objc.ID(0))
+				if aborted() {
+					return
+				}
+			}
+			send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
 			if aborted() {
 				return
 			}
+			activateApp(w.app.nsApp)
+			w.reconcileAttachmentTree()
+			w.focusDeepestAttachedSheet()
+			return
 		}
-		send(w.nsWindow, "makeKeyAndOrderFront:", objc.ID(0))
+		w.orderNonActivatingVisible()
 		if aborted() {
 			return
 		}
-		activateApp(w.app.nsApp)
 		w.reconcileAttachmentTree()
-		w.focusDeepestAttachedSheet()
 	})
 	if aborted() {
 		if w.hidden && !w.closed {
@@ -785,6 +840,9 @@ func (w *window) finishHide() {
 		send(w.nsWindow, "orderOut:", objc.ID(0))
 	}
 	w.syncOcclusion()
+	if w.modality == platform.WindowModalityApplication && w.app != nil && w.app.running && !w.app.shuttingDown {
+		w.app.Post(w.app.reconcileQueuedSheets)
+	}
 	if !w.live() {
 		return
 	}
@@ -992,6 +1050,9 @@ func (w *window) teardownWithNativeClose(closeNative bool) {
 	// top-level safepoint once all DeferredDestroy holds have cleared.
 	w.destroyPending = true
 	w.app.trackWindow(w)
+	if w.modality == platform.WindowModalityApplication && w.app != nil && w.app.running && !w.app.shuttingDown {
+		w.app.Post(w.app.reconcileQueuedSheets)
+	}
 	if w.destroyHolds.Load() == 0 {
 		w.app.scheduleReclaim()
 	}
@@ -1031,6 +1092,7 @@ func (w *window) finalize() {
 	w.unregisterPresentation()
 	delete(viewWindows, w.view)
 	delete(delegateWindows, w.delegate)
+	delete(nsWindows, w.nsWindow)
 	if w.app != nil && w.app.renderAbandoned.Load() {
 		return
 	}

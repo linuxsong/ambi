@@ -16,6 +16,8 @@ const (
 	collectionFullScreenAuxiliary = uint64(1 << 8)
 	collectionFullScreenMask      = collectionFullScreenPrimary | collectionFullScreenAuxiliary | collectionFullScreenNone
 	windowOrderingAbove           = int64(1)
+	windowOrderingBelow           = int64(-1)
+	windowLevelNormal             = int64(0) // NSNormalWindowLevel
 )
 
 type windowAttachState uint8
@@ -28,7 +30,11 @@ const (
 	attachSheetQueued // waiting for an active or ending sheet on the same parent
 )
 
-var _ platform.ModalWindow = (*window)(nil)
+var (
+	_ platform.ModalWindow             = (*window)(nil)
+	_ platform.ModalBlockScopeWindow   = (*window)(nil)
+	_ platform.NonActivatingShowWindow = (*window)(nil)
+)
 
 func isNativeSheetOptions(parent *window, kind platform.WindowKind, modality platform.WindowModality) bool {
 	return parent != nil && modality == platform.WindowModalityWindow && kind != platform.WindowKindUtility
@@ -211,9 +217,9 @@ func (p *window) hasBusyNativeSheet(except *window) bool {
 // canAttachSheetState evaluates the pure-Go preconditions for attaching w as a
 // native sheet, separated from ObjC queries so unit tests can exercise both
 // blocking and unblocked branches without synthetic NSWindow pointers.
-func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bool {
+func (w *window) canAttachSheetState(parentMiniaturized, parentAttached, externalModalBlocked bool) bool {
 	if w == nil || !w.usesNativeSheet() || !w.canAttachEndpointState(true, false, false) ||
-		(w.attach != attachNone && w.attach != attachSheetQueued) || w.hasHiddenModalAncestor() {
+		(w.attach != attachNone && w.attach != attachSheetQueued) || w.hasHiddenModalAncestor() || externalModalBlocked {
 		return false
 	}
 	p := w.parent
@@ -224,7 +230,8 @@ func (w *window) canAttachSheetState(parentMiniaturized, parentAttached bool) bo
 }
 
 func (w *window) canAttachSheetNow() bool {
-	if w == nil || !w.canAttachSheetState(false, false) || !w.canAttachSelfNow() || !w.parent.canHostNativeAttachments() {
+	if w == nil || !w.canAttachSheetState(false, false, w.isSheetAttachBlockedByExternalModal()) ||
+		!w.canAttachSelfNow() || !w.parent.canHostNativeAttachments() {
 		return false
 	}
 	attached := send(w.parent.nsWindow, "attachedSheet")
@@ -330,7 +337,7 @@ func (w *window) reconcileNativeAttachment() {
 		if w.attach == attachNone || w.attach == attachSheetQueued {
 			if w.canAttachSheetNow() {
 				w.attachSheet()
-			} else if w.attach == attachNone && w.parent.hasBusyNativeSheet(w) {
+			} else if w.attach == attachNone && (w.isSheetAttachBlockedByExternalModal() || w.parent.hasBusyNativeSheet(w)) {
 				w.attach = attachSheetQueued
 			}
 		}
@@ -691,30 +698,249 @@ func (w *window) parentCenterTargetFrame(childSize nsSize) (nsRect, bool) {
 	return macCenterFrameOverParent(parentFrame, childSize, workArea), true
 }
 
+func (w *window) isDescendantOf(anc *window) bool {
+	if w == nil || anc == nil || w == anc {
+		return false
+	}
+	for cur, steps := w.parent, 0; cur != nil && steps < 1024; cur, steps = cur.parent, steps+1 {
+		if cur == anc {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *window) isSelfOrDescendantOf(anc *window) bool {
+	return w != nil && anc != nil && (w == anc || w.isDescendantOf(anc))
+}
+
+func (a *app) activeAppModal() *window {
+	if a == nil {
+		return nil
+	}
+	for _, w := range slices.Backward(a.windows) {
+		if w == nil || w.closed || w.destroyed || w.panel != nil || w.hidden {
+			continue
+		}
+		if w.modality == platform.WindowModalityApplication && !w.hasHiddenModalAncestor() {
+			return w
+		}
+	}
+	return nil
+}
+
+func (a *app) higherPriorityModalBlockerFor(w *window) *window {
+	if a == nil || w == nil {
+		return nil
+	}
+	if !slices.Contains(a.windows, w) && w.modality == platform.WindowModalityApplication && !w.hidden && !w.hasHiddenModalAncestor() {
+		return nil
+	}
+	mApp := a.activeAppModal()
+	if mApp != nil && !w.isSelfOrDescendantOf(mApp) {
+		return mApp
+	}
+	return nil
+}
+
+// isSheetAttachBlockedByExternalModal blocks native sheet attachment ONLY on
+// app-level external modality (core ModalBlockAppExternal or pre-sync local
+// AppModal / unowned file panel). DirectSheetHost and DescendantNonSheet never
+// prevent a sheet from attaching to its own parent.
+func (w *window) isSheetAttachBlockedByExternalModal() bool {
+	if w == nil {
+		return false
+	}
+	if w.modalBlockScope == platform.ModalBlockAppExternal {
+		return true
+	}
+	if w.app != nil && (w.app.filePanels[0] != nil || w.app.higherPriorityModalBlockerFor(w) != nil) {
+		return true
+	}
+	return false
+}
+
+func (a *app) reconcileQueuedSheets() {
+	if a == nil || a.shuttingDown {
+		return
+	}
+	for _, w := range slices.Clone(a.windows) {
+		if w == nil || w.closed || w.destroyed || w.hidden ||
+			!w.usesNativeSheet() || w.attach != attachSheetQueued {
+			continue
+		}
+		if w.isSheetAttachBlockedByExternalModal() {
+			continue
+		}
+		w.reconcileNativeAttachment()
+		if !w.closed && !w.hidden && w.attach == attachSheetActive {
+			w.reconcileChildAttachments()
+		}
+	}
+}
+
+func (w *window) orderNonActivatingBelow(blocker *window) {
+	if w == nil || w.closed || w.destroyed || w.nsWindow == 0 {
+		return
+	}
+	if blocker != nil && !blocker.closed && !blocker.destroyed && blocker.nsWindow != 0 {
+		if winNum := int64(send(blocker.nsWindow, "windowNumber")); winNum > 0 {
+			send(w.nsWindow, "orderWindow:relativeTo:", windowOrderingBelow, winNum)
+			return
+		}
+	}
+	send(w.nsWindow, "orderFront:", objc.ID(0))
+}
+
+// darwinDemoteLevelForBlocker reports whether a floating window at curLevel
+// must temporarily lower its level to stay beneath blockerLevel.
+func darwinDemoteLevelForBlocker(curLevel, blockerLevel int64) (newLevel int64, demote bool) {
+	if curLevel > blockerLevel {
+		return blockerLevel, true
+	}
+	return curLevel, false
+}
+
+func (w *window) syncUtilityLevelForModalScope(scope platform.ModalBlockScope) {
+	if w == nil || w.closed || w.destroyed || w.panel != nil || w.nsWindow == 0 ||
+		w.kind != platform.WindowKindUtility {
+		return
+	}
+	if scope == platform.ModalBlockAppExternal {
+		blocker := w.app.higherPriorityModalBlockerFor(w)
+		targetLevel := windowLevelNormal
+		if blocker != nil && blocker.nsWindow != 0 {
+			targetLevel = int64(send(blocker.nsWindow, "level"))
+		}
+		curLevel := int64(send(w.nsWindow, "level"))
+		if !w.windowLevelDemoted {
+			if newLevel, demote := darwinDemoteLevelForBlocker(curLevel, targetLevel); demote {
+				w.savedWindowLevel = int32(curLevel)
+				w.windowLevelDemoted = true
+				send(w.nsWindow, "setLevel:", newLevel)
+			}
+		} else if curLevel > targetLevel {
+			send(w.nsWindow, "setLevel:", targetLevel)
+		}
+		if !w.hidden && blocker != nil {
+			w.orderNonActivatingBelow(blocker)
+		}
+		return
+	}
+	if w.windowLevelDemoted {
+		send(w.nsWindow, "setLevel:", int64(w.savedWindowLevel))
+		w.windowLevelDemoted = false
+		w.savedWindowLevel = 0
+	}
+}
+
+func (w *window) hasOwnActiveDirectNativeSheet() bool {
+	if w == nil || w.nsWindow == 0 {
+		return false
+	}
+	for _, c := range w.children {
+		if c != nil && !c.closed && !c.destroyed && !c.hidden && c.usesNativeSheet() && c.attach == attachSheetActive {
+			return true
+		}
+	}
+	if w.app != nil && w.app.filePanels != nil {
+		if slot := w.app.filePanels[w.nsWindow]; slot != nil &&
+			slot.sheetParentID == w.nsWindow &&
+			slot.state.Load() == panelStateOpen {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *window) refusesKeyForModalState(scope platform.ModalBlockScope, hasOwnActiveSheet bool) bool {
+	if w == nil || w.panel != nil || w.closed || w.destroyed || !w.modalBlocked {
+		return false
+	}
+	switch scope {
+	case platform.ModalBlockNone:
+		return false
+	case platform.ModalBlockDirectSheetHost:
+		return !hasOwnActiveSheet
+	case platform.ModalBlockDescendantNonSheet, platform.ModalBlockAppExternal:
+		return true
+	default:
+		return true
+	}
+}
+
+func (w *window) refusesKeyForModal() bool {
+	return w.refusesKeyForModalState(w.modalBlockScope, w.hasOwnActiveDirectNativeSheet())
+}
+
 // SetModalBlocked implements platform.ModalWindow.
 func (w *window) SetModalBlocked(blocked bool) {
-	assertMain("Window.SetModalBlocked")
-	if w.closed || w.panel != nil || w.modalBlocked == blocked {
+	if blocked {
+		w.SetModalBlockScope(platform.ModalBlockAppExternal)
+		return
+	}
+	w.SetModalBlockScope(platform.ModalBlockNone)
+}
+
+// SetModalBlockScope implements platform.ModalBlockScopeWindow.
+func (w *window) SetModalBlockScope(scope platform.ModalBlockScope) {
+	assertMain("Window.SetModalBlockScope")
+	if w.closed || w.panel != nil {
+		return
+	}
+	blocked := scope != platform.ModalBlockNone
+	prevBlocked := w.modalBlocked
+	prevScope := w.modalBlockScope
+	if prevBlocked == blocked && prevScope == scope {
 		return
 	}
 	w.modalBlocked = blocked
-	if blocked {
+	w.modalBlockScope = scope
+	done := false
+	defer func() {
+		// Roll back local dedup state on callback panic so core's retry reliably
+		// replays unfinished pointer-reset / level / queued-sheet side effects.
+		if !done && !w.closed && w.modalBlocked == blocked && w.modalBlockScope == scope {
+			w.modalBlocked = prevBlocked
+			w.modalBlockScope = prevScope
+		}
+	}()
+	if blocked && !prevBlocked {
 		w.resetPointerState()
+		if w.closed || w.modalBlockScope != scope {
+			done = true
+			return
+		}
 	}
-	if w.nsWindow == 0 || w.isDialogOrUtility() {
-		return
+	if w.nsWindow != 0 && !w.isDialogOrUtility() && prevBlocked != blocked {
+		withPool(func() {
+			for _, btnIdx := range []uint64{1, 2} { // NSWindowMiniaturizeButton, NSWindowZoomButton
+				if btn := send(w.nsWindow, "standardWindowButton:", btnIdx); btn != 0 {
+					enable := !blocked
+					if btnIdx == 2 && !w.canMaximize() && !w.canFullScreen() {
+						enable = false
+					}
+					send(btn, "setEnabled:", enable)
+				}
+			}
+		})
 	}
 	withPool(func() {
-		for _, btnIdx := range []uint64{1, 2} { // NSWindowMiniaturizeButton, NSWindowZoomButton
-			if btn := send(w.nsWindow, "standardWindowButton:", btnIdx); btn != 0 {
-				enable := !blocked
-				if btnIdx == 2 && !w.canMaximize() && !w.canFullScreen() {
-					enable = false
-				}
-				send(btn, "setEnabled:", enable)
+		w.syncUtilityLevelForModalScope(scope)
+		// Sole authoritative AppExternal-unblock edge for queued native sheets:
+		// covers AppExternal -> None, DirectSheetHost (nested sheets), and
+		// DescendantNonSheet (P -> S1(Sheet) -> U(Utility, WindowModal)).
+		if prevScope == platform.ModalBlockAppExternal && scope != platform.ModalBlockAppExternal &&
+			!w.closed && !w.hidden && w.usesNativeSheet() {
+			if w.attach == attachSheetQueued {
+				w.reconcileNativeAttachment()
+			}
+			if !w.closed && !w.hidden && w.attach == attachSheetActive {
+				w.reconcileChildAttachments()
 			}
 		}
 	})
+	done = true
 }
 
 // ModalAttention implements platform.ModalWindow.

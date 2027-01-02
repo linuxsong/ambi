@@ -1598,3 +1598,265 @@ func TestGUIHiddenDetachedSheetActivate(t *testing.T) {
 		t.Fatalf("detached sheet VisibilityChanged history = %v, want [true]", got)
 	}
 }
+
+func orderedWindowIndex(nsWin objc.ID) int {
+	targetNum := int64(send(nsWin, "windowNumber"))
+	if targetNum <= 0 {
+		return -1
+	}
+	arr := send(class("NSWindow"), "windowNumbersWithOptions:", uint64(0))
+	if arr == 0 {
+		return -1
+	}
+	n := int(send(arr, "count"))
+	for i := range n {
+		numObj := send(arr, "objectAtIndex:", uint64(i))
+		if int64(send(numObj, "longLongValue")) == targetNum {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestGUIMacOSModalCanBecomeKeyWindow(t *testing.T) {
+	requireVisibleGUI(t)
+
+	t.Run("grandparent_descendant_non_sheet_vs_direct_sheet_host", func(t *testing.T) {
+		winA := openWindow(t, platform.WindowOptions{Title: "modal A", Width: 440, Height: 300}, &recorder{})
+		winP := openWindow(t, platform.WindowOptions{Title: "modal P", Width: 380, Height: 260, Parent: winA}, &recorder{})
+		waitFor(t, "A and P visible", 3*time.Second, func() bool {
+			return stateOf(t, winA).visible && stateOf(t, winP).visible
+		})
+		winM := openWindow(t, platform.WindowOptions{
+			Title: "modal M", Width: 260, Height: 160,
+			Parent: winP, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		waitFor(t, "M attached as sheet on P", 3*time.Second, func() (ok bool) {
+			onMain(t, func() { ok = winM.attach == attachSheetActive })
+			return ok
+		})
+
+		var aCanKey, aCanMain, pCanKey, pCanMain bool
+		onMain(t, func() {
+			winA.SetModalBlockScope(platform.ModalBlockDescendantNonSheet)
+			winP.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
+			aCanKey = sendBool(winA.nsWindow, "canBecomeKeyWindow")
+			aCanMain = sendBool(winA.nsWindow, "canBecomeMainWindow")
+			pCanKey = sendBool(winP.nsWindow, "canBecomeKeyWindow")
+			pCanMain = sendBool(winP.nsWindow, "canBecomeMainWindow")
+		})
+		if aCanKey || aCanMain {
+			t.Fatalf("grandparent A in DescendantNonSheet must refuse key/main: key=%v main=%v", aCanKey, aCanMain)
+		}
+		if !pCanKey || !pCanMain {
+			t.Fatalf("direct sheet host P with active sheet must allow key/main forwarding: key=%v main=%v", pCanKey, pCanMain)
+		}
+
+		// Close M and unblock A/P -> A regains key/main eligibility.
+		onMain(t, func() {
+			winA.SetModalBlockScope(platform.ModalBlockNone)
+			winP.SetModalBlockScope(platform.ModalBlockNone)
+			winM.Close()
+		})
+		waitFor(t, "M sheet detached", 3*time.Second, func() (ok bool) {
+			onMain(t, func() { ok = winM.destroyed })
+			return ok
+		})
+		onMain(t, func() {
+			aCanKey = sendBool(winA.nsWindow, "canBecomeKeyWindow")
+			aCanMain = sendBool(winA.nsWindow, "canBecomeMainWindow")
+		})
+		if !aCanKey || !aCanMain {
+			t.Fatalf("unblocked A must regain key/main: key=%v main=%v", aCanKey, aCanMain)
+		}
+	})
+
+	t.Run("root_with_sheet_and_child_file_panel_refuses_key", func(t *testing.T) {
+		winR := openWindow(t, platform.WindowOptions{Title: "modal R", Width: 440, Height: 300}, &recorder{})
+		winP := openWindow(t, platform.WindowOptions{Title: "modal R-P", Width: 360, Height: 240, Parent: winR}, &recorder{})
+		waitFor(t, "R and P visible", 3*time.Second, func() bool {
+			return stateOf(t, winR).visible && stateOf(t, winP).visible
+		})
+		winM := openWindow(t, platform.WindowOptions{
+			Title: "modal R-M", Width: 240, Height: 140,
+			Parent: winR, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		waitFor(t, "R-M attached as sheet", 3*time.Second, func() (ok bool) {
+			onMain(t, func() { ok = winM.attach == attachSheetActive })
+			return ok
+		})
+		var rCanKey, rCanMain bool
+		onMain(t, func() {
+			winR.SetModalBlockScope(platform.ModalBlockDescendantNonSheet)
+			rCanKey = sendBool(winR.nsWindow, "canBecomeKeyWindow")
+			rCanMain = sendBool(winR.nsWindow, "canBecomeMainWindow")
+		})
+		if rCanKey || rCanMain {
+			t.Fatalf("R in DescendantNonSheet must refuse key/main even with active direct sheet: key=%v main=%v", rCanKey, rCanMain)
+		}
+	})
+
+	t.Run("app_modal_blocks_new_window_and_unblocks_nested_and_mixed_sheets", func(t *testing.T) {
+		winHost1 := openWindow(t, platform.WindowOptions{Title: "sheet host 1", Width: 420, Height: 280}, &recorder{})
+		winHost2 := openWindow(t, platform.WindowOptions{Title: "sheet host 2", Width: 420, Height: 280}, &recorder{})
+		winQ := openWindow(t, platform.WindowOptions{
+			Title: "app modal Q", Width: 320, Height: 200,
+			Kind: platform.WindowKindDialog, Modal: platform.WindowModalityApplication,
+		}, &recorder{})
+		waitFor(t, "Q visible and key", 3*time.Second, func() (ok bool) {
+			onMain(t, func() { ok = !winQ.hidden && sendBool(winQ.nsWindow, "isKeyWindow") })
+			return ok
+		})
+
+		// New regular window under active Q must NOT steal key and must sit below Q.
+		winBG := openWindow(t, platform.WindowOptions{Title: "bg under Q", Width: 300, Height: 200}, &recorder{})
+		var bgIsKey, qStillKey bool
+		var idxQ, idxBG int
+		onMain(t, func() {
+			bgIsKey = sendBool(winBG.nsWindow, "isKeyWindow")
+			qStillKey = sendBool(winQ.nsWindow, "isKeyWindow")
+			idxQ = orderedWindowIndex(winQ.nsWindow)
+			idxBG = orderedWindowIndex(winBG.nsWindow)
+		})
+		if bgIsKey || !qStillKey {
+			t.Fatalf("new regular window under Q stole key: bgKey=%v qKey=%v", bgIsKey, qStillKey)
+		}
+		if idxQ < 0 || idxBG < 0 || idxQ > idxBG {
+			t.Fatalf("bg window must order below Q: idxQ=%d idxBG=%d", idxQ, idxBG)
+		}
+
+		// Nested sheets S1 -> S2 under host1 while Q is open stay queued and do not steal key.
+		winS1 := openWindow(t, platform.WindowOptions{
+			Title: "nested S1", Width: 260, Height: 160,
+			Parent: winHost1, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		winS2 := openWindow(t, platform.WindowOptions{
+			Title: "nested S2", Width: 220, Height: 120,
+			Parent: winS1, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+
+		// Mixed descendant sheet: host2 -> MS1(Sheet) -> MU(Utility, WindowModal) while Q is open.
+		winMS1 := openWindow(t, platform.WindowOptions{
+			Title: "mixed MS1", Width: 260, Height: 160,
+			Parent: winHost2, Kind: platform.WindowKindDialog, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+		winMU := openWindow(t, platform.WindowOptions{
+			Title: "mixed MU", Width: 220, Height: 120,
+			Parent: winMS1, Kind: platform.WindowKindUtility, Modal: platform.WindowModalityWindow,
+		}, &recorder{})
+
+		onMain(t, func() {
+			winS1.SetModalBlockScope(platform.ModalBlockAppExternal)
+			winS2.SetModalBlockScope(platform.ModalBlockAppExternal)
+			winMS1.SetModalBlockScope(platform.ModalBlockAppExternal)
+			winMU.SetModalBlockScope(platform.ModalBlockAppExternal)
+			if winS1.attach != attachSheetQueued || winMS1.attach != attachSheetQueued {
+				t.Errorf("sheets under Q should be queued: S1=%v MS1=%v", winS1.attach, winMS1.attach)
+			}
+			// Close Q and transition scopes as core does:
+			// S1 -> DirectSheetHost, S2 -> None, MS1 -> DescendantNonSheet, MU -> None.
+			winQ.Close()
+			winS2.SetModalBlockScope(platform.ModalBlockNone)
+			winS1.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
+			winMU.SetModalBlockScope(platform.ModalBlockNone)
+			winMS1.SetModalBlockScope(platform.ModalBlockDescendantNonSheet)
+		})
+
+		waitFor(t, "nested S1+S2 and mixed MS1 attach after Q closes", 3*time.Second, func() (ok bool) {
+			onMain(t, func() {
+				ok = winS1.attach == attachSheetActive &&
+					winS2.attach == attachSheetActive &&
+					winMS1.attach == attachSheetActive
+			})
+			return ok
+		})
+		var ms1CanKey bool
+		onMain(t, func() {
+			ms1CanKey = sendBool(winMS1.nsWindow, "canBecomeKeyWindow")
+		})
+		if ms1CanKey {
+			t.Fatal("mixed sheet MS1 blocked by Utility WindowModal must still refuse key window")
+		}
+	})
+
+	t.Run("show_without_activating_preserves_key_window", func(t *testing.T) {
+		winActive := openWindow(t, platform.WindowOptions{Title: "active key", Width: 360, Height: 240}, &recorder{})
+		winHidden := openWindow(t, platform.WindowOptions{Title: "hidden sibling", Width: 300, Height: 200, Hidden: true}, &recorder{})
+		waitFor(t, "active window is key", 3*time.Second, func() (ok bool) {
+			onMain(t, func() { ok = sendBool(winActive.nsWindow, "isKeyWindow") })
+			return ok
+		})
+		onMain(t, func() {
+			winHidden.ShowWithoutActivating()
+		})
+		waitState(t, winHidden, "hidden window revealed", 3*time.Second, func(s windowState) bool { return s.visible })
+		var hiddenKey, activeKey bool
+		onMain(t, func() {
+			hiddenKey = sendBool(winHidden.nsWindow, "isKeyWindow")
+			activeKey = sendBool(winActive.nsWindow, "isKeyWindow")
+		})
+		if hiddenKey || !activeKey {
+			t.Fatalf("ShowWithoutActivating stole key focus: hiddenKey=%v activeKey=%v", hiddenKey, activeKey)
+		}
+	})
+
+	t.Run("utility_floating_level_demotes_under_app_external_and_restores", func(t *testing.T) {
+		winU := openWindow(t, platform.WindowOptions{
+			Title: "floating utility", Width: 260, Height: 180,
+			Kind: platform.WindowKindUtility,
+		}, &recorder{})
+		waitState(t, winU, "utility visible", 3*time.Second, func(s windowState) bool { return s.visible })
+
+		var origLevel int64
+		var origCanKey, origCanMain bool
+		onMain(t, func() {
+			origLevel = int64(send(winU.nsWindow, "level"))
+			origCanKey = sendBool(winU.nsWindow, "canBecomeKeyWindow")
+			origCanMain = sendBool(winU.nsWindow, "canBecomeMainWindow")
+		})
+		if origLevel <= windowLevelNormal || !origCanKey || origCanMain {
+			t.Fatalf("utility initial state mismatch: level=%d canKey=%v canMain=%v (want >0, true, false)",
+				origLevel, origCanKey, origCanMain)
+		}
+
+		winQ := openWindow(t, platform.WindowOptions{
+			Title: "app modal Q for utility", Width: 360, Height: 240,
+			Kind: platform.WindowKindDialog, Modal: platform.WindowModalityApplication,
+		}, &recorder{})
+		waitFor(t, "Q visible", 3*time.Second, func() bool { return stateOf(t, winQ).visible })
+
+		var qLevel, demotedLevel int64
+		var demotedCanKey, demotedCanMain bool
+		var idxQ, idxU int
+		onMain(t, func() {
+			winU.SetModalBlockScope(platform.ModalBlockAppExternal)
+			qLevel = int64(send(winQ.nsWindow, "level"))
+			demotedLevel = int64(send(winU.nsWindow, "level"))
+			demotedCanKey = sendBool(winU.nsWindow, "canBecomeKeyWindow")
+			demotedCanMain = sendBool(winU.nsWindow, "canBecomeMainWindow")
+			idxQ = orderedWindowIndex(winQ.nsWindow)
+			idxU = orderedWindowIndex(winU.nsWindow)
+		})
+		if demotedLevel != qLevel || demotedCanKey || demotedCanMain {
+			t.Fatalf("demoted utility mismatch: level=%d (Q=%d) canKey=%v canMain=%v",
+				demotedLevel, qLevel, demotedCanKey, demotedCanMain)
+		}
+		if idxQ < 0 || idxU < 0 || idxQ > idxU {
+			t.Fatalf("demoted utility must order below Q: idxQ=%d idxU=%d", idxQ, idxU)
+		}
+
+		var restoredLevel int64
+		var restoredCanKey, restoredCanMain bool
+		onMain(t, func() {
+			winQ.Close()
+			winU.SetModalBlockScope(platform.ModalBlockNone)
+			restoredLevel = int64(send(winU.nsWindow, "level"))
+			restoredCanKey = sendBool(winU.nsWindow, "canBecomeKeyWindow")
+			restoredCanMain = sendBool(winU.nsWindow, "canBecomeMainWindow")
+		})
+		if restoredLevel != origLevel || !restoredCanKey || restoredCanMain {
+			t.Fatalf("restored utility mismatch: level=%d (want %d) canKey=%v canMain=%v",
+				restoredLevel, origLevel, restoredCanKey, restoredCanMain)
+		}
+	})
+}

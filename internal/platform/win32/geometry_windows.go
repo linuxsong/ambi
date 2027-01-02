@@ -105,7 +105,7 @@ func (w *window) SetMaximized(maximized bool) {
 		if !w.canMaximize() {
 			return
 		}
-		if w.geomPhase == win32PhasePendingReenterFullScreen {
+		if w.geomPhase == win32PhasePendingReenterFullScreen || w.geomPhase == win32PhasePendingMaximized {
 			w.geomPhase = win32PhaseIdle
 		}
 		if w.geomPhase.isFullScreen() {
@@ -118,7 +118,7 @@ func (w *window) SetMaximized(maximized bool) {
 		call(procShowWindow, w.hwnd, swShowMaximized)
 		return
 	}
-	if w.geomPhase == win32PhasePendingReenterFullScreen {
+	if w.geomPhase == win32PhasePendingReenterFullScreen || w.geomPhase == win32PhasePendingMaximized {
 		w.geomPhase = win32PhaseIdle
 	}
 	if w.geomPhase.isFullScreen() || call(procIsZoomed, w.hwnd) == 0 {

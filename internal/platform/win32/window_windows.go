@@ -189,7 +189,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		}
 		restorePlan, hasRestorePos = w.applyRestorePlacementBeforeShow(w.pendingPlacement, false)
 	} else {
-		if parent != nil && opts.Modal == platform.WindowModalityWindow {
+		if parent != nil && opts.Modal == platform.WindowModalityWindow && p.higherPriorityModalBlockerFor(w) == nil {
 			w.restoreMinimizedOwners()
 			if w.closed {
 				return nil, errors.New("win32: window closed while opening")
@@ -211,28 +211,37 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 	w.refreshDisplayOwnership(false)
 	w.registerDropTarget()
 	w.initAccessibility()
+	deferredInitialShow := false
 	if !opts.Hidden {
 		p.enterUI()
-		switch initState {
-		case platform.WindowStateMaximized:
-			if hasRestorePos {
-				wp := windowPlacement{
-					length:         uint32(unsafe.Sizeof(windowPlacement{})),
-					showCmd:        swShowMaximized,
-					normalPosition: win32ScreenToWorkspace(restorePlan.outerRect, restorePlan.targetBounds, restorePlan.targetWork),
+		if blocker := p.higherPriorityModalBlockerFor(w); blocker != nil {
+			deferredInitialShow = true
+			call(procShowWindow, hwnd, swShowNoActivate)
+			if blocker.hwnd != 0 && !w.closed && !w.hidden {
+				call(procSetWindowPos, hwnd, blocker.hwnd, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+			}
+		} else {
+			switch initState {
+			case platform.WindowStateMaximized:
+				if hasRestorePos {
+					wp := windowPlacement{
+						length:         uint32(unsafe.Sizeof(windowPlacement{})),
+						showCmd:        swShowMaximized,
+						normalPosition: win32ScreenToWorkspace(restorePlan.outerRect, restorePlan.targetBounds, restorePlan.targetWork),
+					}
+					call(procSetWindowPlacement, hwnd, uintptr(unsafe.Pointer(&wp)))
+				} else {
+					call(procShowWindow, hwnd, swShowMaximized)
 				}
-				call(procSetWindowPlacement, hwnd, uintptr(unsafe.Pointer(&wp)))
-			} else {
-				call(procShowWindow, hwnd, swShowMaximized)
+			case platform.WindowStateFullScreen:
+				call(procShowWindow, hwnd, swShow)
+				if !w.closed && !w.hidden {
+					w.captureNormalPlacementNow()
+					w.enterFullScreen(false)
+				}
+			default:
+				call(procShowWindow, hwnd, swShowNormal)
 			}
-		case platform.WindowStateFullScreen:
-			call(procShowWindow, hwnd, swShow)
-			if !w.closed && !w.hidden {
-				w.captureNormalPlacementNow()
-				w.enterFullScreen(false)
-			}
-		default:
-			call(procShowWindow, hwnd, swShowNormal)
 		}
 		p.leaveUI()
 	}
@@ -248,7 +257,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		}
 	}
 	if w.geomPhase == win32PhaseInitializing {
-		if opts.Hidden {
+		if opts.Hidden || deferredInitialShow {
 			w.geomPhase = win32InitialPendingPhase(initState)
 		} else {
 			w.geomPhase = win32PhaseIdle
@@ -854,6 +863,9 @@ func (w *window) resized(wParam, lParam uintptr) {
 	if !w.ready || w.geomPhase.suppressingCallbacks() {
 		return
 	}
+	if wParam == sizeMaximized && w.geomPhase == win32PhasePendingMaximized {
+		w.geomPhase = win32PhaseIdle
+	}
 	if w.panel == nil && !w.geomPhase.isFullScreen() && wParam == sizeRestored && call(procIsZoomed, w.hwnd) == 0 && w.width > 0 && w.height > 0 {
 		s := w.logicalSize()
 		w.normalWidth, w.normalHeight = s[0], s[1]
@@ -1084,6 +1096,10 @@ func (w *window) handleActivate(wParam, lParam uintptr) bool {
 		}
 	}
 	w.webActivation(active)
+	if active && !w.closed && w.activateGen == gen && w.panel == nil && !w.hidden &&
+		w.geomPhase == win32PhasePendingMaximized && !w.effectiveModalBlocked() && w.p != nil {
+		w.p.Post(w.applyPendingInitialStateIfSafe)
+	}
 	return !w.closed && w.activateGen == gen
 }
 
@@ -1463,10 +1479,23 @@ func (w *window) Activate() {
 		w.panel.ShowAtTray(nil)
 		return
 	}
+	w.showWindow(true)
+}
+
+// ShowWithoutActivating implements platform.NonActivatingShowWindow.
+func (w *window) ShowWithoutActivating() {
+	if w.panel != nil {
+		return
+	}
+	w.showWindow(false)
+}
+
+func (w *window) showWindow(activate bool) {
 	if w.closed {
 		return
 	}
-	if w.parent != nil {
+	allowActivate := activate && !w.modalBlocked
+	if w.parent != nil && allowActivate {
 		w.restoreMinimizedOwners()
 		if w.closed {
 			return
@@ -1483,34 +1512,46 @@ func (w *window) Activate() {
 			w.geomPhase = prevPhase
 		}
 	}
+	showAborted := func() bool {
+		return w.closed || w.hidden || (firstShow && w.savedPlacement != "")
+	}
 	if wasHidden {
 		w.hidden = false
 		if firstShow {
 			w.applyRestorePlacementBeforeShow(w.pendingPlacement, w.pendingPlacement == "" && w.parent == nil)
-			if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+			if showAborted() {
 				restorePhase()
 				return
 			}
 		}
-		call(procShowWindow, w.hwnd, swShow)
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+		if allowActivate {
+			call(procShowWindow, w.hwnd, swShow)
+		} else {
+			call(procShowWindow, w.hwnd, swShowNoActivate)
+			if blocker := w.p.higherPriorityModalBlockerFor(w); blocker != nil && blocker.hwnd != 0 && !w.closed && !w.hidden {
+				call(procSetWindowPos, w.hwnd, blocker.hwnd, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+			}
+		}
+		if showAborted() {
 			restorePhase()
 			return
 		}
 	}
-	if call(procIsIconic, w.hwnd) != 0 {
-		call(procShowWindow, w.hwnd, swRestore)
-		if w.geomPhase.isFullScreen() && !w.closed && !w.hidden {
-			w.syncFullScreenBounds()
+	if allowActivate {
+		if call(procIsIconic, w.hwnd) != 0 {
+			call(procShowWindow, w.hwnd, swRestore)
+			if w.geomPhase.isFullScreen() && !w.closed && !w.hidden {
+				w.syncFullScreenBounds()
+			}
+			if showAborted() {
+				restorePhase()
+				return
+			}
 		}
-		if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
-			restorePhase()
-			return
-		}
+		call(procSetForegroundWindow, w.hwnd)
 	}
-	call(procSetForegroundWindow, w.hwnd)
 	restorePhase()
-	if w.closed || w.hidden || (firstShow && w.savedPlacement != "") {
+	if showAborted() {
 		return
 	}
 	if wasHidden {
@@ -1525,11 +1566,13 @@ func (w *window) Activate() {
 		w.p.enterUI()
 		w.h.VisibilityChanged(true)
 		w.p.leaveUI()
+	}
+	if allowActivate && !w.closed && !w.hidden && w.hasPendingInitialState() &&
+		call(procIsIconic, w.hwnd) == 0 &&
+		(w.geomPhase == win32PhasePendingFullScreen || (w.canMaximize() && !w.inSizeMove)) {
+		w.applyPendingInitialState()
 		if !w.closed && !w.hidden {
-			w.applyPendingInitialState()
-			if !w.closed && !w.hidden {
-				w.refreshPlacement()
-			}
+			w.refreshPlacement()
 		}
 	}
 }

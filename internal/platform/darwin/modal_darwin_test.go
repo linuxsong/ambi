@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego/objc"
 
@@ -101,15 +102,15 @@ func TestSheetQueueingAndHiddenAncestorGuards(t *testing.T) {
 	leaf := &window{app: a, parent: midModal, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true}
 	midModal.children = []*window{leaf}
 
-	if !leaf.hasHiddenModalAncestor() || leaf.canAttachSheetState(false, false) {
+	if !leaf.hasHiddenModalAncestor() || leaf.canAttachSheetState(false, false, false) {
 		t.Fatal("leaf under visible sheet on hidden grandparent must detect hidden modal ancestor and refuse attachment")
 	}
 
 	// Positive contrast: clearing grand.hidden makes leaf eligible to attach cleanly.
 	grand.hidden = false
-	if leaf.hasHiddenModalAncestor() || !leaf.canAttachSheetState(false, false) {
+	if leaf.hasHiddenModalAncestor() || !leaf.canAttachSheetState(false, false, false) {
 		t.Fatalf("positive contrast failed after grand unhid: hasHidden=%v canAttach=%v",
-			leaf.hasHiddenModalAncestor(), leaf.canAttachSheetState(false, false))
+			leaf.hasHiddenModalAncestor(), leaf.canAttachSheetState(false, false, false))
 	}
 
 	// Non-modal visible anchor stops the upward hidden walk even when root is hidden.
@@ -118,17 +119,17 @@ func TestSheetQueueingAndHiddenAncestorGuards(t *testing.T) {
 	grand.children = append(grand.children, midNonModal)
 	leafUnderNonModal := &window{app: a, parent: midNonModal, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true}
 	midNonModal.children = []*window{leafUnderNonModal}
-	if leafUnderNonModal.hasHiddenModalAncestor() || !leafUnderNonModal.canAttachSheetState(false, false) {
+	if leafUnderNonModal.hasHiddenModalAncestor() || !leafUnderNonModal.canAttachSheetState(false, false, false) {
 		t.Fatalf("visible non-modal parent should anchor child sheet despite hidden root: hasHidden=%v canAttach=%v",
-			leafUnderNonModal.hasHiddenModalAncestor(), leafUnderNonModal.canAttachSheetState(false, false))
+			leafUnderNonModal.hasHiddenModalAncestor(), leafUnderNonModal.canAttachSheetState(false, false, false))
 	}
 
 	// Mixed modality: visible WindowModalityApplication parent also anchors child sheet despite hidden root.
 	midAppModal := &window{app: a, parent: grand, hidden: false, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
 	leafUnderAppModal := &window{app: a, parent: midAppModal, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true}
-	if leafUnderAppModal.hasHiddenModalAncestor() || !leafUnderAppModal.canAttachSheetState(false, false) {
+	if leafUnderAppModal.hasHiddenModalAncestor() || !leafUnderAppModal.canAttachSheetState(false, false, false) {
 		t.Fatalf("visible app-modal parent should anchor child sheet despite hidden root: hasHidden=%v canAttach=%v",
-			leafUnderAppModal.hasHiddenModalAncestor(), leafUnderAppModal.canAttachSheetState(false, false))
+			leafUnderAppModal.hasHiddenModalAncestor(), leafUnderAppModal.canAttachSheetState(false, false, false))
 	}
 
 	// Sibling sheet and AppKit attachedSheet guards with positive/negative contrasts.
@@ -138,22 +139,25 @@ func TestSheetQueueingAndHiddenAncestorGuards(t *testing.T) {
 		attach: attachSheetActive,
 	}
 	midNonModal.children = append(midNonModal.children, sibling)
-	if !midNonModal.hasBusyChildSheet(leafUnderNonModal) || leafUnderNonModal.canAttachSheetState(false, false) {
+	if !midNonModal.hasBusyChildSheet(leafUnderNonModal) || leafUnderNonModal.canAttachSheetState(false, false, false) {
 		t.Fatal("parent with active sibling sheet must refuse concurrent attachment")
 	}
 	sibling.attach = attachSheetEnding
-	if !midNonModal.hasBusyChildSheet(leafUnderNonModal) || leafUnderNonModal.canAttachSheetState(false, false) {
+	if !midNonModal.hasBusyChildSheet(leafUnderNonModal) || leafUnderNonModal.canAttachSheetState(false, false, false) {
 		t.Fatal("parent with ending sibling sheet must keep second sheet queued")
 	}
 	sibling.attach = attachNone
-	if leafUnderNonModal.canAttachSheetState(false, true) {
+	if leafUnderNonModal.canAttachSheetState(false, true, false) {
 		t.Fatal("parent with native attachedSheet must block concurrent sheet attachment")
 	}
-	if leafUnderNonModal.canAttachSheetState(true, false) {
+	if leafUnderNonModal.canAttachSheetState(true, false, false) {
 		t.Fatal("miniaturized parent must block sheet attachment")
 	}
-	if !leafUnderNonModal.canAttachSheetState(false, false) {
-		t.Fatal("sheet should be eligible once sibling, native sheet, and miniaturized flags clear")
+	if leafUnderNonModal.canAttachSheetState(false, false, true) {
+		t.Fatal("external app-modal block must block sheet attachment")
+	}
+	if !leafUnderNonModal.canAttachSheetState(false, false, false) {
+		t.Fatal("sheet should be eligible once sibling, native sheet, miniaturized, and external flags clear")
 	}
 
 	// Queued sheet with orthogonal pendingReveal preserves eligibility and clears cleanly on detachTreeOnClose.
@@ -163,7 +167,7 @@ func TestSheetQueueingAndHiddenAncestorGuards(t *testing.T) {
 		attach: attachSheetQueued, pendingReveal: true,
 	}
 	midNonModal.children = append(midNonModal.children, queued)
-	if !queued.canAttachSheetState(false, false) {
+	if !queued.canAttachSheetState(false, false, false) {
 		t.Fatal("queued sheet should be eligible to attach once sibling clears")
 	}
 	queued.detachTreeOnClose()
@@ -1578,6 +1582,300 @@ func TestDarwinWindowCloseWhileCancelingDefersCallback(t *testing.T) {
 		a.drainPostedBatch(func() {})
 		if cancelCount != 1 || len(a.pendingFilePanelCancels) != 0 {
 			t.Errorf("after drain: cancelCount=%d pending=%d, want 1, 0", cancelCount, len(a.pendingFilePanelCancels))
+		}
+	})
+}
+
+type panicVisibilityHandler struct {
+	recorder
+	panicOnce bool
+	visTrue   int
+}
+
+func (h *panicVisibilityHandler) VisibilityChanged(visible bool) {
+	if visible {
+		h.visTrue++
+		if h.panicOnce {
+			h.panicOnce = false
+			panic("darwin_sheet_reveal_boom")
+		}
+	}
+}
+
+var (
+	testSheetSpyOnce sync.Once
+	testSheetSpyCls  objc.Class
+	testBeginSheets  int
+)
+
+func registerTestSheetWindowSpy() objc.Class {
+	testSheetSpyOnce.Do(func() {
+		var err error
+		testSheetSpyCls, err = objc.RegisterClass("AmbiTestSheetSpyWindow", objc.GetClass("NSObject"), nil, nil, []objc.MethodDef{
+			{Cmd: sel("isMiniaturized"), Fn: func(objc.ID, objc.SEL) bool { return false }},
+			{Cmd: sel("attachedSheet"), Fn: func(objc.ID, objc.SEL) objc.ID { return 0 }},
+			{Cmd: sel("occlusionState"), Fn: func(objc.ID, objc.SEL) uint64 { return occlusionVisible }},
+			{Cmd: sel("standardWindowButton:"), Fn: func(objc.ID, objc.SEL, uint64) objc.ID { return 0 }},
+			{Cmd: sel("setContentMinSize:"), Fn: func(objc.ID, objc.SEL, nsSize) {}},
+			{Cmd: sel("setContentMaxSize:"), Fn: func(objc.ID, objc.SEL, nsSize) {}},
+			{Cmd: sel("beginSheet:completionHandler:"), Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, _ objc.Block) {
+				testBeginSheets++
+			}},
+		})
+		if err != nil {
+			panic(err)
+		}
+	})
+	return testSheetSpyCls
+}
+
+func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		// Verify modalBlockScope + windowLevelDemoted + savedWindowLevel pack cleanly into the 7 B padding hole.
+		gap := unsafe.Offsetof(window{}.parent) - unsafe.Offsetof(window{}.modalBlocked)
+		if gap != 8 {
+			t.Fatalf("darwin.window padding hole broken: offset(parent)-offset(modalBlocked) = %d, want 8 (+0 B)", gap)
+		}
+	}
+
+	t.Run("four_state_refuses_key_truth_table", func(t *testing.T) {
+		w := &window{nsWindow: 100, modalBlocked: true}
+		cases := []struct {
+			name        string
+			scope       platform.ModalBlockScope
+			activeSheet bool
+			wantRefuse  bool
+		}{
+			{"none_no_sheet", platform.ModalBlockNone, false, false},
+			{"none_with_sheet", platform.ModalBlockNone, true, false},
+			{"direct_sheet_with_active_sheet", platform.ModalBlockDirectSheetHost, true, false},
+			{"direct_sheet_without_active_sheet", platform.ModalBlockDirectSheetHost, false, true},
+			{"descendant_non_sheet_with_sheet", platform.ModalBlockDescendantNonSheet, true, true},
+			{"descendant_non_sheet_without_sheet", platform.ModalBlockDescendantNonSheet, false, true},
+			{"app_external_with_sheet", platform.ModalBlockAppExternal, true, true},
+			{"app_external_without_sheet", platform.ModalBlockAppExternal, false, true},
+			{"unknown_scope_fail_closed", platform.ModalBlockScope(99), true, true},
+		}
+		for _, tc := range cases {
+			if got := w.refusesKeyForModalState(tc.scope, tc.activeSheet); got != tc.wantRefuse {
+				t.Errorf("%s: refusesKeyForModalState(%v, %v) = %v, want %v", tc.name, tc.scope, tc.activeSheet, got, tc.wantRefuse)
+			}
+		}
+		// Unblocked, tray panel, closed, or destroyed never refuse key via modal gate.
+		if (&window{nsWindow: 100, modalBlocked: false}).refusesKeyForModalState(platform.ModalBlockAppExternal, false) {
+			t.Error("unblocked window must not refuse key")
+		}
+		if (&window{nsWindow: 100, modalBlocked: true, panel: &trayPanel{}}).refusesKeyForModalState(platform.ModalBlockAppExternal, false) {
+			t.Error("tray panel must not refuse key via regular modal gate")
+		}
+		if (&window{nsWindow: 100, modalBlocked: true, closed: true}).refusesKeyForModalState(platform.ModalBlockAppExternal, false) {
+			t.Error("closed window must not refuse key")
+		}
+	})
+
+	t.Run("has_own_active_direct_native_sheet", func(t *testing.T) {
+		a := &app{filePanels: make(map[objc.ID]*filePanelSlot)}
+		host := &window{app: a, nsWindow: 200}
+		if host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("host with no child sheet or file panel must return false")
+		}
+		// Ending or queued sheet does not count as active.
+		child := &window{app: a, parent: host, nsWindow: 201, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true, attach: attachSheetQueued}
+		host.children = []*window{child}
+		if host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("queued sheet must not count as active")
+		}
+		child.attach = attachSheetEnding
+		if host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("ending sheet must not count as active")
+		}
+		child.attach = attachSheetActive
+		if !host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("active direct native sheet must return true")
+		}
+		child.attach = attachNone
+
+		// Unowned file panel (sheetParentID == 0) does NOT count; owned open sheet file panel DOES count.
+		a.filePanels[0] = &filePanelSlot{panel: 900, sheetParentID: 0}
+		if host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("unowned file panel must not count as host's direct sheet")
+		}
+		ownedSlot := &filePanelSlot{panel: 901, sheetParentID: host.nsWindow}
+		a.filePanels[host.nsWindow] = ownedSlot
+		if !host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("open owned file panel sheet must count as direct sheet")
+		}
+		ownedSlot.state.Store(panelStateDone)
+		if host.hasOwnActiveDirectNativeSheet() {
+			t.Fatal("done file panel slot must not count as active")
+		}
+	})
+
+	t.Run("external_modal_sheet_gate_dual_app_modal_and_nested_mixed_sheets", func(t *testing.T) {
+		a := &app{filePanels: make(map[objc.ID]*filePanelSlot)}
+		winP := &window{app: a, nsWindow: 300}
+		winS1 := &window{app: a, parent: winP, nsWindow: 301, kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow, nativeSheet: true, attach: attachSheetQueued}
+		winP.children = []*window{winS1}
+		winQ0 := &window{app: a, nsWindow: 310, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+		winQ1 := &window{app: a, nsWindow: 311, kind: platform.WindowKindDialog, modality: platform.WindowModalityApplication}
+
+		// Before Q1 is appended to a.windows, newly opening Q1 has no higher blocker over Q0.
+		a.windows = []*window{winP, winS1, winQ0}
+		if got := a.higherPriorityModalBlockerFor(winQ1); got != nil {
+			t.Fatalf("newly opening AppModal Q1 blocker = %v, want nil", got)
+		}
+		// Once Q1 is appended after Q0, Q0 is ordered below Q1 and Q1 has no blocker.
+		a.windows = append(a.windows, winQ1)
+		if got := a.higherPriorityModalBlockerFor(winQ0); got != winQ1 {
+			t.Fatalf("older AppModal Q0 blocker = %v, want Q1", got)
+		}
+		if got := a.higherPriorityModalBlockerFor(winQ1); got != nil {
+			t.Fatalf("newest AppModal Q1 blocker = %v, want nil", got)
+		}
+
+		// Platform reconcile before core unblocks AppExternal (e.g., unowned file panel callback not yet processed):
+		// S1 with modalBlockScope == AppExternal MUST stay blocked even after Q0/Q1 close.
+		winQ0.closed = true
+		winQ1.closed = true
+		winS1.modalBlocked = true
+		winS1.modalBlockScope = platform.ModalBlockAppExternal
+		if !winS1.isSheetAttachBlockedByExternalModal() {
+			t.Fatal("S1 with AppExternal scope must remain blocked from attaching")
+		}
+		a.reconcileQueuedSheets()
+		if winS1.attach != attachSheetQueued {
+			t.Fatalf("reconcileQueuedSheets prematurely attached S1 while AppExternal: attach=%v", winS1.attach)
+		}
+
+		// Nested sheet unblock: S1 transitions AppExternal -> DirectSheetHost => NOT externally blocked.
+		winS1.modalBlockScope = platform.ModalBlockDirectSheetHost
+		if winS1.isSheetAttachBlockedByExternalModal() {
+			t.Fatal("DirectSheetHost must NOT externally block S1 sheet attachment")
+		}
+
+		// Mixed descendant sheet (P -> S1(Sheet) -> U(Utility, WindowModal)):
+		// S1 transitions AppExternal -> DescendantNonSheet => NOT externally blocked, yet still refuses key!
+		winS1.modalBlockScope = platform.ModalBlockDescendantNonSheet
+		if winS1.isSheetAttachBlockedByExternalModal() {
+			t.Fatal("DescendantNonSheet must NOT externally block S1 sheet attachment")
+		}
+		if !winS1.refusesKeyForModal() {
+			t.Fatal("S1 in DescendantNonSheet must still refuse key window")
+		}
+	})
+
+	t.Run("darwin_demote_level_for_blocker_truth_table", func(t *testing.T) {
+		cases := []struct {
+			cur, blk   int64
+			wantLevel  int64
+			wantDemote bool
+		}{
+			{3, 0, 0, true},
+			{5, 3, 3, true},
+			{0, 0, 0, false},
+			{-1, 0, -1, false},
+		}
+		for _, tc := range cases {
+			gotLevel, gotDemote := darwinDemoteLevelForBlocker(tc.cur, tc.blk)
+			if gotLevel != tc.wantLevel || gotDemote != tc.wantDemote {
+				t.Errorf("darwinDemoteLevelForBlocker(%d, %d) = (%d, %v), want (%d, %v)",
+					tc.cur, tc.blk, gotLevel, gotDemote, tc.wantLevel, tc.wantDemote)
+			}
+		}
+	})
+
+	t.Run("set_modal_block_scope_panic_rollback_and_finalize_clears_ns_windows", func(t *testing.T) {
+		if err := loadRuntime(); err != nil {
+			t.Fatal(err)
+		}
+		spyCls := registerTestSheetWindowSpy()
+
+		var pv any
+		var rolledBackBlocked bool
+		var rolledBackScope platform.ModalBlockScope
+		var childAttachBeforeRetry, childAttachAfterRetry windowAttachState
+		var retryBlocked bool
+		var retryScope platform.ModalBlockScope
+		var leakedNSWindow bool
+
+		onAnyMain(t, func() {
+			withPool(func() {
+				testBeginSheets = 0
+				pObj := send(send(objc.ID(spyCls), "alloc"), "init")
+				s1Obj := send(send(objc.ID(spyCls), "alloc"), "init")
+				s2Obj := send(send(objc.ID(spyCls), "alloc"), "init")
+				defer func() {
+					send(s2Obj, "release")
+					send(s1Obj, "release")
+					send(pObj, "release")
+				}()
+
+				a := &app{}
+				h1 := &panicVisibilityHandler{panicOnce: true}
+				h2 := &recorder{}
+				winP := &window{app: a, nsWindow: pObj, ready: true}
+				winS1 := &window{
+					app: a, h: h1, parent: winP, nsWindow: s1Obj, ready: true,
+					kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow,
+					nativeSheet: true, attach: attachSheetQueued, pendingReveal: true,
+					modalBlocked: true, modalBlockScope: platform.ModalBlockAppExternal,
+				}
+				winS2 := &window{
+					app: a, h: h2, parent: winS1, nsWindow: s2Obj, ready: true,
+					kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow,
+					nativeSheet: true, attach: attachNone,
+				}
+				winP.children = []*window{winS1}
+				winS1.children = []*window{winS2}
+
+				// Unblocking S1 from AppExternal -> DirectSheetHost attaches S1, panics inside
+				// VisibilityChanged(true) before reconcileChildAttachments runs, rolls back S1's
+				// local modalBlocked/modalBlockScope, and retry replays reconcileChildAttachments to attach S2.
+				func() {
+					defer func() { pv = recover() }()
+					winS1.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
+				}()
+				rolledBackBlocked = winS1.modalBlocked
+				rolledBackScope = winS1.modalBlockScope
+				childAttachBeforeRetry = winS2.attach
+
+				winS1.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
+				retryBlocked = winS1.modalBlocked
+				retryScope = winS1.modalBlockScope
+				childAttachAfterRetry = winS2.attach
+
+				// finalize() must clear nsWindows even when renderAbandoned == true (prevent UAF).
+				abandonedApp := &app{}
+				abandonedApp.MarkRenderThreadAbandoned()
+				fakeID := objc.ID(0xdeadbeef)
+				aw := &window{
+					app:            abandonedApp,
+					nsWindow:       fakeID,
+					destroyPending: true,
+				}
+				nsWindows[fakeID] = aw
+				aw.finalize()
+				_, leakedNSWindow = nsWindows[fakeID]
+				delete(nsWindows, fakeID)
+			})
+		})
+
+		if pv != "darwin_sheet_reveal_boom" {
+			t.Fatalf("expected darwin_sheet_reveal_boom panic, got %v", pv)
+		}
+		if !rolledBackBlocked || rolledBackScope != platform.ModalBlockAppExternal {
+			t.Fatalf("SetModalBlockScope failed to roll back on panic: blocked=%v scope=%v",
+				rolledBackBlocked, rolledBackScope)
+		}
+		if childAttachBeforeRetry != attachNone {
+			t.Fatalf("S2 unexpectedly attached before retry: %v", childAttachBeforeRetry)
+		}
+		if !retryBlocked || retryScope != platform.ModalBlockDirectSheetHost || childAttachAfterRetry != attachSheetActive {
+			t.Fatalf("retry after panic did not replay child attachment: blocked=%v scope=%v s2Attach=%v",
+				retryBlocked, retryScope, childAttachAfterRetry)
+		}
+		if leakedNSWindow {
+			t.Fatal("finalize() leaked nsWindows entry when renderAbandoned=true")
 		}
 	})
 }

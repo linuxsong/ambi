@@ -19,6 +19,8 @@ var (
 	classesErr  error
 
 	clsView                 objc.Class // AmbiPlatformView : NSView
+	clsWindow               objc.Class // AmbiPlatformWindow : NSWindow
+	clsUtilityPanel         objc.Class // AmbiPlatformUtilityPanel : NSPanel
 	clsWindowDelegate       objc.Class // AmbiPlatformWindowDelegate : NSObject
 	clsAppDelegate          objc.Class // AmbiPlatformAppDelegate : NSObject
 	clsMenuTarget           objc.Class // AmbiPlatformMenuTarget : NSObject
@@ -63,6 +65,8 @@ func doRegisterClasses() error {
 	if err == nil {
 		err = addTextInputClient(clsView)
 	}
+	clsWindow = reg("AmbiPlatformWindow", "NSWindow", windowClassMethods(&clsWindow))
+	clsUtilityPanel = reg("AmbiPlatformUtilityPanel", "NSPanel", windowClassMethods(&clsUtilityPanel))
 	clsWindowDelegate = reg("AmbiPlatformWindowDelegate", "NSObject", windowDelegateMethods())
 	clsAppDelegate = reg("AmbiPlatformAppDelegate", "NSObject", appDelegateMethods())
 	clsMenuTarget = reg("AmbiPlatformMenuTarget", "NSObject", menuTargetMethods())
@@ -158,6 +162,30 @@ func delegateWindow(self objc.ID) *window {
 		return nil
 	}
 	return delegateWindows[self]
+}
+
+func nsWindowLookup(self objc.ID) *window {
+	if !isMainThread() {
+		return nil
+	}
+	return nsWindows[self]
+}
+
+func windowClassMethods(definingClass *objc.Class) []objc.MethodDef {
+	return []objc.MethodDef{
+		{Cmd: sel("canBecomeKeyWindow"), Fn: func(self objc.ID, cmd objc.SEL) bool {
+			if w := nsWindowLookup(self); w != nil && w.refusesKeyForModal() {
+				return false
+			}
+			return msgSuperBool(&objcSuper{receiver: self, class: *definingClass}, cmd)
+		}},
+		{Cmd: sel("canBecomeMainWindow"), Fn: func(self objc.ID, cmd objc.SEL) bool {
+			if w := nsWindowLookup(self); w != nil && w.refusesKeyForModal() {
+				return false
+			}
+			return msgSuperBool(&objcSuper{receiver: self, class: *definingClass}, cmd)
+		}},
+	}
 }
 
 // targetTray returns the open tray of a tray target (main thread).

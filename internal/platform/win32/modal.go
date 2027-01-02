@@ -162,3 +162,31 @@ func win32ResolveParentCenteredPlan(
 		targetWork:   target.work,
 	}
 }
+
+// win32ShouldApplyDeferredInitialState reports whether a deferred initial
+// Maximized or FullScreen phase can be committed without stealing focus.
+// FullScreen transitions use SWP_NOACTIVATE|SWP_NOZORDER so they are safe in
+// the background whenever the window is not minimized (iconic).
+// Maximized transitions must use ShowWindow(SW_SHOWMAXIMIZED), which always
+// activates the window in Win32; therefore PendingMaximized is only consumed
+// when the window is already foreground, maximizable, not iconic, and not in
+// a move/resize loop.
+func win32ShouldApplyDeferredInitialState(
+	phase win32GeometryPhase,
+	isForeground bool,
+	canMax bool,
+	iconic bool,
+	inSizeMove bool,
+) bool {
+	if iconic {
+		return false
+	}
+	switch phase {
+	case win32PhasePendingFullScreen:
+		return true
+	case win32PhasePendingMaximized:
+		return isForeground && canMax && !inSizeMove
+	default:
+		return false
+	}
+}

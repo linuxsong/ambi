@@ -292,3 +292,35 @@ func TestWin32ShouldBounceModalCursor(t *testing.T) {
 		})
 	}
 }
+
+func TestWin32ShouldApplyDeferredInitialState(t *testing.T) {
+	cases := []struct {
+		name         string
+		phase        win32GeometryPhase
+		isForeground bool
+		canMax       bool
+		iconic       bool
+		inSizeMove   bool
+		want         bool
+	}{
+		{"fullscreen_iconic", win32PhasePendingFullScreen, true, true, true, false, false},
+		{"maximized_iconic", win32PhasePendingMaximized, true, true, true, false, false},
+		{"fullscreen_background", win32PhasePendingFullScreen, false, false, false, true, true},
+		{"fullscreen_foreground", win32PhasePendingFullScreen, true, true, false, false, true},
+		{"maximized_foreground_ready", win32PhasePendingMaximized, true, true, false, false, true},
+		{"maximized_background_blocked", win32PhasePendingMaximized, false, true, false, false, false},
+		{"maximized_cannot_max", win32PhasePendingMaximized, true, false, false, false, false},
+		{"maximized_in_size_move", win32PhasePendingMaximized, true, true, false, true, false},
+		{"idle_phase", win32PhaseIdle, true, true, false, false, false},
+		{"fullscreen_active_phase", win32PhaseFullScreen, true, true, false, false, false},
+		{"initializing_phase", win32PhaseInitializing, true, true, false, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := win32ShouldApplyDeferredInitialState(tc.phase, tc.isForeground, tc.canMax, tc.iconic, tc.inSizeMove); got != tc.want {
+				t.Fatalf("win32ShouldApplyDeferredInitialState(%v, fg=%v, canMax=%v, iconic=%v, inSizeMove=%v) = %v, want %v",
+					tc.phase, tc.isForeground, tc.canMax, tc.iconic, tc.inSizeMove, got, tc.want)
+			}
+		})
+	}
+}

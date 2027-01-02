@@ -129,6 +129,7 @@ type plat struct {
 	oleReady        bool                                               // OLE is initialized on the UI thread
 	oleUninitialize bool                                               // shutdown balances OleInitialize
 
+	outbound      platform.OutboundBarrier
 	shellExecHook func(hwnd uintptr, target string) error // test seam for Launcher
 
 	shareSessions        map[uintptr]*winShareSession // Window.Share session per HWND (UI thread)
@@ -265,10 +266,12 @@ func (p *plat) Run(ready func()) error {
 func (p *plat) minimalTeardownOnFatal() {
 	p.running = false
 	p.shuttingDown = true
+	// Lock order: p.mu -> p.outbound.mu (leaf lock).
 	p.mu.Lock()
 	alreadyDead := p.dead
 	p.dead = true
 	p.queue = nil
+	p.outbound.Abort()
 	p.mu.Unlock()
 	if !alreadyDead && p.frameStop != nil {
 		close(p.frameStop)
@@ -385,6 +388,10 @@ func (p *plat) flushPendingDestroys() {
 func (p *plat) shutdown() {
 	p.running = false
 	p.shuttingDown = true
+	// Lock order: p.mu -> p.outbound.mu (leaf lock).
+	p.mu.Lock()
+	p.outbound.BeginShutdown()
+	p.mu.Unlock()
 	p.stopPrefsWatch()
 	p.stopScrollbarWatch()
 	p.stopWebViews()
@@ -428,11 +435,14 @@ func (p *plat) shutdown() {
 	}
 	p.cleanupShareSessions()
 	p.WatchDisplays(nil)
+	p.outbound.DrainOnShutdown(nil)
+	// Lock order: p.mu -> p.outbound.mu (leaf lock).
 	p.mu.Lock()
 	p.dead = true
 	q := p.queue
 	p.queue = nil
 	helper := p.helper
+	p.outbound.MarkDead()
 	p.mu.Unlock()
 	clear(q)
 	if p.frameStop != nil {
@@ -514,13 +524,15 @@ func (p *plat) Post(fn func()) {
 // Quit implements platform.Platform. Safe from any goroutine. The wake
 // closes a file dialog or menu that is shown and posts WM_QUIT, which
 // also ends a modal loop in progress.
+// Lock order: p.mu -> p.outbound.mu (leaf lock).
 func (p *plat) Quit() {
 	p.quit.Store(true)
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if !p.dead {
+	if !p.dead && !p.outbound.IsShuttingDown() {
+		p.outbound.BeginQuit()
 		p.wakeLocked()
 	}
+	p.mu.Unlock()
 }
 
 func (p *plat) enterUI() {

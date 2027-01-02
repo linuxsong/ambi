@@ -70,6 +70,9 @@ type shellExecuteInfoW struct {
 var (
 	_ platform.Launcher   = (*plat)(nil)
 	_ platform.ShellFiles = (*plat)(nil)
+
+	revealInExplorerFn = revealInExplorer
+	recyclePathFn      = recyclePath
 )
 
 // OpenURL implements platform.Launcher via ShellExecuteExW on a worker thread
@@ -84,16 +87,16 @@ func (p *plat) OpenFile(ctx context.Context, path string, from platform.Window, 
 }
 
 func (p *plat) launchShellTarget(ctx context.Context, target, kind string, from platform.Window, done func(error)) {
-	hwnd := shellOwnerWindow(from)
+	hwnd := p.shellOwnerWindow(from)
 	exec := p.shellExecHook
 	if exec == nil {
 		exec = execShellTarget
 	}
-	platform.RunShellOperation(ctx, p.Post, done, func() error {
+	p.outbound.RunOperation(ctx, p.Post, done, func(opCtx context.Context) error {
 		if strings.TrimSpace(target) == "" || strings.ContainsRune(target, '\x00') {
 			return fmt.Errorf("win32: invalid %s", kind)
 		}
-		if err := platform.ShellCanceled(ctx); err != nil {
+		if err := platform.ShellCanceled(opCtx); err != nil {
 			return err
 		}
 		return exec(hwnd, target)
@@ -103,12 +106,16 @@ func (p *plat) launchShellTarget(ctx context.Context, target, kind string, from 
 // RevealFile implements platform.ShellFiles: SHOpenFolderAndSelectItems opens
 // the parent folder in Explorer with path selected.
 func (p *plat) RevealFile(ctx context.Context, path string, _ platform.Window, done func(error)) {
-	platform.RunShellOperation(ctx, p.Post, done, func() error {
+	reveal := revealInExplorerFn
+	p.outbound.RunOperation(ctx, p.Post, done, func(opCtx context.Context) error {
+		if err := platform.ShellCanceled(opCtx); err != nil {
+			return err
+		}
 		absPath, err := shellFilePath("RevealFile", path)
 		if err != nil {
 			return err
 		}
-		return revealInExplorer(ctx, absPath)
+		return reveal(opCtx, absPath)
 	})
 }
 
@@ -116,21 +123,26 @@ func (p *plat) RevealFile(ctx context.Context, path string, _ platform.Window, d
 // FOFX_RECYCLEONDELETE moves path to the Recycle Bin, and a progress sink
 // vetoes the delete when the volume cannot recycle it.
 func (p *plat) TrashFile(ctx context.Context, path string, from platform.Window, done func(error)) {
-	hwnd := shellOwnerWindow(from)
-	platform.RunShellOperation(ctx, p.Post, done, func() error {
+	hwnd := p.shellOwnerWindow(from)
+	recycle := recyclePathFn
+	p.outbound.RunOperation(ctx, p.Post, done, func(opCtx context.Context) error {
+		if err := platform.ShellCanceled(opCtx); err != nil {
+			return err
+		}
 		absPath, err := shellFilePath("TrashFile", path)
 		if err != nil {
 			return err
 		}
-		return recyclePath(ctx, hwnd, absPath)
+		return recycle(opCtx, hwnd, absPath)
 	})
 }
 
-func shellOwnerWindow(from platform.Window) uintptr {
-	if w, ok := from.(*window); ok && w != nil && !w.closed {
-		return w.hwnd
+func (p *plat) shellOwnerWindow(from platform.Window) uintptr {
+	w, ok := from.(*window)
+	if !ok || w == nil || w.closed || (w.p != nil && w.p != p) {
+		return 0
 	}
-	return 0
+	return w.hwnd
 }
 
 // shellFilePath validates path and returns it in absolute form.
@@ -176,6 +188,9 @@ func execShellTarget(hwnd uintptr, target string) error {
 	// ShellExecuteExW may use shell/DDE extensions that require an STA thread
 	// balanced on the same OS thread before returning.
 	return withSTA(false, func() error {
+		if hwnd != 0 && call(procIsWindow, hwnd) == 0 {
+			hwnd = 0
+		}
 		verb := utf16Ptr("open")
 		file := utf16Ptr(target)
 		sei := shellExecuteInfoW{
@@ -251,6 +266,9 @@ func recyclePath(ctx context.Context, hwnd uintptr, absPath string) error {
 			return hresultError("CoCreateInstance(IFileOperation)", hr)
 		}
 		defer fileOp.release()
+		if hwnd != 0 && call(procIsWindow, hwnd) == 0 {
+			hwnd = 0
+		}
 		return recycleWithFileOperation(ctx, hwnd, absPath, fileOp, item)
 	})
 }

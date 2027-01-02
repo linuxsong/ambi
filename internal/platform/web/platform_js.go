@@ -67,13 +67,15 @@ type inboundItem struct {
 // platform.DisplayManager, platform.SystemPreferencesSource,
 // platform.LocaleSource, platform.LocaleWatcher,
 // platform.LocaleDatePreferences, platform.LocaleNumberPreferences,
-// platform.Clipboard, and platform.StreamFileDialogs on top of the Worker-side
-// frozen globalThis.__ambiPlatformHost bridge.
+// platform.Clipboard, platform.StreamFileDialogs, platform.Launcher, and
+// platform.ShellFiles on top of the Worker-side frozen
+// globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
 	quitRequested atomic.Bool
 	fatalShown    atomic.Bool
+	outbound      platform.OutboundBarrier
 
 	// Host bridge and resident JS callbacks (SSOT row 10).
 	host          js.Value
@@ -122,6 +124,8 @@ var (
 	_ platform.Clipboard               = (*Platform)(nil)
 	_ platform.AsyncClipboard          = (*Platform)(nil)
 	_ platform.StreamFileDialogs       = (*Platform)(nil)
+	_ platform.Launcher                = (*Platform)(nil)
+	_ platform.ShellFiles              = (*Platform)(nil)
 )
 
 // New constructs a Web Platform bound to globalThis.__ambiPlatformHost.
@@ -253,6 +257,7 @@ func (p *Platform) Run(ready func()) error {
 
 func (p *Platform) teardown() {
 	p.state.Store(platClosing)
+	p.outbound.BeginShutdown()
 	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 
@@ -274,6 +279,7 @@ func (p *Platform) teardown() {
 	for _, d := range fileDeliveries {
 		p.invokeFileDelivery(d, true)
 	}
+	p.outbound.DrainOnShutdown(nil)
 	p.clearQueues()
 	p.callHostSafe("dispose")
 	p.releaseJSFuncs()
@@ -282,6 +288,7 @@ func (p *Platform) teardown() {
 }
 
 func (p *Platform) minimalTeardownOnFatal() {
+	p.outbound.Abort()
 	p.state.Store(platClosing)
 	p.quitRequested.Store(true)
 	p.agent.closeAll()
@@ -306,6 +313,7 @@ func isHostObject(v js.Value) bool {
 }
 
 func (p *Platform) clearQueues() {
+	// Lock order: p.mu -> p.outbound.mu (leaf lock).
 	p.mu.Lock()
 	p.postQueue = nil
 	p.inQueue = nil
@@ -313,6 +321,7 @@ func (p *Platform) clearQueues() {
 	p.hostQueueBytes = 0
 	p.pendingRAF = pendingRAFEvent{}
 	p.clip.clearQueuesLocked()
+	p.outbound.MarkDead()
 	p.mu.Unlock()
 }
 
@@ -788,10 +797,7 @@ func (p *Platform) handleUnload() {
 		return
 	}
 	h := p.appHandler
-	defer func() {
-		p.quitRequested.Store(true)
-		p.signalWakeup()
-	}()
+	defer p.beginQuit()
 	h.Terminate()
 }
 
@@ -857,14 +863,19 @@ func (p *Platform) handleRAF(ticket uint64, tsMs float64) {
 	w.handler.Frame(info)
 }
 
+func (p *Platform) beginQuit() {
+	p.outbound.BeginQuit()
+	p.quitRequested.Store(true)
+	p.signalWakeup()
+}
+
 // Quit requests the event loop to stop. Safe to call from any goroutine.
 func (p *Platform) Quit() {
 	if p == nil {
 		return
 	}
 	p.files.abortAllIO(platform.ErrCanceled)
-	p.quitRequested.Store(true)
-	p.signalWakeup()
+	p.beginQuit()
 }
 
 // ShowFatalMessage notifies the main thread to mount a static accessible DOM
@@ -877,8 +888,7 @@ func (p *Platform) ShowFatalMessage(title, message string) {
 	p.files.abortAllIO(platform.ErrCanceled)
 	p.callHostSafe("showFatal", title, message)
 	p.fatalShown.Store(true)
-	p.quitRequested.Store(true)
-	p.signalWakeup()
+	p.beginQuit()
 }
 
 // Post schedules fn to run on the UI thread in FIFO order. Allowed while idle
@@ -966,6 +976,42 @@ func (p *Platform) SaveFile(ctx context.Context, _ platform.SaveOptions, done fu
 		err = platform.ErrCanceled
 	}
 	p.Post(func() { done("", err) })
+}
+
+// OpenURL implements platform.Launcher. Browser workers have no unrestricted
+// native launcher; this settles asynchronously via OutboundBarrier.
+func (p *Platform) OpenURL(ctx context.Context, _ string, _ platform.Window, done func(error)) {
+	if p == nil {
+		return
+	}
+	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
+}
+
+// OpenFile implements platform.Launcher. Browser workers cannot launch local
+// filesystem paths; this settles asynchronously via OutboundBarrier.
+func (p *Platform) OpenFile(ctx context.Context, _ string, _ platform.Window, done func(error)) {
+	if p == nil {
+		return
+	}
+	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
+}
+
+// RevealFile implements platform.ShellFiles. Browser workers have no host
+// file-manager reveal API; this settles asynchronously via OutboundBarrier.
+func (p *Platform) RevealFile(ctx context.Context, _ string, _ platform.Window, done func(error)) {
+	if p == nil {
+		return
+	}
+	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
+}
+
+// TrashFile implements platform.ShellFiles. Browser workers have no
+// recoverable OS trash API; this settles asynchronously via OutboundBarrier.
+func (p *Platform) TrashFile(ctx context.Context, _ string, _ platform.Window, done func(error)) {
+	if p == nil {
+		return
+	}
+	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
 }
 
 // SetMenus is a no-op on Web.

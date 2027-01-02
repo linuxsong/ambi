@@ -2080,6 +2080,42 @@ type PermissionPlatform interface {
 
 // Launcher is optionally implemented by platforms that open external URLs and
 // local files with the host operating system's default handlers (ADR-083).
+//
+// Cross-platform behavior across the Tier-1 platforms (D1200):
+//   - macOS: NSWorkspace openURL: on the main thread (local paths mapped to
+//     file URLs) under OutboundBarrier.
+//   - Windows: ShellExecuteExW ("open" verb) on an STA worker thread under
+//     OutboundBarrier.RunOperation, capturing the owner HWND on the UI thread
+//     and rechecking IsWindow immediately before the Win32 call.
+//   - Linux (X11 / Wayland): xdg-desktop-portal OpenURI (OpenURI / OpenFile)
+//     with xdg-open fallback under OutboundBarrier.RunOperation.
+//   - Android: Intent.ACTION_VIEW (with FileProvider content URIs and read
+//     URI permission grants for local files) under OutboundBarrier once the
+//     Android backend exists.
+//   - iOS: UIApplication.open(_:options:completionHandler:) for external URLs
+//     (and ErrUnsupported where arbitrary local-path launching is unavailable)
+//     under OutboundBarrier once the iOS backend exists.
+//   - Web (js/wasm): ErrUnsupported settled asynchronously via
+//     OutboundBarrier.SettleImmediate (workers have no unrestricted native
+//     launcher; BFCache suspend/resume does not advance the exit barrier).
+//
+// OutboundBarrier exit-barrier contract:
+//   - done runs asynchronously on the UI thread at most once (never
+//     re-entrant). A nil done is fire-and-forget and performs zero side effects
+//     once the platform begins quitting.
+//   - While the platform is open, ctx cancellation is checked right before the
+//     irreversible host call (reporting ErrCanceled when ended); once past that
+//     point, the real host outcome is preserved (ADR-083).
+//   - On Quit, OutboundBarrier.BeginQuit synchronously cancels derived
+//     operation contexts and settles new requests with ErrCanceled (dropping
+//     fire-and-forget calls silently).
+//   - On normal shutdown, BeginShutdown runs before Handler.Closed() so new
+//     calls are silently ignored, DrainOnShutdown delivers already-settled
+//     outcomes in FIFO order and settles still-pending operations with
+//     ErrCanceled without blocking on unanswered host calls, and MarkDead seals
+//     the barrier.
+//   - On fatal abort (minimal teardown), Abort seals the barrier immediately
+//     with zero user callbacks.
 type Launcher interface {
 	OpenURL(ctx context.Context, url string, from Window, done func(error))
 	OpenFile(ctx context.Context, path string, from Window, done func(error))

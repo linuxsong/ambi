@@ -1664,7 +1664,10 @@ func (w *Window) commitIMECompositionCore(
 	baseCx := tree.baseCx()
 	baseCx.now = now
 	cx := tree.buildNodeCx(n, baseCx)
-	onEditEnd(cx, EditEndEvent{Changed: oldEditedSinceFocus || textChanged})
+	onEditEnd(cx, EditEndEvent{
+		Changed:  oldEditedSinceFocus || textChanged,
+		Disabled: n.flags&flagDisabled != 0,
+	})
 	return deferred
 }
 

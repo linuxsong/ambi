@@ -2548,3 +2548,406 @@ func TestEditableTextExportSemanticRole(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestEditableTextEditEndDisabledMetadata(t *testing.T) {
+	t.Run("normal_blur_tab_and_programmatic_focus", func(t *testing.T) {
+		st1 := NewTextFieldState("init")
+		st2 := NewTextFieldState("other")
+		var editEnds []EditEndEvent
+		hc := newTestCore(t, Func(func(*Cx) Element {
+			return Column(
+				EditableText(EditableTextSpec{
+					State:      st1,
+					LineLimits: SingleLine(),
+					OnEditEnd: func(_ *Cx, ev EditEndEvent) {
+						editEnds = append(editEnds, ev)
+					},
+				}).ID("f1").Style(NewStyle().Width(160).Height(28).Build()),
+				EditableText(EditableTextSpec{
+					State:      st2,
+					LineLimits: SingleLine(),
+				}).ID("f2").Style(NewStyle().Width(160).Height(28).Build()),
+			)
+		}))
+
+		f1ID, err := hc.win.pipeline.tree.lookupByID("f1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f2ID, err := hc.win.pipeline.tree.lookupByID("f2")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Programmatic focus switch without editing reports Changed=false, Disabled=false.
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.Focus(uint64(f2ID))
+		hc.Settle()
+		if hc.FocusedNode() != uint64(f2ID) {
+			t.Fatalf("focused node = %d, want f2=%d", hc.FocusedNode(), f2ID)
+		}
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: false, Disabled: false}) {
+			t.Fatalf("programmatic focus switch EditEnd = %+v, want [{Changed:false Disabled:false}]", editEnds)
+		}
+
+		// Tab switch after user edit reports Changed=true, Disabled=false.
+		editEnds = nil
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.SendText("a")
+		hc.Settle()
+		hc.win.sendKey(KeyEvent{Key: KeyTab})
+		hc.Settle()
+		if hc.FocusedNode() != uint64(f2ID) {
+			t.Fatalf("after Tab focused node = %d, want f2=%d", hc.FocusedNode(), f2ID)
+		}
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: false}) {
+			t.Fatalf("Tab blur EditEnd = %+v, want [{Changed:true Disabled:false}]", editEnds)
+		}
+
+		// Direct blur (clearing focus) after user edit reports Changed=true, Disabled=false.
+		editEnds = nil
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.SendText("b")
+		hc.Settle()
+		hc.Blur()
+		hc.Settle()
+		if hc.FocusedNode() != 0 {
+			t.Fatalf("after Blur focused node = %d, want 0", hc.FocusedNode())
+		}
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: false}) {
+			t.Fatalf("direct blur EditEnd = %+v, want [{Changed:true Disabled:false}]", editEnds)
+		}
+	})
+
+	t.Run("self_and_ancestor_disabled_blur", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			ancestor bool
+		}{
+			{name: "self_disabled", ancestor: false},
+			{name: "ancestor_div_disabled", ancestor: true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				st := NewTextFieldState("base")
+				disabled := NewState(false)
+				var editEnds []EditEndEvent
+
+				hc := newTestCore(t, Func(func(cx *Cx) Element {
+					isDisabled := disabled.Get(cx)
+					field := EditableText(EditableTextSpec{
+						State:      st,
+						LineLimits: SingleLine(),
+						OnEditEnd: func(_ *Cx, ev EditEndEvent) {
+							editEnds = append(editEnds, ev)
+						},
+					}).ID("ed").Style(NewStyle().Width(160).Height(28).Build())
+					if tc.ancestor {
+						return Div(Div(field)).Disabled(isDisabled)
+					}
+					return field.Disabled(isDisabled)
+				}))
+
+				edID, err := hc.win.pipeline.tree.lookupByID("ed")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Edited session ended by physical disable reports Changed=true, Disabled=true.
+				hc.Focus(uint64(edID))
+				hc.Settle()
+				hc.SendText("!")
+				hc.Settle()
+				if st.PeekText() != "base!" {
+					t.Fatalf("text = %q, want %q", st.PeekText(), "base!")
+				}
+				disabled.Set(true)
+				hc.Settle()
+				if hc.FocusedNode() != 0 {
+					t.Fatalf("focused node after disable = %d, want 0", hc.FocusedNode())
+				}
+				if node := hc.win.pipeline.tree.arena.resolve(edID); node == nil || node.flags&flagDisabled == 0 {
+					t.Fatalf("expected flagDisabled on node %d", edID)
+				}
+				if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: true}) {
+					t.Fatalf("edited disable EditEnd = %+v, want [{Changed:true Disabled:true}]", editEnds)
+				}
+
+				// Unedited session ended by physical disable reports Changed=false, Disabled=true.
+				editEnds = nil
+				disabled.Set(false)
+				hc.Settle()
+				hc.Focus(uint64(edID))
+				hc.Settle()
+				disabled.Set(true)
+				hc.Settle()
+				if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: false, Disabled: true}) {
+					t.Fatalf("unedited disable EditEnd = %+v, want [{Changed:false Disabled:true}]", editEnds)
+				}
+			})
+		}
+	})
+
+	t.Run("ime_composition_ancestor_disabled", func(t *testing.T) {
+		for _, commitOnBlur := range []bool{true, false} {
+			name := "commit_on_blur_false"
+			if commitOnBlur {
+				name = "commit_on_blur_true"
+			}
+			t.Run(name, func(t *testing.T) {
+				st := NewTextFieldState("base")
+				ancDisabled := NewState(false)
+				var editEnds []EditEndEvent
+
+				hc := newTestCore(t, Func(func(cx *Cx) Element {
+					return Div(
+						EditableText(EditableTextSpec{
+							State:      st,
+							LineLimits: SingleLine(),
+							OnEditEnd: func(_ *Cx, ev EditEndEvent) {
+								editEnds = append(editEnds, ev)
+							},
+						}).ID("ed").Style(NewStyle().Width(180).Height(28).Build()),
+					).Disabled(ancDisabled.Get(cx))
+				}))
+				hc.win.setCommitCompositionOnBlur(commitOnBlur)
+				if hc.win.commitsCompositionOnBlur() != commitOnBlur {
+					t.Fatalf("commitsCompositionOnBlur = %v, want %v", hc.win.commitsCompositionOnBlur(), commitOnBlur)
+				}
+
+				edID, err := hc.win.pipeline.tree.lookupByID("ed")
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Prior edit + active IME preedit: ancestor disable discards preedit (zero commit)
+				// and emits EditEndEvent{Changed: true, Disabled: true}.
+				hc.Focus(uint64(edID))
+				hc.Settle()
+				hc.SendText("1")
+				hc.Settle()
+				hc.SendPreedit("preedit", 7)
+				hc.Settle()
+				if !hc.win.ime.comp.active || hc.win.ime.comp.text != "preedit" {
+					t.Fatalf("expected active preedit before disable, got active=%v text=%q", hc.win.ime.comp.active, hc.win.ime.comp.text)
+				}
+				ancDisabled.Set(true)
+				hc.Settle()
+				if hc.win.ime.comp.active {
+					t.Fatal("composition must be discarded when ancestor becomes disabled")
+				}
+				if st.PeekText() != "base1" {
+					t.Fatalf("preedit must not commit on ancestor disable: text=%q, want %q", st.PeekText(), "base1")
+				}
+				if hc.FocusedNode() != 0 {
+					t.Fatalf("focused node = %d, want 0", hc.FocusedNode())
+				}
+				if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: true}) {
+					t.Fatalf("IME disable EditEnd = %+v, want [{Changed:true Disabled:true}]", editEnds)
+				}
+
+				// Preedit-only session (no prior commit): ancestor disable discards preedit
+				// and emits EditEndEvent{Changed: false, Disabled: true}.
+				editEnds = nil
+				ancDisabled.Set(false)
+				hc.Settle()
+				hc.Focus(uint64(edID))
+				hc.Settle()
+				hc.SendPreedit("draft", 5)
+				hc.Settle()
+				if !hc.win.ime.comp.active {
+					t.Fatal("expected active preedit for preedit-only session")
+				}
+				ancDisabled.Set(true)
+				hc.Settle()
+				if hc.win.ime.comp.active || st.PeekText() != "base1" {
+					t.Fatalf("preedit-only disable leaked composition: active=%v text=%q", hc.win.ime.comp.active, st.PeekText())
+				}
+				if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: false, Disabled: true}) {
+					t.Fatalf("preedit-only disable EditEnd = %+v, want [{Changed:false Disabled:true}]", editEnds)
+				}
+			})
+		}
+	})
+
+	t.Run("same_frame_blur_and_unmount_skips_edit_end", func(t *testing.T) {
+		st := NewTextFieldState("abc")
+		stOther := NewTextFieldState("other")
+		mounted := NewState(true)
+		disabled := NewState(false)
+		var editEnds []EditEndEvent
+
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
+			var children []Element
+			if mounted.Get(cx) {
+				children = append(children, EditableText(EditableTextSpec{
+					State:      st,
+					LineLimits: SingleLine(),
+					OnEditEnd: func(_ *Cx, ev EditEndEvent) {
+						editEnds = append(editEnds, ev)
+					},
+				}).Key("ed").ID("ed").Disabled(disabled.Get(cx)).Style(NewStyle().Width(140).Height(28).Build()))
+			}
+			children = append(children, EditableText(EditableTextSpec{
+				State:      stOther,
+				LineLimits: SingleLine(),
+			}).Key("other").ID("other").Style(NewStyle().Width(140).Height(28).Build()))
+			return Column(children...)
+		}))
+
+		edID, err := hc.win.pipeline.tree.lookupByID("ed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherID, err := hc.win.pipeline.tree.lookupByID("other")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Same-frame focus move + disable + unmount marks node dead and emits zero OnEditEnd.
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		hc.SendText("d")
+		hc.Settle()
+		hc.Focus(uint64(otherID))
+		disabled.Set(true)
+		mounted.Set(false)
+		hc.Settle()
+		if n := hc.win.pipeline.tree.arena.resolve(edID); n != nil && n.flags&flagDead == 0 {
+			t.Fatalf("expected unmounted node %d to be dead", edID)
+		}
+		if hc.FocusedNode() != uint64(otherID) {
+			t.Fatalf("focused node after same-frame blur+unmount = %d, want other=%d", hc.FocusedNode(), otherID)
+		}
+		if len(editEnds) != 0 {
+			t.Fatalf("same-frame blur+unmount emitted OnEditEnd %+v, want none", editEnds)
+		}
+
+		// Deferred post-event batch overflow followed by unmount before callback drains emits zero OnEditEnd.
+		disabled.Set(false)
+		mounted.Set(true)
+		hc.Settle()
+		edID, err = hc.win.pipeline.tree.lookupByID("ed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		hc.Focus(uint64(edID))
+		hc.Settle()
+		hc.SendText("e")
+		hc.Settle()
+		for range maxPostCommitEventsPerBatch {
+			hc.win.pipeline.enqueuePostEvent(func() {})
+		}
+		hc.Focus(uint64(otherID))
+		hc.Frame()
+		if len(editEnds) != 0 {
+			t.Fatalf("overflowed OnEditEnd ran early in batch 1: %+v", editEnds)
+		}
+		mounted.Set(false)
+		hc.Settle()
+		if len(editEnds) != 0 {
+			t.Fatalf("unmount before deferred OnEditEnd drained emitted %+v, want none", editEnds)
+		}
+	})
+
+	t.Run("deferred_post_event_disable_and_ime_blur_commit", func(t *testing.T) {
+		st1 := NewTextFieldState("hi")
+		st2 := NewTextFieldState("other")
+		ancDisabled := NewState(false)
+		var editEnds []EditEndEvent
+
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
+			return Column(
+				Div(
+					EditableText(EditableTextSpec{
+						State:      st1,
+						LineLimits: SingleLine(),
+						OnEditEnd: func(_ *Cx, ev EditEndEvent) {
+							editEnds = append(editEnds, ev)
+						},
+					}).ID("f1").Style(NewStyle().Width(160).Height(28).Build()),
+				).Disabled(ancDisabled.Get(cx)),
+				EditableText(EditableTextSpec{
+					State:      st2,
+					LineLimits: SingleLine(),
+				}).ID("f2").Style(NewStyle().Width(160).Height(28).Build()),
+			)
+		}))
+		hc.win.setCommitCompositionOnBlur(true)
+
+		f1ID, err := hc.win.pipeline.tree.lookupByID("f1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f2ID, err := hc.win.pipeline.tree.lookupByID("f2")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. Normal IME blur commit via commitIMECompositionCore reports Changed=true, Disabled=false.
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.SendPreedit("!", 1)
+		hc.Settle()
+		hc.Focus(uint64(f2ID))
+		hc.Settle()
+		if st1.PeekText() != "hi!" {
+			t.Fatalf("IME blur commit text = %q, want %q", st1.PeekText(), "hi!")
+		}
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: false}) {
+			t.Fatalf("normal IME blur commit EditEnd = %+v, want [{Changed:true Disabled:false}]", editEnds)
+		}
+
+		// 2. Queued commitIMECompositionCore callback whose target becomes physically disabled
+		// before batch 2 drains must refuse to commit preedit and report Disabled=true.
+		editEnds = nil
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.SendText("1")
+		hc.Settle()
+		hc.SendPreedit("xyz", 3)
+		hc.Settle()
+		for range maxPostCommitEventsPerBatch {
+			hc.win.pipeline.enqueuePostEvent(func() {})
+		}
+		hc.Focus(uint64(f2ID))
+		hc.Frame()
+		if len(editEnds) != 0 || st1.PeekText() != "hi!1" {
+			t.Fatalf("expected commitIMECompositionDirect deferred to batch 2, got ends=%+v text=%q", editEnds, st1.PeekText())
+		}
+		ancDisabled.Set(true)
+		hc.Settle()
+		if st1.PeekText() != "hi!1" {
+			t.Fatalf("deferred IME commit leaked preedit after disable: text=%q, want %q", st1.PeekText(), "hi!1")
+		}
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: true}) {
+			t.Fatalf("deferred disabled commitIMECompositionCore EditEnd = %+v, want [{Changed:true Disabled:true}]", editEnds)
+		}
+
+		// 3. Queued migrateActiveEditSession callback whose target becomes physically disabled
+		// before batch 2 drains reports Disabled=true via target.flags&flagDisabled.
+		editEnds = nil
+		ancDisabled.Set(false)
+		hc.Settle()
+		hc.Focus(uint64(f1ID))
+		hc.Settle()
+		hc.SendText("2")
+		hc.Settle()
+		for range maxPostCommitEventsPerBatch {
+			hc.win.pipeline.enqueuePostEvent(func() {})
+		}
+		hc.Focus(uint64(f2ID))
+		hc.Frame()
+		if len(editEnds) != 0 {
+			t.Fatalf("expected migrateActiveEditSession callback deferred to batch 2, got %+v", editEnds)
+		}
+		ancDisabled.Set(true)
+		hc.Settle()
+		if len(editEnds) != 1 || editEnds[0] != (EditEndEvent{Changed: true, Disabled: true}) {
+			t.Fatalf("deferred disabled migrateActiveEditSession EditEnd = %+v, want [{Changed:true Disabled:true}]", editEnds)
+		}
+	})
+}

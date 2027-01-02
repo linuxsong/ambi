@@ -203,8 +203,7 @@ type renderExecutor interface {
 	isDestroyAbandoned() bool
 	isShutdownStopped() bool
 	hasFrameActive(wh *realWindowHost) bool
-	pendingFull(wh *realWindowHost) bool
-	requestSlotFreedNotify(wh *realWindowHost)
+	tryEnterAnimBackpressure(wh *realWindowHost) bool
 	submitFrame(h *realAppHost, wh *realWindowHost, sc *scene.Scene, info platform.FrameInfo)
 	promoteSyncResize(h *realAppHost, wh *realWindowHost)
 	updateWindowSize(wh *realWindowHost, w, h int)
@@ -243,8 +242,7 @@ func (inlineRenderExecutor) pendingAsyncCloses() int                         { r
 func (inlineRenderExecutor) isDestroyAbandoned() bool                        { return false }
 func (inlineRenderExecutor) isShutdownStopped() bool                         { return true }
 func (inlineRenderExecutor) hasFrameActive(*realWindowHost) bool             { return false }
-func (inlineRenderExecutor) pendingFull(*realWindowHost) bool                { return false }
-func (inlineRenderExecutor) requestSlotFreedNotify(*realWindowHost)          {}
+func (inlineRenderExecutor) tryEnterAnimBackpressure(*realWindowHost) bool   { return false }
 func (inlineRenderExecutor) promoteSyncResize(*realAppHost, *realWindowHost) {}
 func (inlineRenderExecutor) updateWindowSize(*realWindowHost, int, int)      {}
 func (inlineRenderExecutor) revokeWindow(*realWindowHost)                    {}

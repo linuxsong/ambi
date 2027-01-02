@@ -426,6 +426,156 @@ func TestFatalEffectOnClosedWindowFallsBackToAppOnError(t *testing.T) {
 	}
 }
 
+type quitHookPlatform struct {
+	*fakeRealPlatform
+	onQuit func()
+}
+
+func (p *quitHookPlatform) Quit() {
+	if p.onQuit != nil {
+		p.onQuit()
+	}
+	p.fakeRealPlatform.Quit()
+}
+
+func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *testing.T) {
+	t.Run("waits_for_in_flight_quit_and_blocks_subsequent_quits", func(t *testing.T) {
+		base := newFakeRealPlatform()
+		quitEntered := make(chan struct{})
+		quitRelease := make(chan struct{})
+		var quitDone atomic.Bool
+		var firstQuitOnce sync.Once
+		plat := &quitHookPlatform{
+			fakeRealPlatform: base,
+			onQuit: func() {
+				firstQuitOnce.Do(func() {
+					close(quitEntered)
+					<-quitRelease
+					quitDone.Store(true)
+				})
+			},
+		}
+		var dialogSawPriorQuitDone bool
+		var appRef *App
+		base.onShowFatal = func(_, _ string) {
+			dialogSawPriorQuitDone = quitDone.Load()
+			// Concurrent Quit during modal dialog must be ignored.
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				appRef.Quit()
+			})
+			wg.Wait()
+		}
+
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		appRef = app
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			// Start an ordinary App.Quit() that blocks inside plat.Quit() before fatal claims ownership.
+			var wg sync.WaitGroup
+			wg.Go(func() {
+				a.Quit()
+			})
+			<-quitEntered
+
+			// Release the in-flight Quit asynchronously once fatal is waiting on quitCond.
+			go func() {
+				deadline := time.Now().Add(time.Second)
+				for time.Now().Before(deadline) {
+					a.postMu.Lock()
+					claimed := a.host.Load().fatalOwnerClaimed
+					a.postMu.Unlock()
+					if claimed {
+						close(quitRelease)
+						return
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+
+			h := a.host.Load()
+			h.commitFatalEffect(renderEffect{
+				kind: effectFatalGPUError,
+				wh:   w.host,
+				err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("lost-concurrent-quit")),
+			})
+			wg.Wait()
+			// Any subsequent App.Quit() after fatal owner finished must still be suppressed.
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if !dialogSawPriorQuitDone {
+			t.Fatal("ShowFatalMessage started before in-flight ordinary plat.Quit() returned")
+		}
+		// Exactly 1 pre-fatal ordinary Quit + 1 fatal-owner Quit = 2 total (never 3+).
+		if base.fatalCnt != 1 || base.quitCalls.Load() != 2 {
+			t.Fatalf("fatal/quit counts = %d/%d, want 1/2", base.fatalCnt, base.quitCalls.Load())
+		}
+	})
+
+	t.Run("multiple_fatal_effects_deliver_once_and_cancel_trailing_screenshots", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		var onErrorCalls atomic.Int32
+		app := NewApp()
+		app.OnError(func(error) {
+			onErrorCalls.Add(1)
+		})
+		var trailingShotCanceled atomic.Bool
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			h := a.host.Load()
+			h.pendingEffects = append(h.pendingEffects,
+				renderEffect{
+					kind: effectFatalGPUError,
+					wh:   w.host,
+					err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("first-fatal")),
+				},
+				renderEffect{
+					kind: effectFatalGPUError,
+					wh:   w.host,
+					err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("second-fatal")),
+				},
+				renderEffect{
+					kind: effectScreenshotDone,
+					ticket: &pendingScreenshot{
+						done: func(_ *image.RGBA, aerr *corebridge.AgentError) {
+							if aerr != nil {
+								trailingShotCanceled.Store(true)
+							}
+						},
+					},
+				},
+			)
+			h.drainPendingEffects()
+			// Second direct commitFatalEffect / handleFatalGPUError call must be a no-op.
+			h.commitFatalEffect(renderEffect{kind: effectFatalGPUError, wh: w.host, err: errors.New("third-fatal")})
+			h.handleFatalGPUError(errors.New("fourth-fatal"))
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if onErrorCalls.Load() != 1 || plat.fatalCnt != 1 || plat.quitCalls.Load() != 1 {
+			t.Fatalf("deduplicated fatal counts = onError:%d fatal:%d quit:%d, want 1/1/1",
+				onErrorCalls.Load(), plat.fatalCnt, plat.quitCalls.Load())
+		}
+		if !trailingShotCanceled.Load() {
+			t.Fatal("trailing screenshot effect after fatal was not canceled")
+		}
+	})
+}
+
 func BenchmarkInlineFrameHandoff(b *testing.B) {
 	plat := newFakeRealPlatform()
 	var fw *fakeRealWindow

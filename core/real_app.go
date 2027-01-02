@@ -170,11 +170,12 @@ type realAppHost struct {
 	orphanedExecutors  []renderExecutor
 	terminalStartupErr error
 
-	// Protected by L1 (App.postMu): intercepts external/concurrent App.Quit
-	// while a modal fatal error dialog is active so Quit runs only once after
-	// ShowFatalMessage returns.
+	// Protected by L1 (App.postMu): linearizes App.Quit() against modal fatal
+	// error presentation without introducing any new lock order edges.
+	quitCond          *sync.Cond
+	quitInFlight      int
+	fatalOwnerClaimed bool
 	fatalDialogActive bool
-	fatalQuitPending  bool
 
 	// UI-thread exclusive persistent effect queue and global fatal barrier.
 	pendingEffects    []renderEffect
@@ -255,6 +256,7 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 		pumpOpen:    true,
 	}
 	h.pumpCond = sync.NewCond(&h.pumpMu)
+	h.quitCond = sync.NewCond(&a.postMu)
 	h.drainUIPumpFn = h.drainUIPump
 	h.exec = selectRenderExecutor(h, plat, openGPU, isDefaultGPU, mode)
 	a.postMu.Lock()
@@ -400,19 +402,20 @@ func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
 	h.orphanedExecutors = append(h.orphanedExecutors, oldExec)
 }
 
-// abandonThreadedExecutorCore performs the shared timeout abandonment sequence:
-// marks irreversible abandonment, wakes the stuck render loop to rtStopping,
-// abandons all tracked surfaces outside L3, safely unpins completed receipts,
-// handles symmetric NativeSignal close, cancels pending screenshots with
-// shotReleaseAbandon, and records oldExec in orphanedExecutors.
-func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecutor, reason string) any {
+// detachAbandonedExecutor atomically detaches oldExec under L3, stops its
+// watchdog, abandons all tracked GPU surfaces outside L3, safely unpins
+// completed receipts, performs symmetric NativeSignal close, and records
+// oldExec in orphanedExecutors without running any user callbacks.
+func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) ([]abandonedSlotPin, []*realWindowHost) {
 	if h == nil || oldExec == nil {
-		return nil
+		return nil, nil
 	}
 	h.abandonExecutor(oldExec)
 
 	var abandonedSurfs []renderSurface
 	var staleReceipts []renderReceipt
+	var pinned []abandonedSlotPin
+	var boundWins []*realWindowHost
 	oldExec.mu.Lock()
 	if oldExec.runState == rtRunning {
 		oldExec.runState = rtStopping
@@ -425,6 +428,15 @@ func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecuto
 		if slot == nil {
 			continue
 		}
+		if slot.wh != nil {
+			boundWins = append(boundWins, slot.wh)
+			if slot.hasPending && slot.pending.sceneSlot >= 0 {
+				pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
+			}
+			if slot.inFlight && slot.inFlightSub.sceneSlot >= 0 {
+				pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
+			}
+		}
 		if slot.surf != nil {
 			abandonedSurfs = append(abandonedSurfs, slot.surf)
 			slot.surf = nil
@@ -435,6 +447,7 @@ func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecuto
 	oldExec.receipts = nil
 	oldExec.mu.Unlock()
 
+	oldExec.watchdog.stop()
 	for _, surf := range abandonedSurfs {
 		surf.Abandon()
 	}
@@ -444,12 +457,22 @@ func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecuto
 	if loopDone {
 		oldExec.closeSignalOnce()
 	}
+	h.recordOrphanedExecutor(oldExec)
+	return pinned, boundWins
+}
+
+// abandonThreadedExecutorCore performs the shared timeout abandonment sequence
+// used by shutdownSync branch B and returns any aggregated panic.
+func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecutor, reason string) any {
+	if h == nil || oldExec == nil {
+		return nil
+	}
+	_, _ = h.detachAbandonedExecutor(oldExec)
 
 	firstPanic := oldExec.shutdownPhaseAPanic
 	oldExec.shutdownPhaseAPanic = nil
 	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
 	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
-	h.recordOrphanedExecutor(oldExec)
 	return firstPanic
 }
 
@@ -476,36 +499,33 @@ type abandonedSlotPin struct {
 }
 
 // orphanThreadedExecutor is the single runtime abandonment transaction shared
-// by stopWindowBounded timeout and fallbackToInline timeout.
+// by stopWindowBounded timeout and fallbackToInline timeout. All pure-memory
+// state transitions complete before any user screenshot-cancel callbacks run,
+// and any panic from shutdownPhaseAPanic or cancel callbacks is preserved.
 func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, reason string) {
 	if h == nil || oldExec == nil {
 		return
 	}
-	var pinned []abandonedSlotPin
-	oldExec.mu.Lock()
-	for _, slot := range oldExec.slots {
-		if slot == nil || slot.wh == nil {
-			continue
-		}
-		if slot.hasPending && slot.pending.sceneSlot >= 0 {
-			pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
-		}
-		if slot.inFlight && slot.inFlightSub.sceneSlot >= 0 {
-			pinned = append(pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
-		}
-	}
-	oldExec.mu.Unlock()
-
-	_ = h.abandonThreadedExecutorCore(oldExec, reason)
+	pinned, boundWins := h.detachAbandonedExecutor(oldExec)
 
 	for _, p := range pinned {
 		if p.wh != nil && p.wh.win != nil {
 			p.wh.win.pipeline.render.markSlotAbandoned(p.slotIdx)
 		}
 	}
+	// Mark all windows bound to oldExec as orphaned BEFORE running callbacks so
+	// any new inline window opened inside a cancel callback is never corrupted.
+	for _, wh := range boundWins {
+		if wh == nil || !wh.isOpen() || wh.surfaceState == realSurfaceNone {
+			continue
+		}
+		wh.surfaceGen++
+		wh.surfaceState = realSurfaceOrphaned
+		wh.animBackpressured = false
+	}
 	if h.app != nil {
 		for _, w := range h.app.windows {
-			if w == nil || w.host == nil || !w.host.isOpen() || w.host.surfaceState == realSurfaceNone {
+			if !isOpenRealWindow(w) || w.host.surfaceState == realSurfaceNone || w.host.surfaceState == realSurfaceOrphaned {
 				continue
 			}
 			w.host.surfaceGen++
@@ -515,6 +535,14 @@ func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, re
 	}
 	h.deviceEpoch++
 	h.exec = renderExecutorHandle{}
+
+	firstPanic := oldExec.shutdownPhaseAPanic
+	oldExec.shutdownPhaseAPanic = nil
+	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
+	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 func (h *realAppHost) fallbackToInline() {
@@ -1079,6 +1107,9 @@ func (h *realAppHost) drainUIPump() {
 	if h == nil {
 		return
 	}
+	// Evaluate safepoint BEFORE acquiring L2 (h.pumpMu) because
+	// canDispatchUIPumpAtSafepoint queries App.isExtDraining() under L1 (a.postMu).
+	canDrainAtSafepoint := h.isStopping() || h.canDispatchUIPumpAtSafepoint()
 	h.pumpMu.Lock()
 	if h.pumpDraining {
 		h.pumpNeedsMore = true
@@ -1091,7 +1122,7 @@ func (h *realAppHost) drainUIPump() {
 		h.pumpMu.Unlock()
 		return
 	}
-	if h.syncWaitDepth > 0 {
+	if !canDrainAtSafepoint {
 		h.activeWakeToken = 0
 		h.pumpNeedsMore = true
 		h.pumpMu.Unlock()
@@ -1272,38 +1303,57 @@ func (h *realAppHost) cancelPendingEffectScreenshots() any {
 	return firstPanic
 }
 
-func (h *realAppHost) handleFatalGPUError(err error) {
-	if h == nil || err == nil || h.fatalShown.Load() || h.isStopping() {
-		return
+// claimFatalOwner atomically linearizes exclusive fatal-error ownership under
+// L1 (App.postMu), waiting for any in-flight ordinary App.Quit() to return
+// before the fatal modal dialog opens so external Quit cannot race with NSAlert.
+func (h *realAppHost) claimFatalOwner() bool {
+	if h == nil || h.app == nil {
+		return false
 	}
 	a := h.app
 	a.postMu.Lock()
-	alreadyShown := h.fatalShown.Swap(true)
-	if !alreadyShown {
-		h.fatalDialogActive = true
+	if h.fatalOwnerClaimed {
+		a.postMu.Unlock()
+		return false
 	}
+	h.fatalOwnerClaimed = true
+	h.fatalDialogActive = true
+	h.fatalShown.Store(true)
 	a.closeStoppingChLocked()
 	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
+	for h.quitInFlight > 0 && h.quitCond != nil {
+		h.quitCond.Wait()
+	}
 	a.postMu.Unlock()
+	return true
+}
 
+func (h *realAppHost) finishFatalOwnerExit(firstPanic, recovered any) {
+	h.quitPlatformNow()
+	a := h.app
+	a.postMu.Lock()
+	h.fatalDialogActive = false
+	a.postMu.Unlock()
+	if merged := mergePanic(firstPanic, recovered); merged != nil {
+		panic(merged)
+	}
+}
+
+func (h *realAppHost) handleFatalGPUError(err error) {
+	if h == nil || err == nil || h.isStopping() {
+		return
+	}
+	if !h.claimFatalOwner() {
+		return
+	}
 	var firstPanic any
 	defer func() {
-		p := recover()
-		a.postMu.Lock()
-		h.fatalDialogActive = false
-		h.fatalQuitPending = false
-		a.postMu.Unlock()
-		h.quitPlatformNow()
-		if merged := mergePanic(firstPanic, p); merged != nil {
-			panic(merged)
-		}
+		h.finishFatalOwnerExit(firstPanic, recover())
 	}()
 
 	firstPanic = mergePanic(firstPanic, h.cancelAllScreenshotsForFatal())
-	if !alreadyShown {
-		h.showFatalDialog(err)
-	}
+	h.showFatalDialog(err)
 }
 
 func callCompletePresentRecover(pc platform.PresentationController, pf platform.PresentationFrame, presented bool) (recovered any) {
@@ -1431,6 +1481,9 @@ func (h *realAppHost) stageScreenshotReceipt(r *renderReceipt, terminal bool) {
 }
 
 func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
+	if r.deviceEpoch != 0 && r.deviceEpoch != h.currentDeviceEpoch() {
+		return wakes
+	}
 	if r.kind == receiptSurfaceCreateFailed {
 		h.fatalBarrier = true
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
@@ -1443,6 +1496,11 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, w
 		return wakes
 	}
 	if r.err != nil && isFatalRenderErr(r.err, r.fromConfigure) {
+		if stage, ok := webgpu.StageOf(r.err); ok && stage == webgpu.StageSurface {
+			if r.wh == nil || !r.wh.isOpen() || r.surfaceGen != r.wh.surfaceGen {
+				return wakes
+			}
+		}
 		h.fatalBarrier = true
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
 			kind:        effectFatalGPUError,
@@ -1555,6 +1613,8 @@ func (h *realAppHost) drainPendingEffects() {
 		switch eff.kind {
 		case effectSurfaceCreateFailed, effectFatalGPUError:
 			h.commitFatalEffect(eff)
+			_ = h.cancelPendingEffectScreenshots()
+			return
 		case effectScreenshotDone:
 			if eff.ticket != nil {
 				if eff.ticket.owner != nil {
@@ -1594,31 +1654,16 @@ func (h *realAppHost) commitFatalEffect(eff renderEffect) {
 	if h == nil || h.app == nil {
 		return
 	}
-	a := h.app
+	if !h.claimFatalOwner() {
+		return
+	}
 	if eff.kind == effectSurfaceCreateFailed && h.terminalStartupErr == nil {
 		h.terminalStartupErr = eff.err
 	}
-	a.postMu.Lock()
-	alreadyShown := h.fatalShown.Swap(true)
-	if !alreadyShown {
-		h.fatalDialogActive = true
-	}
-	a.closeStoppingChLocked()
-	h.closePumpGateLocked()
-	h.clearZeroWindowSettleLocked()
-	a.postMu.Unlock()
-
+	a := h.app
 	var firstPanic any
 	defer func() {
-		p := recover()
-		a.postMu.Lock()
-		h.fatalDialogActive = false
-		h.fatalQuitPending = false
-		a.postMu.Unlock()
-		h.quitPlatformNow()
-		if merged := mergePanic(firstPanic, p); merged != nil {
-			panic(merged)
-		}
+		h.finishFatalOwnerExit(firstPanic, recover())
 	}()
 
 	firstPanic = mergePanic(firstPanic, h.cancelAllScreenshotsForFatal())
@@ -1627,9 +1672,7 @@ func (h *realAppHost) commitFatalEffect(eff renderEffect) {
 	} else {
 		a.recordAppError(eff.err)
 	}
-	if !alreadyShown {
-		h.showFatalDialog(eff.err)
-	}
+	h.showFatalDialog(eff.err)
 }
 
 func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
@@ -1830,12 +1873,20 @@ func (a *App) Quit() {
 		return
 	}
 	a.postMu.Lock()
-	if h.fatalDialogActive {
-		h.fatalQuitPending = true
+	if h.fatalDialogActive || h.fatalOwnerClaimed {
 		a.postMu.Unlock()
 		return
 	}
+	h.quitInFlight++
 	a.postMu.Unlock()
+	defer func() {
+		a.postMu.Lock()
+		h.quitInFlight--
+		if h.quitInFlight == 0 && h.quitCond != nil {
+			h.quitCond.Broadcast()
+		}
+		a.postMu.Unlock()
+	}()
 	h.quitPlatformNow()
 }
 

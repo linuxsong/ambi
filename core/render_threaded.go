@@ -269,41 +269,23 @@ func (exec *threadedRenderExecutor) hasFrameActive(wh *realWindowHost) bool {
 	return active
 }
 
-func (exec *threadedRenderExecutor) pendingFull(wh *realWindowHost) bool {
+func (exec *threadedRenderExecutor) tryEnterAnimBackpressure(wh *realWindowHost) bool {
 	if exec == nil || wh == nil {
 		return false
 	}
 	exec.mu.Lock()
 	slot := exec.slots[wh]
-	full := slot != nil && slot.hasPending
+	backpressured := false
+	if slot != nil && (slot.state == slotStateCreating || slot.state == slotStateLive) && slot.hasPending {
+		slot.wantSlotFreed = true
+		backpressured = true
+	}
 	exec.mu.Unlock()
-	return full
+	return backpressured
 }
 
-func (exec *threadedRenderExecutor) requestSlotFreedNotify(wh *realWindowHost) {
-	if exec == nil || wh == nil {
-		return
-	}
-	exec.mu.Lock()
-	slot := exec.slots[wh]
-	notifyNow := false
-	if slot != nil && (slot.state == slotStateCreating || slot.state == slotStateLive) {
-		if slot.hasPending {
-			slot.wantSlotFreed = true
-		} else {
-			exec.receipts = append(exec.receipts, renderReceipt{
-				kind:        receiptSlotFreed,
-				wh:          wh,
-				surfaceGen:  slot.surfaceGen,
-				deviceEpoch: exec.deviceEpoch,
-			})
-			notifyNow = true
-		}
-	}
-	exec.mu.Unlock()
-	if notifyNow {
-		exec.notifyUIAfterReceipt()
-	}
+func (exec *threadedRenderExecutor) isLoopActiveLocked() bool {
+	return (exec.runState == rtRunning || exec.runState == rtStopping) && !exec.waitTimedOut
 }
 
 func (exec *threadedRenderExecutor) onAsyncCloseReleased() {
@@ -389,7 +371,7 @@ func (exec *threadedRenderExecutor) registerWindow(wh *realWindowHost, target pl
 	slot := &renderWindowSlot{
 		wh:              wh,
 		state:           slotStateCreating,
-		permitted:       wh.platVisible && !wh.isOccluded(),
+		permitted:       wh.platVisible && (wh.win == nil || !wh.win.hidden),
 		permitGen:       1,
 		surfaceGen:      wh.surfaceGen,
 		hasExpectedSize: wh.physWidth > 0 && wh.physHeight > 0,
@@ -541,9 +523,9 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 	exec.mu.Lock()
 	slot := exec.slots[wh]
 	if exec.runState == rtRunning && !exec.waitTimedOut && slot != nil &&
+		slot.permitted &&
 		(slot.state == slotStateCreating || slot.state == slotStateLive) &&
 		slot.surfaceGen == wh.surfaceGen {
-		slot.permitted = true
 		sub.permitGen = slot.permitGen
 		sub.deviceEpoch = exec.deviceEpoch
 		if slot.hasPending {
@@ -551,6 +533,9 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 			hadReplaced = true
 			if replaced.needConfig {
 				sub.needConfig = true
+			}
+			if replaced.syncResize {
+				sub.syncResize = true
 			}
 		}
 		slot.pending = sub
@@ -586,6 +571,16 @@ func (exec *threadedRenderExecutor) promoteSyncResize(h *realAppHost, wh *realWi
 	exec.waitSyncResize(h, wh, targetGen)
 }
 
+func (exec *threadedRenderExecutor) endNestedSyncWait(h *realAppHost) {
+	if h == nil {
+		return
+	}
+	if h.syncWaitDepth > 1 {
+		exec.signalWake()
+	}
+	h.endSyncWait()
+}
+
 func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindowHost, targetGen uint64) {
 	if exec == nil || h == nil || wh == nil || exec.wakeSig == nil {
 		return
@@ -596,7 +591,7 @@ func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindo
 	}
 	deadline := time.Now().Add(budget)
 	h.beginSyncWait()
-	defer h.endSyncWait()
+	defer exec.endNestedSyncWait(h)
 
 	for {
 		exec.wakeSig.Reset()
@@ -612,17 +607,38 @@ func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindo
 	}
 }
 
+func takePendingSubmissionLocked(slot *renderWindowSlot) (renderSubmission, bool) {
+	if slot == nil || !slot.hasPending {
+		return renderSubmission{}, false
+	}
+	sub := slot.pending
+	slot.pending = renderSubmission{}
+	slot.hasPending = false
+	return sub, true
+}
+
 func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *closeLease, abandon bool) {
 	if exec == nil || wh == nil {
 		return
-	}
-	if lease != nil && lease.counted {
-		exec.asyncCloses++
 	}
 	var retired renderSubmission
 	hadPending := false
 	exec.mu.Lock()
 	slot := exec.slots[wh]
+	if exec.waitTimedOut {
+		if slot != nil {
+			slot.state = slotStateAbandoned
+			slot.permitted = false
+			slot.permitGen++
+			slot.closeLease = nil
+			retired, hadPending = takePendingSubmissionLocked(slot)
+		}
+		exec.mu.Unlock()
+		if hadPending {
+			exec.settleReplacedSubmission(wh, retired, false)
+		}
+		return
+	}
 	cmd := renderCommand{
 		kind:    cmdCloseWindow,
 		wh:      wh,
@@ -634,26 +650,25 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		slot.permitted = false
 		slot.permitGen++
 		slot.closeLease = lease
-		if slot.hasPending {
-			retired = slot.pending
-			slot.pending = renderSubmission{}
-			slot.hasPending = false
-			hadPending = true
-		}
+		retired, hadPending = takePendingSubmissionLocked(slot)
 	} else {
 		cmd.closeLease = lease
 	}
-	if exec.runState == rtRunning && !exec.waitTimedOut {
+	active := exec.isLoopActiveLocked()
+	if active {
 		exec.cmds = append(exec.cmds, cmd)
 		exec.cond.Signal()
 		exec.mu.Unlock()
+		if lease != nil && lease.counted {
+			exec.asyncCloses++
+		}
 		if hadPending {
 			exec.settleReplacedSubmission(wh, retired, false)
 		}
 		return
 	}
-	// Executor already idle/stopped: synthesize close receipt immediately so
-	// lease settles cleanly on UI drain without deadlocking.
+	// Render loop is guaranteed inactive (rtIdle or rtStopped, !waitTimedOut):
+	// synthesize the close receipt immediately so the lease settles on UI drain.
 	if slot != nil {
 		exec.retireSlotPendingLocked(slot)
 		slotLease := slot.takeCloseLeaseLocked()
@@ -666,6 +681,9 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		exec.receipts = append(exec.receipts, renderReceipt{kind: receiptWindowClosed, wh: wh, closeLease: lease})
 	}
 	exec.mu.Unlock()
+	if lease != nil && lease.counted {
+		exec.asyncCloses++
+	}
 	if hadPending {
 		exec.settleReplacedSubmission(wh, retired, false)
 	}
@@ -683,18 +701,26 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	needWait := false
 	exec.mu.Lock()
 	slot := exec.slots[wh]
+	if exec.waitTimedOut {
+		if slot != nil {
+			slot.state = slotStateAbandoned
+			slot.permitted = false
+			slot.permitGen++
+			retired, hadPending = takePendingSubmissionLocked(slot)
+		}
+		exec.mu.Unlock()
+		if hadPending {
+			exec.settleReplacedSubmission(wh, retired, false)
+		}
+		return false
+	}
 	if slot != nil {
 		slot.state = slotStateClosing
 		slot.closeAbandon = abandon
 		slot.permitted = false
 		slot.permitGen++
-		if slot.hasPending {
-			retired = slot.pending
-			slot.pending = renderSubmission{}
-			slot.hasPending = false
-			hadPending = true
-		}
-		if exec.runState == rtRunning && !exec.waitTimedOut {
+		retired, hadPending = takePendingSubmissionLocked(slot)
+		if exec.isLoopActiveLocked() {
 			exec.cmds = append(exec.cmds, renderCommand{
 				kind:    cmdCloseWindow,
 				wh:      wh,
@@ -718,15 +744,19 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 
 	deadline := time.Now().Add(timeout)
 	h.beginSyncWait()
-	defer h.endSyncWait()
+	defer exec.endNestedSyncWait(h)
 
 	for {
 		exec.wakeSig.Reset()
 		exec.drainReceipts(h, true)
 		exec.mu.Lock()
+		timedOut := exec.waitTimedOut
 		cur := exec.slots[wh]
 		done := cur == nil || cur.state == slotStateClosed || exec.runState == rtStopped
 		exec.mu.Unlock()
+		if timedOut {
+			return false
+		}
 		if done {
 			return true
 		}
@@ -978,7 +1008,7 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 
 	if h != nil {
 		h.beginSyncWait()
-		defer h.endSyncWait()
+		defer exec.endNestedSyncWait(h)
 	}
 	deadline := time.Now().Add(timeout)
 	for {
@@ -1310,6 +1340,9 @@ func (exec *threadedRenderExecutor) handleCreateSurfaceCmd(cmd renderCommand) {
 		}
 	})
 
+	if err != nil {
+		exec.logBackendStatusOnError(err)
+	}
 	exec.commitCreateSurfaceResult(cmd, surf, err)
 }
 
@@ -1372,7 +1405,6 @@ func (exec *threadedRenderExecutor) commitCreateSurfaceResult(cmd renderCommand,
 		return
 	}
 	if err != nil {
-		exec.logBackendStatusOnError(err)
 		if surf != nil {
 			exec.mu.Unlock()
 			destroySurfaceOutsideLock(surf, false)
@@ -1652,7 +1684,7 @@ func (exec *threadedRenderExecutor) executeFrameBody(
 	if vs != nil {
 		vs.SetNextValidator(nil)
 	}
-	if exec.needsNativeScope && (needCfg || renderErr != nil) {
+	if exec.needsNativeScope {
 		flushRenderPendingTransaction()
 	}
 	if renderErr == nil {
@@ -1755,5 +1787,6 @@ func (exec *threadedRenderExecutor) drainOneStopSlot() bool {
 		}
 	}
 	exec.mu.Unlock()
+	exec.signalWake()
 	return true
 }

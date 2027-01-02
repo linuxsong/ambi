@@ -1016,9 +1016,8 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 	wh.needsDeferredWake = false
 
 	exec := h.executor()
-	if exec.isThreadedActive() && !info.SyncResize && wh.isAnimOnlyFrame() && exec.pendingFull(wh) {
+	if exec.isThreadedActive() && !info.SyncResize && wh.isAnimOnlyFrame() && exec.tryEnterAnimBackpressure(wh) {
 		wh.animBackpressured = true
-		exec.requestSlotFreedNotify(wh)
 		return
 	}
 
@@ -1045,7 +1044,7 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 		}
 		return
 	}
-	if !wh.platVisible || wh.isOccluded() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surfaceState == realSurfaceOrphaned {
+	if !wh.platVisible || w.hidden || wh.isOccluded() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surfaceState == realSurfaceOrphaned {
 		return
 	}
 	if exec.isThreadedActive() {

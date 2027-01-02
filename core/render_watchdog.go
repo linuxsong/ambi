@@ -36,7 +36,6 @@ type renderWatchdog struct {
 	driver          string
 	presentMode     string
 
-	nowFn      func() time.Time
 	afterFunc  func(d time.Duration, fn func()) watchdogTimer
 	snapshotFn func() (gpu.CallStage, time.Duration, uint64)
 	warnFn     func(stage gpu.CallStage, elapsed time.Duration, windowID uint64, driver, presentMode string)
@@ -45,7 +44,6 @@ type renderWatchdog struct {
 func newRenderWatchdog() *renderWatchdog {
 	return &renderWatchdog{
 		threshold: defaultWatchdogThreshold,
-		nowFn:     time.Now,
 		afterFunc: func(d time.Duration, fn func()) watchdogTimer {
 			return time.AfterFunc(d, fn)
 		},

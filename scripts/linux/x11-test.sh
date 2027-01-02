@@ -13,8 +13,10 @@
 # (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
 # Set AMBI_X11_ONLY_WM=1 to skip pass 1 and run only the Openbox WM tests.
 set -euo pipefail
-export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
 cd "$(dirname "$0")/../.."
+# shellcheck source=scripts/lib/linux-test-helpers.sh
+source scripts/lib/linux-test-helpers.sh
+linux_test_init_env
 if [[ ${AMBI_X11_ONLY_WM:-0} == 1 ]]; then
   if [[ ${AMBI_X11_OPENBOX:-1} == 0 ]]; then
     echo "x11-test: AMBI_X11_ONLY_WM=1 conflicts with AMBI_X11_OPENBOX=0" >&2
@@ -29,15 +31,8 @@ for tool in Xorg xauth xdpyinfo; do
   command -v "$tool" >/dev/null || { echo "x11-test: $tool not installed" >&2; exit 2; }
 done
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-x11.XXXXXX")
-xpid=
-wmpid=
-cleanup() {
-  if [[ -n $wmpid ]]; then kill "$wmpid" 2>/dev/null || true; wait "$wmpid" 2>/dev/null || true; fi
-  if [[ -n $xpid ]]; then kill "$xpid" 2>/dev/null || true; wait "$xpid" 2>/dev/null || true; fi
-  rm -rf "$work"
-}
-trap cleanup EXIT
+work=$(linux_test_mktemp_dir x11)
+trap 'linux_cleanup_workdir "${work:-}"' EXIT
 
 cat >"$work/xorg.conf" <<'EOF'
 Section "ServerFlags"
@@ -74,11 +69,7 @@ EndSection
 EOF
 mkdir "$work/empty"
 
-display=
-for i in $(seq 90 199); do
-  if [[ ! -e /tmp/.X$i-lock && ! -e /tmp/.X11-unix/X$i ]]; then display=:$i; break; fi
-done
-[[ -n $display ]] || { echo "x11-test: no free display number" >&2; exit 2; }
+display=$(alloc_x_display x11-test)
 auth="$work/Xauthority"
 touch "$auth"
 xauth -q -f "$auth" add "$display" . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"
@@ -86,15 +77,12 @@ xauth -q -f "$auth" add "$display" . "$(od -An -N16 -tx1 /dev/urandom | tr -d ' 
 Xorg "$display" -config "$work/xorg.conf" -configdir "$work/empty" -nolisten tcp -auth "$auth" \
   -noreset -novtswitch -sharevts -logfile "$work/xorg.log" >"$work/xorg.out" 2>&1 &
 xpid=$!
+linux_register_bg_pid "$xpid"
 export DISPLAY=$display XAUTHORITY=$auth
-for _ in $(seq 1 200); do
-  xdpyinfo >/dev/null 2>&1 && break
-  kill -0 "$xpid" 2>/dev/null || break
-  sleep 0.05
-done
-if ! xdpyinfo >/dev/null 2>&1; then
+if ! linux_wait_bg_ready "$xpid" 200 0.05 xdpyinfo; then
   echo "x11-test: private Xorg did not start" >&2
-  cat "$work/xorg.out" "$work/xorg.log" >&2 || true
+  [[ -r $work/xorg.out ]] && cat "$work/xorg.out" >&2 || true
+  [[ -r $work/xorg.log ]] && cat "$work/xorg.log" >&2 || true
   exit 1
 fi
 
@@ -109,58 +97,53 @@ fi
 if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
   pass1_log="$work/x11-pass1.log"
-  # shellcheck disable=SC2086
-  if ! go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
-    exit 1
-  fi
   if [[ -n ${AMBI_X11_PKGS:-} ]]; then
-    if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
-      echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
+    extra_pkgs=()
+    had_noglob=0
+    [[ $- == *f* ]] && had_noglob=1
+    set -f
+    # shellcheck disable=SC2206
+    extra_pkgs=($AMBI_X11_PKGS)
+    if [[ $had_noglob == 0 ]]; then
+      set +f
+    fi
+    if [[ ${extra_pkgs+x} != x ]]; then
+      echo "x11-test: AMBI_X11_PKGS resolved to no packages" >&2
       exit 1
     fi
+    linux_strict_go_test --prefix x11-test --log "$pass1_log" \
+      --skip-msg "required tests skipped in $AMBI_X11_PKGS" \
+      -- ${tags[@]+"${tags[@]}"} "$@" ${extra_pkgs[@]+"${extra_pkgs[@]}"}
     exit 0
   fi
+  linux_run_go_test_logged --prefix x11-test --log "$pass1_log" --no-v \
+    -- ${tags[@]+"${tags[@]}"} "$@" ./internal/platform/x11/
   if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
     if [[ -f e2e/hello_window_test.go ]]; then
-      hello_log="$work/x11-hello.log"
-      if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/ 2>&1 | tee "$hello_log"; then
-        exit 1
-      fi
-      if grep -qE '^[[:space:]]*--- SKIP:|warning: no tests to run|\[no tests to run\]' "$hello_log"; then
-        echo "x11-test: TestHelloInWindow reported SKIP or no tests" >&2
-        exit 1
-      fi
-      for req_sub in agent default-cold-start; do
-        if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$hello_log"; then
-          echo "x11-test: TestHelloInWindow/$req_sub did not report PASS" >&2
-          exit 1
-        fi
-      done
+      AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
+        linux_strict_go_test --prefix x11-test --log "$work/x11-hello.log" \
+        --skip-msg "TestHelloInWindow reported SKIP or no tests" \
+        --require TestHelloInWindow/agent \
+        --require TestHelloInWindow/default-cold-start \
+        -- ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/
     fi
     if [[ -f e2e/on_next_frame_test.go ]]; then
-      onf_log="$work/x11-on-next-frame.log"
-      if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
-        exit 1
-      fi
-      if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
-        ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
-        echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
-        exit 1
-      fi
+      AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
+        linux_strict_go_test --prefix x11-test --log "$work/x11-on-next-frame.log" \
+        --skip-msg "TestOnNextFrameInWindow did not report non-skipped PASS" \
+        --require TestOnNextFrameInWindow \
+        -- ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/
     fi
   fi
-  if grep -qE 'warning: no tests to run|\[no tests to run\]' "$pass1_log"; then
-    echo "x11-test: no tests matched in ./internal/platform/x11/" >&2
-    exit 1
-  fi
+  linux_test_check_no_empty "$pass1_log" x11-test "no tests matched in ./internal/platform/x11/"
   if [[ ${AMBI_X11_STRICT:-0} == 1 ]]; then
     if [[ ${AMBI_X11_GPU:-0} == 1 ]]; then
-      if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
+      if grep -E '^[[:space:]]*--- SKIP:' "$pass1_log" | grep -vE '^--- SKIP: TestX11(TitleBar|Geometry)WithWM \('; then
         echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
         exit 1
       fi
     else
-      if grep -E '^--- SKIP' "$pass1_log" | grep -vE '^--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestX11.*GPU|TestX11WGPU) \('; then
+      if grep -E '^[[:space:]]*--- SKIP:' "$pass1_log" | grep -vE '^--- SKIP: (TestX11(TitleBar|Geometry)WithWM|TestX11.*GPU|TestX11WGPU) \('; then
         echo "x11-test: unexpected skipped tests in strict X11 pass" >&2
         exit 1
       fi
@@ -192,42 +175,19 @@ cat >"$work/openbox.xml" <<'EOF'
 EOF
 openbox --config-file "$work/openbox.xml" >"$work/openbox.log" 2>&1 &
 wmpid=$!
+linux_register_bg_pid "$wmpid"
 wm_ready() {
   xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id # 0x[1-9a-f]'
 }
-for _ in $(seq 1 200); do
-  wm_ready && break
-  kill -0 "$wmpid" 2>/dev/null || break
-  sleep 0.05
-done
-if ! wm_ready; then
+if ! linux_wait_bg_ready "$wmpid" 200 0.05 wm_ready; then
   echo "x11-test: Openbox did not publish its supporting window" >&2
-  cat "$work/openbox.log" >&2
+  [[ -r $work/openbox.log ]] && cat "$work/openbox.log" >&2 || true
   exit 1
 fi
 echo "x11-test: testing client-side decorations with $(openbox --version | head -n 1)"
-wm_log="$work/x11-wm.log"
-wm_args=("$@")
-has_v=0
-for a in "${wm_args[@]}"; do
-  if [[ $a == -v || $a == -test.v || $a == -test.v=true ]]; then
-    has_v=1
-    break
-  fi
-done
-if (( ! has_v )); then
-  wm_args=(-v "${wm_args[@]}")
-fi
-if ! AMBI_X11_TEST_WM=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} "${wm_args[@]}" -run '^TestX11(TitleBar|Geometry)WithWM$' ./internal/platform/x11/ 2>&1 | tee "$wm_log"; then
-  exit 1
-fi
-if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$wm_log"; then
-  echo "x11-test: WM test skipped under Openbox" >&2
-  exit 1
-fi
-for wm_test in TestX11TitleBarWithWM TestX11GeometryWithWM; do
-  if ! grep -qE "^--- PASS: $wm_test \\(" "$wm_log"; then
-    echo "x11-test: $wm_test did not report PASS under Openbox" >&2
-    exit 1
-  fi
-done
+AMBI_X11_TEST_WM=1 \
+  linux_strict_go_test --prefix x11-test --log "$work/x11-wm.log" \
+  --skip-msg "WM test skipped under Openbox" \
+  --require TestX11TitleBarWithWM \
+  --require TestX11GeometryWithWM \
+  -- ${tags[@]+"${tags[@]}"} "$@" -run '^TestX11(TitleBar|Geometry)WithWM$' ./internal/platform/x11/

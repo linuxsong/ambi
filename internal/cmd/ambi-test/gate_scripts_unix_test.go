@@ -186,10 +186,14 @@ exit "${MOCK_WM_RC:-0}"
 		t.Fatalf("expected exactly 1 WM go test call, got: %q", lines)
 	}
 
-	// 4. Missing one WM PASS or containing SKIP fails closed.
+	// 4. Missing one WM PASS or containing top-level/deeply-nested SKIP fails closed.
 	const oneSkip = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n--- SKIP: TestX11GeometryWithWM (0.00s)\nPASS\n"
 	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+oneSkip); rc != 1 || !strings.Contains(out, "WM test skipped") {
 		t.Fatalf("ONLY_WM skip rc=%d want 1:\n%s", rc, out)
+	}
+	const deepSkip = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\n=== RUN   TestX11GeometryWithWM\n        --- SKIP: TestX11GeometryWithWM/outer/leaf (0.00s)\n--- PASS: TestX11GeometryWithWM (0.01s)\nPASS\n"
+	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+deepSkip); rc != 1 || !strings.Contains(out, "WM test skipped") {
+		t.Fatalf("ONLY_WM deep nested skip rc=%d want 1:\n%s", rc, out)
 	}
 	const onlyOnePass = "=== RUN   TestX11TitleBarWithWM\n--- PASS: TestX11TitleBarWithWM (0.01s)\nPASS\n"
 	if rc, out := runX11("AMBI_X11_ONLY_WM=1", "MOCK_WM_OUT="+onlyOnePass); rc != 1 || !strings.Contains(out, "did not report PASS") {
@@ -1119,6 +1123,10 @@ func TestX11ScriptLayeredE2E(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	helperSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "lib", "linux-test-helpers.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	stubDir := t.TempDir()
 	writeScript(t, stubDir, "Xorg", `sleep 10`)
@@ -1147,7 +1155,13 @@ esac
 		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "x11-test.sh"), scriptSrc, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "lib", "linux-test-helpers.sh"), helperSrc, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if len(e2eFiles) > 0 {
@@ -1215,6 +1229,15 @@ esac
 			wantHello: true,
 			wantONF:   true,
 		},
+		{
+			name:      "onf_deep_nested_skip_fails",
+			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			helloOut:  helloPass,
+			onfOut:    "        --- SKIP: TestOnNextFrameInWindow/inline/leaf (0.00s)\n" + onfPass,
+			wantRC:    1,
+			wantHello: true,
+			wantONF:   true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1253,6 +1276,10 @@ func TestWaylandScriptLayeredE2E(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawScript, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "linux", "wayland-test.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	helperSrc, err := os.ReadFile(filepath.Join(repoRoot, "scripts", "lib", "linux-test-helpers.sh"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1357,7 +1384,13 @@ esac
 		if err := os.MkdirAll(filepath.Join(repo, "scripts", "linux"), 0o755); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.MkdirAll(filepath.Join(repo, "scripts", "lib"), 0o755); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-test.sh"), []byte(patchedScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", "lib", "linux-test-helpers.sh"), helperSrc, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(repo, "scripts", "linux", "wayland-frame-bench.py"), []byte("import os, sys\nwith open(os.environ['CALL_LOG'], 'a') as f:\n    f.write('bench-py ' + ' '.join(sys.argv[1:]) + '\\n')\n"), 0o644); err != nil {
@@ -1418,6 +1451,14 @@ esac
 			withE2E:  true,
 			e2eFiles: []string{"hello_window_test.go"},
 			e2eOut:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow)$",
+		},
+		{
+			name:     "hello_deep_nested_skip_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go"},
+			e2eOut:   "        --- SKIP: TestHelloInWindow/agent/sub (0.00s)\n" + helloPass,
 			wantRC:   1,
 			wantRun:  "^Test(HelloInWindow)$",
 		},

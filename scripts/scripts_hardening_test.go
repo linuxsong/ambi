@@ -881,11 +881,189 @@ func TestBash32SyntaxCheck(t *testing.T) {
 	if _, err := os.Stat("/bin/bash"); err != nil {
 		t.Skip("/bin/bash unavailable")
 	}
-	for _, script := range []string{"test.sh", "lib/native-deps.sh", "windows/vm-test.sh"} {
+	scripts := []string{
+		"test.sh",
+		"lib/native-deps.sh",
+		"lib/linux-test-helpers.sh",
+		"linux/wayland-test.sh",
+		"linux/x11-test.sh",
+		"linux/wpe-e2e-test.sh",
+		"linux/wpe-e2e-test_test.sh",
+		"windows/vm-test.sh",
+	}
+	for _, script := range scripts {
 		cmd := exec.Command("/bin/bash", "-n", script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("/bin/bash -n %s failed: %v\n%s", script, err, out)
 		}
+	}
+}
+
+func TestLinuxTestHelpersContract(t *testing.T) {
+	tmp := t.TempDir()
+	stubBin := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(stubBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goStub := filepath.Join(stubBin, "go")
+	goScript := `#!/usr/bin/env bash
+printf '%s\n' "$*" >>"$MOCK_GO_LOG"
+printf '%s' "${MOCK_GO_OUT:-}"
+exit "${MOCK_GO_RC:-0}"
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	timeoutStub := filepath.Join(stubBin, "timeout")
+	if err := os.WriteFile(timeoutStub, []byte("#!/usr/bin/env bash\nshift\nexec \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	script := `set -euo pipefail
+source lib/linux-test-helpers.sh
+
+# 1. Environment initialization appends -buildvcs=false and defaults dialog flag.
+unset AMBI_GPU_ERROR_DIALOG GOFLAGS
+linux_test_init_env
+[[ $AMBI_GPU_ERROR_DIALOG == 0 ]]
+[[ $GOFLAGS == *"-buildvcs=false"* ]]
+AMBI_GPU_ERROR_DIALOG=1 GOFLAGS="-tags=foo -buildvcs=true" linux_test_init_env
+export AMBI_GPU_ERROR_DIALOG=1 GOFLAGS="-tags=foo -buildvcs=true"
+linux_test_init_env
+[[ $AMBI_GPU_ERROR_DIALOG == 1 ]]
+[[ $GOFLAGS == "-tags=foo -buildvcs=true" ]]
+
+# 2. BSD/GNU-compatible temp dir naming and alloc_x_display bounds.
+td=$(TMPDIR="$WT" linux_test_mktemp_dir sample)
+[[ -d $td && $td == "$WT"/ambi-sample.* ]]
+rm -rf "$td"
+disp=$(alloc_x_display helper-test)
+[[ $disp =~ ^:(9[0-9]|1[0-9][0-9])$ ]]
+
+# 3. linux_strict_go_test passes -p 1 -count=1 -v and validates required PASS.
+log_ok="$WT/ok.log"
+: >"$MOCK_GO_LOG"
+MOCK_GO_OUT=$'    --- PASS: TestAlpha/sub (0.01s)\n--- PASS: TestAlpha (0.01s)\nPASS\n' \
+  linux_strict_go_test --prefix helper-test --log "$log_ok" --timeout 30s \
+  --require TestAlpha --require TestAlpha/sub -- ./pkg/a
+grep -qE '^test -p 1 -count=1 -v \./pkg/a$' "$MOCK_GO_LOG"
+
+# 4. Deeply nested SKIP (8+ spaces) is rejected even when top-level PASSes.
+log_skip="$WT/skip.log"
+if MOCK_GO_OUT=$'        --- SKIP: TestAlpha/mid/leaf (0.00s)\n--- PASS: TestAlpha (0.01s)\nPASS\n' \
+  linux_strict_go_test --prefix helper-test --log "$log_skip" --require TestAlpha -- ./pkg/a 2>"$WT/skip.err"; then
+  echo "DEEP_SKIP_NOT_REJECTED" >&2
+  exit 1
+fi
+grep -q 'helper-test:' "$WT/skip.err"
+
+# 5. Missing required PASS is rejected with prefix and test name.
+log_miss="$WT/miss.log"
+if MOCK_GO_OUT=$'--- PASS: TestAlpha (0.01s)\nPASS\n' \
+  linux_strict_go_test --prefix helper-test --log "$log_miss" \
+  --require TestAlpha --require TestBeta -- ./pkg/a 2>"$WT/miss.err"; then
+  echo "MISSING_PASS_NOT_REJECTED" >&2
+  exit 1
+fi
+grep -q 'helper-test: TestBeta did not report PASS' "$WT/miss.err"
+
+# 5b. Empty test run and tee write failures are both rejected.
+log_empty="$WT/empty.log"
+if MOCK_GO_OUT=$'testing: warning: no tests to run\nPASS\n' \
+  linux_strict_go_test --prefix helper-test --log "$log_empty" -- ./pkg/a 2>"$WT/empty.err"; then
+  echo "EMPTY_RUN_NOT_REJECTED" >&2
+  exit 1
+fi
+grep -q 'helper-test:' "$WT/empty.err"
+if MOCK_GO_OUT=$'--- PASS: TestAlpha (0.01s)\nPASS\n' \
+  linux_strict_go_test --prefix helper-test --log "$WT/no-such-dir/out.log" -- ./pkg/a 2>"$WT/tee.err"; then
+  echo "TEE_FAIL_NOT_REJECTED" >&2
+  exit 1
+fi
+grep -q 'helper-test: tee failed writing' "$WT/tee.err"
+
+# 6. linux_wait_bg_ready exits early when background daemon crashes.
+probe_count=0
+fail_probe() {
+  probe_count=$((probe_count + 1))
+  return 1
+}
+(exit 1) &
+dead_pid=$!
+if linux_wait_bg_ready "$dead_pid" 100 0.05 fail_probe; then
+  echo "DEAD_DAEMON_REPORTED_READY" >&2
+  exit 1
+fi
+if (( probe_count >= 10 )); then
+  echo "DEAD_DAEMON_DID_NOT_EXIT_EARLY probes=$probe_count" >&2
+  exit 1
+fi
+
+# 7. LIFO cleanup stops children in reverse registration order and prints summary.
+stop_order="$WT/stop.order"
+(
+  sp=""
+  trap 'echo first >>"$stop_order"; [[ -n $sp ]] && kill "$sp" 2>/dev/null || true; exit 0' TERM
+  sleep 10 &
+  sp=$!
+  wait "$sp"
+) &
+p1=$!
+(
+  sp=""
+  trap 'echo second >>"$stop_order"; [[ -n $sp ]] && kill "$sp" 2>/dev/null || true; exit 0' TERM
+  sleep 10 &
+  sp=$!
+  wait "$sp"
+) &
+p2=$!
+linux_register_bg_pid "$p1"
+linux_register_bg_pid "$p2"
+sleep 0.1
+linux_stop_all_bg
+got_order=$(paste -sd, "$stop_order")
+if [[ $got_order != "second,first" ]]; then
+  echo "LIFO_ORDER_MISMATCH=$got_order" >&2
+  exit 1
+fi
+
+linux_test_record_step "unit" "PASS"
+linux_test_record_step "wayland" "FAIL (weston failed to start)"
+summary=$(linux_test_print_summary helper-test)
+grep -q '=== helper-test summary ===' <<<"$summary"
+grep -q '\[1/2\] unit: PASS' <<<"$summary"
+grep -q '\[2/2\] wayland: FAIL (weston failed to start)' <<<"$summary"
+grep -q 'helper-test: 1/2 passed, 1/2 failed' <<<"$summary"
+`
+
+	var shells []string
+	var sysInfo os.FileInfo
+	if info, err := os.Stat("/bin/bash"); err == nil {
+		shells = append(shells, "/bin/bash")
+		sysInfo = info
+	}
+	if pathBash, err := exec.LookPath("bash"); err == nil {
+		pathInfo, statErr := os.Stat(pathBash)
+		if sysInfo == nil || statErr != nil || !os.SameFile(sysInfo, pathInfo) {
+			shells = append(shells, pathBash)
+		}
+	}
+	if len(shells) == 0 {
+		t.Skip("bash unavailable")
+	}
+	for _, shell := range shells {
+		t.Run(shell, func(t *testing.T) {
+			caseDir := t.TempDir()
+			cmd := exec.Command(shell, "-c", script)
+			cmd.Env = append(os.Environ(),
+				"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"WT="+caseDir,
+				"MOCK_GO_LOG="+filepath.Join(caseDir, "go.log"),
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("linux-test-helpers contract failed under %s: %v\n%s", shell, err, out)
+			}
+		})
 	}
 }
 

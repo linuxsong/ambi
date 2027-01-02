@@ -64,17 +64,21 @@ func initTextInputComponent(_ *core.InitContext, props core.ReadSource[textInput
 	}
 }
 
-func (c *textInputComponent) activeState(p *textInputProps) (*core.TextFieldState, core.ControlledText) {
-	if p.externalState != nil {
-		return p.externalState, core.ControlledText{
+func activeTextInputState(internalState *core.TextFieldState, cfg *textInputConfig) (*core.TextFieldState, core.ControlledText) {
+	if cfg.externalState != nil {
+		return cfg.externalState, core.ControlledText{
 			Mode: core.ControlledTextExternal,
-			Text: p.value,
+			Text: cfg.value,
 		}
 	}
-	return c.internalState, core.ControlledText{
+	return internalState, core.ControlledText{
 		Mode: core.ControlledTextStrict,
-		Text: p.value,
+		Text: cfg.value,
 	}
+}
+
+func (c *textInputComponent) activeState(p *textInputProps) (*core.TextFieldState, core.ControlledText) {
+	return activeTextInputState(c.internalState, &p.textInputConfig)
 }
 
 func (c *textInputComponent) handleChange(cx *core.Cx, text string) {
@@ -193,14 +197,14 @@ func textInputLineLimits(p *textInputProps) core.LineLimits {
 	return core.MultiLine(rows, p.maxRows)
 }
 
-func textInputRootStyle(cx *core.Cx, p *textInputProps, effectiveInvalid, hasLeading, hasTrailingSlot bool) core.Style {
+func textInputRootStyle(cx *core.Cx, stretchAlign, effectiveInvalid, hasLeading, hasTrailingSlot bool) core.Style {
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	borderColor := core.ColorBorder
 	if effectiveInvalid {
 		borderColor = core.ColorDanger
 	}
 	align := core.Center
-	if p.kind == textInputKindArea {
+	if stretchAlign {
 		align = core.Stretch
 	}
 	style := core.NewStyle().
@@ -256,60 +260,132 @@ func textInputEditableStyle(cx *core.Cx, hasLeading, hasTrailingSlot bool) core.
 	return style.Build()
 }
 
-func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, fc FieldContext, effectiveReadOnly, effectiveInvalid bool, state *core.TextFieldState, controlled core.ControlledText, hasLeading, hasTrailingSlot bool) core.Element {
+type textInputEditableOptions struct {
+	cfg               *textInputConfig
+	inputRef          *core.Ref
+	lineLimits        core.LineLimits
+	acceptsTab        bool
+	secure            bool
+	revealText        bool
+	private           bool
+	effectiveReadOnly bool
+	state             *core.TextFieldState
+	controlled        core.ControlledText
+	hasLeading        bool
+	hasTrailingSlot   bool
+	onChange          func(*core.Cx, string)
+	onSelectionChange func(*core.Cx, core.TextSelection)
+	onEditEnd         func(*core.Cx, core.EditEndEvent)
+	onPaste           func(*core.Cx, core.PasteEvent) bool
+	onScroll          func(*core.Cx, core.ScrollInfo)
+	onSubmit          func(*core.Cx)
+	onKeyDown         core.KeyHandler
+}
+
+func buildTextInputEditable(cx *core.Cx, opts textInputEditableOptions) *core.EditableTextElement {
 	spec := core.EditableTextSpec{
-		State:            state,
-		LineLimits:       textInputLineLimits(p),
-		ReadOnly:         effectiveReadOnly,
-		AcceptsTab:       p.acceptsTab,
-		Placeholder:      p.placeholder,
-		InputFilter:      p.inputFilter,
-		ScrollController: p.scrollController,
-		ScrollChain:      p.scrollChain,
-		Controlled:       controlled,
-	}
-	if p.onChange != nil {
-		spec.OnChange = c.handleChange
-	}
-	if p.onSelectionChange != nil {
-		spec.OnSelectionChange = c.handleSelectionChange
-	}
-	if p.onEditEnd != nil {
-		spec.OnEditEnd = c.handleEditEnd
-	}
-	if p.onPaste != nil {
-		spec.OnPaste = c.handlePaste
-	}
-	if p.onScroll != nil {
-		spec.OnScroll = c.handleScroll
-	}
-	if p.onSubmit != nil || hasActionCall(p.action) {
-		spec.OnSubmit = c.handleSubmit
+		State:             opts.state,
+		LineLimits:        opts.lineLimits,
+		ReadOnly:          opts.effectiveReadOnly,
+		AcceptsTab:        opts.acceptsTab,
+		Placeholder:       opts.cfg.placeholder,
+		InputFilter:       opts.cfg.inputFilter,
+		ScrollController:  opts.cfg.scrollController,
+		ScrollChain:       opts.cfg.scrollChain,
+		Secure:            opts.secure,
+		RevealText:        opts.revealText,
+		Controlled:        opts.controlled,
+		OnChange:          opts.onChange,
+		OnSelectionChange: opts.onSelectionChange,
+		OnEditEnd:         opts.onEditEnd,
+		OnPaste:           opts.onPaste,
+		OnScroll:          opts.onScroll,
+		OnSubmit:          opts.onSubmit,
 	}
 	input := core.EditableText(spec).
-		Ref(c.inputRef).
-		Disabled(p.disabled).
-		Style(textInputEditableStyle(cx, hasLeading, hasTrailingSlot))
-	if p.common.ident.id != "" {
+		Ref(opts.inputRef).
+		Disabled(opts.cfg.disabled).
+		Style(textInputEditableStyle(cx, opts.hasLeading, opts.hasTrailingSlot))
+	if opts.private {
+		input.Private()
+	}
+	if opts.cfg.common.ident.id != "" {
 		input.ID("input")
 	}
-	if p.kind == textInputKindSearch {
-		input.OnKeyDown(c.handleSearchKey)
+	if opts.onKeyDown != nil {
+		input.OnKeyDown(opts.onKeyDown)
 	}
+	return input
+}
+
+func applyTextInputFieldSemantics(semantics *core.SemanticsBuilder, cfg *textInputConfig, fc FieldContext, effectiveReadOnly, effectiveInvalid bool) {
+	semantics.ReadOnly(effectiveReadOnly).Invalid(effectiveInvalid)
+	if cfg.hasLabel {
+		semantics.Label(cfg.label)
+	} else if fc.LabelRef == nil && cfg.placeholder != "" {
+		semantics.Label(cfg.placeholder)
+	}
+	fc.ApplyTo(semantics, cfg.hasLabel)
+}
+
+func assembleTextInputRoot(
+	cx *core.Cx,
+	cfg *textInputConfig,
+	inputRef *core.Ref,
+	stretchAlign, effectiveInvalid, hasLeading, hasTrailingSlot bool,
+	children ...core.Element,
+) core.Element {
+	root := core.Div(children...).Disabled(cfg.disabled)
+	if !cfg.disabled {
+		root.FocusDelegate(inputRef)
+	}
+	if hasActionCall(cfg.action) {
+		root.DeclareAction(cfg.action)
+	}
+	applyRootVisual(root, textInputRootStyle(cx, stretchAlign, effectiveInvalid, hasLeading, hasTrailingSlot), cfg.common)
+	return root
+}
+
+func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, fc FieldContext, effectiveReadOnly, effectiveInvalid bool, state *core.TextFieldState, controlled core.ControlledText, hasLeading, hasTrailingSlot bool) core.Element {
+	opts := textInputEditableOptions{
+		cfg:               &p.textInputConfig,
+		inputRef:          c.inputRef,
+		lineLimits:        textInputLineLimits(p),
+		acceptsTab:        p.acceptsTab,
+		effectiveReadOnly: effectiveReadOnly,
+		state:             state,
+		controlled:        controlled,
+		hasLeading:        hasLeading,
+		hasTrailingSlot:   hasTrailingSlot,
+	}
+	if p.onChange != nil {
+		opts.onChange = c.handleChange
+	}
+	if p.onSelectionChange != nil {
+		opts.onSelectionChange = c.handleSelectionChange
+	}
+	if p.onEditEnd != nil {
+		opts.onEditEnd = c.handleEditEnd
+	}
+	if p.onPaste != nil {
+		opts.onPaste = c.handlePaste
+	}
+	if p.onScroll != nil {
+		opts.onScroll = c.handleScroll
+	}
+	if p.onSubmit != nil || hasActionCall(p.action) {
+		opts.onSubmit = c.handleSubmit
+	}
+	if p.kind == textInputKindSearch {
+		opts.onKeyDown = c.handleSearchKey
+	}
+	input := buildTextInputEditable(cx, opts)
 	role := core.RoleTextField
 	if p.kind == textInputKindSearch {
 		role = core.RoleSearchBox
 	}
-	semantics := core.NewSemantics().
-		Role(role).
-		ReadOnly(effectiveReadOnly).
-		Invalid(effectiveInvalid)
-	if p.hasLabel {
-		semantics.Label(p.label)
-	} else if fc.LabelRef == nil && p.placeholder != "" {
-		semantics.Label(p.placeholder)
-	}
-	fc.ApplyTo(semantics, p.hasLabel)
+	semantics := core.NewSemantics().Role(role)
+	applyTextInputFieldSemantics(semantics, &p.textInputConfig, fc, effectiveReadOnly, effectiveInvalid)
 	return core.WithSemantics(semantics.Build(), input)
 }
 
@@ -393,15 +469,8 @@ func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 		children[3] = wrapUserAccessorySlot(scopeID, "trailing", p.trailing)
 	}
 
-	root := core.Div(children[:]...).Disabled(p.disabled)
-	if !p.disabled {
-		root.FocusDelegate(c.inputRef)
-	}
-	if hasActionCall(p.action) {
-		root.DeclareAction(p.action)
-	}
-	applyRootVisual(root, textInputRootStyle(cx, &p, effectiveInvalid, hasLeading, hasTrailingSlot), p.common)
-	return root
+	return assembleTextInputRoot(cx, &p.textInputConfig, c.inputRef,
+		p.kind == textInputKindArea, effectiveInvalid, hasLeading, hasTrailingSlot, children[:]...)
 }
 
 func mountTextInput(p textInputProps) core.Element {

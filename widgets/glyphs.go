@@ -136,3 +136,90 @@ func errorGlyphCanvas(size float32) core.Element {
 	}).Style(st)
 	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
 }
+
+func eyeIconCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		d := min(w, h)
+		col := p.TextColor().Color()
+		stroke := core.Stroke{
+			Width: max(float32(1.3), d*0.095),
+			Cap:   core.CapRound,
+			Join:  core.JoinRound,
+		}
+		outline := core.NewPath().
+			MoveTo(w*0.12, h*0.50).
+			QuadTo(w*0.50, h*0.14, w*0.88, h*0.50).
+			QuadTo(w*0.50, h*0.86, w*0.12, h*0.50).
+			Close()
+		p.StrokePath(outline, stroke, col)
+		p.StrokeCircle(w*0.50, h*0.50, d*0.15, stroke, col)
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func eyeOffIconCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		d := min(w, h)
+		col := p.TextColor().Color()
+		stroke := core.Stroke{
+			Width: max(float32(1.3), d*0.095),
+			Cap:   core.CapRound,
+			Join:  core.JoinRound,
+		}
+		outline := core.NewPath().
+			MoveTo(w*0.12, h*0.50).
+			QuadTo(w*0.50, h*0.14, w*0.88, h*0.50).
+			QuadTo(w*0.50, h*0.86, w*0.12, h*0.50).
+			Close()
+		p.StrokePath(outline, stroke, col)
+		p.StrokeCircle(w*0.50, h*0.50, d*0.15, stroke, col)
+		p.StrokeLine(w*0.18, h*0.18, w*0.82, h*0.82, stroke, col)
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func chevronUpCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		d := min(w, h)
+		path := core.NewPath().
+			MoveTo(w*0.20, h*0.66).
+			LineTo(w*0.50, h*0.34).
+			LineTo(w*0.80, h*0.66)
+		stroke := core.Stroke{
+			Width: max(float32(1.3), d*0.14),
+			Cap:   core.CapRound,
+			Join:  core.JoinRound,
+		}
+		p.StrokePath(path, stroke, p.TextColor().Color())
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func chevronDownCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		d := min(w, h)
+		path := core.NewPath().
+			MoveTo(w*0.20, h*0.34).
+			LineTo(w*0.50, h*0.66).
+			LineTo(w*0.80, h*0.34)
+		stroke := core.Stroke{
+			Width: max(float32(1.3), d*0.14),
+			Cap:   core.CapRound,
+			Join:  core.JoinRound,
+		}
+		p.StrokePath(path, stroke, p.TextColor().Color())
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}

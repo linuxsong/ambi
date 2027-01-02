@@ -133,6 +133,11 @@ func buildDev(t *testing.T, pkg string) string {
 	return buildVariant(t, pkg, "ambi_dev", "dev")
 }
 
+func buildMetrics(t *testing.T, pkg string) string {
+	t.Helper()
+	return buildVariant(t, pkg, "ambi_metrics", "metrics")
+}
+
 func launch(t *testing.T, bin string) *appProc {
 	t.Helper()
 
@@ -328,10 +333,14 @@ func TestBuildVariantPrebuiltLookup(t *testing.T) {
 	otherPkg := "examples/other"
 	wantDefault := filepath.Join(binDir, prebuiltBinaryName(otherPkg, "default"))
 	wantDev := filepath.Join(binDir, prebuiltBinaryName(otherPkg, "dev"))
+	wantMetrics := filepath.Join(binDir, prebuiltBinaryName(otherPkg, "metrics"))
 	if err := os.WriteFile(wantDefault, []byte("default-bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(wantDev, []byte("dev-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wantMetrics, []byte("metrics-bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
@@ -340,6 +349,9 @@ func TestBuildVariantPrebuiltLookup(t *testing.T) {
 	}
 	if got := buildDev(t, otherPkg); got != wantDev {
 		t.Fatalf("buildDev(%q) = %q, want %q", otherPkg, got, wantDev)
+	}
+	if got := buildMetrics(t, otherPkg); got != wantMetrics {
+		t.Fatalf("buildMetrics(%q) = %q, want %q", otherPkg, got, wantMetrics)
 	}
 
 	missingPkg := "examples/missing"
@@ -350,6 +362,7 @@ func TestBuildVariantPrebuiltLookup(t *testing.T) {
 	}{
 		{name: "missing_default", tag: "", variant: "default"},
 		{name: "missing_dev", tag: "ambi_dev", variant: "dev"},
+		{name: "missing_metrics", tag: "ambi_metrics", variant: "metrics"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fake := &captureFatalTB{T: t}

@@ -3,6 +3,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -495,7 +496,10 @@ func TestIdleProbeErrorsAndInvalidInputExemption(t *testing.T) {
 	defer idleprobe.SetActive(false)
 
 	a := NewApp()
-	a.OnError(func(error) {})
+	var onErrors []error
+	a.OnError(func(err error) {
+		onErrors = append(onErrors, err)
+	})
 
 	// Nil guards on recordDirectTerminalError are safe no-ops.
 	(*App)(nil).recordDirectTerminalError(errors.New("ignored"))
@@ -516,6 +520,22 @@ func TestIdleProbeErrorsAndInvalidInputExemption(t *testing.T) {
 	}
 	if got := idleprobe.LastError(); got != "regular-app-err" {
 		t.Fatalf("LastError = %q, want regular-app-err", got)
+	}
+
+	// Async validation error via App.OpenURL -> failValidationAsync -> recordAsyncServiceError -> dispatchError
+	// still delivers ErrInvalidInput to OnError while exempting idleprobe RuntimeErrors and LastError.
+	beforeAsync := idleprobe.SnapshotNow()
+	onErrorCountBefore := len(onErrors)
+	a.OpenURL(context.Background(), "   ", nil)
+	a.drainExternalPosts()
+	if len(onErrors) != onErrorCountBefore+1 || !errors.Is(onErrors[len(onErrors)-1], ErrInvalidInput) {
+		t.Fatalf("async OpenURL OnError deliveries = %v, want new ErrInvalidInput", onErrors)
+	}
+	if got := idleprobe.Diff(beforeAsync, idleprobe.SnapshotNow()).RuntimeErrors; got != 0 {
+		t.Fatalf("async ErrInvalidInput incremented RuntimeErrors to %d, want 0", got)
+	}
+	if got := idleprobe.LastError(); got != "regular-app-err" {
+		t.Fatalf("async ErrInvalidInput overwrote LastError to %q, want regular-app-err", got)
 	}
 
 	// Direct terminal error #1: errors.go:286 OnError budget exceeded.

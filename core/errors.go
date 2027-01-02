@@ -238,7 +238,9 @@ func (a *App) recordDirectTerminalError(err error) {
 }
 
 func (a *App) dispatchError(err error) {
-	idleProbeRecordError(err)
+	if !errors.Is(err, ErrInvalidInput) {
+		idleProbeRecordError(err)
+	}
 	if a.onError == nil {
 		if !a.hasHeadlessWindow() {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)

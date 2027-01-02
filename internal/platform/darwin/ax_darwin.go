@@ -104,7 +104,8 @@ type axInfo struct {
 	// window coordinates, which x and y are in: the sums of the ancestors'
 	// shifts (ADR-096).
 	// clip/kclip and ctx/kctx track active scroll clipping and enclosing
-	// table/treegrid context for incremental reuse.
+	// table/treegrid context (including context forwarded through retained
+	// table wrappers) for incremental reuse.
 	dx, dy, kdx, kdy float32
 	clip, kclip      axClip
 	ctx, kctx        axCollectionCtx
@@ -747,6 +748,10 @@ func axKidsArray(kids []axKid) objc.ID {
 // (a duplicate).
 func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, tablePos axplan.CellPos, tableCtx *axTableCtx, tableDepth int, pub *axPublish) objc.ID {
 	ax := &w.ax
+	kctx := nextAXCollectionCtx(n)
+	if tableCtx != nil {
+		kctx = tableCtx.ctx
+	}
 	info := ax.nodes[key]
 	var prev axInfo
 	if info != nil {
@@ -754,7 +759,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 			return 0 // duplicate key: publish the first occurrence only
 		}
 		if tableCtx == nil && info.node == n && info.parent == parent && info.dx == dx && info.dy == dy &&
-			info.clip == clip && info.ctx == ctx && info.tablePos == tablePos && !pub.full && !pub.dirty[key] {
+			info.clip == clip && info.ctx == ctx && info.kctx == kctx && info.tablePos == tablePos && !pub.full && !pub.dirty[key] {
 			return info.el
 		}
 		prev = *info
@@ -783,7 +788,6 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	}
 	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
 	kdx, kdy, kclip := advanceTableSpace(n, dx, dy, clip)
-	kctx := nextAXCollectionCtx(n)
 	var ownTableCtx axTableCtx
 	focused, focusActiveID := n.Focused, n.ActiveDescendantID
 	if isTable {

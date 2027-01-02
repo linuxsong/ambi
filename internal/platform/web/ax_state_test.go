@@ -1740,7 +1740,7 @@ func TestAXTableWrapperRetentionAndPointerReuse(t *testing.T) {
 	if u, found := upsertBySemID(st, p3, "pr-r0"); !found || u.attrs["aria-rowindex"] != "1" {
 		t.Fatalf("after header remove rowindex = (found=%v %q), want 1", found, u.attrs["aria-rowindex"])
 	}
-	// Flip pr-ret from Retained -> Neutral by clearing Label (new node pointer with same ID).
+	// Flip pr-ret from Retained -> Neutral by clearing Label, then promote back Neutral -> Retained.
 	demoted := &platform.AXNode{ID: "pr-ret", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{sharedNeutral}}
 	p4, ok4, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{demoted}})
 	if !ok4 {
@@ -1748,6 +1748,17 @@ func TestAXTableWrapperRetentionAndPointerReuse(t *testing.T) {
 	}
 	if u, found := upsertBySemID(st, p4, "pr-ret"); !found || u.role != "none" || len(u.attrs) != 0 {
 		t.Fatalf("demoted wrapper = (found=%v %+v), want role=none with empty attrs", found, u)
+	}
+	promoted := &platform.AXNode{ID: "pr-ret", Role: "rowgroup", Label: "Restored", Checked: -1, Children: []*platform.AXNode{sharedNeutral}}
+	p5, ok5, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{promoted}})
+	if !ok5 {
+		t.Fatal("expected patch when neutral wrapper becomes retained")
+	}
+	if u, found := upsertBySemID(st, p5, "pr-ret"); !found || u.role != "rowgroup" || u.attrs["aria-label"] != "Restored" {
+		t.Fatalf("promoted wrapper = (found=%v %+v), want role=rowgroup aria-label=Restored", found, u)
+	}
+	if e := st.bySemanticID["pr-r0"]; e == nil || e.role != "row" || e.attrs["aria-rowindex"] != "1" {
+		t.Fatalf("row after Neutral->Retained promotion = %+v, want role=row aria-rowindex=1", e)
 	}
 
 	// Cycle and MaxTableWalkDepth boundary terminate cleanly without panic or overflow.

@@ -8,7 +8,7 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
+func TestUIAPatternMasksAllRolesAndEdgeRules(t *testing.T) {
 	expTrue := true
 	expFalse := false
 	min0, max10 := 0.0, 10.0
@@ -972,6 +972,47 @@ func TestUIAReplanIntentAndPendingContainerStats(t *testing.T) {
 	}
 	if uiaPendingTargetContext(nil, tr2).found || uiaPendingTargetContext(root, &platform.AXNode{ID: "absent"}).found {
 		t.Fatal("nil root or absent node should report found=false")
+	}
+	// uiaPendingTargetContext through Retained -> Neutral -> DataList -> row preserves
+	// multiselectable/selection count and ignores retained wrapper Count in favor of DataList/table Count.
+	wrapRow0 := &platform.AXNode{ID: "wr0", Role: "row", Selected: true, Checked: -1}
+	wrapRow1 := &platform.AXNode{ID: "wr1", Role: "row", Selected: true, Checked: -1}
+	wrapRow2 := &platform.AXNode{ID: "wr2", Role: "row", Checked: -1}
+	wrapRoot := &platform.AXNode{
+		ID: "w-wrap", Role: "window", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "wtbl", Role: "table", Count: new(15), Checked: -1,
+				Children: []*platform.AXNode{
+					{
+						ID: "w-ret", Role: "rowgroup", Label: "Body", Count: new(99), Multiselectable: true, Checked: -1,
+						Children: []*platform.AXNode{
+							{
+								ID: "w-neu", Role: "scrollarea", Scroller: true, Checked: -1,
+								Children: []*platform.AXNode{
+									{
+										ID: "w-dl", Role: "list", Count: new(20), Checked: -1,
+										Children: []*platform.AXNode{wrapRow0, wrapRow1},
+									},
+								},
+							},
+						},
+					},
+					{
+						ID: "w-ret2", Role: "group", Label: "Extra", Count: new(77), Checked: -1,
+						Children: []*platform.AXNode{wrapRow2},
+					},
+				},
+			},
+		},
+	}
+	wCtx := uiaPendingTargetContext(wrapRoot, wrapRow0)
+	if !wCtx.found || !wCtx.hasContainer || wCtx.selectedCount != 2 || !wCtx.parentCtx.multiselectable || wCtx.parentCtx.setSize != 20 {
+		t.Fatalf("wrapped DataList row pending ctx = %+v, want found/hasC/sel=2/multi/setSize=20", wCtx)
+	}
+	wCtx2 := uiaPendingTargetContext(wrapRoot, wrapRow2)
+	if !wCtx2.found || !wCtx2.hasContainer || wCtx2.selectedCount != 2 || !wCtx2.parentCtx.multiselectable || wCtx2.parentCtx.setSize != 15 {
+		t.Fatalf("wrapped non-DataList row pending ctx = %+v, want found/hasC/sel=2/multi/setSize=15", wCtx2)
 	}
 
 	// Slot mapping and inflight fallback guards.

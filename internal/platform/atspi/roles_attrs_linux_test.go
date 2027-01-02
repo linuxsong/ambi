@@ -256,7 +256,7 @@ func TestUniqueIDWebviewCycleAndDepthGuard(t *testing.T) {
 	}
 }
 
-func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
+func TestAnonymousGroupFlattenSemanticGuards(t *testing.T) {
 	var nextID, nextInc atomic.Uint64
 	child := func(id string, x float32) *platform.AXNode {
 		return &platform.AXNode{ID: id, Role: "button", Label: id, X: x, Y: 10, W: 20, H: 20, Checked: -1}

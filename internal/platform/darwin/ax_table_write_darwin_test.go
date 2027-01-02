@@ -1977,9 +1977,9 @@ func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
 			},
 		}
 		row1 := &platform.AXNode{
-			ID: "wt/r1", Role: "row", Index: new(1), X: 0, Y: 70, W: 300, H: 24, Checked: -1,
+			ID: "wt/r1", Role: "row", Index: new(1), X: 0, Y: 65, W: 300, H: 24, Checked: -1,
 			Children: []*platform.AXNode{
-				{ID: "wt/r1/c0", Role: "cell", Label: "Beta", X: 0, Y: 70, W: 150, H: 24, Checked: -1},
+				{ID: "wt/r1/c0", Role: "cell", Label: "Beta", X: 0, Y: 65, W: 150, H: 24, Checked: -1},
 			},
 		}
 		row2 := &platform.AXNode{ID: "wt/r2", Role: "row", Index: new(2), X: 0, Y: 100, W: 300, H: 24, Checked: -1}
@@ -2000,7 +2000,7 @@ func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
 			Children: []*platform.AXNode{bodyRG},
 		}
 		namedSc := &platform.AXNode{
-			ID: "wt/named-sc", Role: "scrollarea", Label: "PinnedStrip", Scroller: true, X: 0, Y: 60, W: 300, H: 60, Checked: -1,
+			ID: "wt/named-sc", Role: "scrollarea", Label: "PinnedStrip", Scroller: true, ShiftY: -10, X: 0, Y: 60, W: 300, H: 60, Checked: -1,
 			Children: []*platform.AXNode{row1},
 		}
 		scrollGrp := &platform.AXNode{
@@ -2064,6 +2064,12 @@ func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
 		}
 		if w.axFocused() != r0El {
 			t.Errorf("focused element = %#x, want delegated r0 %#x", w.axFocused(), r0El)
+		}
+		// namedSc (Y=60, H=60, ShiftY=-10) clips content space y=[70,130),
+		// so row1 (Y=65, H=24) clips to [70,89) and shifts by -10 -> window (0,60,300,19).
+		r1Info := w.ax.nodes[axKey{id: "wt/r1"}]
+		if r1Info.x != 0 || r1Info.y != 60 || r1Info.w != 300 || r1Info.h != 19 {
+			t.Errorf("row1 under scrolling retained scrollarea rect = (%g,%g,%g,%g), want (0,60,300,19)", r1Info.x, r1Info.y, r1Info.w, r1Info.h)
 		}
 
 		// 2. Pointer reuse when inserting and removing a header row must refresh row AXIndex
@@ -2217,6 +2223,81 @@ func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
 		}
 		if len(axArray(send(w.ax.nodes[axKey{id: "cyc/tbl"}].el, "accessibilityRows"))) != 1 {
 			t.Errorf("cycle + duplicate row table expected 1 unique row")
+		}
+
+		// 6. Retained wrapper losing wrapper identity in-place (preceding DataList inserted)
+		// while reusing node pointers must not take the unchanged fast path: inner list
+		// materializes as AXList and its row clears AXTableRow.
+		demoteRow := &platform.AXNode{ID: "da/r0", Role: "row", Checked: -1}
+		demoteList := &platform.AXNode{ID: "da/list", Role: "list", Checked: -1, Children: []*platform.AXNode{demoteRow}}
+		demoteRG := &platform.AXNode{ID: "da/rg", Role: "rowgroup", Label: "Group", Checked: -1, Children: []*platform.AXNode{demoteList}}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "da/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{demoteRG}},
+		}})
+		if w.ax.nodes[axKey{id: "da/list"}] != nil {
+			t.Errorf("da/list was not unwrapped before primary DataList insertion")
+		}
+		if got := goString(send(w.ax.nodes[axKey{id: "da/r0"}].el, "accessibilitySubrole")); got != "AXTableRow" {
+			t.Errorf("da/r0 initial subrole = %q, want AXTableRow", got)
+		}
+		primaryList := &platform.AXNode{ID: "da/primary", Role: "list", Checked: -1, Children: []*platform.AXNode{
+			{ID: "da/p0", Role: "row", Checked: -1},
+		}}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "da/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{primaryList, demoteRG}},
+		}})
+		daListInfo := w.ax.nodes[axKey{id: "da/list"}]
+		daRowInfo := w.ax.nodes[axKey{id: "da/r0"}]
+		if daListInfo == nil || goString(send(daListInfo.el, "accessibilityRole")) != "AXList" {
+			t.Errorf("demoted secondary list did not materialize as AXList: %v", daListInfo)
+		} else if send(daListInfo.el, "accessibilityParent") != w.ax.nodes[axKey{id: "da/rg"}].el {
+			t.Errorf("demoted secondary list AXParent mismatch")
+		}
+		if daRowInfo == nil || goString(send(daRowInfo.el, "accessibilitySubrole")) != "" {
+			t.Errorf("demoted secondary row retained subrole: %v", daRowInfo)
+		} else if daListInfo != nil && send(daRowInfo.el, "accessibilityParent") != daListInfo.el {
+			t.Errorf("demoted secondary row AXParent does not point to AXList")
+		}
+
+		// 7. Moving a retained rowgroup (containing Neutral scrollarea -> row -> cell) out of
+		// a table while reusing child pointers must materialize the scrollarea as AXScrollArea
+		// and rebuild row/cell to clear AXTableRow and AXRowIndexRange.
+		moveCell := &platform.AXNode{ID: "db/c0", Role: "cell", Label: "Cell", Checked: -1}
+		moveRow := &platform.AXNode{ID: "db/r0", Role: "row", Checked: -1, Children: []*platform.AXNode{moveCell}}
+		moveScroll := &platform.AXNode{ID: "db/sc", Role: "scrollarea", Scroller: true, Checked: -1, Children: []*platform.AXNode{moveRow}}
+		moveRG := &platform.AXNode{ID: "db/rg", Role: "rowgroup", Label: "Moved", Checked: -1, Children: []*platform.AXNode{moveScroll}}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "db/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{moveRG}},
+		}})
+		if w.ax.nodes[axKey{id: "db/sc"}] != nil {
+			t.Errorf("db/sc was not unwrapped while inside table")
+		}
+		oldMoveRowEl := w.ax.nodes[axKey{id: "db/r0"}].el
+		oldMoveCellEl := w.ax.nodes[axKey{id: "db/c0"}].el
+		if got := goString(send(oldMoveRowEl, "accessibilitySubrole")); got != "AXTableRow" {
+			t.Errorf("db/r0 inside table subrole = %q, want AXTableRow", got)
+		}
+		if got := msgRange(oldMoveCellEl, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 0, Length: 1}) {
+			t.Errorf("db/c0 inside table row range = %+v, want {0,1}", got)
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{moveRG}})
+		dbScInfo := w.ax.nodes[axKey{id: "db/sc"}]
+		dbRowInfo := w.ax.nodes[axKey{id: "db/r0"}]
+		dbCellInfo := w.ax.nodes[axKey{id: "db/c0"}]
+		if dbScInfo == nil || goString(send(dbScInfo.el, "accessibilityRole")) != "AXScrollArea" {
+			t.Errorf("moved-out neutral scrollarea did not materialize as AXScrollArea: %v", dbScInfo)
+		} else if send(dbScInfo.el, "accessibilityParent") != w.ax.nodes[axKey{id: "db/rg"}].el {
+			t.Errorf("moved-out scrollarea AXParent mismatch")
+		}
+		if dbRowInfo == nil || dbRowInfo.el == oldMoveRowEl || goString(send(dbRowInfo.el, "accessibilitySubrole")) != "" {
+			t.Errorf("moved-out row was not rebuilt without AXTableRow: %v", dbRowInfo)
+		} else if dbScInfo != nil && send(dbRowInfo.el, "accessibilityParent") != dbScInfo.el {
+			t.Errorf("moved-out row AXParent does not point to AXScrollArea")
+		}
+		if dbCellInfo == nil || dbCellInfo.el == oldMoveCellEl {
+			t.Errorf("moved-out cell was not rebuilt: %v", dbCellInfo)
+		} else if got := msgRange(dbCellInfo.el, sel("accessibilityRowIndexRange")); got != (nsRange{}) {
+			t.Errorf("moved-out cell retained AXRowIndexRange %+v", got)
 		}
 	})
 }

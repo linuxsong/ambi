@@ -77,7 +77,7 @@ func parseAccessKitRolesFromAST(t *testing.T) map[string]struct{} {
 	return found
 }
 
-func TestUIARoleTableMatchesAccessKitPropertiesPlusWebView(t *testing.T) {
+func TestUIARoleTableMatchesAccessKitAndNativeRoles(t *testing.T) {
 	akRoles := parseAccessKitRolesFromAST(t)
 	if len(akRoles) != 63 {
 		t.Fatalf("parsed %d roles from accesskit/properties.go, want 63: %v", len(akRoles), akRoles)
@@ -1434,13 +1434,14 @@ func TestUIATableRetainedAndNeutralWrappers(t *testing.T) {
 	if !sawRowShift {
 		t.Fatalf("missing GridItemRow 0->1 PropertyChanged event: %+v", evIns)
 	}
-	// Flip wrapper from Retained -> Neutral (Label cleared) and remove header row.
+	// Flip wrapper from Retained -> Neutral (Label cleared) and remove header row,
+	// then promote back Neutral -> Retained and assert both isControl and isContent each step.
 	demotedWrap := &platform.AXNode{ID: "d-wrap", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{sharedRow}}
 	_, evDemote := dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
 		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{demotedWrap}},
 	}}, 400, 300, false, false)
-	if dynTree.nodes[uiaNodeKey{id: "d-wrap"}].props.isControl {
-		t.Fatal("demoted neutral rowgroup remained IsControlElement=true")
+	if p := dynTree.nodes[uiaNodeKey{id: "d-wrap"}].props; p.isControl || p.isContent {
+		t.Fatalf("demoted neutral rowgroup = (ctrl=%v cnt=%v), want (false, false)", p.isControl, p.isContent)
 	}
 	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 0 {
 		t.Fatalf("after header remove cell row = %d, want 0", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
@@ -1452,7 +1453,26 @@ func TestUIATableRetainedAndNeutralWrappers(t *testing.T) {
 		}
 	}
 	if !sawInvalidated {
-		t.Fatalf("missing ChildrenInvalidated after wrapper IsControl flip: %+v", evDemote)
+		t.Fatalf("missing ChildrenInvalidated after Retained->Neutral IsControl flip: %+v", evDemote)
+	}
+	promotedWrap := &platform.AXNode{ID: "d-wrap", Role: "rowgroup", Label: "Restored", Checked: -1, Children: []*platform.AXNode{sharedRow}}
+	_, evPromote := dynTree.apply(&platform.AXNode{ID: "w", Role: "window", Checked: -1, Children: []*platform.AXNode{
+		{ID: "d-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{promotedWrap}},
+	}}, 400, 300, false, false)
+	if p := dynTree.nodes[uiaNodeKey{id: "d-wrap"}].props; !p.isControl || !p.isContent {
+		t.Fatalf("promoted retained rowgroup = (ctrl=%v cnt=%v), want (true, true)", p.isControl, p.isContent)
+	}
+	if dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row != 0 {
+		t.Fatalf("after Neutral->Retained cell row = %d, want 0", dynTree.nodes[uiaNodeKey{id: "d-c0"}].gridItem.row)
+	}
+	sawPromoteInvalidated := false
+	for _, ev := range evPromote {
+		if ev.kind == uiaEventStruct && ev.structKind == uiaStructChildrenInvalidated && ev.sender.key.id == "d-tbl" {
+			sawPromoteInvalidated = true
+		}
+	}
+	if !sawPromoteInvalidated {
+		t.Fatalf("missing ChildrenInvalidated after Neutral->Retained IsControl flip: %+v", evPromote)
 	}
 
 	// 4. Depth boundary (MaxTableWalkDepth = 256/257) and cycle guard terminate cleanly.

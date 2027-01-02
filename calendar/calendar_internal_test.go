@@ -244,8 +244,23 @@ func TestCalendarPrivateAcceptHook(t *testing.T) {
 		props: keyboardProps,
 		view:  core.NewState(calendarView{focusedDay: day, mode: calendarModeGrid, firstWeekday: weekday}),
 	}
+	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeyEnter}) ||
+		!keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeySpace}) ||
+		keyboardAccepts != 0 {
+		t.Fatalf("grid Enter/Space must reject while value adoption is pending: accepts=%d", keyboardAccepts)
+	}
+	keyboardComponent.adoptedValue = day
 	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeyEnter}) || keyboardAccepts != 1 {
 		t.Fatalf("grid Enter handler accepts=%d", keyboardAccepts)
+	}
+	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeySpace}) || keyboardAccepts != 2 {
+		t.Fatalf("grid Space handler accepts=%d", keyboardAccepts)
+	}
+	keyboardComponent.view.Set(calendarView{focusedDay: day, mode: calendarModeYears, yearCursor: 2025, firstWeekday: weekday})
+	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeyEnter}) ||
+		!keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeySpace}) ||
+		keyboardAccepts != 2 {
+		t.Fatalf("grid Enter/Space must reject outside grid mode: accepts=%d", keyboardAccepts)
 	}
 	jan15 := DateOf(2025, time.January, 15)
 	jan1 := DateOf(2025, time.January, 1)

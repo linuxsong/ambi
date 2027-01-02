@@ -2698,4 +2698,27 @@ func TestCalendarTransitionInvariants(t *testing.T) {
 			t.Fatalf("fi-FI weekday column headers = (%q, %q), want (maanantai, sunnuntai)", monday, sunday)
 		}
 	})
+
+	t.Run("keyboard Enter and Space selection match pointer and semantic selection", func(t *testing.T) {
+		value := core.NewState(calendarTestDate(2025, time.January, 15))
+		var changes []calendar.Date
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(value.Get(cx)).ID("calendar").
+				OnChange(func(_ *core.Cx, d calendar.Date) {
+					changes = append(changes, d)
+					value.Set(d)
+				}).Element()
+		}))
+		calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+		headless.Press(core.KeyRight)
+		headless.Press(core.KeyEnter)
+		headless.Press(core.KeyEnter)
+		headless.Press(core.KeyRight)
+		headless.Press(core.KeySpace)
+		if len(changes) != 2 ||
+			changes[0] != calendarTestDate(2025, time.January, 16) ||
+			changes[1] != calendarTestDate(2025, time.January, 17) {
+			t.Fatalf("keyboard Enter/Space changes = %v, want [2025-01-16 2025-01-17]", changes)
+		}
+	})
 }

@@ -815,7 +815,8 @@ func (component *calendarComp) gridKeyDown(cx *core.Cx, event core.KeyEvent) boo
 	}
 	if event.Key == core.KeyEnter || event.Key == core.KeySpace {
 		if !event.Repeat {
-			component.trySelect(cx, component.view.Peek().focusedDay)
+			day := component.view.Peek().focusedDay
+			component.selectCell(cx, calendarMonthStart(day), day)
 		}
 		return true
 	}

@@ -32,43 +32,77 @@ type minMaxInfo struct {
 	reserved, maxSize, maxPosition, minTrackSize, maxTrackSize point
 }
 
-// win32GeometryPhase tracks the mutually exclusive initialization and full-screen phase.
+// win32GeometryPhase tracks the persistent full-screen physical phase only.
 type win32GeometryPhase uint8
 
 const (
 	win32PhaseIdle win32GeometryPhase = iota
-	win32PhaseInitializing
-	win32PhasePendingMaximized
-	win32PhasePendingFullScreen
 	win32PhaseEnteringFullScreen
 	win32PhaseFullScreen
 	win32PhaseExitingFullScreen
-	win32PhaseExitingReenterFullScreen
-	win32PhasePendingReenterFullScreen
 )
 
 func (p win32GeometryPhase) isFullScreen() bool { return p == win32PhaseFullScreen }
 func (p win32GeometryPhase) fullScreenStyleActive() bool {
 	return p == win32PhaseEnteringFullScreen || p == win32PhaseFullScreen
 }
-func (p win32GeometryPhase) exitingFullScreen() bool {
-	return p == win32PhaseExitingFullScreen || p == win32PhaseExitingReenterFullScreen
-}
-func (p win32GeometryPhase) suppressingCallbacks() bool {
-	return p == win32PhaseInitializing || p == win32PhaseEnteringFullScreen || p.exitingFullScreen()
-}
-func (p win32GeometryPhase) isPending() bool {
-	return p == win32PhasePendingMaximized || p == win32PhasePendingFullScreen || p == win32PhasePendingReenterFullScreen
+func (p win32GeometryPhase) exitingFullScreen() bool { return p == win32PhaseExitingFullScreen }
+func (p win32GeometryPhase) isFullScreenTransition() bool {
+	return p == win32PhaseEnteringFullScreen || p == win32PhaseExitingFullScreen
 }
 
-func win32InitialPendingPhase(st platform.WindowState) win32GeometryPhase {
-	if st == platform.WindowStateMaximized {
-		return win32PhasePendingMaximized
+// win32PendingGeometryAction tracks a deferred initial-show or post-exit
+// geometry intent independently of the persistent full-screen phase.
+type win32PendingGeometryAction uint8
+
+const (
+	win32PendingNone win32PendingGeometryAction = iota
+	win32PendingMaximized
+	win32PendingFullScreen
+	win32PendingReenterFullScreen
+)
+
+func win32InitialPendingAction(st platform.WindowState) win32PendingGeometryAction {
+	switch st {
+	case platform.WindowStateMaximized:
+		return win32PendingMaximized
+	case platform.WindowStateFullScreen:
+		return win32PendingFullScreen
+	default:
+		return win32PendingNone
 	}
-	if st == platform.WindowStateFullScreen {
-		return win32PhasePendingFullScreen
+}
+
+// win32GeomInitScope tracks an in-flight NewWindow or first-show Activate
+// initialization sequence so Hide or reentrant teardown can invalidate it
+// independently of the persistent full-screen phase.
+type win32GeomInitScope struct {
+	seq    uint64
+	active uint64
+}
+
+func (s *win32GeomInitScope) begin() uint64 {
+	s.seq++
+	s.active = s.seq
+	return s.active
+}
+
+func (s *win32GeomInitScope) end(token uint64) {
+	if token != 0 && s.active == token {
+		s.active = 0
 	}
-	return win32PhaseIdle
+}
+
+func (s *win32GeomInitScope) cancel() {
+	s.active = 0
+}
+
+func (s *win32GeomInitScope) isActive() bool {
+	return s.active != 0
+}
+
+func (s *win32GeomInitScope) matches(token uint64) bool {
+	return token != 0 && s.active == token
 }
 
 type win32SavedRestore struct {

@@ -29,6 +29,16 @@ type appBarData struct {
 	param    uintptr
 }
 
+// win32TitleBarState tracks the overlay title bar state last reported via
+// TitleBarChanged across normal, maximized, and full-screen transitions.
+type win32TitleBarState uint8
+
+const (
+	win32TitleBarNormal win32TitleBarState = iota
+	win32TitleBarMaximized
+	win32TitleBarFullScreen
+)
+
 var _ platform.TitleBarDirectionWindow = (*window)(nil)
 
 func overlayHeight(opts platform.WindowOptions) float32 {
@@ -82,12 +92,22 @@ func (w *window) NativeControlBounds() (left, right platform.Rect) { return }
 func (w *window) PlaceControls(left, right platform.Rect)          {}
 func (w *window) BeginMove()                                       {} // HTCAPTION starts the native move.
 
-func (w *window) reportTitleBarMaximized() bool {
-	if !w.overlay() || w.closed || w.geomPhase.suppressingCallbacks() {
+func (w *window) currentTitleBarState() win32TitleBarState {
+	if w.geomPhase.isFullScreen() {
+		return win32TitleBarFullScreen
+	}
+	if w.Maximized() {
+		return win32TitleBarMaximized
+	}
+	return win32TitleBarNormal
+}
+
+func (w *window) reportTitleBarState() bool {
+	if !w.overlay() || w.closed || !w.canEmitGeometryCallback() {
 		return false
 	}
-	if maximized := w.Maximized(); maximized != w.titleBarMaximized {
-		w.titleBarMaximized = maximized
+	if cur := w.currentTitleBarState(); cur != w.reportedTitleBar {
+		w.reportedTitleBar = cur
 		if w.ready {
 			w.p.enterUI()
 			w.h.TitleBarChanged()

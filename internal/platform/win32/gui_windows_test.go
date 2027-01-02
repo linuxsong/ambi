@@ -1360,7 +1360,7 @@ func TestWin32DPIChangeWithoutSize(t *testing.T) {
 			t.Fatalf("state %v changed restore size to %v x %v", state, width, height)
 		}
 	}
-	for _, phase := range []win32GeometryPhase{win32PhaseEnteringFullScreen, win32PhaseExitingFullScreen, win32PhasePendingReenterFullScreen} {
+	for _, phase := range []win32GeometryPhase{win32PhaseEnteringFullScreen, win32PhaseFullScreen, win32PhaseExitingFullScreen} {
 		w.geomPhase = phase
 		w.updateNormalSizeAfterDPI(client, platform.WindowStateNormal)
 		if width, height := w.NormalSize(); width != 300 || height != 180 {
@@ -1368,6 +1368,20 @@ func TestWin32DPIChangeWithoutSize(t *testing.T) {
 		}
 	}
 	w.geomPhase = win32PhaseIdle
+	for _, pending := range []win32PendingGeometryAction{win32PendingMaximized, win32PendingFullScreen, win32PendingReenterFullScreen} {
+		w.pendingGeom = pending
+		w.updateNormalSizeAfterDPI(client, platform.WindowStateNormal)
+		if width, height := w.NormalSize(); width != 300 || height != 180 {
+			t.Fatalf("pending action %v changed restore size to %v x %v", pending, width, height)
+		}
+	}
+	w.pendingGeom = win32PendingNone
+	tok := w.geomInit.begin()
+	w.updateNormalSizeAfterDPI(client, platform.WindowStateNormal)
+	if width, height := w.NormalSize(); width != 300 || height != 180 {
+		t.Fatalf("active geomInit changed restore size to %v x %v", width, height)
+	}
+	w.geomInit.end(tok)
 	w.updateNormalSizeAfterDPI(client, platform.WindowStateNormal)
 	width, height := w.NormalSize()
 	if width != 200 || height != 120 {

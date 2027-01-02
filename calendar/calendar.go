@@ -269,35 +269,35 @@ func (element *CalendarElement) Element() core.Element {
 		readOnly:             element.readOnly,
 		disabled:             element.disabled,
 	}
-	return core.Func(func(cx *core.Cx) core.Element {
+	return applyShellIdentity(core.Func(func(cx *core.Cx) core.Element {
 		environment := core.ReadEnvironment(cx, clockEnvKey)
-		initialToday := environment.today
-		if initialToday.IsZero() {
-			initialToday = DateFromTime(sampleClockNow(environment.now))
-		}
-		requestedDay := calendarRequestedDay(props, initialToday)
-		mounted := core.MountWith(props, func(initContext *core.InitContext, source core.ReadSource[calendarProps]) *calendarComp {
+		firstWeekday := resolveFirstWeekday(cx, props)
+		return core.MountWith(props, func(initContext *core.InitContext, source core.ReadSource[calendarProps]) *calendarComp {
+			initialToday := environment.today
+			if initialToday.IsZero() {
+				initialToday = DateFromTime(sampleClockNow(environment.now))
+			}
+			requestedDay := calendarRequestedDay(props, initialToday)
 			component := &calendarComp{
-				props:         source,
-				focusedDay:    core.NewState(calendarEntryDay(props, requestedDay)),
-				mode:          core.NewState(calendarModeGrid),
-				yearCursor:    core.NewState(0),
-				activeDayRef:  core.NewRef(),
-				gridRef:       core.NewRef(),
-				previousRef:   core.NewRef(),
+				props: source,
+				view: core.NewState(calendarView{
+					focusedDay:   calendarEntryDay(props, requestedDay),
+					mode:         calendarModeGrid,
+					minimum:      props.minimum,
+					maximum:      props.maximum,
+					firstWeekday: firstWeekday,
+				}),
+				adoptedValue:  props.value,
+				hostRef:       core.NewRef(),
 				monthRef:      core.NewRef(),
-				nextRef:       core.NewRef(),
-				yearListRef:   core.NewRef(),
 				activeYearRef: core.NewRef(),
 				yearScroll:    core.NewScrollController(),
-				observed:      calendarObservation{value: props.value, minimum: props.minimum, maximum: props.maximum},
 				staticToday:   initialToday,
 			}
 			core.Effect(initContext, component.synchronize)
 			return component
 		})
-		return applyShellIdentity(mounted, props.common.ident)
-	})
+	}), props.common.ident)
 }
 
 type calendarMode uint8
@@ -307,48 +307,67 @@ const (
 	calendarModeYears
 )
 
-type calendarFocusRequest uint8
+type calendarView struct {
+	focusedDay   Date
+	mode         calendarMode
+	yearCursor   int
+	minimum      Date
+	maximum      Date
+	firstWeekday time.Weekday
+}
 
-const (
-	calendarFocusNone calendarFocusRequest = iota
-	calendarFocusGrid
-	calendarFocusYears
-	calendarFocusMonth
-)
+type calendarHostKey struct {
+	mode         calendarMode
+	inverted     bool
+	focusedDay   Date
+	firstWeekday time.Weekday
+}
 
-type calendarFocusDomain uint8
+func (view calendarView) inverted() bool {
+	return calendarInvertedBounds(view.minimum, view.maximum)
+}
 
-const (
-	calendarFocusDomainNone calendarFocusDomain = iota
-	calendarFocusDomainGrid
-	calendarFocusDomainYears
-	calendarFocusDomainHeader
-)
+func (view calendarView) hostKey() calendarHostKey {
+	if view.mode == calendarModeYears {
+		return calendarHostKey{mode: calendarModeYears}
+	}
+	if view.inverted() {
+		return calendarHostKey{mode: calendarModeGrid, inverted: true}
+	}
+	return calendarHostKey{
+		mode:         calendarModeGrid,
+		focusedDay:   view.focusedDay,
+		firstWeekday: view.firstWeekday,
+	}
+}
 
-type calendarObservation struct {
-	value   Date
-	minimum Date
-	maximum Date
+func (view calendarView) yearBounds() gregorian.YearBounds {
+	return calendarYearBounds(view.minimum, view.maximum, view.focusedDay)
+}
+
+func (view calendarView) yearIndex() int {
+	return view.yearCursor - view.yearBounds().Min
+}
+
+func calendarYearIndexChanged(previous, next calendarView) bool {
+	if next.mode != calendarModeYears {
+		return false
+	}
+	if previous.mode != calendarModeYears {
+		return true
+	}
+	return previous.yearCursor != next.yearCursor || previous.yearIndex() != next.yearIndex()
 }
 
 type calendarComp struct {
 	props         core.ReadSource[calendarProps]
-	focusedDay    *core.State[Date]
-	mode          *core.State[calendarMode]
-	yearCursor    *core.State[int]
+	view          *core.State[calendarView]
+	adoptedValue  Date
 	boundaryKey   core.Keystroke
-	activeDayRef  *core.Ref
-	gridRef       *core.Ref
-	previousRef   *core.Ref
+	hostRef       *core.Ref
 	monthRef      *core.Ref
-	nextRef       *core.Ref
-	yearListRef   *core.Ref
 	activeYearRef *core.Ref
 	yearScroll    *core.ScrollController
-	focusRequest  calendarFocusRequest
-	focusDomain   calendarFocusDomain
-	yearScrollReq bool
-	observed      calendarObservation
 	staticToday   Date
 }
 
@@ -382,7 +401,11 @@ func privateYearKey(year int) string {
 	value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9
 	value = (value ^ (value >> 27)) * 0x94d049bb133111eb
 	value ^= value >> 31
-	return strconv.FormatUint(value, 16)
+	var encoded [16]byte
+	for index := range encoded {
+		encoded[index] = 'a' + byte((value>>(index*4))&0xf)
+	}
+	return string(encoded[:])
 }
 
 func calendarRequestedDay(props calendarProps, today Date) Date {
@@ -520,23 +543,11 @@ func calendarGridDate(month Date, firstWeekday time.Weekday, week, column int) D
 	return month.AddDays(week*7 + column - offset)
 }
 
-func calendarYearBounds(props calendarProps, focusedDay Date) gregorian.YearBounds {
-	if calendarInvertedBounds(props.minimum, props.maximum) {
+func calendarYearBounds(minimum, maximum, focusedDay Date) gregorian.YearBounds {
+	if calendarInvertedBounds(minimum, maximum) {
 		return gregorian.YearBounds{Min: 1, Max: 0}
 	}
-	return gregorian.ResolveYearBounds(props.minimum.Year(), props.maximum.Year(), focusedDay.Year())
-}
-
-func calendarObservationMatches(props calendarProps, observed calendarObservation) bool {
-	return props.value == observed.value && props.minimum == observed.minimum && props.maximum == observed.maximum
-}
-
-func (component *calendarComp) today(cx *core.Cx) Date {
-	environment := core.ReadEnvironment(cx, clockEnvKey)
-	if !environment.today.IsZero() {
-		return environment.today
-	}
-	return component.staticToday
+	return gregorian.ResolveYearBounds(minimum.Year(), maximum.Year(), focusedDay.Year())
 }
 
 func calendarEntryDay(props calendarProps, requested Date) Date {
@@ -555,121 +566,105 @@ func calendarEntryDay(props calendarProps, requested Date) Date {
 	))
 }
 
+func resolveLocale(cx *core.Cx, props calendarProps) core.Locale {
+	if props.locale != nil {
+		return *props.locale
+	}
+	return cx.Locale()
+}
+
+func resolveFirstWeekday(cx *core.Cx, props calendarProps) time.Weekday {
+	if props.firstWeekday != nil {
+		return *props.firstWeekday
+	}
+	return resolveLocale(cx, props).ResolvedFirstWeekday()
+}
+
 func nodeMatchesRef(focused core.NodeID, ref *core.Ref) bool {
 	id := ref.NodeID()
 	return focused.Valid() && id.Valid() && focused == id
 }
 
-func calendarExternalProjection(
+func calendarAdoptedView(
 	props calendarProps,
-	observed calendarObservation,
-	focusedDay Date,
-	mode calendarMode,
-	yearCursor int,
+	adoptedValue Date,
+	previous calendarView,
 	today Date,
-) (Date, calendarMode, int) {
-	if props.value != observed.value {
-		focusedDay = calendarClampDay(calendarRequestedDay(props, today), props.minimum, props.maximum)
-		return focusedDay, calendarModeGrid, 0
+	firstWeekday time.Weekday,
+) (calendarView, bool) {
+	valueChanged := props.value != adoptedValue
+	boundsChanged := props.minimum != previous.minimum || props.maximum != previous.maximum
+	weekdayChanged := firstWeekday != previous.firstWeekday
+	if !valueChanged && !boundsChanged && !weekdayChanged {
+		return previous, false
 	}
-	focusedDay = calendarClampDay(focusedDay, props.minimum, props.maximum)
-	if calendarInvertedBounds(props.minimum, props.maximum) {
-		return focusedDay, calendarModeGrid, 0
+	next := previous
+	next.minimum = props.minimum
+	next.maximum = props.maximum
+	next.firstWeekday = firstWeekday
+	if valueChanged {
+		next.focusedDay = calendarClampDay(calendarRequestedDay(props, today), props.minimum, props.maximum)
+		next.mode = calendarModeGrid
+		next.yearCursor = 0
+		return next, next != previous
 	}
-	if mode == calendarModeYears {
-		bounds := calendarYearBounds(props, focusedDay)
-		yearCursor = min(max(yearCursor, bounds.Min), bounds.Max)
+	next.focusedDay = calendarClampDay(previous.focusedDay, props.minimum, props.maximum)
+	if next.inverted() {
+		next.mode = calendarModeGrid
+		next.yearCursor = 0
+		return next, next != previous
 	}
-	return focusedDay, mode, yearCursor
+	if next.mode == calendarModeYears {
+		bounds := next.yearBounds()
+		next.yearCursor = min(max(previous.yearCursor, bounds.Min), bounds.Max)
+	}
+	return next, next != previous
 }
 
-func (component *calendarComp) coordinateExternal(
-	cx *core.Cx,
-	props calendarProps,
-	focusedDay Date,
-	mode calendarMode,
-	yearCursor int,
-	today Date,
-) (Date, calendarMode, int) {
-	valueChanged := props.value != component.observed.value
-	isInverted := calendarInvertedBounds(props.minimum, props.maximum)
-	wasInverted := calendarInvertedBounds(component.observed.minimum, component.observed.maximum)
-	focusedNode := cx.FocusedNode()
-	gridFocused := nodeMatchesRef(focusedNode, component.activeDayRef) || nodeMatchesRef(focusedNode, component.gridRef)
-	yearsFocused := nodeMatchesRef(focusedNode, component.yearListRef)
-	headerFocused := nodeMatchesRef(focusedNode, component.previousRef) || nodeMatchesRef(focusedNode, component.monthRef) ||
-		nodeMatchesRef(focusedNode, component.nextRef)
-	switch {
-	case gridFocused:
-		component.focusDomain = calendarFocusDomainGrid
-	case yearsFocused:
-		component.focusDomain = calendarFocusDomainYears
-	case headerFocused:
-		component.focusDomain = calendarFocusDomainHeader
+func (component *calendarComp) today(cx *core.Cx) Date {
+	environment := core.ReadEnvironment(cx, clockEnvKey)
+	if !environment.today.IsZero() {
+		return environment.today
 	}
-	gridDomainFocused := gridFocused || yearsFocused || component.focusDomain == calendarFocusDomainGrid ||
-		component.focusDomain == calendarFocusDomainYears
-	projectedDay, projectedMode, projectedYearCursor := calendarExternalProjection(
-		props, component.observed, focusedDay, mode, yearCursor, today,
-	)
-	focusChanged := projectedDay != focusedDay
-	yearCursorChanged := projectedYearCursor != yearCursor
-	modeChanged := projectedMode != mode
-	component.observed = calendarObservation{value: props.value, minimum: props.minimum, maximum: props.maximum}
-	if focusChanged {
-		component.focusedDay.Set(projectedDay)
+	return component.staticToday
+}
+
+func (component *calendarComp) transition(cx *core.Cx, next calendarView, force bool) {
+	previous := component.view.Peek()
+	focused := nodeMatchesRef(cx.FocusedNode(), component.hostRef)
+	component.view.Set(next)
+	if force || (focused && previous.hostKey() != next.hostKey()) {
+		component.hostRef.Focus(cx)
 	}
-	if modeChanged {
-		component.mode.Set(projectedMode)
+	if calendarYearIndexChanged(previous, next) {
+		component.yearScroll.ScrollToIndex(cx, next.yearIndex(), core.ScrollOptions{})
 	}
-	if yearCursorChanged {
-		component.yearCursor.Set(projectedYearCursor)
-	}
-	if gridDomainFocused && (valueChanged || focusChanged || isInverted || wasInverted) {
-		component.focusRequest = calendarFocusGrid
-	} else if projectedMode == calendarModeYears && yearsFocused {
-		component.focusRequest = calendarFocusYears
-	}
-	if projectedMode == calendarModeYears && yearCursorChanged {
-		component.yearScrollReq = true
-	}
-	return projectedDay, projectedMode, projectedYearCursor
 }
 
 func (component *calendarComp) synchronize(cx *core.Cx) func() {
 	props := component.props.Get(cx)
-	focusedDay := component.focusedDay.Get(cx)
-	mode := component.mode.Get(cx)
-	yearCursor := component.yearCursor.Get(cx)
-	today := component.today(cx)
-	if !calendarObservationMatches(props, component.observed) {
-		focusedDay, mode, yearCursor = component.coordinateExternal(cx, props, focusedDay, mode, yearCursor, today)
+	previous := component.view.Peek()
+	var today Date
+	if props.value != component.adoptedValue && props.value.IsZero() {
+		today = component.today(cx)
 	}
-	if component.yearScrollReq {
-		if mode == calendarModeYears && !calendarInvertedBounds(props.minimum, props.maximum) {
-			bounds := calendarYearBounds(props, focusedDay)
-			component.yearScroll.ScrollToIndex(cx, yearCursor-bounds.Min, core.ScrollOptions{})
-		}
-		component.yearScrollReq = false
+	firstWeekday := resolveFirstWeekday(cx, props)
+	next, changed := calendarAdoptedView(props, component.adoptedValue, previous, today, firstWeekday)
+	component.adoptedValue = props.value
+	if changed {
+		component.transition(cx, next, false)
 	}
-	switch component.focusRequest {
-	case calendarFocusNone:
-	case calendarFocusGrid:
-		component.focusDomain = calendarFocusDomainGrid
-		if calendarInvertedBounds(props.minimum, props.maximum) {
-			component.gridRef.Focus(cx)
-		} else {
-			component.activeDayRef.Focus(cx)
-		}
-	case calendarFocusYears:
-		component.focusDomain = calendarFocusDomainYears
-		component.yearListRef.Focus(cx)
-	case calendarFocusMonth:
-		component.focusDomain = calendarFocusDomainHeader
-		component.monthRef.Focus(cx)
-	}
-	component.focusRequest = calendarFocusNone
 	return nil
+}
+
+func (component *calendarComp) hasPendingAdoption(cx *core.Cx, current calendarView) bool {
+	props := component.props.Peek()
+	if props.value != component.adoptedValue ||
+		props.minimum != current.minimum ||
+		props.maximum != current.maximum {
+		return true
+	}
+	return resolveFirstWeekday(cx, props) != current.firstWeekday
 }
 
 func (component *calendarComp) reportVisibleMonth(cx *core.Cx, previous, next Date) {
@@ -683,69 +678,114 @@ func (component *calendarComp) reportVisibleMonth(cx *core.Cx, previous, next Da
 	}
 }
 
-func (component *calendarComp) focusDate(cx *core.Cx, day Date, userNavigation bool) {
-	previous := component.focusedDay.Peek()
-	component.focusDomain = calendarFocusDomainGrid
-	if previous == day {
-		component.boundaryKey = core.Keystroke{}
+func (component *calendarComp) focusCell(cx *core.Cx, day Date) {
+	previous := component.view.Peek()
+	component.boundaryKey = core.Keystroke{}
+	next := previous
+	next.focusedDay = day
+	crossMonth := calendarMonthStart(previous.focusedDay) != calendarMonthStart(day)
+	pending := component.hasPendingAdoption(cx, previous)
+	if next != previous {
+		component.transition(cx, next, crossMonth || pending)
+		if !pending {
+			component.reportVisibleMonth(cx, previous.focusedDay, day)
+		}
+		return
+	}
+	if pending {
+		component.hostRef.Focus(cx)
+	}
+}
+
+func (component *calendarComp) selectCell(cx *core.Cx, day Date) {
+	previous := component.view.Peek()
+	component.boundaryKey = core.Keystroke{}
+	next := previous
+	next.focusedDay = day
+	if next != previous {
+		crossMonth := calendarMonthStart(previous.focusedDay) != calendarMonthStart(day)
+		component.transition(cx, next, crossMonth)
+		component.reportVisibleMonth(cx, previous.focusedDay, day)
+	}
+	component.trySelect(cx, day)
+}
+
+func (component *calendarComp) stepMonth(cx *core.Cx, navigation calendarNavigation, rightToLeft bool) {
+	previous := component.view.Peek()
+	if previous.inverted() || component.props.Peek().disabled {
+		return
+	}
+	target, _ := calendarNavigationTarget(
+		previous.focusedDay, navigation, previous.firstWeekday, rightToLeft, previous.minimum, previous.maximum,
+	)
+	if target == previous.focusedDay {
 		return
 	}
 	component.boundaryKey = core.Keystroke{}
-	if calendarMonthStart(previous) != calendarMonthStart(day) {
-		component.focusRequest = calendarFocusGrid
+	next := previous
+	next.focusedDay = target
+	if next.mode == calendarModeYears {
+		bounds := next.yearBounds()
+		next.yearCursor = min(max(target.Year(), bounds.Min), bounds.Max)
 	}
-	component.focusedDay.Set(day)
-	if userNavigation {
-		component.reportVisibleMonth(cx, previous, day)
-	}
+	component.transition(cx, next, false)
+	component.reportVisibleMonth(cx, previous.focusedDay, target)
 }
 
-func (component *calendarComp) noteFocus(domain calendarFocusDomain) {
-	component.focusDomain = domain
-}
-
-func (component *calendarComp) noteBlur(cx *core.Cx) {
-	focusedNode := cx.FocusedNode()
-	for _, ref := range []*core.Ref{
-		component.activeDayRef, component.gridRef, component.yearListRef,
-		component.previousRef, component.monthRef, component.nextRef,
-	} {
-		if nodeMatchesRef(focusedNode, ref) {
-			return
-		}
-	}
-	component.focusDomain = calendarFocusDomainNone
-}
-
-func (component *calendarComp) applyNavigation(cx *core.Cx, previous, target Date, boundary int, moveFocus bool) {
-	if target != previous {
-		component.boundaryKey = core.Keystroke{}
-		component.focusedDay.Set(target)
-		component.reportVisibleMonth(cx, previous, target)
-		if moveFocus {
-			component.focusRequest = calendarFocusGrid
-		}
+func (component *calendarComp) toggleYearMode(cx *core.Cx) {
+	previous := component.view.Peek()
+	if previous.inverted() || component.props.Peek().disabled {
 		return
 	}
-	if moveFocus && boundary != 0 {
-		component.announceBoundary(cx, boundary)
+	next := previous
+	if previous.mode == calendarModeYears {
+		next.mode = calendarModeGrid
+		next.yearCursor = 0
+		component.transition(cx, next, false)
+		return
 	}
-}
-
-func (component *calendarComp) navigate(cx *core.Cx, navigation calendarNavigation, firstWeekday time.Weekday, rightToLeft bool, moveFocus bool) {
-	props := component.props.Peek()
-	previous := component.focusedDay.Peek()
-	target, boundary := calendarNavigationTarget(previous, navigation, firstWeekday, rightToLeft, props.minimum, props.maximum)
-	component.applyNavigation(cx, previous, target, boundary, moveFocus)
+	bounds := previous.yearBounds()
+	next.mode = calendarModeYears
+	next.yearCursor = min(max(previous.focusedDay.Year(), bounds.Min), bounds.Max)
+	component.transition(cx, next, true)
 }
 
 func (component *calendarComp) announceBoundary(cx *core.Cx, boundary int) {
-	strings := readStrings(cx)
-	text := strings.calendarEarliestSelectable
+	stringSet := readStrings(cx)
+	text := stringSet.calendarEarliestSelectable
 	if boundary > 0 {
-		text = strings.calendarLatestSelectable
+		text = stringSet.calendarLatestSelectable
 	}
 	cx.Announce(text, core.LivePolite)
+}
+
+func calendarGridNavigationForEvent(event core.KeyEvent) (calendarNavigation, bool) {
+	switch event.Key {
+	case core.KeyLeft:
+		return calendarNavigateLeft, true
+	case core.KeyRight:
+		return calendarNavigateRight, true
+	case core.KeyUp:
+		return calendarNavigateUp, true
+	case core.KeyDown:
+		return calendarNavigateDown, true
+	case core.KeyPageUp:
+		if event.Modifiers == core.ModifierShift {
+			return calendarNavigatePreviousYear, true
+		}
+		return calendarNavigatePreviousMonth, true
+	case core.KeyPageDown:
+		if event.Modifiers == core.ModifierShift {
+			return calendarNavigateNextYear, true
+		}
+		return calendarNavigateNextMonth, true
+	case core.KeyHome:
+		return calendarNavigateHome, true
+	case core.KeyEnd:
+		return calendarNavigateEnd, true
+	default:
+		return 0, false
+	}
 }
 
 func (component *calendarComp) gridKeyDown(cx *core.Cx, event core.KeyEvent) bool {
@@ -755,53 +795,34 @@ func (component *calendarComp) gridKeyDown(cx *core.Cx, event core.KeyEvent) boo
 	}
 	if event.Key == core.KeyEnter || event.Key == core.KeySpace {
 		if !event.Repeat {
-			component.trySelect(cx, component.focusedDay.Peek())
+			component.trySelect(cx, component.view.Peek().focusedDay)
 		}
 		return true
 	}
-	var navigation calendarNavigation
-	switch event.Key {
-	case core.KeyLeft:
-		navigation = calendarNavigateLeft
-	case core.KeyRight:
-		navigation = calendarNavigateRight
-	case core.KeyUp:
-		navigation = calendarNavigateUp
-	case core.KeyDown:
-		navigation = calendarNavigateDown
-	case core.KeyPageUp:
-		if event.Modifiers == core.ModifierShift {
-			navigation = calendarNavigatePreviousYear
-		} else {
-			navigation = calendarNavigatePreviousMonth
-		}
-	case core.KeyPageDown:
-		if event.Modifiers == core.ModifierShift {
-			navigation = calendarNavigateNextYear
-		} else {
-			navigation = calendarNavigateNextMonth
-		}
-	case core.KeyHome:
-		navigation = calendarNavigateHome
-	case core.KeyEnd:
-		navigation = calendarNavigateEnd
-	default:
+	navigation, ok := calendarGridNavigationForEvent(event)
+	if !ok {
 		return false
 	}
-	props := component.props.Peek()
-	previous := component.focusedDay.Peek()
-	firstWeekday := component.effectiveFirstWeekday(cx, props)
+	previous := component.view.Peek()
 	rightToLeft := cx.LayoutDirection() == core.LayoutDirectionRightToLeft
-	target, boundary := calendarNavigationTarget(previous, navigation, firstWeekday, rightToLeft, props.minimum, props.maximum)
-	if target == previous && boundary != 0 && !calendarInvertedBounds(props.minimum, props.maximum) {
-		keystroke := event.Keystroke()
-		if !event.Repeat || component.boundaryKey != keystroke {
-			component.applyNavigation(cx, previous, target, boundary, true)
-			component.boundaryKey = keystroke
-		}
+	target, boundary := calendarNavigationTarget(
+		previous.focusedDay, navigation, previous.firstWeekday, rightToLeft, previous.minimum, previous.maximum,
+	)
+	if target != previous.focusedDay {
+		component.boundaryKey = core.Keystroke{}
+		next := previous
+		next.focusedDay = target
+		component.transition(cx, next, true)
+		component.reportVisibleMonth(cx, previous.focusedDay, target)
 		return true
 	}
-	component.applyNavigation(cx, previous, target, boundary, true)
+	if boundary != 0 && !previous.inverted() {
+		keystroke := event.Keystroke()
+		if !event.Repeat || component.boundaryKey != keystroke {
+			component.announceBoundary(cx, boundary)
+			component.boundaryKey = keystroke
+		}
+	}
 	return true
 }
 
@@ -822,61 +843,37 @@ func (component *calendarComp) trySelect(cx *core.Cx, day Date) bool {
 	return true
 }
 
-func (component *calendarComp) effectiveLocale(cx *core.Cx, props calendarProps) core.Locale {
-	if props.locale != nil {
-		return *props.locale
-	}
-	return cx.Locale()
-}
-
-func (component *calendarComp) effectiveFirstWeekday(cx *core.Cx, props calendarProps) time.Weekday {
-	if props.firstWeekday != nil {
-		return *props.firstWeekday
-	}
-	return component.effectiveLocale(cx, props).ResolvedFirstWeekday()
-}
-
 func (component *calendarComp) Build(cx *core.Cx) core.Element {
 	props := component.props.Get(cx)
-	focusedDay := component.focusedDay.Get(cx)
-	mode := component.mode.Get(cx)
-	yearCursor := component.yearCursor.Get(cx)
-	if !calendarObservationMatches(props, component.observed) {
-		focusedDay, mode, yearCursor = calendarExternalProjection(
-			props, component.observed, focusedDay, mode, yearCursor, component.today(cx),
-		)
-	} else if calendarInvertedBounds(props.minimum, props.maximum) {
-		mode = calendarModeGrid
-	}
-	locale := component.effectiveLocale(cx, props)
+	view := component.view.Get(cx)
+	locale := resolveLocale(cx, props)
 	dates := cldr.DateLocale(locale.RegionalFormat)
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	dayExtent := max(metrics.minHeight, 22)
-	month := calendarMonthStart(focusedDay)
+	month := calendarMonthStart(view.focusedDay)
 	monthTitle := dateformat.FormatDate(month.Year(), month.Month(), 1, month.Weekday(), dates, cldr.MonthYear)
-	firstWeekday := component.effectiveFirstWeekday(cx, props)
 	rightToLeft := cx.LayoutDirection() == core.LayoutDirectionRightToLeft
-	inverted := calendarInvertedBounds(props.minimum, props.maximum)
+	inverted := view.inverted()
 
-	previousTarget, _ := calendarNavigationTarget(focusedDay, calendarNavigatePreviousMonth, firstWeekday, rightToLeft, props.minimum, props.maximum)
-	nextTarget, _ := calendarNavigationTarget(focusedDay, calendarNavigateNextMonth, firstWeekday, rightToLeft, props.minimum, props.maximum)
-	previousDisabled := inverted || calendarMonthStart(previousTarget) == calendarMonthStart(focusedDay)
-	nextDisabled := inverted || calendarMonthStart(nextTarget) == calendarMonthStart(focusedDay)
+	previousTarget, _ := calendarNavigationTarget(view.focusedDay, calendarNavigatePreviousMonth, view.firstWeekday, rightToLeft, view.minimum, view.maximum)
+	nextTarget, _ := calendarNavigationTarget(view.focusedDay, calendarNavigateNextMonth, view.firstWeekday, rightToLeft, view.minimum, view.maximum)
+	previousDisabled := inverted || calendarMonthStart(previousTarget) == month
+	nextDisabled := inverted || calendarMonthStart(nextTarget) == month
 	previousGlyph, nextGlyph := calendarMonthNavigationGlyphs(rightToLeft)
 	var header core.Element = core.Row(
-		component.buildNavigationButton(props, dates.PreviousMonth(), previousGlyph, "previous", component.previousRef, previousDisabled, calendarNavigatePreviousMonth, firstWeekday, rightToLeft, metrics, dayExtent),
+		component.buildNavigationButton(props, dates.PreviousMonth(), previousGlyph, "previous", previousDisabled, calendarNavigatePreviousMonth, rightToLeft, metrics, dayExtent),
 		component.buildMonthButton(props, monthTitle, inverted, metrics, dayExtent),
-		component.buildNavigationButton(props, dates.NextMonth(), nextGlyph, "next", component.nextRef, nextDisabled, calendarNavigateNextMonth, firstWeekday, rightToLeft, metrics, dayExtent),
+		component.buildNavigationButton(props, dates.NextMonth(), nextGlyph, "next", nextDisabled, calendarNavigateNextMonth, rightToLeft, metrics, dayExtent),
 	).Style(core.NewStyle().AlignItems(core.Center).Gap(4).Build())
 	if props.common.ident.id != "" {
 		header = core.WithScopeID(props.common.ident.id, header)
 	}
 
 	var body core.Element
-	if mode == calendarModeYears {
-		body = component.buildYearList(cx, props, focusedDay, yearCursor, dayExtent)
+	if view.mode == calendarModeYears {
+		body = component.buildYearList(cx, props, view, dayExtent)
 	} else {
-		body = component.buildGrid(cx, props, focusedDay, component.today(cx), dates, firstWeekday, metrics, dayExtent)
+		body = component.buildGrid(cx, props, view, component.today(cx), dates, monthTitle, metrics, dayExtent)
 	}
 	root := core.Div(header, body).Disabled(props.disabled)
 	rootStyle := core.NewStyle().Column().AlignItems(core.Stretch).Gap(6).Padding(8).
@@ -899,26 +896,16 @@ func (component *calendarComp) buildNavigationButton(
 	label string,
 	text string,
 	identifier string,
-	ref *core.Ref,
 	disabled bool,
 	navigation calendarNavigation,
-	firstWeekday time.Weekday,
 	rightToLeft bool,
 	metrics controlMetrics,
 	extent float32,
 ) core.Element {
-	button := core.Div(core.Text(text)).Ref(ref).Focusable(!props.disabled).BlockActivation(disabled).
-		OnFocus(func(*core.Cx) { component.noteFocus(calendarFocusDomainHeader) }).OnBlur(component.noteBlur)
+	button := core.Div(core.Text(text)).Focusable(!props.disabled).BlockActivation(disabled)
 	if !disabled {
 		button.OnClick(func(clickContext *core.Cx) {
-			component.navigate(clickContext, navigation, firstWeekday, rightToLeft, false)
-			if component.mode.Peek() == calendarModeYears {
-				latestProps := component.props.Peek()
-				latestDay := component.focusedDay.Peek()
-				bounds := calendarYearBounds(latestProps, latestDay)
-				component.yearCursor.Set(min(max(latestDay.Year(), bounds.Min), bounds.Max))
-				component.yearScrollReq = true
-			}
+			component.stepMonth(clickContext, navigation, rightToLeft)
 		})
 	}
 	style := core.NewStyle().Row().AlignItems(core.Center).JustifyContent(core.Center).
@@ -939,8 +926,7 @@ func (component *calendarComp) buildNavigationButton(
 }
 
 func (component *calendarComp) buildMonthButton(props calendarProps, title string, disabled bool, metrics controlMetrics, extent float32) core.Element {
-	button := core.Div(core.Text(title)).Ref(component.monthRef).Focusable(!props.disabled).BlockActivation(disabled).
-		OnFocus(func(*core.Cx) { component.noteFocus(calendarFocusDomainHeader) }).OnBlur(component.noteBlur)
+	button := core.Div(core.Text(title)).Ref(component.monthRef).Focusable(!props.disabled).BlockActivation(disabled)
 	style := core.NewStyle().Row().Grow(1).AlignItems(core.Center).JustifyContent(core.Center).
 		Height(extent).Radius(metrics.radius).FontSize(metrics.fontSize).Bold().
 		FocusFunc(func(style *core.StyleBuilder) { style.Background(core.ColorSelection) })
@@ -948,24 +934,9 @@ func (component *calendarComp) buildMonthButton(props calendarProps, title strin
 		style.Opacity(0.45).Cursor(core.CursorDefault)
 	} else {
 		style.Cursor(core.CursorPointer).HoverFunc(func(style *core.StyleBuilder) { style.Background(core.ColorSurfaceHover) })
+		button.OnClick(component.toggleYearMode)
 	}
 	button.Style(style.Build())
-	if !disabled {
-		button.OnClick(func(cx *core.Cx) {
-			latestProps := component.props.Peek()
-			latestFocusedDay := component.focusedDay.Peek()
-			if component.mode.Peek() == calendarModeYears {
-				component.mode.Set(calendarModeGrid)
-				component.yearCursor.Set(0)
-				return
-			}
-			bounds := calendarYearBounds(latestProps, latestFocusedDay)
-			component.yearCursor.Set(min(max(latestFocusedDay.Year(), bounds.Min), bounds.Max))
-			component.mode.Set(calendarModeYears)
-			component.yearScrollReq = true
-			component.focusRequest = calendarFocusYears
-		})
-	}
 	if props.common.ident.id != "" {
 		button.ID("month")
 	}
@@ -973,21 +944,21 @@ func (component *calendarComp) buildMonthButton(props calendarProps, title strin
 	return core.WithSemantics(semantics.Build(), button)
 }
 
-func (component *calendarComp) gridDescription(props calendarProps, dates cldr.DateData, stringSet *stringSetData) string {
-	if calendarInvertedBounds(props.minimum, props.maximum) {
+func (component *calendarComp) gridDescription(minimum, maximum Date, dates cldr.DateData, stringSet *stringSetData) string {
+	if calendarInvertedBounds(minimum, maximum) {
 		return stringSet.calendarNoSelectableDates
 	}
 	format := func(day Date) string {
 		return dateformat.FormatDate(day.Year(), day.Month(), day.Day(), day.Weekday(), dates, cldr.FullDate)
 	}
 	switch {
-	case !props.minimum.IsZero() && !props.maximum.IsZero():
-		description := strings.ReplaceAll(stringSet.calendarSelectableRange, "{min}", format(props.minimum))
-		return strings.ReplaceAll(description, "{max}", format(props.maximum))
-	case !props.minimum.IsZero():
-		return strings.ReplaceAll(stringSet.calendarSelectableFrom, "{min}", format(props.minimum))
-	case !props.maximum.IsZero():
-		return strings.ReplaceAll(stringSet.calendarSelectableUntil, "{max}", format(props.maximum))
+	case !minimum.IsZero() && !maximum.IsZero():
+		description := strings.ReplaceAll(stringSet.calendarSelectableRange, "{min}", format(minimum))
+		return strings.ReplaceAll(description, "{max}", format(maximum))
+	case !minimum.IsZero():
+		return strings.ReplaceAll(stringSet.calendarSelectableFrom, "{min}", format(minimum))
+	case !maximum.IsZero():
+		return strings.ReplaceAll(stringSet.calendarSelectableUntil, "{max}", format(maximum))
 	default:
 		return ""
 	}
@@ -996,19 +967,19 @@ func (component *calendarComp) gridDescription(props calendarProps, dates cldr.D
 func (component *calendarComp) buildGrid(
 	cx *core.Cx,
 	props calendarProps,
-	focusedDay Date,
+	view calendarView,
 	today Date,
 	dates cldr.DateData,
-	firstWeekday time.Weekday,
+	monthTitle string,
 	metrics controlMetrics,
 	extent float32,
 ) core.Element {
-	strings := readStrings(cx)
-	month := calendarMonthStart(focusedDay)
+	stringSet := readStrings(cx)
+	month := calendarMonthStart(view.focusedDay)
 	rows := make([]core.Element, 0, 7)
 	headers := make([]core.Element, 7)
 	for column := range 7 {
-		weekday := time.Weekday((int(firstWeekday) + column) % 7)
+		weekday := time.Weekday((int(view.firstWeekday) + column) % 7)
 		header := core.Div(core.Text(dates.WeekdayName(weekday, cldr.Narrow, false))).
 			Style(core.NewStyle().Row().Width(extent + 4).Height(extent).AlignItems(core.Center).
 				JustifyContent(core.Center).TextColor(core.ColorTextMuted).FontSize(metrics.fontSize).Build())
@@ -1021,12 +992,12 @@ func (component *calendarComp) buildGrid(
 		core.NewSemantics().Role(core.RoleRow).RowIndex(0).Build(),
 		core.Row(headers...),
 	))
-	inverted := calendarInvertedBounds(props.minimum, props.maximum)
+	inverted := view.inverted()
 	for week := range 6 {
 		cells := make([]core.Element, 7)
 		for column := range 7 {
-			day := calendarGridDate(month, firstWeekday, week, column)
-			cell := component.buildDayCell(cx, props, day, focusedDay, today, dates, week, column, inverted, metrics, extent)
+			day := calendarGridDate(month, view.firstWeekday, week, column)
+			cell := component.buildDayCell(cx, props, view, day, today, dates, week, column, inverted, metrics, extent)
 			if props.common.ident.id != "" {
 				cell = core.WithScopeID("grid", cell)
 			}
@@ -1037,21 +1008,22 @@ func (component *calendarComp) buildGrid(
 			core.Row(cells...),
 		))
 	}
-	grid := core.Div(rows...).Ref(component.gridRef).Focusable(inverted && !props.disabled).
-		OnFocus(func(*core.Cx) { component.noteFocus(calendarFocusDomainGrid) }).OnBlur(component.noteBlur).
+	grid := core.Div(rows...).Focusable(inverted && !props.disabled).
 		Style(core.NewStyle().Column().AlignItems(core.Stretch).Build())
+	if inverted {
+		grid.Ref(component.hostRef)
+	}
 	if props.common.ident.id != "" {
 		grid.ID("grid")
 	}
-	monthTitle := dateformat.FormatDate(month.Year(), month.Month(), 1, month.Weekday(), dates, cldr.MonthYear)
 	semantics := core.NewSemantics().Role(core.RoleGrid).Label(monthTitle).
-		Description(component.gridDescription(props, dates, strings)).RowCount(7).ColumnCount(7)
+		Description(component.gridDescription(view.minimum, view.maximum, dates, stringSet)).RowCount(7).ColumnCount(7)
 	gridElement := core.WithSemantics(semantics.Build(), grid)
 	roving := core.RovingGroup(core.RovingOptions{
 		Orientation: core.RovingBoth,
 		Boundary:    core.RovingStop,
 		HomeEnd:     core.RovingHomeEndDisabled,
-		ActiveRef:   component.activeDayRef,
+		ActiveRef:   component.hostRef,
 	}, core.OnKeyDown(component.gridKeyDown, gridElement))
 	if props.common.ident.id != "" {
 		return core.WithScopeID(props.common.ident.id, roving)
@@ -1062,8 +1034,8 @@ func (component *calendarComp) buildGrid(
 func (component *calendarComp) buildDayCell(
 	cx *core.Cx,
 	props calendarProps,
+	view calendarView,
 	day Date,
-	focusedDay Date,
 	today Date,
 	dates cldr.DateData,
 	week int,
@@ -1082,19 +1054,16 @@ func (component *calendarComp) buildDayCell(
 		}
 		return core.WithSemantics(semantics.Build(), blank)
 	}
-	fits := calendarFitsDay(day, props.minimum, props.maximum)
+	fits := calendarFitsDay(day, view.minimum, view.maximum)
 	disabled := inverted || !fits
-	unavailable := false
-	if fits {
-		unavailable = props.unavailable != nil && props.unavailable(day)
-	}
+	unavailable := fits && props.unavailable != nil && props.unavailable(day)
 	state := DayState{
 		Selected:     day == props.value,
-		Focused:      day == focusedDay,
+		Focused:      day == view.focusedDay,
 		Today:        day == today,
 		Disabled:     disabled,
 		Unavailable:  unavailable,
-		OutsideMonth: day.Month() != focusedDay.Month() || day.Year() != focusedDay.Year(),
+		OutsideMonth: day.Month() != view.focusedDay.Month() || day.Year() != view.focusedDay.Year(),
 	}
 	var content core.Element
 	if props.dayContent != nil {
@@ -1107,18 +1076,21 @@ func (component *calendarComp) buildDayCell(
 		Style(component.dayCellStyle(state, metrics, extent))
 	if fits {
 		cell.OnFocus(func(focusContext *core.Cx) {
-			if !focusContext.FocusVisible() && calendarMonthStart(component.focusedDay.Peek()) != calendarMonthStart(day) {
-				component.noteFocus(calendarFocusDomainGrid)
-				return
-			}
-			component.focusDate(focusContext, day, calendarObservationMatches(props, component.observed))
-		}).OnBlur(func(blurContext *core.Cx) {
+			component.focusCell(focusContext, day)
+		}).OnBlur(func(*core.Cx) {
 			component.boundaryKey = core.Keystroke{}
-			component.noteBlur(blurContext)
 		})
 	}
-	if day == focusedDay && fits {
-		cell.Ref(component.activeDayRef)
+	if fits && !props.disabled && state.OutsideMonth {
+		cell.OnPointer(func(pointerContext *core.Cx, event core.PointerEvent) bool {
+			if event.Phase == core.PointerDown && event.Primary && event.Button == core.PointerButtonPrimary {
+				component.hostRef.Focus(pointerContext)
+			}
+			return false
+		})
+	}
+	if day == view.focusedDay && fits {
+		cell.Ref(component.hostRef)
 	}
 	if props.common.ident.id != "" {
 		if props.common.ident.private {
@@ -1142,8 +1114,7 @@ func (component *calendarComp) buildDayCell(
 	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if canSelect {
 		cell.OnClick(func(clickContext *core.Cx) {
-			component.focusDate(clickContext, day, true)
-			component.trySelect(clickContext, day)
+			component.selectCell(clickContext, day)
 		})
 		semantics.OnActivate(func(actionContext *core.Cx) {
 			component.trySelect(actionContext, day)
@@ -1178,16 +1149,14 @@ func (component *calendarComp) dayCellStyle(state DayState, metrics controlMetri
 	return style.Build()
 }
 
-func (component *calendarComp) buildYearList(cx *core.Cx, props calendarProps, focusedDay Date, yearCursor int, extent float32) core.Element {
-	bounds := calendarYearBounds(props, focusedDay)
-	controller := component.yearScroll
+func (component *calendarComp) buildYearList(cx *core.Cx, props calendarProps, view calendarView, extent float32) core.Element {
+	bounds := view.yearBounds()
 	list := core.VirtualScroll(core.VirtualScrollSpec{
-		Controller:  controller,
-		PinFocused:  true,
+		Controller:  component.yearScroll,
 		ItemCount:   bounds.Len(),
 		ItemExtent:  extent,
 		Overscan:    2,
-		DataVersion: uint64(yearCursor+1) ^ uint64(bounds.Min)<<16 ^ uint64(bounds.Max)<<32,
+		DataVersion: uint64(view.yearCursor+1) ^ uint64(bounds.Min)<<16 ^ uint64(bounds.Max)<<32,
 		ItemKey: func(index int) string {
 			year := bounds.Min + index
 			if props.common.ident.private {
@@ -1197,7 +1166,7 @@ func (component *calendarComp) buildYearList(cx *core.Cx, props calendarProps, f
 		},
 		BuildItem: func(_ *core.VirtualScrollContext, index int) core.Element {
 			year := bounds.Min + index
-			selected := year == yearCursor
+			selected := year == view.yearCursor
 			row := core.Div(core.Text(strconv.Itoa(year))).
 				Style(core.NewStyle().Row().Height(extent).PaddingX(8).AlignItems(core.Center).
 					TextColor(core.ColorText).Cursor(core.CursorPointer).
@@ -1216,7 +1185,7 @@ func (component *calendarComp) buildYearList(cx *core.Cx, props calendarProps, f
 			}
 			return core.WithSemantics(semantics.Build(), row)
 		},
-	}).Focusable(!props.disabled).Disabled(props.disabled).Ref(component.yearListRef).
+	}).Focusable(!props.disabled).Disabled(props.disabled).Ref(component.hostRef).
 		Style(core.NewStyle().Width(7 * (extent + 4)).Height(6 * extent).FocusRing(core.FocusRingActiveDescendant).Build())
 	if props.common.ident.id != "" {
 		list.ID("years")
@@ -1239,63 +1208,66 @@ func (component *calendarComp) yearKeyDown(cx *core.Cx, event core.KeyEvent) boo
 	}
 	if event.Key == core.KeyEscape {
 		if !event.Repeat {
-			component.mode.Set(calendarModeGrid)
-			component.yearCursor.Set(0)
-			component.focusRequest = calendarFocusMonth
+			previous := component.view.Peek()
+			next := previous
+			next.mode = calendarModeGrid
+			next.yearCursor = 0
+			component.transition(cx, next, false)
+			component.monthRef.Focus(cx)
 		}
 		return true
 	}
-	props := component.props.Peek()
-	focusedDay := component.focusedDay.Peek()
-	bounds := calendarYearBounds(props, focusedDay)
+	previous := component.view.Peek()
+	bounds := previous.yearBounds()
 	if bounds.Len() == 0 {
 		return true
 	}
-	cursor := component.yearCursor.Peek()
 	var target int
 	switch event.Key {
 	case core.KeyUp:
-		target = cursor - 1
+		target = previous.yearCursor - 1
 	case core.KeyDown:
-		target = cursor + 1
+		target = previous.yearCursor + 1
 	case core.KeyPageUp:
-		target = cursor - 6
+		target = previous.yearCursor - 6
 	case core.KeyPageDown:
-		target = cursor + 6
+		target = previous.yearCursor + 6
 	case core.KeyHome:
 		target = bounds.Min
 	case core.KeyEnd:
 		target = bounds.Max
 	case core.KeyEnter, core.KeySpace:
 		if !event.Repeat {
-			component.selectYear(cx, cursor)
+			component.selectYear(cx, previous.yearCursor)
 		}
 		return true
 	default:
 		return false
 	}
 	target = min(max(target, bounds.Min), bounds.Max)
-	if target != cursor {
-		component.yearCursor.Set(target)
-		component.yearScrollReq = true
+	if target != previous.yearCursor {
+		next := previous
+		next.yearCursor = target
+		component.transition(cx, next, false)
 	}
 	return true
 }
 
 func (component *calendarComp) selectYear(cx *core.Cx, year int) {
 	props := component.props.Peek()
-	if props.disabled || calendarInvertedBounds(props.minimum, props.maximum) {
+	previous := component.view.Peek()
+	if props.disabled || previous.inverted() {
 		return
 	}
-	bounds := calendarYearBounds(props, component.focusedDay.Peek())
+	bounds := previous.yearBounds()
 	if year < bounds.Min || year > bounds.Max {
 		return
 	}
-	previous := component.focusedDay.Peek()
-	target := calendarMonthTarget(previous, (year-previous.Year())*12, props.minimum, props.maximum)
-	component.focusedDay.Set(target)
-	component.mode.Set(calendarModeGrid)
-	component.yearCursor.Set(0)
-	component.reportVisibleMonth(cx, previous, target)
-	component.focusRequest = calendarFocusGrid
+	target := calendarMonthTarget(previous.focusedDay, (year-previous.focusedDay.Year())*12, previous.minimum, previous.maximum)
+	next := previous
+	next.focusedDay = target
+	next.mode = calendarModeGrid
+	next.yearCursor = 0
+	component.transition(cx, next, true)
+	component.reportVisibleMonth(cx, previous.focusedDay, target)
 }

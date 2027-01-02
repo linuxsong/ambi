@@ -59,7 +59,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		if got := calendarEntryDay(inverted, requested); got != requested {
 			t.Fatalf("inverted entry moved anchor to %v", got)
 		}
-		bounds := calendarYearBounds(inverted, requested)
+		bounds := calendarYearBounds(inverted.minimum, inverted.maximum, requested)
 		if bounds.Min != 1 || bounds.Max != 0 || bounds.Len() != 0 {
 			t.Fatalf("inverted year bounds = %+v Len=%d, want {1 0} Len=0", bounds, bounds.Len())
 		}
@@ -79,7 +79,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 		{"included upper year", calendarProps{}, DateOf(9999, time.December, 31), 1900, 9999},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			bounds := calendarYearBounds(test.props, test.day)
+			bounds := calendarYearBounds(test.props.minimum, test.props.maximum, test.day)
 			if bounds.Min != test.minimum || bounds.Max != test.maximum {
 				t.Fatalf("year bounds = %+v, want %d..%d", bounds, test.minimum, test.maximum)
 			}
@@ -89,7 +89,7 @@ func TestCalendarEntryDayAndInvertedBounds(t *testing.T) {
 
 func TestCalendarPrivateYearKeyAndRTLGlyphs(t *testing.T) {
 	first := privateYearKey(2025)
-	if first != privateYearKey(2025) || first == privateYearKey(2026) || strings.Contains(first, "2025") || len(first) == 0 {
+	if first != privateYearKey(2025) || first == privateYearKey(2026) || strings.ContainsAny(first, "0123456789") || len(first) != 16 {
 		t.Fatalf("private year keys are not stable opaque identifiers: %q", first)
 	}
 	if previous, next := calendarMonthNavigationGlyphs(false); previous != "‹" || next != "›" {
@@ -199,11 +199,17 @@ func TestCalendarPrivateAcceptHook(t *testing.T) {
 	if component.trySelect(nil, day) || acceptCalls != 3 {
 		t.Fatal("unavailable selection must reject before accept")
 	}
+	invertedMinimum := DateOf(2025, time.December, 31)
+	invertedMaximum := DateOf(2025, time.January, 1)
 	invertedProps := core.NewCustomState(calendarProps{
-		minimum: DateOf(2025, time.December, 31), maximum: DateOf(2025, time.January, 1),
+		minimum: invertedMinimum, maximum: invertedMaximum,
 	}, func(calendarProps, calendarProps) bool { return false })
 	yearComponent := &calendarComp{
-		props: invertedProps, focusedDay: core.NewState(day), yearCursor: core.NewState(2025), mode: core.NewState(calendarModeYears),
+		props: invertedProps,
+		view: core.NewState(calendarView{
+			focusedDay: day, mode: calendarModeYears, yearCursor: 2025,
+			minimum: invertedMinimum, maximum: invertedMaximum, firstWeekday: time.Sunday,
+		}),
 	}
 	if !yearComponent.yearKeyDown(nil, core.KeyEvent{Key: core.KeyUp}) {
 		t.Fatal("empty year window did not consume navigation")
@@ -215,19 +221,29 @@ func TestCalendarPrivateAcceptHook(t *testing.T) {
 		t.Fatal("repeated Escape must remain consumed")
 	}
 	yearComponent.selectYear(nil, 2025)
+	yearComponent.stepMonth(nil, calendarNavigateNextMonth, false)
+	yearComponent.toggleYearMode(nil)
 	disabledProps := core.NewCustomState(calendarProps{disabled: true}, func(calendarProps, calendarProps) bool { return false })
 	yearComponent.props = disabledProps
+	yearComponent.view.Set(calendarView{focusedDay: day, mode: calendarModeYears, yearCursor: 2025, firstWeekday: time.Sunday})
 	yearComponent.selectYear(nil, 2025)
+	yearComponent.stepMonth(nil, calendarNavigateNextMonth, false)
+	yearComponent.toggleYearMode(nil)
 	normalProps := core.NewCustomState(calendarProps{}, func(calendarProps, calendarProps) bool { return false })
 	yearComponent.props = normalProps
 	yearComponent.selectYear(nil, -1)
+	yearComponent.view.Set(calendarView{focusedDay: day, mode: calendarModeGrid, minimum: day, maximum: day, firstWeekday: time.Sunday})
+	yearComponent.stepMonth(nil, calendarNavigateNextMonth, false)
 	keyboardAccepts := 0
 	weekday := time.Sunday
 	keyboardProps := core.NewCustomState(calendarProps{
 		value: day, firstWeekday: &weekday,
 		onAccept: func(*core.Cx, Date) bool { keyboardAccepts++; return true },
 	}, func(calendarProps, calendarProps) bool { return false })
-	keyboardComponent := &calendarComp{props: keyboardProps, focusedDay: core.NewState(day)}
+	keyboardComponent := &calendarComp{
+		props: keyboardProps,
+		view:  core.NewState(calendarView{focusedDay: day, mode: calendarModeGrid, firstWeekday: weekday}),
+	}
 	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeyEnter}) || keyboardAccepts != 1 {
 		t.Fatalf("grid Enter handler accepts=%d", keyboardAccepts)
 	}
@@ -246,12 +262,12 @@ func TestM25B2A1StructAndAllocBudget(t *testing.T) {
 	if dayStateType.NumField() != 6 {
 		t.Fatalf("DayState field count = %d, want 6", dayStateType.NumField())
 	}
-	for _, structure := range []reflect.Type{reflect.TypeFor[calendarProps](), reflect.TypeFor[calendarComp]()} {
+	for _, structure := range []reflect.Type{reflect.TypeFor[calendarProps](), reflect.TypeFor[calendarComp](), reflect.TypeFor[calendarView]()} {
 		for field := range structure.Fields() {
 			if field.Type.Kind() == reflect.Array && field.Type.Len() >= 42 {
 				t.Fatalf("%s.%s contains a grid-sized cache", structure.Name(), field.Name)
 			}
-			for _, forbidden := range []string{"selectedDay", "visibleMonth", "todayState", "focusedNodeID", "ownsNode", "autoFocusOnMount", "onMountHost"} {
+			for _, forbidden := range []string{"selectedDay", "visibleMonth", "todayState", "focusedNodeID", "ownsNode", "autoFocusOnMount", "onMountHost", "focusDomain", "focusRequest", "yearScrollReq", "observed"} {
 				if strings.EqualFold(field.Name, forbidden) {
 					t.Fatalf("%s contains forbidden field %s", structure.Name(), field.Name)
 				}
@@ -304,7 +320,7 @@ func TestM25B2A1StructAndAllocBudget(t *testing.T) {
 	}
 	props := calendarProps{minimum: DateOf(2025, time.December, 31), maximum: DateOf(2025, time.January, 1)}
 	if allocations := testing.AllocsPerRun(100, func() {
-		bounds := calendarYearBounds(props, day)
+		bounds := calendarYearBounds(props.minimum, props.maximum, day)
 		if bounds.Len() != 0 {
 			panic("inverted year bounds are not empty")
 		}
@@ -314,7 +330,7 @@ func TestM25B2A1StructAndAllocBudget(t *testing.T) {
 	props.minimum = DateOf(2024, time.June, 1)
 	props.maximum = DateOf(2026, time.June, 30)
 	if allocations := testing.AllocsPerRun(100, func() {
-		bounds := calendarYearBounds(props, day)
+		bounds := calendarYearBounds(props.minimum, props.maximum, day)
 		index := day.Year() - bounds.Min
 		if bounds.Min+index != day.Year() {
 			panic("year index round trip failed")
@@ -322,10 +338,10 @@ func TestM25B2A1StructAndAllocBudget(t *testing.T) {
 	}); allocations != 0 {
 		t.Fatalf("year index allocations = %v, want 0", allocations)
 	}
-	observed := calendarObservation{value: props.value, minimum: props.minimum, maximum: props.maximum}
+	view := calendarView{focusedDay: day, mode: calendarModeGrid, minimum: props.minimum, maximum: props.maximum, firstWeekday: time.Monday}
 	if allocations := testing.AllocsPerRun(100, func() {
-		if !calendarObservationMatches(props, observed) {
-			panic("unchanged props did not match")
+		if _, changed := calendarAdoptedView(props, props.value, view, today, time.Monday); changed {
+			panic("unchanged props triggered view change")
 		}
 	}); allocations != 0 {
 		t.Fatalf("unchanged props comparison allocations = %v, want 0", allocations)

@@ -1120,3 +1120,122 @@ func TestDeterministicBandConcurrency(t *testing.T) {
 		t.Fatal("GOMAXPROCS=1 and GOMAXPROCS=8 outputs differ")
 	}
 }
+
+func TestGlyphSizeSnapCacheConvergence(t *testing.T) {
+	t.Run("scale_1_5x_ulp_drift", func(t *testing.T) {
+		r := New()
+		var seen []scene.GlyphKey
+		raster := &stubGlyphRasterizer{
+			fn: func(k scene.GlyphKey) (*image.Alpha, int, int, bool) {
+				seen = append(seen, k)
+				return solidAlpha(6, 8, 255), 0, -8, true
+			},
+		}
+
+		// Runtime 1.5x inverse-scale round-trip produces +1 ULP drift on 28 px
+		// (28.000002), and +1 ULP drift around 21 px (14 lp @ 1.5x -> 21.000002)
+		// also collapses to the same cache key.
+		scale := float32(1.5)
+		invScale := float32(1) / scale
+		direct28 := float32(28)
+		drifted28 := (direct28 * invScale) * scale
+		if drifted28 == direct28 {
+			t.Fatalf("expected 28 px @ 1.5x round-trip to drift, got exact %v", drifted28)
+		}
+		direct21 := float32(14) * scale
+		drifted21 := math.Nextafter32(direct21, float32(math.Inf(1)))
+
+		var sc scene.Scene
+		sc.Reset(64, 32, scene.Color{A: 1})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 65, Size: direct28},
+			X:     4,
+			Y:     12,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 65, Size: drifted28},
+			X:     20,
+			Y:     12,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 66, Size: direct21},
+			X:     4,
+			Y:     26,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 66, Size: drifted21},
+			X:     20,
+			Y:     26,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+
+		img, err := r.RenderImage(&sc, raster)
+		if err != nil {
+			t.Fatalf("RenderImage failed: %v", err)
+		}
+		if raster.calls != 2 {
+			t.Fatalf("RasterizeGlyph calls = %d, want 2 (one per glyph despite 1-ULP drift; seen=%+v)", raster.calls, seen)
+		}
+		if len(seen) != 2 ||
+			math.Float32bits(seen[0].Size) != math.Float32bits(direct28) ||
+			math.Float32bits(seen[1].Size) != math.Float32bits(direct21) {
+			t.Fatalf("rasterized keys = %+v, want snapped sizes %v and %v", seen, direct28, direct21)
+		}
+		for _, pt := range [][2]int{{5, 6}, {21, 6}, {5, 20}, {21, 20}} {
+			if got := img.RGBAAt(pt[0], pt[1]); got != (color.RGBA{255, 255, 255, 255}) {
+				t.Fatalf("rendered glyph pixel %v = %v, want white", pt, got)
+			}
+		}
+	})
+
+	t.Run("mixed_scale_matrix", func(t *testing.T) {
+		r := New()
+		raster := &stubGlyphRasterizer{
+			fn: func(k scene.GlyphKey) (*image.Alpha, int, int, bool) {
+				return solidAlpha(4, 6, 255), 0, -6, true
+			},
+		}
+		logicalSizes := []float32{10, 12, 13, 14, 16, 20}
+		scales := []float32{1, 1.25, 1.5, 1.75, 2, 2.625, 3, float32(140) / 120, float32(160) / 120, float32(200) / 120}
+		for _, logical := range logicalSizes {
+			for _, scale := range scales {
+				gSize := scene.SnapGlyphSize(logical * scale)
+				drifted := (gSize * (float32(1) / scale)) * scale
+				var scDirect, scDrifted scene.Scene
+				scDirect.Reset(32, 24, scene.Color{A: 1})
+				scDirect.AddGlyph(scene.Glyph{
+					Key:   scene.GlyphKey{Face: 2, Glyph: 7, Size: gSize},
+					X:     4,
+					Y:     16,
+					Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+				})
+				scDrifted.Reset(32, 24, scene.Color{A: 1})
+				scDrifted.AddGlyph(scene.Glyph{
+					Key:   scene.GlyphKey{Face: 2, Glyph: 7, Size: drifted},
+					X:     4,
+					Y:     16,
+					Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+				})
+				img1, err := r.RenderImage(&scDirect, raster)
+				if err != nil {
+					t.Fatalf("direct (%v @ %v): %v", logical, scale, err)
+				}
+				callsAfterDirect := raster.calls
+				img2, err := r.RenderImage(&scDrifted, raster)
+				if err != nil {
+					t.Fatalf("drifted (%v @ %v): %v", logical, scale, err)
+				}
+				if raster.calls != callsAfterDirect {
+					t.Fatalf("logical=%v scale=%v: drifted size %v missed cache (calls %d -> %d)",
+						logical, scale, drifted, callsAfterDirect, raster.calls)
+				}
+				if !bytes.Equal(img1.Pix, img2.Pix) {
+					t.Fatalf("logical=%v scale=%v: direct and drifted pixel outputs differ", logical, scale)
+				}
+			}
+		}
+	})
+}

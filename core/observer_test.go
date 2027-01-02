@@ -12,17 +12,7 @@ import (
 
 func newObserverTestWindow(t *testing.T, root Element, w, h float32) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(w, h))
 }
 
 func wrapNestedDivs(depth int, inner Element) Element {

@@ -9,36 +9,25 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32) *headlessCore {
+func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		hc.Close()
-		t.Fatalf("initial frame VerifyIncremental failed: %v", err)
-	}
+	allOpts := make([]testCoreOption, 0, len(opts)+2)
+	allOpts = append(allOpts, withSize(w, h), withScale(scale))
+	allOpts = append(allOpts, opts...)
+	hc := newTestCore(t, root, allOpts...)
+	assertLastVerifyClean(t, hc)
 	return hc
 }
 
 func runRichFrame(t *testing.T, hc *headlessCore) {
 	t.Helper()
 	hc.win.pipeline.runFrame()
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		t.Fatalf("VerifyIncremental failed after runFrame: %v", err)
-	}
+	assertLastVerifyClean(t, hc)
 }
 
 func findRichNodeByPath(tree *treeStore, idPath string) *RenderNode {
@@ -1711,7 +1700,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	// 1. Cover scroll + active overlay + clipped link hit projections under Oracle.
 	scCtrl := NewScrollController()
 	ovVisible := NewState(true)
-	hc := newTestHeadlessRich(t,
+	hc := newTestCore(t,
 		Func(func(cx *Cx) Element {
 			var ov Element
 			if ovVisible.Get(cx) {
@@ -1739,11 +1728,15 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 				ov,
 			)
 		}),
-		320, 200, 1,
+		withSize(320, 200),
+		withScale(1),
+		withVerifyIncremental(true),
 	)
 	defer hc.Close()
+	assertInFrameVerifyClean(t, hc)
 	hc.win.sendWheel(WheelEvent{Position: Point{X: 60, Y: 35}, Delta: Point{Y: 15}})
 	runRichFrame(t, hc)
+	assertInFrameVerifyClean(t, hc)
 	// Verify rectToWindowCoords edge cases.
 	if r := rectToWindowCoords(nil, nil, Rect{Width: 10, Height: 10}); !r.Empty() {
 		t.Fatalf("rectToWindowCoords(nil) = %+v, want empty", r)
@@ -1751,6 +1744,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	// Close overlay to exercise inactive overlay skipping in walkLiveTextLinks.
 	ovVisible.Set(false)
 	runRichFrame(t, hc)
+	assertInFrameVerifyClean(t, hc)
 
 	// 2. White-box coverage for Oracle mismatch branches and defensive edge guards.
 	tMain := newTreeStore(NewApp())
@@ -1987,8 +1981,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	hcMany := newTestHeadlessRich(t,
 		Rich(manyLinks...).Style(NewStyle().Width(600).Build()).ID("many"),
 		640, 120, 1,
+		withVerifyIncremental(true),
 	)
 	defer hcMany.Close()
+	assertInFrameVerifyClean(t, hcMany)
 	manyNode := findRichNodeByPath(hcMany.win.pipeline.tree, "many")
 	if len(manyNode.children) != 18 || hcMany.win.pipeline.tree.textLinkCount != 18 {
 		t.Fatalf("expected 18 placed links, got children=%d count=%d", len(manyNode.children), hcMany.win.pipeline.tree.textLinkCount)
@@ -2014,8 +2010,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 			},
 		}),
 		200, 100, 1,
+		withVerifyIncremental(true),
 	)
 	defer ovEmpty.Close()
+	assertInFrameVerifyClean(t, ovEmpty)
 	if ovEmpty.win.pipeline.tree.textLinkCount != 1 {
 		t.Fatalf("expected 1 hidden overlay link tracked, got %d", ovEmpty.win.pipeline.tree.textLinkCount)
 	}
@@ -2024,8 +2022,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	hcFlag := newTestHeadlessRich(t,
 		Rich(Span("clickme").Link(func(*Cx) {})).Style(NewStyle().Width(200).Build()).ID("fl"),
 		240, 80, 1,
+		withVerifyIncremental(true),
 	)
 	defer hcFlag.Close()
+	assertInFrameVerifyClean(t, hcFlag)
 	flNode := findRichNodeByPath(hcFlag.win.pipeline.tree, "fl/link0")
 	flNode.cold.explicitID = "stale"
 	hcFlag.win.pipeline.tree.applyDerivedLinkCommon(&phase1State{tree: hcFlag.win.pipeline.tree, activeNodes: map[NodeID]struct{}{}}, flNode, flNode.parentPtr, 0, 0, Span("clickme").Link(func(*Cx) {}), false)

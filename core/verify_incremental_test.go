@@ -223,7 +223,7 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 				// Unmount all three.
 				return Div().Style(NewStyle().Width(40).Height(20).Build())
 			}
-		}), true)
+		}), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -298,7 +298,7 @@ func TestOracleSymmetryPreFrameColdCompareAnimAndNilAppCx(t *testing.T) {
 		}
 
 		// Oracle replay mismatch panic hits !normalReturn rollback cleanly.
-		hc := newAnimManualHeadless(t, Div().Style(NewStyle().Width(40).Height(20).Build()), true)
+		hc := newAnimManualHeadless(t, Div().Style(NewStyle().Width(40).Height(20).Build()), true, withVerifyIncremental(true))
 		hc.Settle()
 		pipe := hc.pipeline()
 		preTree := clonePreFrameTree(pipe.tree)

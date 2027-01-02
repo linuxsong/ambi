@@ -82,7 +82,7 @@ func TestControlledProjectionRefreshInvalidatesSameRevisionLayout(t *testing.T) 
 				hc := newLayerCore(t, Func(func(*Cx) Element {
 					return EditableText(EditableTextSpec{State: state, Controlled: controlled, LineLimits: limits}).
 						ID("same-rev-projection").Style(NewStyle().Width(180).Height(100).Build())
-				}))
+				}), withVerifyIncremental(true))
 				n := mustLayerNode(t, hc, "same-rev-projection")
 				ec := n.editableCold()
 				p := hc.pipeline()
@@ -156,7 +156,7 @@ func TestControlledStrictDeferredFocusRechecksFinalIntent(t *testing.T) {
 				}).ID("recheck-a").Style(imeFieldStyle()),
 				EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 				EditableText(EditableTextSpec{State: stateC}).Ref(refC).Style(imeFieldStyle()),
-			), 360, 140)
+			), 360, 140, withVerifyIncremental(true))
 			idA := focusEditableByID(t, hc, "recheck-a")
 			hc.win.sendPreedit("x", 1)
 			prevKind := hc.win.input.enterInputDispatchWithKind(inputKindText, 0, PointerMouse, 0, PointerButtonNone)
@@ -214,7 +214,7 @@ func TestControlledStrictAcceptedUndoRedoPreservesHistory(t *testing.T) {
 				controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: value})
 			},
 		}).ID("accepted-history")
-	}))
+	}), withVerifyIncremental(true))
 	focusEditableByID(t, hc, "accepted-history")
 	hc.win.sendKey(KeyEvent{Key: "z", Modifiers: modKey()})
 	hc.Frame()
@@ -248,7 +248,7 @@ func TestControlledStrictHistoryMutationOutcomes(t *testing.T) {
 						}
 					},
 				}).ID("history-outcome")
-			}))
+			}), withVerifyIncremental(true))
 			focusEditableByID(t, hc, "history-outcome")
 			n := mustLayerNode(t, hc, "history-outcome")
 			ec := n.editableCold()
@@ -302,7 +302,7 @@ func TestControlledStrictPublicMutationsCaptureBaseline(t *testing.T) {
 						controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: value})
 					},
 				}).ID("public-mutation")
-			}))
+			}), withVerifyIncremental(true))
 			focusEditableByID(t, hc, "public-mutation")
 			ec := mustLayerNode(t, hc, "public-mutation").editableCold()
 			switch action {
@@ -336,7 +336,7 @@ func TestControlledStrictPublicUndoRedoOutcomes(t *testing.T) {
 	controlled := NewState(ControlledText{Mode: ControlledTextStrict, Text: "a"})
 	hc := newLayerCore(t, Func(func(cx *Cx) Element {
 		return EditableText(EditableTextSpec{State: state, Controlled: controlled.Get(cx)}).ID("public-history")
-	}))
+	}), withVerifyIncremental(true))
 	accept := func() {
 		controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: state.text})
 		hc.Frame()
@@ -371,7 +371,7 @@ func TestControlledStrictRejectedSelectionTracksExplicitMoves(t *testing.T) {
 	state.SetSelection(CollapsedSelection(0))
 	hc := newLayerCore(t, EditableText(EditableTextSpec{
 		State: state, Controlled: ControlledText{Mode: ControlledTextStrict, Text: "abc"},
-	}).ID("explicit-selection"))
+	}).ID("explicit-selection"), withVerifyIncremental(true))
 	focusEditableByID(t, hc, "explicit-selection")
 	ec := mustLayerNode(t, hc, "explicit-selection").editableCold()
 	hc.SendText("x")
@@ -407,7 +407,7 @@ func TestControlledProjectionRetractionInvalidatesLayout(t *testing.T) {
 			hc := newLayerCore(t, Func(func(*Cx) Element {
 				return EditableText(EditableTextSpec{State: state, Controlled: controlled, LineLimits: limits}).
 					ID("retracted-projection").Style(NewStyle().Width(180).Height(100).Build())
-			}))
+			}), withVerifyIncremental(true))
 			n := mustLayerNode(t, hc, "retracted-projection")
 			ec, p := n.editableCold(), hc.pipeline()
 			ec.spec.Controlled.Text = "AAAA"
@@ -452,7 +452,7 @@ func TestControlledStrictRepeatedUndoRedoInOneFramePreservesHistory(t *testing.T
 				controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: value})
 			},
 		}).ID("repeated-history")
-	}))
+	}), withVerifyIncremental(true))
 	focusEditableByID(t, hc, "repeated-history")
 	ec := mustLayerNode(t, hc, "repeated-history").editableCold()
 	for _, tc := range []struct {
@@ -496,7 +496,7 @@ func TestControlledStrictNetZeroHistoryInOneFramePreservesHistory(t *testing.T) 
 						}
 					},
 				}).ID("net-zero-history")
-			}))
+			}), withVerifyIncremental(true))
 			focusEditableByID(t, hc, "net-zero-history")
 			ec := mustLayerNode(t, hc, "net-zero-history").editableCold()
 			b := &ec.strictBase
@@ -560,7 +560,7 @@ func TestControlledStrictPublicHistoryInsideActiveBaseline(t *testing.T) {
 			controlled := NewState(ControlledText{Mode: ControlledTextStrict, Text: "abc"})
 			hc := newLayerCore(t, Func(func(cx *Cx) Element {
 				return EditableText(EditableTextSpec{State: state, Controlled: controlled.Get(cx)}).ID("public-active-history")
-			}))
+			}), withVerifyIncremental(true))
 			state.Undo()
 			wantText, wantUndo, wantRedo := "a", 0, 2
 			if mixed {
@@ -643,7 +643,7 @@ func TestControlledStrictAcceptedUndoWithEpochChangeKeepsRedo(t *testing.T) {
 	controlled := NewState(ControlledText{Mode: ControlledTextStrict, Text: "a"})
 	hc := newLayerCore(t, Func(func(cx *Cx) Element {
 		return EditableText(EditableTextSpec{State: state, Controlled: controlled.Get(cx)}).ID("epoch-undo")
-	}))
+	}), withVerifyIncremental(true))
 	state.Undo()
 	controlled.Set(ControlledText{Mode: ControlledTextStrict, Text: "", Epoch: 1})
 	hc.Frame()
@@ -673,7 +673,7 @@ func TestControlledStrictRejectedPublicUndosRestoreBaseSelection(t *testing.T) {
 			baseUndo := slices.Clone(state.undo)
 			hc := newLayerCore(t, EditableText(EditableTextSpec{
 				State: state, Controlled: ControlledText{Mode: ControlledTextStrict, Text: "abc"},
-			}).ID("rejected-public-undos"))
+			}).ID("rejected-public-undos"), withVerifyIncremental(true))
 			b := &mustLayerNode(t, hc, "rejected-public-undos").editableCold().strictBase
 			state.Undo()
 			postRev := b.postSelMutationRev

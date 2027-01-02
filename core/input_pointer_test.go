@@ -12,24 +12,12 @@ import (
 
 func newPointerTestHeadless(t *testing.T, root Element, w, h float32) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(w, h))
 }
 
 func assertOracleClean(t *testing.T, hc *headlessCore) {
 	t.Helper()
-	if err := hc.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental = %v", err)
-	}
+	assertVerifyClean(t, hc)
 }
 
 func TestOldWound1CaptureDeactivation(t *testing.T) {

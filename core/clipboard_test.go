@@ -1301,10 +1301,10 @@ func TestCloseAppWithPendingClipboardImageNoDeadlockAndLifecycleCancel(t *testin
 	// decodeImageAndDeliver when settled before decode, deliverDecodedImage settled after decode, and pre-consumed tok.
 	var tinyPNG bytes.Buffer
 	_ = png.Encode(&tinyPNG, makeSmallRGBA())
-	hDec1 := &testFileHandle{name: "dec1"}
+	hDec1 := &spyFileHandle{name: "dec1"}
 	settledOp.decodeImageAndDeliver(newInboundOwnership(FilesPackage(hDec1)), tinyPNG.Bytes(), "image/png")
-	if hDec1.closedCnt.Load() != 1 {
-		t.Fatalf("settled decodeImageAndDeliver did not close handle: %d", hDec1.closedCnt.Load())
+	if hDec1.closeCalls.Load() != 1 {
+		t.Fatalf("settled decodeImageAndDeliver did not close handle: %d", hDec1.closeCalls.Load())
 	}
 	settledOp.deliverDecodedImage(newInboundOwnership(DataPackage{}), makeSmallRGBA())
 	// Pre-consumed token before decode completes: handOff returns ok=false.
@@ -1314,7 +1314,7 @@ func TestCloseAppWithPendingClipboardImageNoDeadlockAndLifecycleCancel(t *testin
 	liveOp.decodeImageAndDeliver(consumedTok, tinyPNG.Bytes(), "image/png")
 	// Settle mid-decode via cancel-before-deliver helper: build op whose settled turns true after decode.
 	// Also test finishUI duplicate settlement, ctx canceled before finishUI, dead slot, and dead buildAsyncCallbackCx.
-	dupTok := newInboundOwnership(FilesPackage(&testFileHandle{name: "dup"}))
+	dupTok := newInboundOwnership(FilesPackage(&spyFileHandle{name: "dup"}))
 	dupTok.markQueued()
 	settledOp.finishUI(dupTok, nil) // hits !op.settled.CompareAndSwap
 

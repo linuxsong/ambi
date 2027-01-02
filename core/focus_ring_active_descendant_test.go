@@ -367,18 +367,120 @@ func TestFocusRingActiveDescendantHandoffSuppressesLegacyRing(t *testing.T) {
 			),
 		),
 	)
-	hc := activeDescendantTestHeadless(t, root)
+	hc := newTestCore(t, root, withSize(400, 400), withVerifyIncremental(true))
 	p := hc.win.pipeline
 	sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
 	expectFocusNode(t, hc, autoRef, "initial Auto focus")
-	if len(paintedFocusRingQuadsForTest(p)) != 1 {
-		t.Fatal("initial Auto focus ring missing")
+	if len(paintedFocusRingQuadsForTest(p)) != 1 || p.lastPaintedFocusRingSuppressed {
+		t.Fatalf("initial Auto focus: rings=%d suppressed=%v, want 1 / false",
+			len(paintedFocusRingQuadsForTest(p)), p.lastPaintedFocusRingSuppressed)
 	}
+
+	// Transition false -> true: immediate handoff frame (before focus settlement completes)
+	// must repaint once to suppress the legacy focus ring even when old and new targets are zero.
+	paints := p.counters.Paints
 	hc.Focus(uint64(hostRef.NodeID()))
+	hc.Frame()
+	if p.counters.Paints != paints+1 || !p.lastPaintedFocusRingSuppressed {
+		t.Fatalf("handoff frame false->true: paints %d->%d suppressed=%v, want +1 / true",
+			paints, p.counters.Paints, p.lastPaintedFocusRingSuppressed)
+	}
+	requireNoPaintedFocusRing(t, p)
+	assertInFrameVerifyClean(t, hc)
+
+	// Settling completes focus transfer to hostRef; handoff ends and suppression resets to false.
 	hc.Settle()
 	expectFocusNode(t, hc, hostRef, "active descendant handoff")
+	if p.lastPaintedFocusRingSuppressed {
+		t.Fatal("settled active descendant frame should clear lastPaintedFocusRingSuppressed")
+	}
 	requireNoPaintedFocusRing(t, p)
-	assertNoVerifyErr(t, hc)
+	assertInFrameVerifyClean(t, hc)
+
+	// Steady false -> false frame must not repaint.
+	paints = p.counters.Paints
+	hc.Frame()
+	if p.counters.Paints != paints || p.lastPaintedFocusRingSuppressed {
+		t.Fatalf("steady false->false repainted: paints %d->%d suppressed=%v",
+			paints, p.counters.Paints, p.lastPaintedFocusRingSuppressed)
+	}
+
+	// Returning focus to the legacy Auto target restores the legacy focus ring cleanly.
+	hc.Focus(uint64(autoRef.NodeID()))
+	hc.Settle()
+	expectFocusNode(t, hc, autoRef, "return to legacy Auto focus")
+	if len(paintedFocusRingQuadsForTest(p)) != 1 || p.lastPaintedFocusRingSuppressed {
+		t.Fatalf("return to Auto: rings=%d suppressed=%v, want 1 / false",
+			len(paintedFocusRingQuadsForTest(p)), p.lastPaintedFocusRingSuppressed)
+	}
+	assertInFrameVerifyClean(t, hc)
+
+	// Empty-root publish clears lastPaintedFocusRingSuppressed.
+	hc.Focus(uint64(hostRef.NodeID()))
+	hc.Frame()
+	if !p.lastPaintedFocusRingSuppressed {
+		t.Fatal("expected lastPaintedFocusRingSuppressed=true before empty-root publish")
+	}
+	p.rootEl = nil
+	p.tree.rootSub.state = computedDirty
+	p.runSyncFrame(nil, 400, 400, 1)
+	if p.lastPaintedFocusRingSuppressed {
+		t.Fatal("commitEmptyRootPublish must clear lastPaintedFocusRingSuppressed")
+	}
+	assertInFrameVerifyClean(t, hc)
+
+	// Isolated latch-transition check (without other dirty flags) locking both
+	// true->true zero-repaint and true->false repaint restoration directly to
+	// overlay_phase.go's suppression comparison.
+	t.Run("suppression_latch_transitions_without_other_dirty_flags", func(t *testing.T) {
+		auto2, host2, missing2 := NewRef(), NewRef(), NewRef()
+		hc2 := newTestCore(t, Column(
+			Div().Ref(auto2).Focusable(true).Style(NewStyle().Width(80).Height(30).Build()),
+			WithSemantics(
+				NewSemantics().Role(RoleListBox).ActiveDescendant(missing2).Build(),
+				Div().Ref(host2).Focusable(true).Style(
+					NewStyle().Width(120).Height(60).FocusRing(FocusRingActiveDescendant).Build(),
+				),
+			),
+		), withSize(400, 400), withVerifyIncremental(false))
+		p2 := hc2.win.pipeline
+		sendKeyAndSettle(hc2, KeyEvent{Key: KeyTab})
+		expectFocusNode(t, hc2, auto2, "isolated initial Auto focus")
+
+		// true -> true: already-suppressed latch with pending handoff to missing target
+		// must not force an extra repaint when nothing else is dirty.
+		p2.lastPaintedFocusRingSuppressed = true
+		p2.render.visualStale = false
+		p2.tree.rootNode().dirty = 0
+		paintsBefore := p2.counters.Paints
+		hc2.Focus(uint64(host2.NodeID()))
+		hc2.Frame()
+		if p2.counters.Paints != paintsBefore {
+			t.Fatalf("true->true handoff repainted unnecessarily: paints %d->%d", paintsBefore, p2.counters.Paints)
+		}
+
+		// Reset focus back to auto2 and verify true -> false (cancelled handoff via
+		// re-focusing the already-focused Auto target) enters executeFramePipeline
+		// without any paint/tree dirty flags and forces a repaint solely via
+		// lastPaintedFocusRingSuppressed != suppressesLegacyFocusRing.
+		hc2.Focus(uint64(auto2.NodeID()))
+		hc2.Settle()
+		expectFocusNode(t, hc2, auto2, "isolated restored Auto focus")
+		p2.lastPaintedFocusRingSuppressed = true
+		p2.render.visualStale = false
+		p2.tree.rootNode().dirty = 0
+		paintsBefore = p2.counters.Paints
+		hc2.Focus(uint64(auto2.NodeID()))
+		hc2.Frame()
+		if p2.counters.Paints != paintsBefore+1 || p2.lastPaintedFocusRingSuppressed {
+			t.Fatalf("true->false latch mismatch failed to repaint/reset: paints %d->%d suppressed=%v",
+				paintsBefore, p2.counters.Paints, p2.lastPaintedFocusRingSuppressed)
+		}
+		if len(paintedFocusRingQuadsForTest(p2)) != 1 {
+			t.Fatalf("true->false repaint did not restore legacy Auto focus ring: rings=%d",
+				len(paintedFocusRingQuadsForTest(p2)))
+		}
+	})
 }
 
 func TestCommittedRingVisibleAcrossLegacyModes(t *testing.T) {
@@ -758,8 +860,9 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 			func(error, func()) Element { return row() },
 		)),
 	)
-	hc := activeDescendantTestHeadless(t, root)
+	hc := newTestCore(t, root, withSize(400, 400), withVerifyIncremental(true))
 	p := hc.win.pipeline
+	assertInFrameVerifyClean(t, hc)
 	originalID := rowRef.NodeID()
 	armed := true
 	p.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
@@ -769,7 +872,14 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 		}
 	}
 	defer func() { p.tree.beforePaintNode = nil }()
-	sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
+	// The one-shot white-box beforePaintNode hook only runs on the main tree,
+	// so disable in-frame oracle strictly for the single fault-injection frame,
+	// then re-enable it across all subsequent settlement frames.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
+	p.verifyIncremental = false
+	hc.Frame()
+	p.verifyIncremental = true
+	hc.Settle()
 	if armed {
 		t.Fatal("paint fault did not hit the original active descendant")
 	}
@@ -778,7 +888,8 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 	}
 	rowNode := p.tree.arena.resolve(rowRef.NodeID())
 	requireOnlyInsetFocusRing(t, p, rowNode, false)
-	assertNoVerifyErr(t, hc)
+	assertInFrameVerifyClean(t, hc)
+	assertVerifyClean(t, hc)
 }
 
 func TestFocusRingActiveDescendantErrorBoundaryFallbackHandleRestart(t *testing.T) {

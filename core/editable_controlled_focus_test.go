@@ -44,7 +44,7 @@ func TestControlledStrictCompositionDefersFocusSettlement(t *testing.T) {
 					}))
 				}
 				return Column(children...)
-			}), 320, 160)
+			}), 320, 160, withVerifyIncremental(true))
 			w := hc.win
 			idA := focusEditableByID(t, hc, "strict-a")
 			w.sendPreedit("x", 1)
@@ -128,7 +128,7 @@ func TestControlledStrictDeferredFocusOutcomes(t *testing.T) {
 						}).ID("outcome-a").Style(imeFieldStyle()),
 						EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 					)
-				}), 320, 120)
+				}), 320, 120, withVerifyIncremental(true))
 				idA := focusEditableByID(t, hc, "outcome-a")
 				if priorEdit {
 					hc.SendText("p")
@@ -204,7 +204,7 @@ func TestControlledStrictInputFilterFocusOnOpenConverges(t *testing.T) {
 					}).ID("filtered-a").Style(imeFieldStyle()),
 					overlay,
 				)
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "filtered-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Run(func(any) { open.Set(true) })
@@ -253,7 +253,7 @@ func TestControlledStrictDeferredFocusRoutesImmediateInputToTarget(t *testing.T)
 					}).ID("input-a").Style(imeFieldStyle()),
 					overlay,
 				)
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "input-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Run(func(any) { open.Set(true) })
@@ -311,7 +311,7 @@ func TestControlledCompositionFocusDoesNotDeferOutsideStrictCommitOnBlur(t *test
 					field = WithSemantics(NewSemantics().Secure(secure.Get(cx)).Build(), field)
 				}
 				return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			if mode == "commit_on_blur_false" {
 				hc.SetCommitCompositionOnBlur(false)
 			}
@@ -384,7 +384,7 @@ func TestControlledStrictDeferredFocusOnChangeUpdatesOnEditEnd(t *testing.T) {
 					}).ID("callback-change-a").Style(imeFieldStyle()),
 					EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 				)
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "callback-change-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Focus(uint64(refB.NodeID()))
@@ -441,7 +441,7 @@ func TestControlledStrictDeferredFocusOnChangeReentrancy(t *testing.T) {
 				}).ID("reenter-a").Style(imeFieldStyle()),
 				EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 				EditableText(EditableTextSpec{State: stateC}).Ref(refC).Style(imeFieldStyle()),
-			), 320, 160)
+			), 320, 160, withVerifyIncremental(true))
 			idA = focusEditableByID(t, hc, "reenter-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Focus(uint64(refB.NodeID()))
@@ -491,7 +491,7 @@ func TestControlledStrictDeferredFocusStaleGenerationDoesNotCommit(t *testing.T)
 			OnEditEnd: func(_ *Cx, ev EditEndEvent) { editEnds = append(editEnds, ev) },
 		}).ID("second-round-a").Style(imeFieldStyle()),
 		EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
-	), 320, 120)
+	), 320, 120, withVerifyIncremental(true))
 	idA := focusEditableByID(t, hc, "second-round-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
@@ -564,7 +564,7 @@ func TestControlledStrictDeferredFocusOnChangeIdentityTransitions(t *testing.T) 
 					}).ID("identity-a").Style(imeFieldStyle())
 				}
 				return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "identity-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Focus(uint64(refB.NodeID()))
@@ -616,7 +616,7 @@ func TestControlledStrictDeferredFocusOnChangeClosesOverlay(t *testing.T) {
 			})
 		}
 		return Column(EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()), overlay)
-	}), 320, 140)
+	}), 320, 140, withVerifyIncremental(true))
 	idA := focusEditableByID(t, hc, "close-overlay-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
@@ -642,7 +642,7 @@ func TestControlledStrictDeferredFocusRejectsNewPreedit(t *testing.T) {
 			Controlled: ControlledText{Mode: ControlledTextStrict, Text: "a"},
 		}).ID("preedit-a").Style(imeFieldStyle()),
 		EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
-	), 320, 120)
+	), 320, 120, withVerifyIncremental(true))
 	idA := focusEditableByID(t, hc, "preedit-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
@@ -681,7 +681,7 @@ func TestControlledStrictDeferredFocusUsesLatestOnEditEnd(t *testing.T) {
 			}).ID("callback-a").Style(imeFieldStyle()),
 			EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
 		)
-	}), 320, 120)
+	}), 320, 120, withVerifyIncremental(true))
 	focusEditableByID(t, hc, "callback-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Run(func(any) {
@@ -735,7 +735,7 @@ func TestControlledStrictDeferredFocusPreservesNestedOverlayRestore(t *testing.T
 			o1,
 			o2,
 		)
-	}), 360, 180)
+	}), 360, 180, withVerifyIncremental(true))
 	openO1.Set(true)
 	hc.SettleSync()
 	openO2.Set(true)
@@ -796,7 +796,7 @@ func TestControlledStrictDeferredFocusPostEventBudgetEnqueuesOnce(t *testing.T) 
 					}).ID("budget-a").Style(imeFieldStyle())
 				}
 				return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
-			}), 320, 120)
+			}), 320, 120, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "budget-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Focus(uint64(refB.NodeID()))
@@ -865,7 +865,7 @@ func TestControlledStrictDeferredFocusCrossFrameDrainBeforeUnmount(t *testing.T)
 			}).ID("cross-frame-a").Style(imeFieldStyle())
 		}
 		return Column(field, EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()))
-	}), 320, 120)
+	}), 320, 120, withVerifyIncremental(true))
 	idA = focusEditableByID(t, hc, "cross-frame-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
@@ -1067,7 +1067,7 @@ func TestControlledStrictDeferredFocusInsertPostEventsAtPreservesFIFO(t *testing
 			OnChange:   func(_ *Cx, value string) { order = append(order, value) },
 		}).ID("insert-a").Style(imeFieldStyle()),
 		EditableText(EditableTextSpec{State: stateB}).Ref(refB).Style(imeFieldStyle()),
-	), 320, 120)
+	), 320, 120, withVerifyIncremental(true))
 	focusEditableByID(t, hc, "insert-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Focus(uint64(refB.NodeID()))
@@ -1212,7 +1212,7 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 	stateA := NewTextFieldState("a")
 	ctrl := NewScrollController()
 	refB := NewRef()
-	armed := false
+	armed := NewState(false)
 	var editEnds []EditEndEvent
 	hc := newIMEHeadless(t, Column(
 		ScrollView(ScrollViewSpec{
@@ -1228,13 +1228,13 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 				Div().Ref(refB).Focusable(true).Style(NewStyle().Width(180).Height(30).Build()),
 			),
 		}).Style(NewStyle().Width(200).Height(100).Build()),
-		Func(func(*Cx) Element {
-			if armed {
+		Func(func(cx *Cx) Element {
+			if armed.Get(cx) {
 				panic("strict focus unwind")
 			}
 			return nil
 		}),
-	), 320, 120)
+	), 320, 120, withVerifyIncremental(true))
 	idA := focusEditableByID(t, hc, "unwind-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Run(func(any) {
@@ -1245,9 +1245,8 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 		t.Fatalf("unwind setup lost scroll facts: deferred=%+v offset=%v", hc.win.focus.deferred, ctrl.Offset().Y)
 	}
 	assertFrameOracle(t, hc, "render unwind frame N")
-	armed = true
-	layerPanickingFrame(t, hc, func() {})
-	armed = false
+	layerPanickingFrame(t, hc, func() { armed.Set(true) })
+	armed.Set(false)
 	if hc.FocusedNode() != uint64(idA) || !hc.win.focus.deferred.active || !hc.win.focus.deferred.hadExplicitScroll || len(editEnds) != 0 {
 		t.Fatalf("unwind consumed deferred focus: focus=%d deferred=%+v editEnds=%v", hc.FocusedNode(), hc.win.focus.deferred, editEnds)
 	}
@@ -1303,7 +1302,7 @@ func TestControlledStrictDeferredFocusScrollSuppression(t *testing.T) {
 					}).Style(NewStyle().Width(200).Height(100).Build()),
 					overlay,
 				)
-			}), 340, 160)
+			}), 340, 160, withVerifyIncremental(true))
 			focusEditableByID(t, hc, "scroll-a")
 			hc.win.sendPreedit("x", 1)
 			hc.Run(func(any) {
@@ -1363,7 +1362,7 @@ func TestControlledStrictDeferredFocusRovingActivateOnMoveRunsOnce(t *testing.T)
 			Div().Ref(refB).Focusable(true).Style(NewStyle().Width(40).Height(30).Build()).
 				OnClick(func(*Cx) { activated++ }),
 		),
-	), 320, 100)
+	), 320, 100, withVerifyIncremental(true))
 	idA := focusEditableByID(t, hc, "roving-a")
 	hc.win.sendPreedit("x", 1)
 	tree := hc.win.pipeline.tree
@@ -1411,7 +1410,7 @@ func TestControlledStrictDeferredFocusInvalidRefReportsOnce(t *testing.T) {
 			}).ID("invalid-ref-a").Style(imeFieldStyle()),
 			overlay,
 		)
-	}), 320, 120)
+	}), 320, 120, withVerifyIncremental(true))
 	focusEditableByID(t, hc, "invalid-ref-a")
 	hc.win.sendPreedit("x", 1)
 	hc.Run(func(any) {
@@ -1528,7 +1527,7 @@ func TestControlledEditableHeadlessInspectionUsesPendingFrameProjection(t *testi
 				fieldText, caret, anchor, fieldOK = hc.FieldText("inspect-projection")
 			}).Style(NewStyle().Width(10).Height(10).Build()),
 		)
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	focusEditableByID(t, hc, "inspect-projection")
 	checking = true
 	control.Set(ControlledText{Mode: ControlledTextExternal, Text: "controlled"})

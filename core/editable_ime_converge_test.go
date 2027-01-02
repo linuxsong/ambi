@@ -17,7 +17,13 @@ func imeFieldStyle() Style { return NewStyle().Width(200).Height(32).Build() }
 
 func assertFrameOracle(t *testing.T, hc *headlessCore, where string) {
 	t.Helper()
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+	if hc == nil || hc.win == nil || hc.win.pipeline == nil {
+		t.Fatalf("%s: nil headlessCore/pipeline", where)
+	}
+	if !hc.win.pipeline.verifyIncremental {
+		t.Fatalf("%s: assertFrameOracle requires withVerifyIncremental(true)", where)
+	}
+	if err := lastVerifyErrOf(hc); err != nil {
 		t.Fatalf("%s: frame Oracle mismatch: %v", where, err)
 	}
 }
@@ -326,7 +332,7 @@ func TestIMERejectedFocusIntentKeepsPreeditPainted(t *testing.T) {
 		hc := newIMEHeadless(t, Column(
 			EditableText(EditableTextSpec{State: st, LineLimits: limits}).ID("ed").Style(NewStyle().Width(200).Height(60).Build()),
 			Div().ID("btn").Focusable(true).Disabled(true).Style(imeFieldStyle()),
-		), 260, 160)
+		), 260, 160, withVerifyIncremental(true))
 		edID := focusEditableByID(t, hc, "ed")
 		btnID, _ := hc.win.pipeline.tree.lookupByID("btn")
 		hc.win.sendPreedit("nihao", 5)
@@ -365,7 +371,7 @@ func TestFileDialogSettlesAndRestoresIMEComposition(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			st := NewTextFieldState("")
-			hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+			hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 			sink := &spyIMESink{}
 			hc.win.setIMECaptureHook(sink)
 			hc.win.setCommitCompositionOnBlur(!tc.discard)
@@ -612,7 +618,7 @@ func TestIMEEligibilityFlipRepaintsPreedit(t *testing.T) {
 						field = field.Style(base)
 					}
 					return Div(field).ExcludeFocus(revoked && flip == "exclude_focus")
-				}), 260, 100)
+				}), 260, 100, withVerifyIncremental(true))
 				edID := focusEditableByID(t, hc, "ed")
 				hc.win.sendPreedit("nihao", 5)
 				hc.Frame()
@@ -664,7 +670,7 @@ func TestOverlayModalHidesComposingPreeditSameFrame(t *testing.T) {
 							Position: &Point{X: 20, Y: 90},
 							Content:  func(*Cx) Element { return Div().Style(panelStyle) },
 						}))
-					}), 260, 160)
+					}), 260, 160, withVerifyIncremental(true))
 					edID := focusEditableByID(t, hc, "ed")
 					hc.win.sendPreedit("nihao", 5)
 					hc.Frame()
@@ -780,7 +786,7 @@ func TestIMECommitClickStartsDoubleClick(t *testing.T) {
 // offset, both in queries before the next frame and in that frame.
 func TestIMEQueryScrollIgnoresStalePreeditBase(t *testing.T) {
 	st := NewTextFieldState(strings.Repeat("w", 60))
-	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 	edID := focusEditableByID(t, hc, "ed")
 	st.SetSelection(CollapsedSelection(0))
 	assertSettledOracle(t, hc, "caret at start")
@@ -844,7 +850,7 @@ func TestIMEVirtualScrollRowRetirementClearsComposition(t *testing.T) {
 					}
 					return Div().Style(rowStyle)
 				},
-			}).Style(NewStyle().Width(200).Height(90).Build()), 260, 120)
+			}).Style(NewStyle().Width(200).Height(90).Build()), 260, 120, withVerifyIncremental(true))
 			edID := focusEditableByID(t, hc, "ed")
 			hc.win.sendPreedit("ni", 2)
 			hc.Frame()

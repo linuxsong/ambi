@@ -925,15 +925,43 @@ func TestPhysGeometryExactFitNestedVisibleContainerNoScroll(t *testing.T) {
 
 func TestPhysScrollableOverflowContributionUsesNodeSize(t *testing.T) {
 	// The span is one ULP short of the node's size; the node's own overflow
-	// reaches exactly its size and must not extend the canonical end.
+	// reaches exactly its far border edge and must not extend the canonical end.
 	size := Size[float64]{Width: 100, Height: 40}
-	spanX := line[float64]{start: 0, end: math.Nextafter(100, 0)}
-	spanY := line[float64]{end: 40}
+	spanY := line[float64]{start: 0, end: math.Nextafter(40, 0)}
 	frame := newBoxFrame(Size[float64]{Width: 100, Height: 40}, Rect[float64]{}, Rect[float64]{}, Rect[float64]{})
-	for _, reverse := range []bool{false, true} {
-		got := computeScrollableOverflowContribution(spanX, spanY, size, Rect[float64]{Right: 100, Bottom: 40}, Point[Overflow]{}, true, DirectionLTR, reverse, &frame)
-		if got.Right != spanX.end {
-			t.Errorf("reverse=%v contribution right = %v, want canonical end %v", reverse, got.Right, spanX.end)
+	borders := []struct {
+		name   string
+		border Rect[float64]
+	}{
+		{name: "zero_border", border: Rect[float64]{}},
+		{name: "asymmetric_border", border: Rect[float64]{Left: 2, Right: 5, Top: 3, Bottom: 7}},
+	}
+	for _, b := range borders {
+		for _, parentDir := range []Direction{DirectionLTR, DirectionRTL} {
+			spanX := line[float64]{start: 0, end: math.Nextafter(100, 0)}
+			wantRight := spanX.end
+			if parentDir.isRTL() {
+				// Anchor at the RTL scroll origin (framePaddingEnd = 100) with
+				// span 1 ULP short of size.Width so locationX = 0 and canonicalEnd.X < size.Width.
+				spanX = line[float64]{start: 100 - math.Nextafter(100, 0), end: 100}
+				wantRight = frame.x[framePaddingEnd] - spanX.start
+			}
+			for _, childDir := range []Direction{DirectionLTR, DirectionRTL} {
+				startBorder := b.border.Left
+				if childDir.isRTL() {
+					startBorder = b.border.Right
+				}
+				// Padding-origin overflow that lands exactly on the child's far border edges.
+				ov := Rect[float64]{
+					Right:  size.Width - startBorder,
+					Bottom: size.Height - b.border.Top,
+				}
+				got := computeScrollableOverflowContribution(spanX, spanY, size, b.border, ov, Point[Overflow]{}, true, parentDir, childDir, &frame)
+				if got.Right != wantRight || got.Bottom != spanY.end {
+					t.Errorf("%s parent=%v child=%v contribution = (%v, %v), want canonical end (%v, %v)",
+						b.name, parentDir, childDir, got.Right, got.Bottom, wantRight, spanY.end)
+				}
+			}
 		}
 	}
 }

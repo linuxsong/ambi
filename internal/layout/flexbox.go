@@ -2083,8 +2083,8 @@ func (t *Tree) calculateFlexItem(mode runMode, item *flexItem, cursorMain *float
 
 	*totalOverflowRect = rectUnion(*totalOverflowRect, computeScrollableOverflowContribution(
 		line[float64]{start: location.X, end: end.X}, line[float64]{start: location.Y, end: end.Y}, size,
-		output.scrollableOverflowRect, item.overflow, constants.isScrollContainer, layoutDirection,
-		t.nodes[item.node].style.Direction != layoutDirection, &constants.frame))
+		item.border, output.scrollableOverflowRect, item.overflow, constants.isScrollContainer, layoutDirection,
+		t.nodes[item.node].style.Direction, &constants.frame))
 }
 
 // flexLineArea advances cursorCross over the next of lineCount lines and

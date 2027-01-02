@@ -531,8 +531,11 @@ func TestPersistentRevalidateClampedOverflow(t *testing.T) {
 	measuredH = 35
 	tree.MarkDirty(leaf)
 	compareFreshLayout(t, tree, root, available, Options{})
-	if got := tree.Layout(root).ContentSize.Height; got != 55 {
-		t.Fatalf("root ContentSize.Height = %v, want 55", got)
+	// Border.Top (10) + Padding.Top (20) + measuredH (35) = 65, which exceeds
+	// the parent-clamped unrounded.size.Height (40) while staying below the
+	// unclamped layoutOutput.size.Height (100).
+	if got := tree.Layout(root).ContentSize.Height; got != 65 {
+		t.Fatalf("root ContentSize.Height = %v, want 65", got)
 	}
 }
 
@@ -1132,6 +1135,164 @@ func TestPersistentRevalidateSignedZeroBitEq(t *testing.T) {
 		}
 		if got := math.Float32bits(rt.Layout(hc).Margin.Left); got != posBits {
 			t.Fatalf("frame 4b hidden child Margin.Left bits = 0x%08x, want 0x%08x", got, posBits)
+		}
+	})
+}
+
+// Revalidating a visible child with asymmetric borders must account for the
+// child's direction-aware start border and frame origin when deciding whether
+// the parent's scrollable overflow contribution changed.
+func TestPersistentRevalidateVisibleChildBorderOverflow(t *testing.T) {
+	// Border widths chosen so *1.75 produces exact integer physical borders
+	// (Left=14, Right=21, Top=7, Bottom=7), keeping the logical crossing
+	// thresholds identical at scale=0 and scale=1.75.
+	border := Rect[Dimension]{Left: Length(8), Right: Length(12), Top: Length(4), Bottom: Length(4)}
+	const (
+		childW, childH = float32(40), float32(20)
+		rootW, rootH   = float32(100), float32(50)
+	)
+
+	for _, parentDir := range []Direction{DirectionLTR, DirectionRTL} {
+		for _, childDir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, parentOverflow := range []Point[Overflow]{
+				{X: OverflowScroll, Y: OverflowScroll},
+				{X: OverflowVisible, Y: OverflowVisible},
+			} {
+				for _, opts := range []Options{{}, {RoundingScale: 1.75}} {
+					ovLabel := "scroll"
+					if parentOverflow.X == OverflowVisible {
+						ovLabel = "visible"
+					}
+					name := fmt.Sprintf("parent=%v/child=%v/ov=%s/scale=%v", parentDir, childDir, ovLabel, opts.RoundingScale)
+					t.Run(name, func(t *testing.T) {
+						startBorderX := float32(8)
+						if childDir.isRTL() {
+							startBorderX = 12
+						}
+						// Threshold where grandchild width crosses childW - startBorderX
+						// while staying strictly below childW (40).
+						thresholdX := childW - startBorderX
+						thresholdY := childH - 4
+
+						measW := thresholdX - 2
+						measH := thresholdY - 2
+
+						tree := NewTree()
+						grandStyle := DefaultStyle()
+						grandStyle.FlexShrink = 0
+						grand := tree.NewLeaf(grandStyle, MeasureFunc(func(Size[float32], Size[AvailableSpace]) Size[float32] {
+							return Size[float32]{Width: measW, Height: measH}
+						}))
+
+						midStyle := DefaultStyle()
+						midStyle.Direction = childDir
+						midStyle.FlexShrink = 0
+						midStyle.Size = lengthSize(childW, childH)
+						midStyle.Border = border
+						mid := tree.NewNode(midStyle, grand)
+
+						rootStyle := DefaultStyle()
+						rootStyle.Direction = parentDir
+						rootStyle.Size = lengthSize(rootW, rootH)
+						rootStyle.Overflow = parentOverflow
+						root := tree.NewNode(rootStyle, mid)
+
+						avail := definiteAvailable(rootW, rootH)
+						compareFreshLayout(t, tree, root, avail, opts)
+						gen1 := tree.nodes[root].cacheGen
+
+						// Step 1: change within [0, childW - startBorderX] keeps parent
+						// contribution unchanged; answersUnchanged patches mid and keeps
+						// root's cache intact.
+						measW = thresholdX - 4
+						tree.MarkDirty(grand)
+						compareFreshLayout(t, tree, root, avail, opts)
+						if tree.nodes[root].cacheGen != gen1 {
+							t.Fatalf("expected root cacheGen to stay %d when grandchild stays within child border box, got %d",
+								gen1, tree.nodes[root].cacheGen)
+						}
+
+						// Step 2: cross childW - startBorderX (still < childW); parent
+						// must invalidate and recompute to match a fresh tree bit for bit.
+						measW = thresholdX + 3
+						tree.MarkDirty(grand)
+						compareFreshLayout(t, tree, root, avail, opts)
+						gen2 := tree.nodes[root].cacheGen
+						if gen2 == gen1 {
+							t.Fatalf("expected root cacheGen to change when grandchild crossed childW-startBorderX (%v -> %v)",
+								thresholdX-4, measW)
+						}
+
+						// Step 3: return below childW - startBorderX; parent must recompute again.
+						measW = thresholdX - 1
+						tree.MarkDirty(grand)
+						compareFreshLayout(t, tree, root, avail, opts)
+						gen3 := tree.nodes[root].cacheGen
+						if gen3 == gen2 {
+							t.Fatalf("expected root cacheGen to change when grandchild shrank back below childW-startBorderX")
+						}
+
+						// Step 4: cross childH - border.Top on the block axis.
+						measH = thresholdY + 3
+						tree.MarkDirty(grand)
+						compareFreshLayout(t, tree, root, avail, opts)
+						if tree.nodes[root].cacheGen == gen3 {
+							t.Fatalf("expected root cacheGen to change when grandchild crossed childH-border.Top")
+						}
+					})
+				}
+			}
+		}
+	}
+
+	// Negative overflow crossing -startBorder on an absolutely positioned descendant
+	// must also invalidate the parent and match a fresh layout bit for bit.
+	t.Run("negative_overflow_crosses_start_border", func(t *testing.T) {
+		for _, parentDir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, childDir := range []Direction{DirectionLTR, DirectionRTL} {
+				startBorderX := float32(8)
+				if childDir.isRTL() {
+					startBorderX = 12
+				}
+				tree := NewTree()
+				absStyle := DefaultStyle()
+				absStyle.Position = PositionAbsolute
+				absStyle.Size = lengthSize(10, 10)
+				setInset := func(inline, top float32) {
+					if childDir.isRTL() {
+						absStyle.Inset = Rect[Dimension]{Left: Auto(), Right: Length(inline), Top: Length(top), Bottom: Auto()}
+					} else {
+						absStyle.Inset = Rect[Dimension]{Left: Length(inline), Right: Auto(), Top: Length(top), Bottom: Auto()}
+					}
+				}
+				setInset(-(startBorderX - 2), -2)
+				absChild := tree.NewLeaf(absStyle, nil)
+
+				midStyle := DefaultStyle()
+				midStyle.Direction = childDir
+				midStyle.FlexShrink = 0
+				midStyle.Size = lengthSize(childW, childH)
+				midStyle.Border = border
+				mid := tree.NewNode(midStyle, absChild)
+
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = parentDir
+				rootStyle.Size = lengthSize(rootW, rootH)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				root := tree.NewNode(rootStyle, mid)
+
+				avail := definiteAvailable(rootW, rootH)
+				compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 1})
+				gen1 := tree.nodes[root].cacheGen
+
+				setInset(-(startBorderX + 3), -2)
+				tree.SetStyle(absChild, absStyle)
+				compareFreshLayout(t, tree, root, avail, Options{RoundingScale: 1})
+				if tree.nodes[root].cacheGen == gen1 {
+					t.Fatalf("parent=%v child=%v: expected root recompute when negative overflow crossed -startBorder",
+						parentDir, childDir)
+				}
+			}
 		}
 	})
 }

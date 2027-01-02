@@ -276,6 +276,7 @@ func startSilentAcceptServer(t *testing.T, sockPath string) (accepted <-chan str
 	}
 	accCh := make(chan struct{})
 	stopCh := make(chan struct{})
+	var accOnce sync.Once
 	var stopOnce sync.Once
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -290,11 +291,9 @@ func startSilentAcceptServer(t *testing.T, sockPath string) (accepted <-chan str
 			mu.Lock()
 			conns = append(conns, c)
 			mu.Unlock()
-			select {
-			case <-accCh:
-			default:
+			accOnce.Do(func() {
 				close(accCh)
-			}
+			})
 			wg.Go(func() {
 				<-stopCh
 				_ = c.Close()
@@ -326,6 +325,12 @@ func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan 
 	}
 	served := make(chan struct{})
 	stopCh := make(chan struct{})
+	var servedOnce sync.Once
+	markServed := func() {
+		servedOnce.Do(func() {
+			close(served)
+		})
+	}
 	var stopOnce sync.Once
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -341,7 +346,7 @@ func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan 
 			conns = append(conns, c)
 			mu.Unlock()
 			wg.Go(func() {
-				serveStallingDBusConn(c, served, stopCh)
+				serveStallingDBusConn(c, markServed, stopCh)
 			})
 		}
 	})
@@ -365,7 +370,7 @@ func startStallingDBusServer(t *testing.T, sockPath string) (helloServed <-chan 
 	return served, closePeers, stop
 }
 
-func serveStallingDBusConn(c *net.UnixConn, served, stopCh chan struct{}) {
+func serveStallingDBusConn(c *net.UnixConn, markServed func(), stopCh chan struct{}) {
 	_ = c.SetReadBuffer(4096)
 	rd := bufio.NewReader(c)
 	// Consume leading NUL credentials byte used by D-Bus EXTERNAL auth.
@@ -397,11 +402,7 @@ func serveStallingDBusConn(c *net.UnixConn, served, stopCh chan struct{}) {
 			} else if err := writeHelloReply(c, serial); err != nil {
 				return
 			}
-			select {
-			case <-served:
-			default:
-				close(served)
-			}
+			markServed()
 			// Intentionally stop reading until stopCh closes so the client send buffer fills.
 			<-stopCh
 			return

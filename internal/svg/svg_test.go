@@ -9,11 +9,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/scene"
-	"github.com/linuxsong/ambi/internal/testexcl"
 )
 
 func TestParseAndRasterizePrimitives(t *testing.T) {
@@ -1383,9 +1381,12 @@ func buildClipFanoutDAGSVG(levels, fanout int, useSharedSymbol bool) []byte {
 }
 
 func TestClipPathRasterDAGBombAndMemoIsolation(t *testing.T) {
-	testexcl.Exclusive(t)
 	// 1. 12-level x 10-<rect> fanout <g clip-path> DAG bomb (passes Parse within
 	// DefaultMaxElements and DefaultMaxDepth, previously exploded to 10^12 raster calls).
+	const (
+		fanoutLevels = 12
+		fanoutRects  = 10
+	)
 	for _, tc := range []struct {
 		name      string
 		useSymbol bool
@@ -1394,16 +1395,52 @@ func TestClipPathRasterDAGBombAndMemoIsolation(t *testing.T) {
 		{"symbol_10_rects_12_levels", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			src := buildClipFanoutDAGSVG(12, 10, tc.useSymbol)
+			src := buildClipFanoutDAGSVG(fanoutLevels, fanoutRects, tc.useSymbol)
 			v, err := Parse(src)
 			if err != nil {
 				t.Fatalf("Parse failed: %v", err)
 			}
-			start := time.Now()
+			vpMat, ok := v.ViewBoxTransform(0, 0, 24, 24, false)
+			if !ok {
+				t.Fatal("ViewBoxTransform failed")
+			}
+			clipCtx := newClipRasterCtx(defaultMaxClipRasterSteps)
+			tcRender := templateRenderCtx{
+				clipCtx: clipCtx,
+				budget:  offscreenBudget{limit: defaultMaxOffscreenBytes},
+			}
+			dst := image.NewAlpha(image.Rect(0, 0, 24, 24))
+			renderGroupTemplate(dst, &v.root, vpMat, 1.0, &tcRender)
+
+			wantMemoEntries := fanoutLevels + 1
+			// Linear O(levels * fanout) step bound (146 for <g>, 182 for <symbol>)
+			// vs 10^12 exponential blow-up and 8192 defense-in-depth cap.
+			maxLinearSteps := 2 + fanoutLevels*(fanoutRects+5)
+			if clipCtx.budgetExhausted {
+				t.Fatalf("12x10 clipPath fanout DAG exhausted step budget: steps=%d max=%d",
+					clipCtx.steps, clipCtx.maxSteps)
+			}
+			if len(clipCtx.memo) != wantMemoEntries {
+				t.Fatalf("12x10 clipPath fanout memo entries = %d, want %d", len(clipCtx.memo), wantMemoEntries)
+			}
+			if clipCtx.steps > maxLinearSteps {
+				t.Fatalf("12x10 clipPath fanout DAG steps = %d, want <= %d (O(V+E))",
+					clipCtx.steps, maxLinearSteps)
+			}
+			// Re-rendering with the same clipCtx must hit the top-level memo in a single step.
+			stepsBeforeRepeat := clipCtx.steps
+			dstRepeat := image.NewAlpha(image.Rect(0, 0, 24, 24))
+			renderGroupTemplate(dstRepeat, &v.root, vpMat, 1.0, &tcRender)
+			if delta := clipCtx.steps - stepsBeforeRepeat; delta != 1 {
+				t.Fatalf("repeat top-level render took %d clip steps, want 1 (memo hit)", delta)
+			}
+			if !bytes.Equal(dst.Pix, dstRepeat.Pix) {
+				t.Fatal("cached repeat render pixels diverged from initial render")
+			}
+
 			m := v.RasterizeTemplate(24, 24, false)
-			elapsed := time.Since(start)
-			if elapsed > 200*time.Millisecond {
-				t.Fatalf("12x10 clipPath fanout DAG took %v, want millisecond-scale", elapsed)
+			if !bytes.Equal(dst.Pix, m.Pix) {
+				t.Fatal("measured renderGroupTemplate pixels diverged from RasterizeTemplate")
 			}
 			// Intersection of [4..20, 4..20] and [0..13, 0..24] => [4..13, 4..20].
 			if m.AlphaAt(8, 12).A != 255 || m.AlphaAt(2, 12).A != 0 || m.AlphaAt(16, 12).A != 0 {
@@ -1415,14 +1452,18 @@ func TestClipPathRasterDAGBombAndMemoIsolation(t *testing.T) {
 
 	// 2. Shared diamond DAG (each level references c_{k-1} twice via parent & child group):
 	// compile-time clipCache shares *compiledClip pointers so raster memo turns 2^7 into O(V).
+	const (
+		diamondLevels   = 7
+		diamondSiblings = 5
+	)
 	var diamond strings.Builder
 	diamond.WriteString(`<svg viewBox="0 0 24 24"><defs><clipPath id="c0"><rect x="4" y="4" width="16" height="16"/></clipPath>`)
-	for i := 1; i <= 7; i++ {
+	for i := 1; i <= diamondLevels; i++ {
 		fmt.Fprintf(&diamond, `<clipPath id="c%d" clip-path="url(#c%d)"><g clip-path="url(#c%d)"><rect x="2" y="2" width="20" height="20"/></g></clipPath>`, i, i-1, i-1)
 	}
 	diamond.WriteString(`</defs>`)
 	// Reference c7 from multiple sibling rects (5 * 637 < 4096) to exercise top-level memo hits.
-	for range 5 {
+	for range diamondSiblings {
 		diamond.WriteString(`<rect x="0" y="0" width="24" height="24" fill="black" clip-path="url(#c7)"/>`)
 	}
 	diamond.WriteString(`</svg>`)
@@ -1431,10 +1472,36 @@ func TestClipPathRasterDAGBombAndMemoIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Parse diamond DAG failed: %v", err)
 	}
-	start := time.Now()
+	vpDiamond, ok := vDiamond.ViewBoxTransform(0, 0, 24, 24, false)
+	if !ok {
+		t.Fatal("ViewBoxTransform diamond DAG failed")
+	}
+	diamondClipCtx := newClipRasterCtx(defaultMaxClipRasterSteps)
+	diamondRender := templateRenderCtx{
+		clipCtx: diamondClipCtx,
+		budget:  offscreenBudget{limit: defaultMaxOffscreenBytes},
+	}
+	dstDiamond := image.NewAlpha(image.Rect(0, 0, 24, 24))
+	renderGroupTemplate(dstDiamond, &vDiamond.root, vpDiamond, 1.0, &diamondRender)
+
+	wantDiamondNodes := diamondLevels + 1
+	// Unmemoized diamond DAG takes 5 * 637 = 3185 steps; memoized takes O(V + siblings) = 34 steps.
+	maxDiamondSteps := wantDiamondNodes*4 + diamondSiblings
+	if diamondClipCtx.budgetExhausted {
+		t.Fatalf("diamond DAG exhausted step budget: steps=%d max=%d",
+			diamondClipCtx.steps, diamondClipCtx.maxSteps)
+	}
+	if len(diamondClipCtx.memo) != wantDiamondNodes {
+		t.Fatalf("diamond DAG memo entries = %d, want %d", len(diamondClipCtx.memo), wantDiamondNodes)
+	}
+	if diamondClipCtx.steps > maxDiamondSteps {
+		t.Fatalf("diamond DAG raster steps = %d, want <= %d (unmemoized would be 3185)",
+			diamondClipCtx.steps, maxDiamondSteps)
+	}
+
 	mDiamond := vDiamond.RasterizeTemplate(24, 24, false)
-	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-		t.Fatalf("diamond DAG raster took %v", elapsed)
+	if !bytes.Equal(dstDiamond.Pix, mDiamond.Pix) {
+		t.Fatal("diamond DAG measured pixels diverged from RasterizeTemplate")
 	}
 	if mDiamond.AlphaAt(12, 12).A != 255 || mDiamond.AlphaAt(2, 2).A != 0 {
 		t.Fatalf("diamond DAG pixels mismatch: in=%d out=%d", mDiamond.AlphaAt(12, 12).A, mDiamond.AlphaAt(2, 2).A)

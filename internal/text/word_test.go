@@ -6,11 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/linuxsong/ambi/internal/testexcl"
 )
 
 func collectWordSegments(s string) (segs []string, words []string) {
@@ -456,7 +453,6 @@ func TestUAX29ZeroWidthSpaceAndCfFormatExclusions(t *testing.T) {
 }
 
 func TestWordWindowNonASCIIAndLinearComplexity(t *testing.T) {
-	testexcl.Exclusive(t)
 	// 1. Verify wordWindowStart cuts within a bounded window on non-ASCII texts
 	//    (unspaced CJK, spaced CJK, Arabic, Devanagari, Cyrillic) instead of
 	//    falling back to offset 0.
@@ -493,7 +489,8 @@ func TestWordWindowNonASCIIAndLinearComplexity(t *testing.T) {
 	}
 
 	// 2. Verify PrevWordStart and WordAt on long non-word streams (both with
-	//    and without newlines, ASCII and multi-byte UTF-8) run in linear/O(1) time.
+	//    and without newlines, ASCII and multi-byte UTF-8) run in deterministic
+	//    O(N) / O(1) scanned bytes.
 	for _, tc := range []struct {
 		name string
 		s    string
@@ -507,47 +504,58 @@ func TestWordWindowNonASCIIAndLinearComplexity(t *testing.T) {
 		{"ideographic_period_no_nl_with_word", "word" + strings.Repeat("。", 20000), 0},
 	} {
 		t.Run("linear_"+tc.name, func(t *testing.T) {
-			start := time.Now()
-			if got := PrevWordStart(tc.s, len(tc.s)); got != tc.want {
-				t.Fatalf("PrevWordStart = %d, want %d", got, tc.want)
+			got, backscan, forward := prevWordStartMeasured(tc.s, len(tc.s))
+			if got != tc.want {
+				t.Fatalf("prevWordStartMeasured = %d, want %d", got, tc.want)
 			}
-			if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
-				t.Fatalf("PrevWordStart(%s) took %v (expected <200ms O(N))", tc.name, elapsed)
+			if pub := PrevWordStart(tc.s, len(tc.s)); pub != tc.want {
+				t.Fatalf("PrevWordStart = %d, want %d", pub, tc.want)
+			}
+			if work := backscan + forward; work > 2*len(tc.s) {
+				t.Fatalf("PrevWordStart(%s) scanned %d bytes (back=%d fwd=%d), want <= %d (O(N))",
+					tc.name, work, backscan, forward, 2*len(tc.s))
 			}
 			probe := len(tc.s) - 1
 			for probe > 0 && !utf8.RuneStart(tc.s[probe]) {
 				probe--
 			}
-			winStart, _ := wordWindowStart(tc.s, probe, 0)
+			winStart, _, winBackscan := wordWindowStartMeasured(tc.s, probe, 0)
 			if gap := probe - winStart; gap > wordWindowBytes+8 {
 				t.Fatalf("wordWindowStart(%s, %d) = %d (gap %d > %d)", tc.name, probe, winStart, gap, wordWindowBytes+8)
 			}
-			startAt := time.Now()
-			a, b, w := WordAt(tc.s, probe)
-			if w || a != probe || b != len(tc.s) {
-				t.Fatalf("WordAt(%s, %d) = (%d,%d,%v), want (%d,%d,false)", tc.name, probe, a, b, w, probe, len(tc.s))
+			if winBackscan > 16 {
+				t.Fatalf("wordWindowStart(%s, %d) backscan = %d, want <= 16", tc.name, probe, winBackscan)
 			}
-			if elapsed := time.Since(startAt); elapsed > 50*time.Millisecond {
-				t.Fatalf("WordAt(%s, %d) took %v (expected O(1))", tc.name, probe, elapsed)
+			a, b, w, atBackscan, atForward := wordAtMeasured(tc.s, probe)
+			if w || a != probe || b != len(tc.s) {
+				t.Fatalf("wordAtMeasured(%s, %d) = (%d,%d,%v), want (%d,%d,false)", tc.name, probe, a, b, w, probe, len(tc.s))
+			}
+			if pa, pb, pw := WordAt(tc.s, probe); pa != a || pb != b || pw != w {
+				t.Fatalf("WordAt(%s, %d) = (%d,%d,%v), want (%d,%d,%v)", tc.name, probe, pa, pb, pw, a, b, w)
+			}
+			if atWork := atBackscan + atForward; atWork > wordWindowBytes+64 {
+				t.Fatalf("WordAt(%s, %d) scanned %d bytes (back=%d fwd=%d), want <= %d (O(1))",
+					tc.name, probe, atWork, atBackscan, atForward, wordWindowBytes+64)
 			}
 		})
 	}
 
-	// Verify linear scaling between 20K and 100K without newlines (step ratio ~5x, not ~25x).
+	// Verify linear scaling between 20K and 100K without newlines (scanned-byte ratio ~5x, not ~25x).
 	smallNoNL := strings.Repeat("-", 20000)
 	largeNoNL := strings.Repeat("-", 100000)
-	t0 := time.Now()
-	if got := PrevWordStart(smallNoNL, len(smallNoNL)); got != 0 {
-		t.Fatalf("PrevWordStart(smallNoNL) = %d", got)
+	smallGot, smallBack, smallFwd := prevWordStartMeasured(smallNoNL, len(smallNoNL))
+	if smallGot != 0 {
+		t.Fatalf("prevWordStartMeasured(smallNoNL) = %d, want 0", smallGot)
 	}
-	smallDur := max(time.Since(t0), time.Microsecond)
-	t1 := time.Now()
-	if got := PrevWordStart(largeNoNL, len(largeNoNL)); got != 0 {
-		t.Fatalf("PrevWordStart(largeNoNL) = %d", got)
+	largeGot, largeBack, largeFwd := prevWordStartMeasured(largeNoNL, len(largeNoNL))
+	if largeGot != 0 {
+		t.Fatalf("prevWordStartMeasured(largeNoNL) = %d, want 0", largeGot)
 	}
-	largeDur := time.Since(t1)
-	if largeDur > 200*time.Millisecond || largeDur > 15*smallDur+10*time.Millisecond {
-		t.Fatalf("PrevWordStart scaling small=%v large=%v (suspected quadratic regression)", smallDur, largeDur)
+	smallWork := smallBack + smallFwd
+	largeWork := largeBack + largeFwd
+	if smallWork <= 0 || smallWork > 2*len(smallNoNL) || largeWork > 2*len(largeNoNL) || largeWork > 6*smallWork {
+		t.Fatalf("PrevWordStart scaling small=%d (back=%d fwd=%d) large=%d (back=%d fwd=%d) (suspected quadratic regression)",
+			smallWork, smallBack, smallFwd, largeWork, largeBack, largeFwd)
 	}
 
 	// 3. Verify WordCursor matches WordPrefixState bit-for-bit across every rune

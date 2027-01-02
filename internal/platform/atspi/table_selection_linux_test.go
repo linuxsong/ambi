@@ -76,12 +76,11 @@ func newTableSelFixture(t *testing.T, root *platform.AXNode, rec *actionValueRec
 			}
 		}
 	})
+	var stopOnce sync.Once
 	stopPump := func() {
-		select {
-		case <-done:
-		default:
+		stopOnce.Do(func() {
 			close(done)
-		}
+		})
 		wg.Wait()
 	}
 	adapter := newWindowAdapter(mgr, rec, 1, func(fn func()) {

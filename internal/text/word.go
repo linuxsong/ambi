@@ -456,21 +456,30 @@ func scanWordUnits(s string, start int, st wordParserState, stopAfter func(int, 
 // and reports whether that segment is a word unit (rather than whitespace or
 // punctuation). For i >= len(s) or empty s it returns (len(s), len(s), false).
 func WordAt(s string, i int) (start, end int, isWord bool) {
+	start, end, isWord, _, _ = wordAtMeasured(s, i)
+	return start, end, isWord
+}
+
+// wordAtMeasured implements WordAt and reports the backscan and forward-scan
+// bytes processed so tests can assert O(1) window work deterministically.
+func wordAtMeasured(s string, i int) (start, end int, isWord bool, backscanBytes, forwardBytes int) {
 	if i < 0 {
 		i = 0
 	}
 	if i >= len(s) {
-		return len(s), len(s), false
+		return len(s), len(s), false, 0, 0
 	}
 	for i > 0 && !utf8.RuneStart(s[i]) {
 		i--
 	}
-	winStart, st := wordWindowStart(s, i, 0)
+	winStart, st, backscan := wordWindowStartMeasured(s, i, 0)
 	// Fast check: we cannot blindly stop at the first segment ending >= i if a
 	// cross-window WB6/WB12 lookahead already depends on s after winStart; st.step
 	// uses full s so lookahead is always exact.
 	var found bool
+	scannedEnd := winStart
 	scanWordUnits(s, winStart, st, func(a, b int, w bool) bool {
+		scannedEnd = b
 		if b > i {
 			start, end, isWord = a, b, w
 			found = true
@@ -478,10 +487,11 @@ func WordAt(s string, i int) (start, end int, isWord bool) {
 		}
 		return false
 	})
+	forward := scannedEnd - winStart
 	if !found {
-		return len(s), len(s), false
+		return len(s), len(s), false, backscan, forward
 	}
-	return start, end, isWord
+	return start, end, isWord, backscan, forward
 }
 
 // WordAround returns the word [start, end) around byte offset i of s for
@@ -542,8 +552,15 @@ func NextWordEnd(s string, i int) int {
 // PrevWordStart returns the start of the word before byte offset i of s,
 // skipping any non-word segments (whitespace and punctuation) in between.
 func PrevWordStart(s string, i int) int {
+	pos, _, _ := prevWordStartMeasured(s, i)
+	return pos
+}
+
+// prevWordStartMeasured implements PrevWordStart and reports total backscan and
+// forward-scan bytes processed so tests can assert O(len(s)) work deterministically.
+func prevWordStartMeasured(s string, i int) (pos, backscanBytes, forwardBytes int) {
 	if i <= 0 {
-		return 0
+		return 0, 0, 0
 	}
 	if i > len(s) {
 		i = len(s)
@@ -557,9 +574,12 @@ func PrevWordStart(s string, i int) int {
 	// (the exact boundary already scanned in the previous round) so every
 	// byte is scanned at most a constant number of times.
 	for {
-		winStart, st := wordWindowStart(s, target, 0)
+		winStart, st, backscan := wordWindowStartMeasured(s, target, 0)
+		backscanBytes += backscan
 		lastWordStart := -1
+		scannedEnd := winStart
 		scanWordUnits(s, winStart, st, func(a, b int, w bool) bool {
+			scannedEnd = b
 			if a >= i {
 				return true
 			}
@@ -568,11 +588,12 @@ func PrevWordStart(s string, i int) int {
 			}
 			return b >= stopAt
 		})
+		forwardBytes += scannedEnd - winStart
 		if lastWordStart >= 0 {
-			return lastWordStart
+			return lastWordStart, backscanBytes, forwardBytes
 		}
 		if winStart == 0 {
-			return 0
+			return 0, backscanBytes, forwardBytes
 		}
 		stopAt = winStart
 		// All characters in [winStart, target) were non-word; step back past
@@ -586,7 +607,7 @@ func PrevWordStart(s string, i int) int {
 			target--
 		}
 		if target == 0 {
-			return 0
+			return 0, backscanBytes, forwardBytes
 		}
 	}
 }

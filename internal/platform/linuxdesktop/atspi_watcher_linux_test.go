@@ -323,7 +323,11 @@ func (f *fakeA11yBus) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 	f.propCalls.Add(1)
 	f.mu.Lock()
 	block := f.blockProp
-	entered := f.propEntered
+	var entered chan struct{}
+	if block {
+		entered = f.propEntered
+		f.propEntered = nil
+	}
 	release := f.propRelease
 	stop := f.stop
 	err := f.propErr
@@ -331,11 +335,7 @@ func (f *fakeA11yBus) Get(iface, prop string) (dbus.Variant, *dbus.Error) {
 	f.mu.Unlock()
 	if block {
 		if entered != nil {
-			select {
-			case <-entered:
-			default:
-				close(entered)
-			}
+			close(entered)
 		}
 		select {
 		case <-release:

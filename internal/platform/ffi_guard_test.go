@@ -185,15 +185,14 @@ func TestFatalFFIPanicAndWaitIfFFIFatalSubprocessExit2(t *testing.T) {
 			// Hold first caller briefly between claiming fatal and os.Exit(2) while
 			// main calls WaitIfFFIFatal() so exit(0) cannot race ahead of exit(2).
 			claimed := make(chan struct{})
+			var claimedOnce sync.Once
 			origWrite := ffiWriteStderr
 			ffiWriteStderr = func(msg string) {
 				origWrite(msg)
-				select {
-				case <-claimed:
-				default:
+				claimedOnce.Do(func() {
 					close(claimed)
 					time.Sleep(25 * time.Millisecond)
-				}
+				})
 			}
 			go FatalFFIPanic("subprocess-bg-wait-exit2")
 			<-claimed

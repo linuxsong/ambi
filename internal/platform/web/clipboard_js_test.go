@@ -5,6 +5,7 @@ package web
 import (
 	"errors"
 	"image"
+	"sync"
 	"sync/atomic"
 	"syscall/js"
 	"testing"
@@ -13,17 +14,24 @@ import (
 )
 
 type wasmPendingImage struct {
-	done    chan struct{}
-	png     []byte
-	cancels atomic.Int32
+	done      chan struct{}
+	closeOnce sync.Once
+	png       []byte
+	cancels   atomic.Int32
 }
 
 func newWasmPendingImage(ready bool, png []byte) *wasmPendingImage {
-	ch := make(chan struct{})
+	f := &wasmPendingImage{done: make(chan struct{}), png: png}
 	if ready {
-		close(ch)
+		f.closeDone()
 	}
-	return &wasmPendingImage{done: ch, png: png}
+	return f
+}
+
+func (f *wasmPendingImage) closeDone() {
+	f.closeOnce.Do(func() {
+		close(f.done)
+	})
 }
 
 func (f *wasmPendingImage) Done() <-chan struct{} { return f.done }
@@ -31,11 +39,7 @@ func (f *wasmPendingImage) PNG() []byte           { <-f.done; return f.png }
 func (f *wasmPendingImage) Image() image.Image    { return nil }
 func (f *wasmPendingImage) Cancel() {
 	f.cancels.Add(1)
-	select {
-	case <-f.done:
-	default:
-		close(f.done)
-	}
+	f.closeDone()
 }
 
 func TestWebClipboardJSValidationAndFocusLostQuitGuard(t *testing.T) {

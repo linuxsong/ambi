@@ -32,6 +32,7 @@ type mockApp struct {
 
 	postQueue chan func()
 	stopLoop  chan struct{}
+	stopOnce  sync.Once
 	loopDone  chan struct{}
 	syncPost  bool
 	onPost    func(fn func()) bool
@@ -67,11 +68,9 @@ func newMockApp(syncPost bool) *mockApp {
 func (a *mockApp) stop() {
 	a.alive.Store(false)
 	if !a.syncPost {
-		select {
-		case <-a.stopLoop:
-		default:
+		a.stopOnce.Do(func() {
 			close(a.stopLoop)
-		}
+		})
 		<-a.loopDone
 	}
 }

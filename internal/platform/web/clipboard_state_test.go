@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -11,17 +12,24 @@ import (
 )
 
 type fakePendingImage struct {
-	done    chan struct{}
-	png     []byte
-	cancels atomic.Int32
+	done      chan struct{}
+	closeOnce sync.Once
+	png       []byte
+	cancels   atomic.Int32
 }
 
 func newFakePendingImage(ready bool, png []byte) *fakePendingImage {
-	ch := make(chan struct{})
+	f := &fakePendingImage{done: make(chan struct{}), png: png}
 	if ready {
-		close(ch)
+		f.closeDone()
 	}
-	return &fakePendingImage{done: ch, png: png}
+	return f
+}
+
+func (f *fakePendingImage) closeDone() {
+	f.closeOnce.Do(func() {
+		close(f.done)
+	})
 }
 
 func (f *fakePendingImage) Done() <-chan struct{} { return f.done }
@@ -29,11 +37,7 @@ func (f *fakePendingImage) PNG() []byte           { <-f.done; return f.png }
 func (f *fakePendingImage) Image() image.Image    { return nil }
 func (f *fakePendingImage) Cancel() {
 	f.cancels.Add(1)
-	select {
-	case <-f.done:
-	default:
-		close(f.done)
-	}
+	f.closeDone()
 }
 
 func TestClipboardStateLosslessFIFOSeatsAndUnsupported(t *testing.T) {

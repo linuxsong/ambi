@@ -29,6 +29,7 @@ func startSilentUnixBus(t *testing.T) (addr string, accepted <-chan struct{}) {
 	}
 	accCh := make(chan struct{})
 	stopCh := make(chan struct{})
+	var accOnce sync.Once
 	var stopOnce sync.Once
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -43,11 +44,9 @@ func startSilentUnixBus(t *testing.T) (addr string, accepted <-chan struct{}) {
 			mu.Lock()
 			conns = append(conns, c)
 			mu.Unlock()
-			select {
-			case <-accCh:
-			default:
+			accOnce.Do(func() {
 				close(accCh)
-			}
+			})
 			wg.Go(func() {
 				<-stopCh
 				_ = c.Close()
@@ -81,6 +80,12 @@ func startStallingAfterHelloBus(t *testing.T) (addr string, helloServed <-chan s
 	}
 	served := make(chan struct{})
 	stopCh := make(chan struct{})
+	var servedOnce sync.Once
+	markServed := func() {
+		servedOnce.Do(func() {
+			close(served)
+		})
+	}
 	var stopOnce sync.Once
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -96,7 +101,7 @@ func startStallingAfterHelloBus(t *testing.T) (addr string, helloServed <-chan s
 			conns = append(conns, c)
 			mu.Unlock()
 			wg.Go(func() {
-				serveHelloThenStall(c, served, stopCh)
+				serveHelloThenStall(c, markServed, stopCh)
 			})
 		}
 	})
@@ -116,7 +121,7 @@ func startStallingAfterHelloBus(t *testing.T) (addr string, helloServed <-chan s
 	return "unix:path=" + sockPath, served
 }
 
-func serveHelloThenStall(c *net.UnixConn, served, stopCh chan struct{}) {
+func serveHelloThenStall(c *net.UnixConn, markServed func(), stopCh chan struct{}) {
 	rd := bufio.NewReader(c)
 	if b, err := rd.ReadByte(); err != nil || b != 0 {
 		return
@@ -159,11 +164,7 @@ func serveHelloThenStall(c *net.UnixConn, served, stopCh chan struct{}) {
 			if err := writeTestHelloReply(c, serial); err != nil {
 				return
 			}
-			select {
-			case <-served:
-			default:
-				close(served)
-			}
+			markServed()
 			<-stopCh
 			return
 		}

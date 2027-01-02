@@ -10,6 +10,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,8 +65,15 @@ func TestClipboardRequiresInputSerial(t *testing.T) {
 
 type testClipboardImage struct {
 	done      chan struct{}
+	closeOnce sync.Once
 	data      []byte
 	cancelled atomic.Bool
+}
+
+func (i *testClipboardImage) closeDone() {
+	i.closeOnce.Do(func() {
+		close(i.done)
+	})
 }
 
 func (i *testClipboardImage) Done() <-chan struct{} { return i.done }
@@ -106,7 +114,7 @@ func TestClipboardPipesAndDelayedImage(t *testing.T) {
 		t.Fatal("replacement kept encoding an image with no pending request")
 	}
 
-	close(img.done)
+	img.closeDone()
 	// This slow reader leaves the writer blocked on a full pipe.
 	time.Sleep(20 * time.Millisecond)
 	brokenRead, brokenWrite := newPipe()

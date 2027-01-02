@@ -203,13 +203,7 @@ func TestWaylandCompositorClipboard(t *testing.T) {
 		t.Fatal(err)
 	}
 	img := &testClipboardImage{done: make(chan struct{}), data: encoded.Bytes()}
-	defer func() {
-		select {
-		case <-img.done:
-		default:
-			close(img.done)
-		}
-	}()
+	defer img.closeDone()
 	if err := protocolCall(t, first, func() error {
 		return first.WriteClipboardData(platform.ClipboardData{Text: text, Image: img, Sensitive: true})
 	}); err != nil {
@@ -287,7 +281,7 @@ func TestWaylandCompositorClipboard(t *testing.T) {
 	case got := <-completed:
 		t.Fatalf("clipboard read completed before the source finished: %v", got.err)
 	case <-time.After(time.Until(readStart.Add(300 * time.Millisecond))):
-		close(img.done)
+		img.closeDone()
 	}
 	var got transfer
 	select {

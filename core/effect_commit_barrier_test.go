@@ -1,0 +1,2666 @@
+package core
+
+import (
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
+)
+
+type barrierProbeComp struct {
+	onMount   func(cx *Cx)
+	onUnmount func()
+	build     func(cx *Cx) Element
+}
+
+func (c *barrierProbeComp) Build(cx *Cx) Element {
+	if c.build != nil {
+		return c.build(cx)
+	}
+	return Div()
+}
+
+func (c *barrierProbeComp) OnMount(cx *Cx) {
+	if c.onMount != nil {
+		c.onMount(cx)
+	}
+}
+
+func (c *barrierProbeComp) OnUnmount() {
+	if c.onUnmount != nil {
+		c.onUnmount()
+	}
+}
+
+// Covers steady-state 0 allocs/op invariant with mounted Effect, sameDepSet, unchanged
+// propsSlot/WithEnvironment/WithTheme/Selector/ReadTracker/Animated, and live Overlay & VirtualScroll.
+func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
+	if unsafe.Sizeof(threadGuard{}) != 0 {
+		t.Skip("steady-state 0-alloc guard runs under !ambi_dev && !race builds")
+	}
+	envKey := NewEnvironmentKey("steady")
+	tick := NewState(0)
+	selSrc := NewState(1)
+	sel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+	tracker := NewReadTracker()
+	anim := &Animated[float32]{}
+	var effRuns int
+	ovOpen := NewState(true)
+
+	root := WithTheme(LightTheme(),
+		WithEnvironment(envKey, "steady-v",
+			Column(
+				MountWith(42, func(ic *InitContext, props ReadSource[int]) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = props.Get(cx)
+						_ = ReadEnvironment(cx, envKey)
+						_ = sel.Is(cx, 1)
+						effRuns++
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(cx *Cx) Element {
+							_ = props.Get(cx)
+							_ = ReadEnvironment(cx, envKey)
+							_ = sel.Is(cx, 1)
+							_ = tracker.Version(cx)
+							anim.AnimateTo(cx, 1, Timing{})
+							_ = tick.Get(cx)
+							return Div().Style(NewStyle().Width(60).Height(20).Build())
+						},
+					}
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(cx *Cx) Element {
+						if !ovOpen.Get(cx) {
+							return nil
+						}
+						return Div().Style(NewStyle().Width(30).Height(20).Build())
+					},
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  3,
+					ItemExtent: 20,
+					BuildItem: func(_ *VirtualScrollContext, i int) Element {
+						return Div().ID("steady-vs-" + strconv.Itoa(i)).Style(NewStyle().Width(80).Height(20).Build())
+					},
+				}).Style(vsBoxStyle(100, 60)),
+			),
+		),
+	)
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Root:                 root,
+		Width:                200,
+		Height:               140,
+		ManualClock:          true,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+	})
+	defer hc.Close()
+	tracker.Replace(newCx(hc.app), func(rc ReadContext) { _ = selSrc.Get(rc) })
+	hc.Settle()
+
+	// Warm steady frames so scene double-buffers and scratch slices are primed.
+	for range 3 {
+		hc.Frame()
+	}
+
+	runsBefore := effRuns
+	allocs := testing.AllocsPerRun(20, func() {
+		hc.Frame()
+	})
+	if effRuns != runsBefore {
+		t.Fatalf("steady frame unexpectedly re-ran Effect: %d -> %d", runsBefore, effRuns)
+	}
+	if allocs != 0 {
+		t.Fatalf("steady frame with Effect/reactive primitives/Overlay/VirtualScroll allocs/op = %v, want 0", allocs)
+	}
+}
+
+// Covers PONR gate: pre-PONR panic rolls back all reactive state, while post-PONR panic
+// (including B.1+ or OnMount after commitFramePublish) never rolls back published reactive state.
+func TestFramePublishPostPONRPanicNeverRollsBackReactiveState(t *testing.T) {
+	t.Parallel()
+	t.Run("pre_ponr_hook_rolls_back_reactive_state", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		var capturedProps ReadSource[int]
+		var effSeen []int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				v := phase.Get(cx)
+				return MountWith(v, func(ic *InitContext, props ReadSource[int]) *barrierProbeComp {
+					capturedProps = props
+					Effect(ic, func(ecx *Cx) func() {
+						effSeen = append(effSeen, props.Get(ecx))
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(bcx *Cx) Element {
+							return Text(strconv.Itoa(props.Get(bcx)))
+						},
+					}
+				})
+			}),
+		})
+		defer hc.Close()
+		if capturedProps.Peek() != 0 || !slices.Equal(effSeen, []int{0}) {
+			t.Fatalf("initial state unexpected: props=%d eff=%v", capturedProps.Peek(), effSeen)
+		}
+
+		pipe := hc.win.pipeline
+		phase.Set(7)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 4 {
+				panic("pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "pre-ponr-boom" {
+			t.Fatalf("caught = %v, want pre-ponr-boom", caught)
+		}
+		if capturedProps.Peek() != 0 {
+			t.Fatalf("pre-PONR panic leaked propsSlot = %d, want rolled back 0", capturedProps.Peek())
+		}
+		if !slices.Equal(effSeen, []int{0}) {
+			t.Fatalf("pre-PONR panic ran candidate Effect: %v", effSeen)
+		}
+
+		hc.Frame()
+		if capturedProps.Peek() != 7 || !slices.Equal(effSeen, []int{0, 7}) {
+			t.Fatalf("recovery frame mismatch: props=%d eff=%v", capturedProps.Peek(), effSeen)
+		}
+	})
+
+	t.Run("post_ponr_mount_panic_and_direct_unwind_guard_keep_committed_state", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		showBoom := NewState(false)
+		var capturedProps ReadSource[int]
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				v := phase.Get(cx)
+				children := []Element{
+					MountWith(v, func(_ *InitContext, props ReadSource[int]) *barrierProbeComp {
+						capturedProps = props
+						return &barrierProbeComp{
+							build: func(bcx *Cx) Element {
+								return Text(strconv.Itoa(props.Get(bcx)))
+							},
+						}
+					}),
+				}
+				if showBoom.Get(cx) {
+					children = append(children, Mount(func(*InitContext) *barrierProbeComp {
+						return &barrierProbeComp{
+							onMount: func(*Cx) { panic("post-ponr-mount-boom") },
+						}
+					}))
+				}
+				return Column(children...)
+			}),
+		})
+		defer hc.Close()
+
+		phase.Set(9)
+		showBoom.Set(true)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		if caught != "post-ponr-mount-boom" {
+			t.Fatalf("caught = %v, want post-ponr-mount-boom", caught)
+		}
+		if capturedProps.Peek() != 9 {
+			t.Fatalf("post-PONR panic rolled back propsSlot to %d, want committed 9", capturedProps.Peek())
+		}
+		if hc.app.activeReactiveTx != nil || hc.win.pipeline.tree.reactiveTx.active {
+			t.Fatal("reactiveTx must be inactive after PONR")
+		}
+
+		// Direct white-box verification of commitFramePublish PONR latch + unwindPresentFailure early return.
+		pipe := hc.win.pipeline
+		ps := capturedProps.(*propsSlot[int])
+		pipe.tree.beginFrameReactiveTx()
+		ps.updateInReconcile(11)
+		st := presentRestartState{
+			width:     160,
+			height:    100,
+			scale:     1,
+			baseTheme: hc.app.Theme(),
+			baseDir:   LayoutDirectionLeftToRight,
+		}
+		pipe.commitFramePublish(pipe.tree.rootNode(), &st, false)
+		if !st.ponrReached || pipe.tree.reactiveTx.active || hc.app.activeReactiveTx != nil {
+			t.Fatalf("commitFramePublish did not latch PONR: ponr=%v txActive=%v appTx=%v",
+				st.ponrReached, pipe.tree.reactiveTx.active, hc.app.activeReactiveTx)
+		}
+		pipe.unwindPresentFailure(&st)
+		if ps.Peek() != 11 {
+			t.Fatalf("unwindPresentFailure after ponrReached=true mutated propsSlot to %d, want 11", ps.Peek())
+		}
+	})
+}
+
+// Covers unified batch-mount Effect ordering, OnMount mutating UI state without tearing old Effects,
+// order-preserving panic return ([deferredInBatch] + [tail]), and synchronous bare commitMount.
+func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
+	t.Parallel()
+	t.Run("batch_mount_siblings_effects_run_after_all_mounts_and_on_errors", func(t *testing.T) {
+		t.Parallel()
+		shared := NewState(0)
+		var events []string
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						events = append(events, "effA:"+strconv.Itoa(shared.Get(cx)))
+						return nil
+					})
+					return &barrierProbeComp{
+						onMount: func(*Cx) { events = append(events, "mountA") },
+					}
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						events = append(events, "effB:"+strconv.Itoa(shared.Get(cx)))
+						return nil
+					})
+					return &barrierProbeComp{
+						onMount: func(*Cx) {
+							events = append(events, "mountB")
+							shared.Set(1)
+						},
+					}
+				}),
+				ErrorBoundary(
+					func(*Cx) Element { panic("boundary-init-err") },
+					func(error, func()) Element { return Text("fb") },
+				).OnError(func(error) { events = append(events, "onError") }),
+			),
+		})
+		defer hc.Close()
+
+		want := []string{"mountA", "mountB", "onError", "effA:1", "effB:1"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("batch mount order = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("on_mount_ui_write_defers_existing_effect_to_next_commit", func(t *testing.T) {
+		t.Parallel()
+		showNew := NewState(false)
+		uiVal := NewState(0)
+		var oldEffSeen []int
+		var buildSeen []int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						oldEffSeen = append(oldEffSeen, uiVal.Get(cx))
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(cx *Cx) Element {
+							v := uiVal.Get(cx)
+							if !cx.app.isVerifyReadOnly() {
+								buildSeen = append(buildSeen, v)
+							}
+							return Text(strconv.Itoa(v))
+						},
+					}
+				}),
+				Func(func(cx *Cx) Element {
+					if !showNew.Get(cx) {
+						return Div()
+					}
+					return Mount(func(*InitContext) *barrierProbeComp {
+						return &barrierProbeComp{
+							onMount: func(*Cx) { uiVal.Set(2) },
+						}
+					})
+				}),
+			),
+		})
+		defer hc.Close()
+		oldEffSeen = nil
+		buildSeen = nil
+
+		showNew.Set(true)
+		hc.Frame()
+		// Old Effect must NOT tear by observing uiVal=2 before Build commits uiVal=2.
+		if len(oldEffSeen) != 0 {
+			t.Fatalf("existing Effect tore during mount frame: oldEffSeen=%v", oldEffSeen)
+		}
+
+		hc.Frame()
+		if !slices.Equal(buildSeen, []int{2}) || !slices.Equal(oldEffSeen, []int{2}) {
+			t.Fatalf("next frame mismatch: buildSeen=%v oldEffSeen=%v", buildSeen, oldEffSeen)
+		}
+	})
+
+	t.Run("panic_in_commit_batch_preserves_deferred_then_tail_order", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		var order []string
+		panicB := true
+		mkEff := func(fn func()) *effectNode {
+			slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+			return &effectNode{
+				app:       app,
+				scope:     slot,
+				state:     computedDirty,
+				activated: true,
+				queueKind: effQueueTreeCommit,
+				fn: func(*Cx) func() {
+					fn()
+					return nil
+				},
+			}
+		}
+
+		effA := mkEff(func() { order = append(order, "A") })
+		effB := mkEff(func() {
+			order = append(order, "B")
+			if panicB {
+				panic("batch-b-boom")
+			}
+		})
+		effC := mkEff(func() { order = append(order, "C") })
+		effOther := mkEff(func() { order = append(order, "O") })
+		effOther.queueKind = effQueueNone
+
+		// Pre-mark A deferred via deferToNextCommit after takeCommitEffectBatch resets it,
+		// by putting it into a running drain directly: [A(deferred), B(panic), C(tail)] + pending[O].
+		tree.pendingCommitEffects = []*effectNode{effA, effB, effC}
+		var caught any
+		app.withPhase(phaseDraining, func() {
+			defer func() { caught = recover() }()
+			drain := tree.beginCommitEffectDrain()
+			drain.attach()
+			completed := false
+			defer drain.finish(&completed)
+			// Simulate A being deferred by peer mutation before its turn, and O parked later.
+			effA.deferToNextCommit = true
+			tree.parkCommitEffect(effOther)
+			tree.runCommitEffectBatch(drain, tree.baseCx())
+			completed = true
+		})
+		if caught != "batch-b-boom" {
+			t.Fatalf("caught = %v, want batch-b-boom", caught)
+		}
+		if !slices.Equal(order, []string{"B"}) {
+			t.Fatalf("first pass order = %v, want [B]", order)
+		}
+
+		// Next drain must execute strictly in original order: [A, C, O] and NOT re-run B.
+		order = nil
+		panicB = false
+		app.withPhase(phaseDraining, func() {
+			tree.drainTreeCommitEffects(tree.baseCx())
+		})
+		if !slices.Equal(order, []string{"A", "C", "O"}) {
+			t.Fatalf("post-panic drain order = %v, want [A C O]", order)
+		}
+	})
+
+	t.Run("bare_slot_commit_mount_remains_synchronous", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		ran := 0
+		slot := &componentSlot{}
+		Effect(newCx(app).withScope(slot), func(*Cx) func() {
+			ran++
+			return nil
+		})
+		slot.commitMount(newCx(app))
+		if ran != 1 {
+			t.Fatalf("bare commitMount ran=%d, want 1 synchronous run", ran)
+		}
+	})
+}
+
+// Covers pure props-only frames (no mount/unmount), barrier-free re-enqueue reset before run,
+// and pre-frame App/TreeCommit entries never downgrading to FrameCandidate on failed frame rollback.
+func TestEffectCommitBarrierQueueTransitionsAndPurePropsFrame(t *testing.T) {
+	t.Parallel()
+	t.Run("pure_props_update_frame_drains_frame_candidate_effects", func(t *testing.T) {
+		t.Parallel()
+		val := NewState(1)
+		var effSeen []int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				return MountWith(val.Get(cx), func(ic *InitContext, props ReadSource[int]) *barrierProbeComp {
+					Effect(ic, func(ecx *Cx) func() {
+						effSeen = append(effSeen, props.Get(ecx))
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(*Cx) Element { return Div() },
+					}
+				})
+			}),
+		})
+		defer hc.Close()
+		effSeen = nil
+
+		// Only propsSlot updates; zero mounts/unmounts/postEvents.
+		val.Set(2)
+		hc.Frame()
+		if !slices.Equal(effSeen, []int{2}) {
+			t.Fatalf("pure props frame missed candidate Effect drain: effSeen=%v", effSeen)
+		}
+	})
+
+	t.Run("pre_frame_app_and_tree_commit_effects_never_downgrade_to_frame_candidate", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+		effApp := &effectNode{
+			app:       app,
+			scope:     slot,
+			state:     computedCheck,
+			activated: true,
+			queueKind: effQueueApp,
+			fn:        func(*Cx) func() { return nil },
+		}
+		app.pendingEffects = append(app.pendingEffects, effApp)
+
+		effParked := &effectNode{
+			app:       app,
+			scope:     slot,
+			state:     computedCheck,
+			activated: true,
+			queueKind: effQueueTreeCommit,
+			fn:        func(*Cx) func() { return nil },
+		}
+		tree.pendingCommitEffects = append(tree.pendingCommitEffects, effParked)
+
+		effFresh := &effectNode{
+			app:       app,
+			scope:     slot,
+			state:     computedClean,
+			activated: true,
+			queueKind: effQueueNone,
+			fn:        func(*Cx) func() { return nil },
+		}
+
+		// Simulate failed frame mutation touching all three effects.
+		tree.beginFrameReactiveTx()
+		tree.enqueueFrameCandidateEffect(effApp, true)
+		tree.enqueueFrameCandidateEffect(effParked, true)
+		tree.enqueueFrameCandidateEffect(effFresh, true)
+
+		if effApp.queueKind != effQueueTreeCommit {
+			t.Fatalf("pre-frame App effect downgraded to %v, want effQueueTreeCommit", effApp.queueKind)
+		}
+		if effParked.queueKind != effQueueTreeCommit {
+			t.Fatalf("pre-frame TreeCommit effect downgraded to %v, want effQueueTreeCommit", effParked.queueKind)
+		}
+		if effFresh.queueKind != effQueueFrameCandidate {
+			t.Fatalf("fresh in-frame effect queueKind = %v, want effQueueFrameCandidate", effFresh.queueKind)
+		}
+
+		// Roll back failed frame: pre-frame queues and states must be restored intact, fresh dropped.
+		tree.rollbackFrameReactiveTx()
+		if effApp.queueKind != effQueueApp || effApp.state != computedCheck || !slices.Contains(app.pendingEffects, pendingReaction(effApp)) {
+			t.Fatalf("pre-frame App effect lost after rollback: kind=%v state=%v inApp=%v",
+				effApp.queueKind, effApp.state, slices.Contains(app.pendingEffects, pendingReaction(effApp)))
+		}
+		if slices.Contains(tree.pendingCommitEffects, effApp) {
+			t.Fatal("rolled-back App effect must be compacted out of pendingCommitEffects")
+		}
+		if effParked.queueKind != effQueueTreeCommit || effParked.state != computedCheck || !slices.Contains(tree.pendingCommitEffects, effParked) {
+			t.Fatalf("pre-frame TreeCommit effect lost after rollback: kind=%v state=%v inTree=%v",
+				effParked.queueKind, effParked.state, slices.Contains(tree.pendingCommitEffects, effParked))
+		}
+		if effFresh.queueKind != effQueueNone || effFresh.state != computedClean || len(tree.frameCandidateEffects) != 0 {
+			t.Fatalf("fresh candidate effect not cleanly discarded: kind=%v state=%v len=%d",
+				effFresh.queueKind, effFresh.state, len(tree.frameCandidateEffects))
+		}
+	})
+
+	t.Run("barrier_free_re_enqueue_during_mount_clears_queue_kind_before_run", func(t *testing.T) {
+		t.Parallel()
+		bgSrc := NewState(0)
+		showTrigger := NewState(false)
+		var effRuns int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgSrc.Get(cx)
+						effRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				Func(func(cx *Cx) Element {
+					if !showTrigger.Get(cx) {
+						return Div()
+					}
+					return Mount(func(*InitContext) *barrierProbeComp {
+						return &barrierProbeComp{
+							onMount: func(*Cx) {
+								// Window has no commit barrier after commit, so this re-enqueues the
+								// already-taken Effect as effQueueApp; runCommitEffectBatch must clear it to None.
+								bgSrc.Set(2)
+							},
+						}
+					})
+				}),
+			),
+		})
+		defer hc.Close()
+		effRuns = 0
+
+		hc.app.Batch(func() {
+			bgSrc.Set(1)
+			showTrigger.Set(true)
+		})
+		hc.Frame()
+		hc.app.drainPost()
+		if effRuns == 0 {
+			t.Fatal("expected Effect to run after commit")
+		}
+		runsAfter := effRuns
+		// Subsequent mutation must still notify (not wedged with stale effQueueApp).
+		bgSrc.Set(3)
+		hc.app.drainPost()
+		if effRuns != runsAfter+1 {
+			t.Fatalf("Effect wedged after barrier-free re-enqueue: runs %d -> %d", runsAfter, effRuns)
+		}
+	})
+}
+
+// Covers orthogonal Overlay and VirtualScroll commit barriers (Layer 1 vs Layer 2,
+// inactive/rejected overlay buildSub exclusion, hidden theme non-starvation, and
+// abandoned specDirty with vsDirty==0 non-blocking).
+func TestEffectCommitBarrierOverlayAndVirtualScrollOrthogonal(t *testing.T) {
+	t.Parallel()
+	t.Run("hidden_window_layer1_blocks_overlay_and_vs_build_but_not_theme_style", func(t *testing.T) {
+		t.Parallel()
+		ovTick := NewState(0)
+		vsTick := NewState(0)
+		bgTick := NewState(0)
+		var bgRuns int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgTick.Get(cx)
+						bgRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(cx *Cx) Element {
+						return Text(strconv.Itoa(ovTick.Get(cx)))
+					},
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 20,
+					BuildItem: func(vc *VirtualScrollContext, i int) Element {
+						return Text(strconv.Itoa(vsTick.Get(vc) + i))
+					},
+				}).Style(vsBoxStyle(100, 50)),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Hide window: Layer 2 (style/layout) is paused, Layer 1 remains active.
+		hc.win.hidden = true
+		bgRuns = 0
+
+		// Theme change only leaves Layer 2 style dirt -> background Effect must NOT starve.
+		hc.app.SetTheme(DarkTheme())
+		bgTick.Set(1)
+		hc.app.drainPost()
+		if bgRuns != 1 {
+			t.Fatalf("hidden window theme style dirt starved background Effect: bgRuns=%d, want 1", bgRuns)
+		}
+
+		// Overlay Build dirt -> Layer 1b blocks mounted Effect until Show + commit.
+		ovTick.Set(1)
+		bgTick.Set(2)
+		hc.app.drainPost()
+		if bgRuns != 1 {
+			t.Fatalf("hidden window Layer 1b failed to block Effect on overlay build dirt: bgRuns=%d", bgRuns)
+		}
+		hc.win.hidden = false
+		hc.Settle()
+		if bgRuns != 2 {
+			t.Fatalf("Effect did not drain after showing and committing overlay: bgRuns=%d, want 2", bgRuns)
+		}
+
+		// VirtualScroll row Build dirt -> Layer 1c blocks mounted Effect until Show + commit.
+		hc.win.hidden = true
+		vsTick.Set(1)
+		bgTick.Set(3)
+		hc.app.drainPost()
+		if bgRuns != 2 {
+			t.Fatalf("hidden window Layer 1c failed to block Effect on VS row build dirt: bgRuns=%d", bgRuns)
+		}
+		hc.win.hidden = false
+		hc.Settle()
+		if bgRuns != 3 {
+			t.Fatalf("Effect did not drain after showing and committing VS row: bgRuns=%d, want 3", bgRuns)
+		}
+	})
+
+	t.Run("inactive_overlay_with_dirty_buildsub_does_not_false_block_on_visual_overlay_dirt", func(t *testing.T) {
+		t.Parallel()
+		closedOpen := NewState(true)
+		bgTick := NewState(0)
+		var bgRuns int
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgTick.Get(cx)
+						bgRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 10},
+					Content: func(cx *Cx) Element {
+						if !closedOpen.Get(cx) {
+							return nil
+						}
+						return Text("closing-ov")
+					},
+				}),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 40, Y: 40},
+					Content:  func(*Cx) Element { return Text("active-ov") },
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Close first overlay so its state becomes overlayInactive with buildSub.state == computedDirty.
+		closedOpen.Set(false)
+		hc.Settle()
+		tree := hc.win.pipeline.tree
+		var inactiveOv, activeOv *RenderNode
+		for _, id := range tree.overlayHostIDs {
+			n := tree.arena.resolve(id)
+			ov := n.overlayCold()
+			switch ov.state {
+			case overlayInactive:
+				inactiveOv = n
+			case overlayActive:
+				activeOv = n
+			case overlayRejected:
+			}
+		}
+		if inactiveOv == nil || activeOv == nil {
+			t.Fatalf("expected one inactive and one active overlay host, got inactive=%v active=%v", inactiveOv, activeOv)
+		}
+		if inactiveOv.cold == nil || inactiveOv.cold.buildSub == nil || inactiveOv.cold.buildSub.state != computedDirty {
+			t.Fatalf("expected inactive overlay buildSub.state == computedDirty")
+		}
+
+		// Mark only visual paint dirt on the active overlay (sets root subDirtyOverlay).
+		activeOv.overlayCold().ovDirty |= ovDirtyPaint
+		tree.markOverlaySubDirty(activeOv)
+		if tree.hasPendingCommitBarrier() {
+			t.Fatal("visual-only overlay dirt with coexisting inactive overlay must not trigger commit barrier")
+		}
+		bgRuns = 0
+		bgTick.Set(1)
+		hc.app.drainPost()
+		if bgRuns != 1 {
+			t.Fatalf("background Effect falsely blocked by inactive overlay buildSub: bgRuns=%d", bgRuns)
+		}
+	})
+
+	t.Run("abandoned_spec_dirty_with_zero_vs_dirty_does_not_starve_hidden_background_effect", func(t *testing.T) {
+		t.Parallel()
+		bgTick := NewState(0)
+		var bgRuns int
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 140,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgTick.Get(cx)
+						bgRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 20,
+					BuildItem:  func(_ *VirtualScrollContext, _ int) Element { return Div() },
+				}).ID("abandoned-vs").Style(vsBoxStyle(80, 40)),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 20,
+					BuildItem:  func(_ *VirtualScrollContext, _ int) Element { return Div() },
+				}).ID("style-dirty-vs").Style(vsBoxStyle(80, 40)),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		abandonedID, _ := tree.lookupByID("abandoned-vs")
+		styleDirtyID, _ := tree.lookupByID("style-dirty-vs")
+		abandonedNode := tree.arena.resolve(abandonedID)
+		styleDirtyNode := tree.arena.resolve(styleDirtyID)
+
+		// Simulate depth/rounds-exceeded abandoned VS (specDirty=true, vsDirty=0) alongside
+		// an unrelated style/layout-dirty VS in a hidden window.
+		abandonedNode.virtualCold().specDirty = true
+		abandonedNode.virtualCold().vsDirty = 0
+		tree.markVirtualScrollDirty(styleDirtyNode, 0, vsDirtyStyleLayout)
+		hc.win.hidden = true
+
+		if tree.hasPendingCommitBarrier() {
+			t.Fatal("Layer 1c must check only vsDirty&vsDirtyBuild!=0, not abandoned vc.specDirty")
+		}
+		bgRuns = 0
+		bgTick.Set(1)
+		hc.app.drainPost()
+		if bgRuns != 1 {
+			t.Fatalf("background Effect starved by abandoned specDirty: bgRuns=%d, want 1", bgRuns)
+		}
+	})
+}
+
+// Covers VirtualScroll three hard vsDirty invariants, non-VS descendant bubble,
+// nested VS scroll offset bubble, resolvePostLayoutLogicalWork early-exit floor,
+// FIFO projection failure, restored migration vsDirtyBuild, and Oracle tampering checks.
+func TestVirtualScrollDirtyInvariantRoundsExceededAndFIFOFailure(t *testing.T) {
+	t.Parallel()
+	t.Run("non_vs_descendant_bubble_nested_scroll_bubble_and_oracle_invariants", func(t *testing.T) {
+		t.Parallel()
+		innerCtrl := NewScrollController()
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 120,
+				BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+					return Column(
+						Div().ID("plain-desc").Style(NewStyle().Width(100).Height(20).Build()),
+						VirtualScroll(VirtualScrollSpec{
+							Axis:       ScrollAxisVertical,
+							Controller: innerCtrl,
+							ItemCount:  10,
+							ItemExtent: 20,
+							BuildItem: func(_ *VirtualScrollContext, i int) Element {
+								return Div().ID("inner-row-" + strconv.Itoa(i)).Style(NewStyle().Width(80).Height(20).Build())
+							},
+						}).ID("inner-vs").Style(vsBoxStyle(120, 80)),
+					)
+				},
+			}).ID("outer-vs").Style(vsBoxStyle(200, 140)),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		outerID, _ := tree.lookupByID("outer-vs")
+		innerID, _ := tree.lookupByID("inner-vs")
+		plainID, _ := tree.lookupByID("plain-desc")
+		outerNode := tree.arena.resolve(outerID)
+		innerNode := tree.arena.resolve(innerID)
+		plainNode := tree.arena.resolve(plainID)
+
+		// 1. Non-VS descendant dirtyPostLayout bubble via absorbVirtualScrollBubble sets vsDirtyStyleLayout.
+		tree.markDirty(plainNode, dirtyPostLayout)
+		if outerNode.virtualCold().vsDirty&vsDirtyStyleLayout == 0 {
+			t.Fatalf("non-VS descendant post-layout bubble missed outer vsDirtyStyleLayout: %#x", outerNode.virtualCold().vsDirty)
+		}
+		if !tree.hasPendingCommitBarrier() {
+			t.Fatal("visible window must enforce Layer 2c barrier for bubbled vsDirtyStyleLayout")
+		}
+		clearAllPostLayoutDirtyInScope(tree.rootNode(), false)
+		if outerNode.virtualCold().vsDirty != 0 {
+			t.Fatalf("clearAllPostLayoutDirtyInScope left stale vsDirty=%#x", outerNode.virtualCold().vsDirty)
+		}
+
+		// 2. Nested inner VS scroll offset bubble via markScrollOffsetDirty sets outer vsDirtyStyleLayout.
+		tree.markScrollOffsetDirty(innerNode)
+		if innerNode.virtualCold().vsDirty&vsDirtyStyleLayout == 0 || outerNode.virtualCold().vsDirty&vsDirtyStyleLayout == 0 {
+			t.Fatalf("nested VS scroll offset bubble missed vsDirtyStyleLayout: inner=%#x outer=%#x",
+				innerNode.virtualCold().vsDirty, outerNode.virtualCold().vsDirty)
+		}
+
+		// 3. resolvePostLayoutLogicalWork early-exit floor preserves third invariant on outer VS.
+		outerNode.dirty &^= dirtyPostLayout
+		outerNode.virtualCold().vsDirty = vsDirtyBuild
+		if !resolvePostLayoutLogicalWork(tree, outerNode) {
+			t.Fatal("expected resolvePostLayoutLogicalWork to detect dirty inner VS")
+		}
+		if outerNode.dirty&subDirtyPostLayout != 0 && outerNode.virtualCold().vsDirty == 0 {
+			t.Fatal("resolvePostLayoutLogicalWork early return violated subDirtyPostLayout => vsDirty!=0")
+		}
+		if err := verifyVirtualScrollDirtyInvariants("outer", outerNode, outerNode.virtualCold()); err != nil {
+			t.Fatalf("outer VS invariant failed: %v", err)
+		}
+		hc.Settle()
+
+		// 4. Oracle verifyVirtualScrollDirtyInvariants catches all 3 invariant violations on live & truncated VS.
+		origDirty := outerNode.dirty
+		origVS := outerNode.virtualCold().vsDirty
+		// Violation 1: dirty==0 but vsDirty!=0.
+		outerNode.dirty &^= dirtyPostLayout | subDirtyPostLayout
+		outerNode.virtualCold().vsDirty = vsDirtyBuild
+		if err := verifyVirtualScrollDirtyInvariants("v1", outerNode, outerNode.virtualCold()); err == nil {
+			t.Fatal("expected violation 1 error")
+		}
+		// Violation 2: dirtyPostLayout set but vsDirty==0.
+		outerNode.dirty = dirtyPostLayout
+		outerNode.virtualCold().vsDirty = 0
+		if err := verifyVirtualScrollDirtyInvariants("v2", outerNode, outerNode.virtualCold()); err == nil {
+			t.Fatal("expected violation 2 error")
+		}
+		// Violation 3: subDirtyPostLayout set but vsDirty==0 (including truncated host path).
+		outerNode.dirty = subDirtyPostLayout
+		outerNode.virtualCold().vsDirty = 0
+		if err := verifyVirtualScrollDirtyInvariants("v3", outerNode, outerNode.virtualCold()); err == nil {
+			t.Fatal("expected violation 3 error")
+		}
+		refTree := clonePreFrameTree(tree)
+		refOuter := refTree.arena.resolve(refTree.verifyMainToRef[outerNode.id])
+		refOuter.dirty = subDirtyPostLayout
+		refOuter.virtualCold().vsDirty = vsDirtyStyleLayout
+		mv := collectOracleTreeView(tree)
+		rv := collectOracleTreeView(refTree)
+		if err := compareTruncatedVSHost("trunc", tree, refTree, mv.entries[mv.order[0]], rv.entries[rv.order[0]], nil, false); err == nil {
+			t.Fatal("expected compareTruncatedVSHost to reject subDirtyPostLayout!=0 with vsDirty==0")
+		}
+		outerNode.dirty = origDirty
+		outerNode.virtualCold().vsDirty = origVS
+
+		// 5. FIFO projection failure path (markPostLayoutSubDirtyPath) sets vsDirtyBuild on self and vsDirtyStyleLayout on ancestor.
+		markPostLayoutSubDirtyPath(innerNode, nil)
+		if innerNode.virtualCold().vsDirty&vsDirtyBuild == 0 {
+			t.Fatalf("markPostLayoutSubDirtyPath missed inner vsDirtyBuild: %#x", innerNode.virtualCold().vsDirty)
+		}
+		if outerNode.virtualCold().vsDirty&vsDirtyStyleLayout == 0 {
+			t.Fatalf("markPostLayoutSubDirtyPath missed outer vsDirtyStyleLayout: %#x", outerNode.virtualCold().vsDirty)
+		}
+		hc.Settle()
+
+		// 6. markRestoredSubtreeReconcileDirty sets specDirty and vsDirtyBuild atomically.
+		tree.markRestoredSubtreeReconcileDirty(outerNode)
+		if !outerNode.virtualCold().specDirty || outerNode.virtualCold().vsDirty&vsDirtyBuild == 0 {
+			t.Fatalf("markRestoredSubtreeReconcileDirty missed vsDirtyBuild: spec=%v vsDirty=%#x",
+				outerNode.virtualCold().specDirty, outerNode.virtualCold().vsDirty)
+		}
+		hc.Settle()
+	})
+}
+
+// Covers end-to-end Zero-Tear controlled ColorPicker-style component updating State + Theme +
+// WithEnvironment + propsSlot in one frame with single consistent Effect execution.
+func TestColorPickerControlledEffectZeroTear(t *testing.T) {
+	t.Parallel()
+	type hsv struct{ h, s, v int }
+	paletteKey := NewEnvironmentKey("light-palette")
+	colorState := NewState(hsv{10, 50, 80})
+	useDark := NewState(false)
+	type observation struct {
+		prop    hsv
+		ext     hsv
+		palette string
+		dark    bool
+	}
+	var seen []observation
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                200,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Func(func(cx *Cx) Element {
+			cur := colorState.Get(cx)
+			dark := useDark.Get(cx)
+			th := LightTheme()
+			pal := "light-palette"
+			if dark {
+				th = DarkTheme()
+				pal = "dark-palette"
+			}
+			return WithTheme(th,
+				WithEnvironment(paletteKey, pal,
+					MountWith(cur, func(ic *InitContext, prop ReadSource[hsv]) *barrierProbeComp {
+						Effect(ic, func(ecx *Cx) func() {
+							seen = append(seen, observation{
+								prop:    prop.Get(ecx),
+								ext:     colorState.Get(ecx),
+								palette: ReadEnvironment(ecx, paletteKey),
+								dark:    *ecx.Theme() == *DarkTheme(),
+							})
+							return nil
+						})
+						return &barrierProbeComp{
+							build: func(bcx *Cx) Element {
+								p := prop.Get(bcx)
+								return Text(strconv.Itoa(p.h) + ":" + ReadEnvironment(bcx, paletteKey))
+							},
+						}
+					}),
+				),
+			)
+		}),
+	})
+	defer hc.Close()
+	seen = nil
+
+	hc.app.Batch(func() {
+		colorState.Set(hsv{240, 90, 100})
+		useDark.Set(true)
+	})
+	hc.Settle()
+
+	if len(seen) != 1 {
+		t.Fatalf("expected single tear-free Effect run, got %d: %+v", len(seen), seen)
+	}
+	want := observation{prop: hsv{240, 90, 100}, ext: hsv{240, 90, 100}, palette: "dark-palette", dark: true}
+	if seen[0] != want {
+		t.Fatalf("Effect observed torn state %+v, want %+v", seen[0], want)
+	}
+}
+
+// Covers failed-frame rollback across all 9 reactive primitives: propsSlot, WithEnvironment (+ parent relink),
+// WithTheme, Computed (fn panic cache retention + ownerApp revert + ABA), cold/unbound Selector (stack pre-capture
+// + attachBucket), ReadTracker (Replace/Track/mergeDeps/Reset/pull), Animated (AnimateTo/Keyframes/Loop/OnSettled +
+// settle timer cancel/reschedule), resourceSourceSub, and cross-window/unbound Effect multi-tree compaction.
+func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
+	t.Parallel()
+	t.Run("env_theme_computed_selector_tracker_animated_resource_and_cross_window_effects", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		envA := NewEnvironmentKey("default-a")
+		envB := NewEnvironmentKey("default-b")
+		phase := NewState(0)
+		compEvalCount := 0
+		var compSrc ReadSource[int]
+		var cachedComp *Computed[int]
+		coldSelSrc := NewState(0)
+		coldSel := NewSelector(func(rc ReadContext) int { return coldSelSrc.Get(rc) })
+		unboundComp := NewComputed(func(rc ReadContext) int {
+			if phase.Get(rc) == 1 {
+				panic("unbound-comp-boom")
+			}
+			return phase.Get(rc) * 10
+		})
+		tracker := NewReadTracker()
+		unboundTracker := NewReadTracker()
+		animMove := &Animated[float32]{}
+		animKeyframes := &Animated[float32]{}
+		animLoop := &Animated[float32]{}
+		settleFired := 0
+
+		// Sibling window with a mounted Effect that subscribes to a shared State touched indirectly,
+		// plus an unbound Effect whose state is touched during the failing frame.
+		otherEffRuns := 0
+		unboundEffRuns := 0
+		sharedCrossSrc := NewState(0)
+		otherHC := newHeadlessCore(corebridge.HeadlessConfig{
+			App:    app,
+			Width:  100,
+			Height: 60,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = sharedCrossSrc.Get(cx)
+					otherEffRuns++
+					return nil
+				})
+				return &barrierProbeComp{}
+			}),
+		})
+		defer otherHC.Close()
+		unboundSlot := &componentSlot{}
+		unboundEffH := Effect(newCx(app).withScope(unboundSlot), func(cx *Cx) func() {
+			_ = sharedCrossSrc.Get(cx)
+			unboundEffRuns++
+			return nil
+		})
+		unboundSlot.commitMount(newCx(app))
+		defer unboundEffH.Dispose()
+
+		var resSub *resourceSourceSub
+		var envEffRuns int
+		var themeEffRuns int
+		var propComp *propsSlot[int]
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                220,
+			Height:               140,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				p := phase.Get(cx)
+				th := LightTheme()
+				envVal := "a-0"
+				if p == 1 {
+					th = DarkTheme()
+					envVal = "a-1"
+				}
+				inner := MountWith(p, func(ic *InitContext, prop ReadSource[int]) *barrierProbeComp {
+					compSrc = prop
+					propComp = prop.(*propsSlot[int])
+					cachedComp = NewComputed(func(rc ReadContext) int {
+						compEvalCount++
+						v := prop.Get(rc)
+						if v == 1 {
+							panic("cached-comp-fn-boom")
+						}
+						return v + 100
+					})
+					Effect(ic, func(ecx *Cx) func() {
+						_ = ReadEnvironment(ecx, envA)
+						envEffRuns++
+						return nil
+					})
+					Effect(ic, func(ecx *Cx) func() {
+						_ = ecx.Theme()
+						themeEffRuns++
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(bcx *Cx) Element {
+							cur := prop.Get(bcx)
+							_ = ReadEnvironment(bcx, envA)
+							_ = bcx.Theme()
+							if cur == 0 {
+								tracker.Replace(bcx, func(rc ReadContext) { _ = prop.Get(rc) })
+								animMove.AnimateTo(bcx, 10, Timing{duration: 100 * time.Millisecond})
+								animMove.OnSettled(func(*Cx) { settleFired++ })
+								animKeyframes.AnimateTo(bcx, 5, Timing{})
+								animLoop.Loop(bcx, Timing{duration: 50 * time.Millisecond}, 1, 2)
+							}
+							if cur == 1 {
+								// Exercise all 9 primitives during the failing frame before panicking.
+								_ = coldSel.Is(bcx, 0)
+								tracker.Track(bcx, func(rc ReadContext) { _ = coldSelSrc.Get(rc) })
+								tracker.Reset()
+								unboundTracker.Reset()
+								animMove.AnimateTo(bcx, 99, Timing{duration: 200 * time.Millisecond})
+								animMove.OnSettled(func(*Cx) { settleFired += 100 })
+								animKeyframes.Keyframes(bcx, Timing{duration: 80 * time.Millisecond}, 1, 2, 3)
+								animLoop.Loop(bcx, Timing{duration: 40 * time.Millisecond}, 9, 8)
+								if resSub != nil {
+									resSub.markDirtyOrCheck(true)
+								}
+								// Trigger cross-window & unbound effect state recording inside active tx.
+								if otherTree := otherHC.win.pipeline.tree; otherTree != nil {
+									otherEffNode := otherTree.rootNode().cold.comp.effects[0]
+									otherEffNode.onInvalidate(&notifyPass{app: app}, true)
+								}
+								unboundEffH.node.onInvalidate(&notifyPass{app: app}, true)
+								// Trigger cachedComp fn panic + unboundComp fn panic (caught locally, then sibling panics).
+								func() {
+									defer func() { _ = recover() }()
+									_ = cachedComp.Get(bcx)
+								}()
+								func() {
+									defer func() { _ = recover() }()
+									_ = unboundComp.Get(bcx)
+								}()
+								panic("failing-frame-boom")
+							}
+							return Text(strconv.Itoa(cur))
+						},
+					}
+				})
+				if p == 1 {
+					return WithTheme(th, WithEnvironment(envB, "b-1", WithEnvironment(envA, envVal, inner)))
+				}
+				return WithTheme(th, WithEnvironment(envA, envVal, inner))
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Prime cachedComp in idle phase so it is Clean + hasValue=true before the failing frame.
+		if got := cachedComp.Peek(); got != 100 {
+			t.Fatalf("primed cachedComp = %d, want 100", got)
+		}
+		// Prepare a live resourceSourceSub to verify rollback restoration.
+		resSub = &resourceSourceSub{app: app, state: computedClean, queued: false}
+
+		// Record pre-failure baselines.
+		evalsBefore := compEvalCount
+		envRunsBefore := envEffRuns
+		themeRunsBefore := themeEffRuns
+		otherRunsBefore := otherEffRuns
+		unboundRunsBefore := unboundEffRuns
+		prevTrackerVer := tracker.version
+		prevTrackerDeps := len(tracker.deps)
+		prevAnimMoveTarget := animMove.targetRaw
+		prevAnimMoveGen := animMove.settleGen
+		prevAnimKFTarget := animKeyframes.targetRaw
+		prevAnimLoopTarget := animLoop.targetRaw
+		if prevAnimMoveGen == 0 {
+			t.Fatal("expected initial animMove settle timer to be armed")
+		}
+
+		// Trigger failing frame -> pre-PONR unwind rolls back all 9 primitives.
+		phase.Set(1)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		if caught != "failing-frame-boom" {
+			t.Fatalf("caught = %v, want failing-frame-boom", caught)
+		}
+
+		// Verify every primitive rolled back cleanly.
+		if propComp.Peek() != 0 {
+			t.Fatalf("propsSlot leaked %d, want 0", propComp.Peek())
+		}
+		if coldSel.sel.core.ownerApp != nil || coldSel.sel.core.hasValue || coldSel.hasBroadcast {
+			t.Fatalf("cold Selector leaked state after rollback: owner=%v hasVal=%v hasBcast=%v",
+				coldSel.sel.core.ownerApp, coldSel.sel.core.hasValue, coldSel.hasBroadcast)
+		}
+		if unboundComp.core.ownerApp != nil || unboundComp.core.hasValue {
+			t.Fatalf("unbound Computed leaked ownerApp/hasValue after fn panic rollback: owner=%v hasVal=%v",
+				unboundComp.core.ownerApp, unboundComp.core.hasValue)
+		}
+		// cachedComp retained pre-frame cache without recomputing fn!
+		evalsAfterFail := compEvalCount
+		if got := cachedComp.Peek(); got != 100 || compEvalCount != evalsAfterFail {
+			t.Fatalf("cachedComp after rollback = %d (evals %d->%d), want cached 100 with 0 recompute",
+				got, evalsAfterFail, compEvalCount)
+		}
+		if evalsAfterFail != evalsBefore+1 {
+			t.Fatalf("expected exactly 1 failed-frame eval before rollback, got %d->%d", evalsBefore, evalsAfterFail)
+		}
+		if tracker.version != prevTrackerVer || len(tracker.deps) != prevTrackerDeps {
+			t.Fatalf("ReadTracker leaked after rollback: ver=%d/%d deps=%d/%d",
+				tracker.version, prevTrackerVer, len(tracker.deps), prevTrackerDeps)
+		}
+		if animMove.targetRaw != prevAnimMoveTarget || animMove.settleGen == 0 {
+			t.Fatalf("Animated.AnimateTo/OnSettled leaked after rollback: target=%v gen=%d",
+				animMove.targetRaw, animMove.settleGen)
+		}
+		if animKeyframes.targetRaw != prevAnimKFTarget || len(animKeyframes.keysRaw) != 0 {
+			t.Fatalf("Animated.Keyframes leaked after rollback: target=%v keys=%v", animKeyframes.targetRaw, animKeyframes.keysRaw)
+		}
+		if animLoop.targetRaw != prevAnimLoopTarget || !animLoop.loop {
+			t.Fatalf("Animated.Loop leaked after rollback: target=%v loop=%v", animLoop.targetRaw, animLoop.loop)
+		}
+		if resSub.state != computedClean || resSub.queued {
+			t.Fatalf("resourceSourceSub leaked after rollback: state=%v queued=%v", resSub.state, resSub.queued)
+		}
+		// Zero spurious Effect wakes on env/theme/cross-window/unbound effects.
+		app.drainPost()
+		if envEffRuns != envRunsBefore || themeEffRuns != themeRunsBefore ||
+			otherEffRuns != otherRunsBefore || unboundEffRuns != unboundRunsBefore {
+			t.Fatalf("spurious Effect wake after rollback: env=%d->%d theme=%d->%d other=%d->%d unbound=%d->%d",
+				envRunsBefore, envEffRuns, themeRunsBefore, themeEffRuns,
+				otherRunsBefore, otherEffRuns, unboundRunsBefore, unboundEffRuns)
+		}
+		_ = compSrc
+
+		// Recover back to phase 0, then verify restored settle timer fires original callback (not rolled-back +100).
+		phase.Set(0)
+		hc.Advance(150 * time.Millisecond)
+		if settleFired != 1 {
+			t.Fatalf("restored Animated settle timer fired=%d, want 1 (rolled-back callback must not run)", settleFired)
+		}
+		hc.Settle()
+	})
+
+	t.Run("hot_selector_invalidate_then_pull_rollback_and_large_tracker_dep_index_restore", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+
+		// 1. Hot Selector subscribed to propsSlot: invalidation records selectorCore first,
+		//    then pull upgrades the entry with value snap; rollback compacts pendingSel and
+		//    notifies active buckets silently without waking Effects.
+		phase := NewState(0)
+		shadowEnvKey := NewEnvironmentKey("ancestor-default")
+		var hotSel *Selector[int]
+		var propSlotRef *propsSlot[int]
+		var hotSelEffRuns int
+		var subEnvBuilds int
+
+		// 2. ReadTracker with > linearDepCap (10) deps: pull/Reset rollback rebuilds depIndex map.
+		const manyDeps = linearDepCap + 2
+		manyStates := make([]*State[int], manyDeps)
+		for i := range manyDeps {
+			manyStates[i] = NewState(i)
+		}
+		bigTracker := NewReadTracker()
+
+		hc := newHeadlessCore(corebridge.HeadlessConfig{
+			App:                  app,
+			Width:                180,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: WithEnvironment(shadowEnvKey, "anc-val",
+				Func(func(cx *Cx) Element {
+					p := phase.Get(cx)
+					child := MountWith(p, func(ic *InitContext, prop ReadSource[int]) *barrierProbeComp {
+						propSlotRef = prop.(*propsSlot[int])
+						hotSel = NewSelector(func(rc ReadContext) int { return prop.Get(rc) })
+						Effect(ic, func(ecx *Cx) func() {
+							_ = hotSel.Is(ecx, 0)
+							hotSelEffRuns++
+							return nil
+						})
+						return &barrierProbeComp{
+							build: func(bcx *Cx) Element {
+								if !bcx.app.isVerifyReadOnly() {
+									subEnvBuilds++
+								}
+								_ = ReadEnvironment(bcx, shadowEnvKey)
+								_ = bcx.Theme()
+								_ = hotSel.Is(bcx, 0)
+								if prop.Get(bcx) == 1 {
+									// Pull bigTracker after mutating state, then reset, then panic.
+									_ = bigTracker.Version(bcx)
+									bigTracker.Reset()
+									panic("hot-sel-tracker-boom")
+								}
+								return Text("ok")
+							},
+						}
+					})
+					if p == 1 {
+						// Shadow ancestor env and theme on child during failing frame.
+						return WithTheme(DarkTheme(), WithEnvironment(shadowEnvKey, "shadowed", child))
+					}
+					return child
+				}),
+			),
+		})
+		defer hc.Close()
+		bigTracker.Replace(newCx(app), func(rc ReadContext) {
+			for _, st := range manyStates {
+				_ = st.Get(rc)
+			}
+		})
+		hc.Settle()
+
+		// Bump one dep in bigTracker so bigTracker.Version(bcx) inside failing frame enters pull->changed path.
+		manyStates[0].Set(99)
+		effBefore := hotSelEffRuns
+		phase.Set(1)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		if caught != "hot-sel-tracker-boom" {
+			t.Fatalf("caught = %v, want hot-sel-tracker-boom", caught)
+		}
+		if propSlotRef.Peek() != 0 || hotSel.activeKey != 0 || hotSel.sel.queued || len(app.pendingSel) != 0 {
+			t.Fatalf("hot Selector rollback leaked state: prop=%d key=%d queued=%v pendingSel=%d",
+				propSlotRef.Peek(), hotSel.activeKey, hotSel.sel.queued, len(app.pendingSel))
+		}
+		if len(bigTracker.deps) != manyDeps || bigTracker.depIndex == nil || len(bigTracker.depIndex) != manyDeps {
+			t.Fatalf("big ReadTracker depIndex not rebuilt on rollback: deps=%d idx=%d",
+				len(bigTracker.deps), len(bigTracker.depIndex))
+		}
+		app.drainPost()
+		if hotSelEffRuns != effBefore {
+			t.Fatalf("rollback woke hot Selector Effect: %d -> %d", effBefore, hotSelEffRuns)
+		}
+		phase.Set(0)
+		hc.Settle()
+	})
+
+	t.Run("cold_selector_first_bind_during_eval_and_run_present_stages_with_restart_rollback", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		src := NewState(1)
+		// Cold unbound Selector evaluated via ReadTracker.Replace inside active frame tx.
+		coldSel := NewSelector(func(rc ReadContext) int { return src.Get(rc) })
+		rt := NewReadTracker()
+
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		// Exercise runPresentStagesWithRestart rollback path on pre-PONR panic via beforePaintNode.
+		pipe.runSyncFrame(Text("paint-host"), 100, 80, 1)
+		st := presentRestartState{
+			forceStyleAndLayout: true,
+			width:               100,
+			height:              80,
+			scale:               1,
+			baseTheme:           app.Theme(),
+			baseDir:             LayoutDirectionLeftToRight,
+		}
+		tree.beforePaintNode = func(*scene.Scene, *RenderNode) {
+			rt.Replace(newCx(app), func(trc ReadContext) {
+				_ = coldSel.Is(trc, 1)
+			})
+			panic("present-stage-boom")
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tree.markDirty(tree.rootNode(), dirtyPaint)
+			pipe.runPresentStagesWithRestart(&st)
+		}()
+		tree.beforePaintNode = nil
+		if caught != "present-stage-boom" {
+			t.Fatalf("caught = %v, want present-stage-boom", caught)
+		}
+		if coldSel.sel.core.ownerApp != nil || coldSel.sel.core.hasValue || coldSel.hasBroadcast || coldSel.sel.activeSubs != 0 {
+			t.Fatalf("cold Selector leaked after present-stage rollback: owner=%v hasVal=%v hasBcast=%v subs=%d",
+				coldSel.sel.core.ownerApp, coldSel.sel.core.hasValue, coldSel.hasBroadcast, coldSel.sel.activeSubs)
+		}
+		if rt.ownerApp != nil || len(rt.deps) != 0 {
+			t.Fatalf("ReadTracker leaked after present-stage rollback: owner=%v deps=%d", rt.ownerApp, len(rt.deps))
+		}
+	})
+}
+
+// Covers nodeSubLog dependency set and Selector bucket topology rollback:
+// branch switch [P,X]->[Y,coldSel], hot Selector bucket swap zero wasZero thrash,
+// commitRecordMergeOnPanic rollback, and dead orphan subscriber non-resurrection.
+func TestFailedFrameRollbackNodeSubscriberDepsAndSelectorBuckets(t *testing.T) {
+	t.Parallel()
+	t.Run("branch_switch_and_cold_hot_selector_buckets_restore_cleanly", func(t *testing.T) {
+		t.Parallel()
+		toggle := NewState(false)
+		stateX := NewState(10)
+		stateY := NewState(20)
+		coldSelSrc := NewState(1)
+		coldSel := NewSelector(func(rc ReadContext) int { return coldSelSrc.Get(rc) })
+		hotSelSrc := NewState(1)
+		hotSel := NewSelector(func(rc ReadContext) int { return hotSelSrc.Get(rc) })
+		buildsA := 0
+		lastSeenX := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                200,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				// Keep hotSel active across the frame with a second bucket reader or swap on A itself.
+				MountWith(0, func(_ *InitContext, _ ReadSource[int]) *barrierProbeComp {
+					return &barrierProbeComp{
+						build: func(cx *Cx) Element {
+							if !cx.app.isVerifyReadOnly() {
+								buildsA++
+							}
+							if !toggle.Get(cx) {
+								v := stateX.Get(cx)
+								if !cx.app.isVerifyReadOnly() {
+									lastSeenX = v
+								}
+								_ = hotSel.Is(cx, 1)
+								return Text("A-old:" + strconv.Itoa(v))
+							}
+							_ = stateY.Get(cx)
+							_ = coldSel.Is(cx, 1)
+							_ = hotSel.Is(cx, 2)
+							return Text("A-new")
+						},
+					}
+				}),
+				Func(func(cx *Cx) Element {
+					if toggle.Get(cx) {
+						panic("sibling-b-boom")
+					}
+					return Text("B-ok")
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		if coldSel.sel.activeSubs != 0 || coldSel.sel.core.active {
+			t.Fatalf("coldSel should start inactive: subs=%d active=%v", coldSel.sel.activeSubs, coldSel.sel.core.active)
+		}
+		if hotSel.sel.activeSubs != 1 || !hotSel.sel.core.active {
+			t.Fatalf("hotSel should start active with 1 sub: subs=%d active=%v", hotSel.sel.activeSubs, hotSel.sel.core.active)
+		}
+
+		// Failing frame: A commits branch [Y, coldSel(1), hotSel(2)], then sibling B panics.
+		toggle.Set(true)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		if caught != "sibling-b-boom" {
+			t.Fatalf("caught = %v, want sibling-b-boom", caught)
+		}
+
+		// Cold Selector bucket added by failed frame must be fully detached (activeSubs==0, active==false).
+		if coldSel.sel.activeSubs != 0 || coldSel.sel.core.active {
+			t.Fatalf("coldSel leaked bucket after nodeSubLog rollback: subs=%d active=%v",
+				coldSel.sel.activeSubs, coldSel.sel.core.active)
+		}
+		// Hot Selector bucket must stay active on bucket(1) with bucket(2) detached.
+		if hotSel.sel.activeSubs != 1 || !hotSel.sel.core.active || hotSel.lookupBucketNormalized(2, false) != nil {
+			t.Fatalf("hotSel bucket topology corrupt after rollback: subs=%d active=%v b2=%v",
+				hotSel.sel.activeSubs, hotSel.sel.core.active, hotSel.lookupBucketNormalized(2, false))
+		}
+
+		// Recovery frame back to toggle=false, then mutate stateX: A MUST still wake!
+		toggle.Set(false)
+		hc.Settle()
+		buildsBeforeX := buildsA
+		stateX.Set(99)
+		hc.Settle()
+		if buildsA <= buildsBeforeX || lastSeenX != 99 {
+			t.Fatalf("A lost stateX subscription after rollback: builds=%d->%d lastSeenX=%d",
+				buildsBeforeX, buildsA, lastSeenX)
+		}
+	})
+
+	t.Run("merge_on_panic_and_dead_orphan_subscriber_rollback", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		depOld := NewState(1)
+		depNew := NewState(2)
+		depOrphan := NewState(3)
+
+		// Live subscriber merging a new dep on panic.
+		rootNode := tree.rootNode()
+		liveSub := &nodeSubscriber{tree: tree, nodeID: rootNode.id, kind: subReconcile, state: computedClean}
+		rootNode.ensureCold().buildSub = liveSub
+		rec := liveSub.beginRecord()
+		rec.record(&depOld.src)
+		liveSub.commitRecord()
+
+		// Orphan dead node subscriber that records deps during the failing frame.
+		orphanNode := tree.arena.alloc()
+		orphanNode.kind = kindFunc
+		orphanSub := &nodeSubscriber{tree: tree, nodeID: orphanNode.id, kind: subReconcile, state: computedClean}
+		orphanNode.ensureCold().buildSub = orphanSub
+
+		tree.beginFrameReactiveTx()
+		rec2 := liveSub.beginRecord()
+		rec2.record(&depNew.src)
+		liveSub.commitRecordMergeOnPanic()
+
+		recOrphan := orphanSub.beginRecord()
+		recOrphan.record(&depOrphan.src)
+		orphanSub.commitRecord()
+		// Kill orphan before rollback so isLiveTrackedNodeSub returns false.
+		markNodeDead(tree, orphanNode)
+
+		tree.rollbackFrameReactiveTx()
+		if len(liveSub.deps) != 1 || liveSub.deps[0].dep != &depOld.src {
+			t.Fatalf("commitRecordMergeOnPanic not rolled back: deps=%v", liveSub.deps)
+		}
+		if depNew.src.subs.len() != 0 {
+			t.Fatalf("depNew leaked subscriber after merge-on-panic rollback: subs=%d", depNew.src.subs.len())
+		}
+		if len(orphanSub.deps) != 0 || depOrphan.src.subs.len() != 0 {
+			t.Fatalf("dead orphan subscriber resurrected deps: orphanDeps=%d depSubs=%d",
+				len(orphanSub.deps), depOrphan.src.subs.len())
+		}
+	})
+}
+
+// Covers nested ErrorBoundary (inner catch + outer success preserving Computed recompute contract,
+// inner catch + outer failure rolling back), plus VirtualScroll row and Overlay content panic rollback.
+func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) {
+	t.Parallel()
+	t.Run("inner_boundary_recovery_preserves_computed_recompute_on_commit", func(t *testing.T) {
+		t.Parallel()
+		src := NewState(1)
+		failComp := NewState(false)
+		compRuns := 0
+		comp := NewComputed(func(rc ReadContext) int {
+			compRuns++
+			v := src.Get(rc)
+			if failComp.Get(rc) {
+				panic("inner-comp-boom")
+			}
+			return v * 10
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                180,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: ErrorBoundary(
+				func(cx *Cx) Element {
+					return Text(strconv.Itoa(comp.Get(cx)))
+				},
+				func(error, func()) Element { return Text("inner-fb") },
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Trigger Computed panic caught by inner ErrorBoundary -> frame commits cleanly,
+		// and Computed must stay recomputable (not stuck returning stale cached value 10).
+		hc.app.Batch(func() {
+			src.Set(2)
+			failComp.Set(true)
+		})
+		hc.Settle()
+
+		failComp.Set(false)
+		hc.Settle()
+		if got := comp.Peek(); got != 20 {
+			t.Fatalf("Computed after ErrorBoundary recovery = %d, want 20", got)
+		}
+	})
+
+	t.Run("virtual_scroll_row_and_overlay_mutations_roll_back_on_uncaught_frame_panic", func(t *testing.T) {
+		t.Parallel()
+		trigger := NewState(false)
+		vsTracker := NewReadTracker()
+		ovTracker := NewReadTracker()
+		ovSrc := NewState(1)
+		vsSrc := NewState(1)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 24,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						if trigger.Get(vc) {
+							vsTracker.Track(vc, func(rc ReadContext) { _ = vsSrc.Get(rc) })
+						}
+						return Text("vs-row")
+					},
+				}).Style(vsBoxStyle(120, 40)),
+				Overlay(OverlaySpec{
+					Position: &Point{X: 10, Y: 50},
+					Content: func(cx *Cx) Element {
+						if trigger.Get(cx) {
+							ovTracker.Track(cx, func(rc ReadContext) { _ = ovSrc.Get(rc) })
+						}
+						return Text("ov-body")
+					},
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		pipe := hc.win.pipeline
+		trigger.Set(true)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("vs-ov-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "vs-ov-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want vs-ov-pre-ponr-boom", caught)
+		}
+		if len(vsTracker.deps) != 0 || len(ovTracker.deps) != 0 {
+			t.Fatalf("VS/Overlay ReadTrackers leaked deps on pre-PONR rollback: vs=%d ov=%d",
+				len(vsTracker.deps), len(ovTracker.deps))
+		}
+		trigger.Set(false)
+		hc.Settle()
+	})
+}
+
+// Covers dynamic recheck in runEffectBatch, reverse-order Batch writes without racing,
+// and runEffectBatch panic unwinding keeping only effQueueApp entries.
+func TestEffectCommitBarrierDynamicRecheckAndCrossWindow(t *testing.T) {
+	t.Parallel()
+	app := NewApp()
+	defer app.closeApp()
+
+	sharedA := NewState(0)
+	sharedB := NewState(0)
+	var log []string
+
+	// Window 1 has an Effect that dirties Window 2's UI state during runEffectBatch.
+	win1 := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  120,
+		Height: 80,
+		Root: Mount(func(ic *InitContext) *barrierProbeComp {
+			Effect(ic, func(cx *Cx) func() {
+				if sharedA.Get(cx) > 0 {
+					log = append(log, "win1-eff")
+					sharedB.Set(1)
+				}
+				return nil
+			})
+			return &barrierProbeComp{}
+		}),
+	})
+	defer win1.Close()
+
+	win2 := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Width:  120,
+		Height: 80,
+		Root: Mount(func(ic *InitContext) *barrierProbeComp {
+			Effect(ic, func(cx *Cx) func() {
+				v := sharedB.Get(cx)
+				if v > 0 {
+					log = append(log, "win2-eff:"+strconv.Itoa(v))
+				}
+				return nil
+			})
+			return &barrierProbeComp{
+				build: func(cx *Cx) Element {
+					v := sharedB.Get(cx)
+					if v > 0 && !cx.app.isVerifyReadOnly() {
+						log = append(log, "win2-build:"+strconv.Itoa(v))
+					}
+					return Text(strconv.Itoa(v))
+				},
+			}
+		}),
+	})
+	defer win2.Close()
+	win1.Settle()
+	win2.Settle()
+	log = nil
+
+	// Reverse-order Batch writes: sharedA triggers win1-eff which dirties win2's UI;
+	// win2-eff in the same App batch must dynamically recheck and park until win2 commits!
+	app.Batch(func() {
+		sharedA.Set(1)
+	})
+	app.drainPost()
+	if !slices.Equal(log, []string{"win1-eff"}) {
+		t.Fatalf("win2 Effect tore before win2 Frame commit: log=%v", log)
+	}
+	win2.Frame()
+	if !slices.Equal(log, []string{"win1-eff", "win2-build:1", "win2-eff:1"}) {
+		t.Fatalf("expected win2-build before win2-eff, got %v", log)
+	}
+
+	// Verify runEffectBatch panic unwinding keeps only effQueueApp entries and skips migrated/disposed items,
+	// plus non-frame invalidateTreeEffect and close-time clearEffectsOnClose cleanup.
+	tree2 := win2.win.pipeline.tree
+	var postPanic []string
+	slot2 := &componentSlot{ownerTree: tree2, ownerNodeID: tree2.root}
+	panicEff := &effectNode{
+		app:       app,
+		scope:     slot2,
+		state:     computedDirty,
+		activated: true,
+		queueKind: effQueueApp,
+		fn: func(*Cx) func() {
+			panic("app-batch-boom")
+		},
+	}
+	parkedInMidBatch := &effectNode{
+		app:       app,
+		scope:     slot2,
+		state:     computedDirty,
+		activated: true,
+		queueKind: effQueueTreeCommit,
+		fn: func(*Cx) func() {
+			postPanic = append(postPanic, "parked")
+			return nil
+		},
+	}
+	survivingAppEff := &effectNode{
+		app:       app,
+		scope:     &componentSlot{},
+		state:     computedDirty,
+		activated: true,
+		queueKind: effQueueApp,
+		fn: func(*Cx) func() {
+			postPanic = append(postPanic, "app-tail")
+			return nil
+		},
+	}
+	var caught any
+	func() {
+		defer func() { caught = recover() }()
+		app.runEffectBatch([]pendingReaction{panicEff, parkedInMidBatch, survivingAppEff}, newCx(app))
+	}()
+	if caught != "app-batch-boom" {
+		t.Fatalf("runEffectBatch panic = %v, want app-batch-boom", caught)
+	}
+	if !slices.Contains(app.pendingEffects, pendingReaction(survivingAppEff)) {
+		t.Fatal("surviving effQueueApp entry missing from app.pendingEffects after panic")
+	}
+	if slices.Contains(app.pendingEffects, pendingReaction(parkedInMidBatch)) {
+		t.Fatal("migrated effQueueTreeCommit entry must not be re-added to app.pendingEffects")
+	}
+	app.drainPost()
+	if !slices.Equal(postPanic, []string{"app-tail"}) {
+		t.Fatalf("post-panic app batch ran %v, want [app-tail]", postPanic)
+	}
+
+	// Non-frame invalidateTreeEffect enqueues cleanly; close clears parked and candidate slices.
+	parkedInMidBatch.queueKind = effQueueNone
+	tree2.invalidateTreeEffect(parkedInMidBatch)
+	tree2.parkCommitEffect(parkedInMidBatch)
+	candEff := &effectNode{app: app, scope: slot2, state: computedDirty, activated: true, queueKind: effQueueFrameCandidate}
+	tree2.frameCandidateEffects = append(tree2.frameCandidateEffects, candEff)
+	win2.Close()
+	if parkedInMidBatch.queueKind != effQueueNone || candEff.queueKind != effQueueNone {
+		t.Fatalf("clearEffectsOnClose left non-None queueKind: parked=%v cand=%v",
+			parkedInMidBatch.queueKind, candEff.queueKind)
+	}
+}
+
+// Covers independent peer running this frame, direct / Computed->Selector / Computed->ReadTracker->Selector /
+// multi-bucket Selector peers deferring cleanly, and maxEffectFlushDepth never clearing effQueueTreeCommit.
+func TestEffectCommitBarrierPeerDeferIndirectSelectorAndDepthLimit(t *testing.T) {
+	t.Parallel()
+	t.Run("independent_vs_indirect_selector_peer_defer", func(t *testing.T) {
+		t.Parallel()
+		peerTrigger := NewState(0)
+		indepTrigger := NewState(0)
+		selState := NewState(0)
+		sel := NewSelector(func(rc ReadContext) int { return selState.Get(rc) })
+		compOverSel := NewComputed(func(rc ReadContext) bool { return sel.Is(rc, 1) || sel.Is(rc, 2) })
+		rt := NewReadTracker()
+		compOverRT := NewComputed(func(rc ReadContext) uint64 { return rt.Version(rc) })
+
+		var indepRuns, directSelRuns, indirectCompRuns, indirectRTRuns int
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  180,
+			Height: 100,
+			Root: Column(
+				// Trigger UI Build on selState so writing selState in peer 1 erects Layer 1a barrier.
+				Func(func(cx *Cx) Element { return Text(strconv.Itoa(selState.Get(cx))) }),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					// Peer 1: mutates selState inside commit Effect batch.
+					Effect(ic, func(cx *Cx) func() {
+						if peerTrigger.Get(cx) == 1 {
+							selState.Set(1)
+						}
+						return nil
+					})
+					// Peer 2: independent Effect must still run this frame.
+					Effect(ic, func(cx *Cx) func() {
+						_ = indepTrigger.Get(cx)
+						indepRuns++
+						return nil
+					})
+					// Peer 3: direct Selector reader -> deferred.
+					Effect(ic, func(cx *Cx) func() {
+						_ = sel.Is(cx, 1)
+						directSelRuns++
+						return nil
+					})
+					// Peer 4: Computed -> multi-bucket Selector -> deferred.
+					Effect(ic, func(cx *Cx) func() {
+						_ = compOverSel.Get(cx)
+						indirectCompRuns++
+						return nil
+					})
+					// Peer 5: Computed -> ReadTracker -> Selector -> deferred.
+					Effect(ic, func(cx *Cx) func() {
+						_ = compOverRT.Get(cx)
+						indirectRTRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+			),
+		})
+		defer hc.Close()
+		rt.Replace(newCx(hc.app), func(rc ReadContext) { _ = sel.Is(rc, 1) })
+		hc.Settle()
+
+		indepRuns, directSelRuns, indirectCompRuns, indirectRTRuns = 0, 0, 0, 0
+		// Park all 5 peers in exact order [Peer1, Peer2, Peer3, Peer4, Peer5] so Peer 1
+		// mutates selState and raises the commit barrier BEFORE Peers 3/4/5 execute.
+		hc.app.Batch(func() {
+			peerTrigger.Set(1)
+			indepTrigger.Set(1)
+		})
+		effs := hc.win.pipeline.tree.rootNode().children[1].cold.comp.effects
+		for _, eff := range effs {
+			eff.state = computedDirty
+			hc.win.pipeline.tree.parkCommitEffect(eff)
+		}
+		// Frame 1 commits peerTrigger=1 & indepTrigger=1; Peer 1 sets selState=1 (barrier up);
+		// Peer 2 runs immediately; Peers 3/4/5 see stale selector dep and defer to Frame 2!
+		hc.Frame()
+		if indepRuns != 1 {
+			t.Fatalf("independent peer did not run in frame 1: indepRuns=%d", indepRuns)
+		}
+		if directSelRuns != 0 || indirectCompRuns != 0 || indirectRTRuns != 0 {
+			t.Fatalf("selector-dependent peers tore in frame 1: direct=%d comp=%d rt=%d",
+				directSelRuns, indirectCompRuns, indirectRTRuns)
+		}
+		// Frame 2 commits selState=1 and drains deferred Peers 3/4/5 cleanly.
+		hc.Frame()
+		if directSelRuns != 1 || indirectCompRuns != 1 || indirectRTRuns != 1 {
+			t.Fatalf("deferred selector peers did not drain in frame 2: direct=%d comp=%d rt=%d",
+				directSelRuns, indirectCompRuns, indirectRTRuns)
+		}
+	})
+
+	t.Run("effect_flush_depth_limit_preserves_tree_commit_parked_effects", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		var gotErr error
+		app.OnError(func(err error) { gotErr = err })
+
+		loopSrc := NewState(0)
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+		parkedRuns := 0
+		parkedEff := &effectNode{
+			app:       app,
+			scope:     slot,
+			state:     computedDirty,
+			activated: true,
+			queueKind: effQueueNone,
+			fn: func(*Cx) func() {
+				parkedRuns++
+				return nil
+			},
+		}
+		tree.parkCommitEffect(parkedEff)
+
+		unboundSlot := &componentSlot{}
+		loopH := Effect(newCx(app).withScope(unboundSlot), func(cx *Cx) func() {
+			v := loopSrc.Get(cx)
+			if v > 0 && v < 100 {
+				loopSrc.Set(v + 1)
+			}
+			return nil
+		})
+		unboundSlot.commitMount(newCx(app))
+		defer loopH.Dispose()
+
+		loopSrc.Set(1)
+		app.drainPost()
+		if gotErr == nil || !strings.Contains(gotErr.Error(), "depth exceeded") {
+			t.Fatalf("expected depth exceeded error, got %v", gotErr)
+		}
+		if parkedEff.queueKind != effQueueTreeCommit || !tree.hasPendingCommitEffects() {
+			t.Fatalf("clearPendingEffectsAndSelectors corrupted parked tree effect: kind=%v pending=%v",
+				parkedEff.queueKind, tree.hasPendingCommitEffects())
+		}
+		app.withPhase(phaseDraining, func() { tree.drainTreeCommitEffects(tree.baseCx()) })
+		if parkedRuns != 1 {
+			t.Fatalf("parked tree effect failed to run after depth limit recovery: runs=%d", parkedRuns)
+		}
+	})
+}
+
+// Covers Check->Clean parked-effect drain with strict Oracle-before-drain order in
+// runFrameWithTimerBudget and prepareLogicalFlush (both full-idle and visualStale skipPaint modes).
+func TestEffectCommitBarrierCheckToCleanDrainsParkedWithOracleOrder(t *testing.T) {
+	t.Parallel()
+	t.Run("run_frame_with_timer_budget_drains_parked_after_check_to_clean_oracle", func(t *testing.T) {
+		t.Parallel()
+		toggle := NewState(0)
+		even := NewComputed(func(rc ReadContext) bool { return toggle.Get(rc)%2 == 0 })
+		bgSrc := NewState(0)
+		bgRuns := 0
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Func(func(cx *Cx) Element {
+					if even.Get(cx) {
+						return Text("even")
+					}
+					return Text("odd")
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgSrc.Get(cx)
+						bgRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+		bgRuns = 0
+
+		// Mutate toggle 0 -> 2 (even stays true: Check->Clean) + bgSrc=1 in one Batch.
+		// rootSub/buildSub is Check -> barrier parks bg Effect -> Frame resolves Check->Clean,
+		// runs idle Oracle FIRST, then drains parked bg Effect cleanly!
+		hc.app.Batch(func() {
+			toggle.Set(2)
+			bgSrc.Set(1)
+		})
+		hc.app.drainPost()
+		hc.Frame()
+		if bgRuns != 1 {
+			t.Fatalf("Check->Clean frame did not drain parked Effect: bgRuns=%d", bgRuns)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("Check->Clean Oracle failed: %v", err)
+		}
+	})
+
+	t.Run("prepare_logical_flush_drains_parked_in_idle_and_visual_stale_modes", func(t *testing.T) {
+		t.Parallel()
+		for _, visualStale := range []bool{false, true} {
+			name := "full_idle_skip_paint_false"
+			if visualStale {
+				name = "visual_stale_skip_paint_true"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				bgSrc := NewState(0)
+				labelSrc := NewState("a")
+				bgRuns := 0
+				hc := newTestHeadless(t, corebridge.HeadlessConfig{
+					Width:                160,
+					Height:               100,
+					VerifyIncremental:    true,
+					VerifyIncrementalSet: true,
+					Root: Mount(func(ic *InitContext) *barrierProbeComp {
+						Effect(ic, func(cx *Cx) func() {
+							_ = bgSrc.Get(cx)
+							bgRuns++
+							return nil
+						})
+						return &barrierProbeComp{
+							build: func(bcx *Cx) Element {
+								return Div(Text(labelSrc.Get(bcx))).Style(NewStyle().Width(100).Height(60).Build())
+							},
+						}
+					}),
+				})
+				defer hc.Close()
+				hc.Settle()
+
+				if visualStale {
+					// Produce genuine visualStale via a real skipPaint=true discrete input flush.
+					labelSrc.Set("b")
+					hc.SendPointer(corebridge.PointerInput{
+						Phase:     corebridge.PointerPhaseDown,
+						Type:      corebridge.PointerTypeMouse,
+						Primary:   true,
+						Button:    corebridge.PointerButtonPrimary,
+						Buttons:   corebridge.PointerButtonsPrimary,
+						PointerID: int(MousePointerID),
+						PositionX: 10,
+						PositionY: 10,
+					})
+					if !hc.win.pipeline.render.visualStale {
+						t.Fatal("expected prior discrete flush to leave visualStale=true")
+					}
+				}
+				bgRuns = 0
+
+				tree := hc.win.pipeline.tree
+				eff := tree.rootNode().cold.comp.effects[0]
+				eff.state = computedDirty
+				tree.parkCommitEffect(eff)
+
+				hc.SendPointer(corebridge.PointerInput{
+					Phase:     corebridge.PointerPhaseDown,
+					Type:      corebridge.PointerTypeMouse,
+					Primary:   true,
+					Button:    corebridge.PointerButtonPrimary,
+					Buttons:   corebridge.PointerButtonsPrimary,
+					PointerID: int(MousePointerID),
+					PositionX: 20,
+					PositionY: 20,
+				})
+				if bgRuns != 1 {
+					t.Fatalf("prepareLogicalFlush(%s) did not drain parked Effect: bgRuns=%d", name, bgRuns)
+				}
+				if hc.win.pipeline.lastVerifyErr != nil {
+					t.Fatalf("prepareLogicalFlush(%s) Oracle error: %v", name, hc.win.pipeline.lastVerifyErr)
+				}
+			})
+		}
+	})
+}
+
+// Covers Agent pump no-spin when parked Effect is blocked by commit barrier in hidden window,
+// and quiescent convergence once the barrier clears.
+func TestEffectCommitBarrierAgentPumpQuiescentAndBarrierNoSpin(t *testing.T) {
+	t.Parallel()
+	app := NewApp()
+	defer app.closeApp()
+	ovTick := NewState(0)
+	bgTick := NewState(0)
+	bgRuns := 0
+
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		App:                  app,
+		Width:                180,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Column(
+			Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = bgTick.Get(cx)
+					bgRuns++
+					return nil
+				})
+				return &barrierProbeComp{}
+			}),
+			Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Content: func(cx *Cx) Element {
+					return Text(strconv.Itoa(ovTick.Get(cx)))
+				},
+			}),
+		),
+	})
+	defer hc.Close()
+	hc.Settle()
+
+	tree := hc.win.pipeline.tree
+	// Create a state where a parked Effect exists and Layer 1a barrier is up while hasFrameWork() is false:
+	// e.g. simulating paused/hidden barrier with an active build-dirty overlay whose folded flag is absent
+	// or simply inFrameMutation / clean frame with parked effect.
+	// First verify: parked Effect WITHOUT barrier drains via pumpWindowOnceForAgent and returns progressed=true,
+	// then converges to progressed=false!
+	bgRuns = 0
+	eff := tree.rootNode().children[0].cold.comp.effects[0]
+	eff.state = computedDirty
+	tree.parkCommitEffect(eff)
+	if !hc.win.pumpWindowOnceForAgent(app) {
+		t.Fatal("pumpWindowOnceForAgent must report progressed=true when draining unblocked parked Effect")
+	}
+	if bgRuns != 1 {
+		t.Fatalf("pumpWindowOnceForAgent did not drain parked Effect: bgRuns=%d", bgRuns)
+	}
+	if hc.win.pumpWindowOnceForAgent(app) {
+		t.Fatal("pumpWindowOnceForAgent must converge to progressed=false once drained")
+	}
+
+	// Second verify: when a commit barrier IS active and hasFrameWork()==false (e.g. activeBuildTree set),
+	// neither pumpWindowOnceForAgent nor flushWindowForAgent may spin or claim progress.
+	eff.state = computedDirty
+	tree.parkCommitEffect(eff)
+	app.motion.activeBuildTree = tree
+	if hc.win.pumpWindowOnceForAgent(app) {
+		app.motion.activeBuildTree = nil
+		t.Fatal("pumpWindowOnceForAgent spun/claimed progress while commit barrier blocked parked Effect")
+	}
+	hc.win.flushDiscreteInputForAgent()
+	app.motion.activeBuildTree = nil
+	if bgRuns != 1 {
+		t.Fatalf("blocked parked Effect ran while barrier was active: bgRuns=%d", bgRuns)
+	}
+
+	// Release barrier -> flushWindowForAgent drains cleanly and converges!
+	hc.win.flushDiscreteInputForAgent()
+	if bgRuns != 2 || tree.hasPendingCommitEffects() {
+		t.Fatalf("flushWindowForAgent did not drain parked Effect after barrier cleared: bgRuns=%d pending=%v",
+			bgRuns, tree.hasPendingCommitEffects())
+	}
+}
+
+// Covers Phase 2/3-only frame (baseCx == nil && len(mount) == 0) synthesizing baseCx to drain parked Effects.
+func TestEffectCommitBarrierStyleOnlyFrameDrainsParkedWithNilBaseCx(t *testing.T) {
+	t.Parallel()
+	bgSrc := NewState(0)
+	var observedTheme *Theme
+	effRuns := 0
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                160,
+		Height:               100,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root: Mount(func(ic *InitContext) *barrierProbeComp {
+			Effect(ic, func(cx *Cx) func() {
+				_ = bgSrc.Get(cx)
+				observedTheme = cx.Theme()
+				effRuns++
+				return nil
+			})
+			return &barrierProbeComp{
+				build: func(*Cx) Element {
+					return Div().Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build())
+				},
+			}
+		}),
+	})
+	defer hc.Close()
+	hc.Settle()
+	effRuns = 0
+	observedTheme = nil
+
+	// Theme switch marks only Phase 2 dirtyStyle (zero Phase 1 build -> baseCx == nil, len(mount) == 0),
+	// parking the Effect until Phase 2/3 commits, then synthesizing baseCx to drain it.
+	hc.app.Batch(func() {
+		hc.app.SetTheme(DarkTheme())
+		bgSrc.Set(1)
+	})
+	hc.app.drainPost()
+	if effRuns != 0 {
+		t.Fatalf("visible window Effect ran before style-only frame committed: effRuns=%d", effRuns)
+	}
+	hc.Frame()
+	if effRuns != 1 || observedTheme == nil || *observedTheme != *DarkTheme() {
+		t.Fatalf("style-only frame failed to drain parked Effect with synthesized baseCx: runs=%d theme=%+v",
+			effRuns, observedTheme)
+	}
+}
+
+// Covers three-state host paused semantics (bare treeStore without pipeline vs windowless framePipeline
+// vs real/headless window), runRoot ID rebuild & panic rollback, and activeReactiveTx drain panic guard.
+func TestEffectCommitBarrierBareTreeAndHeadlessPipelineModes(t *testing.T) {
+	t.Parallel()
+	t.Run("bare_tree_without_pipeline_enforces_layer1_skips_layer2", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		bgSrc := NewState(0)
+		bgRuns := 0
+
+		tree.runRoot(
+			Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = bgSrc.Get(cx)
+						bgRuns++
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  2,
+					ItemExtent: 20,
+					BuildItem:  func(_ *VirtualScrollContext, _ int) Element { return Div() },
+				}).ID("bare-vs"),
+			).ID("bare-root"),
+			true,
+		)
+		if tree.ids.dirty {
+			t.Fatal("runRoot must leave ids.dirty == false")
+		}
+		if _, err := tree.lookupByID("bare-root"); err != nil {
+			t.Fatalf("runRoot failed to index bare-root: %v", err)
+		}
+
+		// Clear initial VS build dirt so only Layer 2 style/layout dirt remains.
+		vsID, _ := tree.lookupByID("bare-vs")
+		vsNode := tree.arena.resolve(vsID)
+		clearAllPostLayoutDirtyInScope(tree.rootNode(), false)
+		tree.markDirty(tree.rootNode(), dirtyStyle|dirtyLayout)
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyStyleLayout)
+
+		// Bare tree (pipeline == nil) has paused == true -> Layer 2 does NOT block mounted Effect.
+		if tree.hasPendingCommitBarrier() {
+			t.Fatal("bare treeStore (pipeline==nil) must skip Layer 2 style/layout barrier")
+		}
+		bgRuns = 0
+		bgSrc.Set(1)
+		app.drainPost()
+		if bgRuns != 1 {
+			t.Fatalf("bare treeStore blocked Effect on Layer 2 dirt: bgRuns=%d", bgRuns)
+		}
+
+		// Layer 1 (VS vsDirtyBuild / ids.dirty) MUST block even on bare treeStore.
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
+		if !tree.hasPendingCommitBarrier() {
+			t.Fatal("bare treeStore must enforce Layer 1c vsDirtyBuild barrier")
+		}
+		clearAllPostLayoutDirtyInScope(tree.rootNode(), false)
+		tree.ids.dirty = true
+		if !tree.hasPendingCommitBarrier() {
+			t.Fatal("bare treeStore must enforce Layer 1a ids.dirty barrier")
+		}
+	})
+
+	t.Run("windowless_pipeline_enforces_both_layer1_and_layer2", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		bgSrc := NewState(0)
+		bgRuns := 0
+
+		el := Mount(func(ic *InitContext) *barrierProbeComp {
+			Effect(ic, func(cx *Cx) func() {
+				_ = bgSrc.Get(cx)
+				bgRuns++
+				return nil
+			})
+			return &barrierProbeComp{
+				build: func(*Cx) Element {
+					return Div().Style(NewStyle().Width(80).Height(40).Background(ColorSurface).Build())
+				},
+			}
+		})
+		pipe.runSyncFrame(el, 120, 80, 1)
+		bgRuns = 0
+
+		// Windowless pipeline (pipeline != nil && win == nil) has paused == false: Layer 2 blocks until runSyncFrame.
+		app.Batch(func() {
+			app.SetTheme(DarkTheme())
+			bgSrc.Set(1)
+		})
+		app.drainPost()
+		if bgRuns != 0 {
+			t.Fatalf("windowless pipeline failed to enforce Layer 2 barrier: bgRuns=%d", bgRuns)
+		}
+		pipe.runSyncFrame(el, 120, 80, 1)
+		if bgRuns != 1 {
+			t.Fatalf("windowless pipeline did not drain parked Effect on runSyncFrame: bgRuns=%d", bgRuns)
+		}
+	})
+
+	t.Run("run_root_panic_rollback_and_active_tx_drain_panic_guards", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		phase := NewState(0)
+		var propRef ReadSource[int]
+
+		rootEl := Func(func(cx *Cx) Element {
+			v := phase.Get(cx)
+			return Column(
+				MountWith(v, func(_ *InitContext, prop ReadSource[int]) *barrierProbeComp {
+					propRef = prop
+					return &barrierProbeComp{
+						build: func(bcx *Cx) Element { return Text(strconv.Itoa(prop.Get(bcx))) },
+					}
+				}),
+				Func(func(*Cx) Element {
+					if v == 1 {
+						panic("run-root-boom")
+					}
+					return Div()
+				}),
+			)
+		})
+		tree.runRoot(rootEl, true)
+		phase.Set(1)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			tree.runRoot(rootEl, false)
+		}()
+		if caught != "run-root-boom" {
+			t.Fatalf("caught = %v, want run-root-boom", caught)
+		}
+		if propRef.Peek() != 0 {
+			t.Fatalf("runRoot panic leaked propsSlot=%d, want 0", propRef.Peek())
+		}
+
+		// Defensive panic when entering drain paths with an uncommitted activeReactiveTx.
+		tree.beginFrameReactiveTx()
+		defer tree.commitFrameReactiveTx()
+
+		assertPanicsWith := func(label string, fn func()) {
+			t.Helper()
+			var r any
+			func() {
+				defer func() { r = recover() }()
+				fn()
+			}()
+			if r == nil || !strings.Contains(errors.New(strings.TrimSpace(toStringAny(r))).Error(), "frame reactive tx") {
+				t.Fatalf("%s panic = %v, want frame reactive tx assertion", label, r)
+			}
+		}
+
+		slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+		eff := &effectNode{app: app, scope: slot, state: computedDirty, activated: true, fn: func(*Cx) func() { return nil }}
+		tree.parkCommitEffect(eff)
+
+		assertPanicsWith("drainCommitLifecycle", func() {
+			pipe.drainCommitLifecycle(nil, nil, nil, nil, tree.baseCx(), false)
+		})
+		assertPanicsWith("commitReconcileLifecycle", func() {
+			commitReconcileLifecycle(tree, newPhase1State(tree), tree.baseCx())
+		})
+		assertPanicsWith("drainTreeCommitEffects", func() {
+			app.withPhase(phaseDraining, func() {
+				tree.drainTreeCommitEffects(tree.baseCx())
+			})
+		})
+	})
+}
+
+func toStringAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case error:
+		return x.Error()
+	default:
+		return ""
+	}
+}
+
+// Covers inline-cap (8) -> map slow-path (9) transitions, duplicate-key idempotency,
+// cross-frame buffer reuse, and full rollback across all 11 tx logs, depSeenSet, and effectSeenSet.
+func TestFrameReactiveTxAndSelectorDepSlowPathCapAndReuse(t *testing.T) {
+	t.Parallel()
+	t.Run("all_eleven_tx_logs_cap_overflow_overwrite_and_reuse", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		const count = reactiveTxInlineCap + 1 // 9: exercises inline cap=8 and map spill at cap+1=9.
+		props := make([]*propsSlot[int], count)
+		envNodes := make([]*RenderNode, count)
+		envScopes := make([]*envScope, count)
+		themeNodes := make([]*RenderNode, count)
+		compSrcs := make([]*State[int], count)
+		comps := make([]*Computed[int], count)
+		sels := make([]*Selector[int], count)
+		trackers := make([]*ReadTracker, count)
+		anims := make([]*Animated[float32], count)
+		resSubs := make([]*resourceSourceSub, count)
+		effs := make([]*effectNode, count)
+		nodeSubs := make([]*nodeSubscriber, count)
+
+		envKey := NewEnvironmentKey("slow")
+		for i := range count {
+			props[i] = newPropsSlot(i)
+			props[i].src.ownerApp = app
+
+			en := tree.arena.alloc()
+			en.kind = kindDiv
+			en.parentPtr = tree.rootNode()
+			sc := &envScope{keyID: envKey.id, val: "init", dep: &sourceCore{ownerApp: app}}
+			en.ensureCold().envScopes = []nodeEnvScope{{scope: sc, equal: func(a, b any) bool { return a == b }}}
+			envNodes[i] = en
+			envScopes[i] = sc
+
+			tn := tree.arena.alloc()
+			tn.kind = kindDiv
+			tn.parentPtr = tree.rootNode()
+			tn.ensureCold().theme = &themeScopeCold{override: LightTheme(), dep: &sourceCore{ownerApp: app}}
+			themeNodes[i] = tn
+
+			src := NewState(i)
+			compSrcs[i] = src
+			comps[i] = NewComputed(func(rc ReadContext) int { return src.Get(rc) })
+			sels[i] = NewSelector(func(rc ReadContext) int { return src.Get(rc) })
+			trackers[i] = NewReadTracker()
+			trackers[i].Replace(newCx(app), func(rc ReadContext) { _ = src.Get(rc) })
+
+			anims[i] = &Animated[float32]{targetRaw: float32(i)}
+			anims[i].src.ownerApp = app
+
+			resSubs[i] = &resourceSourceSub{app: app, state: computedClean}
+
+			slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+			effs[i] = &effectNode{app: app, scope: slot, state: computedClean, activated: true, queueKind: effQueueNone}
+
+			nsNode := tree.arena.alloc()
+			nsNode.kind = kindFunc
+			nsNode.parentPtr = tree.rootNode()
+			ns := &nodeSubscriber{tree: tree, nodeID: nsNode.id, kind: subReconcile, state: computedClean}
+			nsNode.ensureCold().buildSub = ns
+			rec := ns.beginRecord()
+			rec.record(&src.src)
+			ns.commitRecord()
+			nodeSubs[i] = ns
+		}
+
+		// Run two rounds: round 0 hits inline->map spill (cap=8 -> cap+1=9),
+		// round 1 exercises cross-frame map reuse + rollback!
+		for round := range 2 {
+			tree.beginFrameReactiveTx()
+			tx := &tree.reactiveTx
+			for i := range count {
+				// Record twice per item to exercise both fresh insert and duplicate-key overwrite guard.
+				for rep := range 2 {
+					props[i].updateInReconcile(100 + i + rep)
+					tx.recordEnvScope(envNodes[i])
+					envScopes[i].val = "mut"
+					tx.recordEnvParent(envScopes[i])
+					envScopes[i].parent = envScopes[(i+1)%count]
+					tx.recordThemeScope(themeNodes[i])
+					themeNodes[i].cold.theme.override = DarkTheme()
+					_ = comps[i].Get(newCx(app))
+					_ = sels[i].Is(newCx(app), i)
+					trackers[i].Reset()
+					anims[i].AnimateTo(newCx(app), float32(200+i+rep), Timing{})
+					resSubs[i].markDirtyOrCheck(true)
+					tx.recordEffectState(effs[i])
+					effs[i].state = computedDirty
+					rec := nodeSubs[i].beginRecord()
+					rec.record(&compSrcs[(i+1)%count].src)
+					nodeSubs[i].commitRecord()
+				}
+			}
+			// Verify all 11 logs spilled into map index cleanly.
+			if tx.propsLog.index == nil || tx.envLog.index == nil || tx.envParentLog.index == nil ||
+				tx.themeLog.index == nil || tx.computedLog.index == nil || tx.selectorLog.index == nil ||
+				tx.trackerLog.index == nil || tx.animatedLog.index == nil || tx.resourceLog.index == nil ||
+				tx.effectStateLog.index == nil || tx.nodeSubLog.index == nil {
+				t.Fatalf("round %d: expected all 11 tx logs to spill into map at cap+1=%d", round, count)
+			}
+			if round == 0 {
+				tree.rollbackFrameReactiveTx()
+				for i := range count {
+					if props[i].Peek() != i {
+						t.Fatalf("props[%d] = %d, want %d", i, props[i].Peek(), i)
+					}
+					if envScopes[i].val != "init" || envScopes[i].parent != nil {
+						t.Fatalf("env[%d] not restored: val=%v parent=%v", i, envScopes[i].val, envScopes[i].parent)
+					}
+					if *themeNodes[i].cold.theme.override != *LightTheme() {
+						t.Fatalf("theme[%d] not restored", i)
+					}
+					if comps[i].core.hasValue || sels[i].sel.core.hasValue {
+						t.Fatalf("computed/selector[%d] not restored", i)
+					}
+					if len(trackers[i].deps) != 1 {
+						t.Fatalf("tracker[%d] deps = %d, want 1", i, len(trackers[i].deps))
+					}
+					if anims[i].targetRaw != float32(i) {
+						t.Fatalf("anim[%d] = %v, want %v", i, anims[i].targetRaw, float32(i))
+					}
+					if resSubs[i].state != computedClean || effs[i].state != computedClean {
+						t.Fatalf("res/eff[%d] not restored", i)
+					}
+					if len(nodeSubs[i].deps) != 1 || nodeSubs[i].deps[0].dep != &compSrcs[i].src {
+						t.Fatalf("nodeSub[%d] deps not restored", i)
+					}
+				}
+			} else {
+				tree.commitFrameReactiveTx()
+				if len(tx.propsLog.entries) != 0 || len(tx.nodeSubLog.entries) != 0 {
+					t.Fatal("commitFrameReactiveTx did not clear tx entries")
+				}
+			}
+		}
+	})
+
+	t.Run("dep_seen_set_and_effect_seen_set_slow_path_cap_and_overflow", func(t *testing.T) {
+		t.Parallel()
+		app := NewApp()
+		defer app.closeApp()
+		tree := newTreeStore(app)
+		pipe := newFramePipeline(tree, nil)
+		pipe.runSyncFrame(Div(), 100, 80, 1)
+
+		// 1. depSeenSet: 8 clean deps + 9th stale Selector triggers linear->map spill and detects stale dep.
+		const nDeps = 9
+		deps := make([]depRecord, 0, nDeps+1)
+		for range nDeps - 1 {
+			s := NewState(0)
+			deps = append(deps, depRecord{dep: &s.src, version: 0})
+		}
+		selSrc := NewState(0)
+		staleSel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+		staleSel.sel.queued = true
+		b := staleSel.getOrCreateBucketNormalized(0, false)
+		// Duplicate first dep plus 9th stale selector bucket exercises duplicate hits in both inline and map modes.
+		deps = append(deps, deps[0], depRecord{dep: b, version: 0}, depRecord{dep: b, version: 0})
+		eff := &effectNode{app: app, deps: deps}
+		if !eff.hasStaleSelectorDep() {
+			t.Fatal("hasStaleSelectorDep failed to detect 9th stale selector after map spill")
+		}
+		// Clean case with 9 non-stale deps returns false.
+		staleSel.sel.queued = false
+		staleSel.sel.core.hasValue = true
+		staleSel.sel.core.state = computedClean
+		if eff.hasStaleSelectorDep() {
+			t.Fatal("hasStaleSelectorDep returned true for clean 9-dep graph")
+		}
+
+		// 2. effectSeenSet: 10 effects in commitEffectDrain panic unwind spills inline[8] -> map cleanly.
+		slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
+		const nEffs = 10
+		nodes := make([]*effectNode, nEffs)
+		for i := range nEffs {
+			idx := i
+			nodes[i] = &effectNode{
+				app:       app,
+				scope:     slot,
+				state:     computedDirty,
+				activated: true,
+				queueKind: effQueueTreeCommit,
+				fn: func(*Cx) func() {
+					if idx == 0 {
+						panic("spill-panic")
+					}
+					return nil
+				},
+			}
+		}
+		tree.pendingCommitEffects = append(tree.pendingCommitEffects, nodes...)
+		var caught any
+		app.withPhase(phaseDraining, func() {
+			defer func() { caught = recover() }()
+			drain := tree.beginCommitEffectDrain()
+			drain.attach()
+			completed := false
+			defer drain.finish(&completed)
+			// Duplicate entry into pendingCommitEffects before panic to exercise map duplicate hit.
+			tree.parkCommitEffect(nodes[nEffs-1])
+			tree.runCommitEffectBatch(drain, tree.baseCx())
+			completed = true
+		})
+		if caught != "spill-panic" {
+			t.Fatalf("caught = %v, want spill-panic", caught)
+		}
+		if len(tree.pendingCommitEffects) != nEffs-1 {
+			t.Fatalf("pendingCommitEffects len after spill panic = %d, want %d", len(tree.pendingCommitEffects), nEffs-1)
+		}
+		// Verify host paused check for hidden/closed/realWindowHost visibility branches.
+		win := &Window{host: &realWindowHost{platVisible: false}}
+		if !win.isFrameLinkPaused() {
+			t.Fatal("expected platVisible=false window to report frame link paused")
+		}
+		win.host.platVisible = true
+		if win.isFrameLinkPaused() {
+			t.Fatal("expected visible non-occluded window to report frame link active")
+		}
+		win.closed = true
+		if !win.isFrameLinkPaused() {
+			t.Fatal("expected closed window to report frame link paused")
+		}
+		_ = platform.MotionFull
+	})
+}

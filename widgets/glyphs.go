@@ -44,3 +44,35 @@ func radioDotCanvas(size float32) core.Element {
 	}).Style(st)
 	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
 }
+
+func searchIconCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		stroke := core.Stroke{
+			Width: max(float32(1.4), w*0.1),
+			Cap:   core.CapRound,
+		}
+		color := p.TextColor().Color()
+		p.StrokeCircle(w*0.43, h*0.43, min(w, h)*0.27, stroke, color)
+		p.StrokeLine(w*0.64, h*0.64, w*0.82, h*0.82, stroke, color)
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}
+
+func clearIconCanvas(size float32) core.Element {
+	st := core.NewStyle().Width(size).Height(size).Shrink(0).Build()
+	c := core.Canvas(func(p *core.Painter) {
+		sz := p.Size()
+		w, h := sz.Width, sz.Height
+		stroke := core.Stroke{
+			Width: max(float32(1.4), w*0.1),
+			Cap:   core.CapRound,
+		}
+		color := p.TextColor().Color()
+		p.StrokeLine(w*0.3, h*0.3, w*0.7, h*0.7, stroke, color)
+		p.StrokeLine(w*0.7, h*0.3, w*0.3, h*0.7, stroke, color)
+	}).Style(st)
+	return core.WithSemantics(hiddenSem, core.IgnorePointer(c))
+}

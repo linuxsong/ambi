@@ -279,6 +279,9 @@ func (st *dropTargetState) leaveWithClosed(closing bool) {
 	if st == nil {
 		return
 	}
+	if st.helper != 0 {
+		defer st.helper.call(dropTargetHelperDragLeave)
+	}
 	wasActive := st.active
 	st.active = false
 	st.formats = 0
@@ -286,9 +289,6 @@ func (st *dropTargetState) leaveWithClosed(closing bool) {
 		if eh, ok := st.w.h.(platform.ExternalDragHandler); ok {
 			dispatchExternalDrag(st.w.p, st.w, eh, platform.ExternalDragEvent{Kind: platform.ExternalDragLeave})
 		}
-	}
-	if st.helper != 0 {
-		st.helper.call(dropTargetHelperDragLeave)
 	}
 }
 

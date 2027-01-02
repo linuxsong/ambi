@@ -563,4 +563,32 @@ func TestWin32PointerBatchReentrantCloseAndModalBlock(t *testing.T) {
 		t.Fatalf("nested same-osID hover on leaving pen = %+v (oldID=%d), want [Down Up Leave(old) Move(new)]",
 			h5.pointers, oldPenID)
 	}
+
+	// (f) Nested same-osID wmPointerDown during a half-retired pen's PointerUp retires
+	// the leaving pen with [Leave] first, starts a fresh pen Down with a new PointerID,
+	// and never emits a duplicate Leave when the outer batch resumes.
+	p6 := &plat{windows: make(map[uintptr]*window)}
+	h6 := &win32PointerSpyHandler{}
+	w6 := &window{p: p6, h: h6}
+	w6.dispatchPenSteps(50, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 10}, scale: 1})
+	oldDownID := h6.pointers[0].PointerID
+	nestedDownRan := false
+	h6.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerUp && !nestedDownRan {
+			nestedDownRan = true
+			if !w6.preparePenTransition(wmPointerDown, 50, penDown.pointerInfo.pointerFlags, 0, time.Time{}) {
+				t.Error("preparePenTransition(wmPointerDown) failed unexpectedly")
+				return
+			}
+			w6.dispatchPenSteps(50, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 22, y: 22}, scale: 1})
+		}
+	}
+	w6.dispatchPenSteps(50, &penUpOut, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 12, y: 12}, scale: 1})
+	if !nestedDownRan || len(h6.pointers) != 4 ||
+		h6.pointers[1].Phase != platform.PointerUp || h6.pointers[1].PointerID != oldDownID ||
+		h6.pointers[2].Phase != platform.PointerLeave || h6.pointers[2].PointerID != oldDownID ||
+		h6.pointers[3].Phase != platform.PointerDown || h6.pointers[3].PointerID == oldDownID {
+		t.Fatalf("nested same-osID down on leaving pen = %+v (oldID=%d), want [Down Up Leave(old) Down(new)]",
+			h6.pointers, oldDownID)
+	}
 }

@@ -44,9 +44,11 @@ func (w *window) reportStateIfChanged() {
 		return
 	}
 	w.reportedState = st
-	w.p.enterUI()
-	w.h.StateChanged()
-	w.p.leaveUI()
+	func() {
+		w.p.enterUI()
+		defer w.p.leaveUI()
+		w.h.StateChanged()
+	}()
 	w.syncAccessibilityWindowState()
 }
 
@@ -509,18 +511,23 @@ func (w *window) syncAfterFullScreenTransition(notify bool) {
 	if w.closed {
 		return
 	}
+	defer w.resizeDirectManipulation()
 	r := clientRect(w.hwnd)
 	w.width, w.height = r.width(), r.height()
-	if notify {
-		if !w.geomPhase.isFullScreen() && w.currentState() == platform.WindowStateNormal && w.width > 0 && w.height > 0 {
-			s := w.logicalSize()
-			w.normalWidth, w.normalHeight = s[0], s[1]
-		}
-		w.reportStateIfChanged()
-		w.reportSize()
-		w.reportOverlayFullScreenTitleBar()
+	if !notify {
+		return
 	}
-	w.resizeDirectManipulation()
+	if !w.geomPhase.isFullScreen() && w.currentState() == platform.WindowStateNormal && w.width > 0 && w.height > 0 {
+		s := w.logicalSize()
+		w.normalWidth, w.normalHeight = s[0], s[1]
+	}
+	var firstPanic any
+	firstPanic = win32MergePanic(firstPanic, win32CallRecover(w.reportStateIfChanged))
+	firstPanic = win32MergePanic(firstPanic, win32CallRecover(w.reportSize))
+	firstPanic = win32MergePanic(firstPanic, win32CallRecover(w.reportOverlayFullScreenTitleBar))
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
 func (w *window) syncFullScreenBounds() {
@@ -548,7 +555,7 @@ func (w *window) reportOverlayFullScreenTitleBar() {
 	w.titleBarMaximized = w.Maximized()
 	if w.ready {
 		w.p.enterUI()
+		defer w.p.leaveUI()
 		w.h.TitleBarChanged()
-		w.p.leaveUI()
 	}
 }

@@ -860,9 +860,13 @@ func darwinDemoteLevelForBlocker(curLevel, blockerLevel int64) (newLevel int64, 
 	return curLevel, false
 }
 
+func (w *window) isLiveNativeUtilityWindow() bool {
+	return w != nil && !w.closed && !w.destroyed && w.panel == nil && w.nsWindow != 0 &&
+		w.kind == platform.WindowKindUtility
+}
+
 func (w *window) syncUtilityLevelForModalScope(scope platform.ModalBlockScope) {
-	if w == nil || w.closed || w.destroyed || w.panel != nil || w.nsWindow == 0 ||
-		w.kind != platform.WindowKindUtility {
+	if !w.isLiveNativeUtilityWindow() {
 		return
 	}
 	if scope == platform.ModalBlockAppExternal {
@@ -914,8 +918,7 @@ func (a *app) reconcileAppModalUtilityLevels() {
 		return
 	}
 	reconcileOne := func(w *window) {
-		if w == nil || w.closed || w.destroyed || w.panel != nil || w.nsWindow == 0 ||
-			w.kind != platform.WindowKindUtility {
+		if !w.isLiveNativeUtilityWindow() {
 			return
 		}
 		scope := w.modalBlockScope

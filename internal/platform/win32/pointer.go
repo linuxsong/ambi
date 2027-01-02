@@ -255,7 +255,7 @@ func (s *win32PointerState) indexByOSIDAndType(osID uint32, typ platform.Pointer
 
 func (s *win32PointerState) hasActiveType(typ platform.PointerType) bool {
 	for i := range s.entries {
-		if s.entries[i].typ == typ {
+		if s.entries[i].typ == typ && !s.entries[i].leaving {
 			return true
 		}
 	}

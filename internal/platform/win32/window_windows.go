@@ -909,8 +909,8 @@ func (w *window) reportSize() {
 	if s := w.logicalSize(); s != w.reported && !w.closed {
 		w.reported = s
 		w.p.enterUI()
+		defer w.p.leaveUI()
 		w.h.Resized(s[0], s[1], s[2])
-		w.p.leaveUI()
 	}
 }
 

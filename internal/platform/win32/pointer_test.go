@@ -899,4 +899,16 @@ func TestWin32PointerHalfRetiredAndCancelModsReset(t *testing.T) {
 	if len(downEvs3) != 1 || downEvs3[0].PointerID == oldPID2 {
 		t.Fatalf("fresh pen down after leaving retirement = %+v, want new PointerID != %d", downEvs3, oldPID2)
 	}
+
+	// (f) hasActiveType ignores leaving entries so a distinct pen arriving while an old
+	// pen is half-retired still becomes Primary.
+	_ = ps.stepPen(&penUpOut, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 16, y: 26}, scale: 1})
+	if ps.hasActiveType(platform.PointerPen) {
+		t.Fatal("hasActiveType(PointerPen) must ignore leaving pen entry")
+	}
+	otherPen := testPenInfo(31, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 240)
+	otherEvs := drivePen(&ps, &otherPen, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 30, y: 40}, scale: 1})
+	if len(otherEvs) != 1 || !otherEvs[0].Primary {
+		t.Fatalf("distinct pen arriving while old pen is leaving = %+v, want Primary=true", otherEvs)
+	}
 }

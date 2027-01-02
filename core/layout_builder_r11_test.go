@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
 
 func r11RowEntry(t *testing.T, hc *headlessCore) *virtualRowEntry {
 	t.Helper()
@@ -822,6 +825,63 @@ func TestOracleRetainedLBResubscribesWithinFrame(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A frame that mounts the first builder clones no provider stand-ins. The reference tree
+// must still track what the builder reads, on a source of its own.
+func TestOracleTracksAppProviderReadsOnFirstLBMount(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		keyID  uint32
+		read   func(cx *Cx)
+		shared func(app *App) *sourceCore
+	}{
+		{"control size", controlSizeEnvKey.id, func(cx *Cx) { cx.ControlSize() }, (*App).ensureControlSizeDep},
+		{"component styles", componentStylesEnvKey.id, func(cx *Cx) { cx.ComponentStyles() }, (*App).ensureComponentStylesDep},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracks := func(cx *Cx, dep *sourceCore) bool {
+				return slices.ContainsFunc(cx.readTarget.reads, func(rec depRecord) bool { return rec.dep == depNode(dep) })
+			}
+			mounted := NewState(false)
+			var refCx *Cx
+			hc := newLBHeadless(t, Func(func(cx *Cx) Element {
+				if !mounted.Get(cx) {
+					return r9Box("before", 10)
+				}
+				return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					tc.read(cx)
+					shared := tc.shared(cx.app)
+					if !cx.inReferenceTree() {
+						if !tracks(cx, shared) {
+							t.Error("the main tree does not track the App source")
+						}
+						return r9Box("leaf", 20)
+					}
+					refCx = cx
+					standIn := cx.defaultEnvDeps[tc.keyID]
+					if standIn == nil || standIn == shared || !tracks(cx, standIn) {
+						t.Errorf("the reference tree does not track its stand-in %p", standIn)
+					}
+					if tracks(cx, shared) {
+						t.Error("the reference tree subscribed to the App source")
+					}
+					return r9Box("leaf", 20)
+				}).Style(NewStyle().Width(80).Height(20).Build())
+			}), 200, 20, true)
+			r10RunSettled(t, hc, "first builder mount", func() { mounted.Set(true) })
+			if refCx == nil {
+				t.Fatal("the reference tree did not run the builder")
+			}
+			// Only virtual rows give a Cx an expiry.
+			delete(refCx.defaultEnvDeps, tc.keyID)
+			refCx.liveness = &ctxLiveness{}
+			tc.read(refCx)
+			if refCx.defaultEnvDeps[tc.keyID] != nil {
+				t.Fatal("an expired Cx created a stand-in")
+			}
+		})
 	}
 }
 

@@ -1577,9 +1577,7 @@ func (cx *Cx) recordAppEnvRead(keyID uint32, dep *sourceCore) {
 		cx.recordRead(dep)
 		return
 	}
-	if standIn := cx.defaultEnvDeps[keyID]; standIn != nil {
-		cx.recordProviderRead(standIn)
-	}
+	cx.recordDefaultEnvDep(keyID)
 }
 
 func (cx *Cx) hasEnvScopeNoTrack(keyID uint32) bool {

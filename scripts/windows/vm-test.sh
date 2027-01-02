@@ -567,25 +567,64 @@ merge_go_tags() {
 	printf '%s\n' "$out"
 }
 
+# pkg_pattern_matches_e2e reports whether a Go package pattern matches the e2e
+# package under Go's search.MatchPattern wildcard semantics.
+pkg_pattern_matches_e2e() {
+	AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 awk 'BEGIN {
+		pat = ENVIRON["AMBI_PKG_PAT"]
+		mod = ENVIRON["AMBI_PKG_MOD"]
+		if (pat == "all") exit 0
+		n = split(pat, raw, "/")
+		depth = 0
+		for (i = 1; i <= n; i++) {
+			seg = raw[i]
+			if (seg == "" || seg == ".") continue
+			if (seg == ".." && depth > 0 && parts[depth] != "..") {
+				depth--
+				continue
+			}
+			parts[++depth] = seg
+		}
+		if (depth == 0) exit 1
+		norm = parts[1]
+		for (i = 2; i <= depth; i++) norm = norm "/" parts[i]
+		trailing = 0
+		if (length(norm) >= 4 && substr(norm, length(norm) - 3) == "/...") {
+			trailing = 1
+			norm = substr(norm, 1, length(norm) - 4)
+		}
+		re = ""
+		len = length(norm)
+		for (i = 1; i <= len; ) {
+			if (substr(norm, i, 3) == "...") {
+				re = re ".*"
+				i += 3
+				continue
+			}
+			c = substr(norm, i, 1)
+			if (index("\\^$.*+?()[]{}|", c) > 0) re = re "\\" c
+			else re = re c
+			i++
+		}
+		if (trailing) re = re "(/.*)?"
+		re = "^" re "$"
+		if ("e2e" ~ re) exit 0
+		if (mod != "" && (mod "/e2e") ~ re) exit 0
+		if ("github.com/linuxsong/ambi/e2e" ~ re) exit 0
+		exit 1
+	}'
+}
+
 build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
-	local require_e2e=0 pkg_arg norm_arg
+	local require_e2e=0 pkg_arg
 	module=$(go list -m 2>/dev/null || awk '/^module[[:space:]]+/ {print $2; exit}' go.mod 2>/dev/null || echo "github.com/linuxsong/ambi")
 	for pkg_arg in "$@"; do
-		norm_arg=$pkg_arg
-		while [[ $norm_arg == ./* ]]; do
-			norm_arg=${norm_arg#./}
-		done
-		while [[ $norm_arg == */ ]]; do
-			norm_arg=${norm_arg%/}
-		done
-		case "$norm_arg" in
-		... | all | e2e | e2e/... | "$module/..." | "$module/e2e" | "$module/e2e/..." | github.com/linuxsong/ambi/... | github.com/linuxsong/ambi/e2e | github.com/linuxsong/ambi/e2e/...)
+		if pkg_pattern_matches_e2e "$pkg_arg" "$module"; then
 			require_e2e=1
-			;;
-		esac
+		fi
 	done
 	if ((require_e2e)); then
 		[[ -d e2e && -f e2e/hello_window_test.go && -f e2e/idle_window_test.go ]] ||

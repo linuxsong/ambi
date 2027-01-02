@@ -1168,7 +1168,9 @@ func TestX11ScriptLayeredE2E(t *testing.T) {
 	writeScript(t, stubDir, "xdpyinfo", `exit 0`)
 	writeScript(t, stubDir, "go", `printf '%s\n' "$*" >>"$GO_LOG"
 if [[ $1 == list ]]; then
-  if [[ -n ${MOCK_GO_LIST_OUT:-} ]]; then
+  if [[ -n ${MOCK_GO_LIST_FILE:-} ]]; then
+    cat "$MOCK_GO_LIST_FILE"
+  elif [[ -n ${MOCK_GO_LIST_OUT:-} ]]; then
     printf '%s\n' "$MOCK_GO_LIST_OUT"
   fi
   exit 0
@@ -1334,17 +1336,30 @@ esac
 		})
 	}
 
+	largeGoListFile := filepath.Join(t.TempDir(), "go-list-large.txt")
+	var largeListBuf strings.Builder
+	largeListBuf.WriteString("example.com/custom/e2e\n")
+	for i := range 4000 {
+		largeListBuf.WriteString("example.com/custom/internal/pkg")
+		largeListBuf.WriteString(strconv.Itoa(i))
+		largeListBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(largeGoListFile, []byte(largeListBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	pkgsCases := []struct {
-		name        string
-		pkgs        string
-		goMod       string
-		e2eFiles    []string
-		args        []string
-		extraEnv    []string
-		pass1Out    string
-		wantRC      int
-		wantGoSub   string
-		forbidGoRun bool
+		name           string
+		pkgs           string
+		goMod          string
+		withNativeDeps bool
+		e2eFiles       []string
+		args           []string
+		extraEnv       []string
+		pass1Out       string
+		wantRC         int
+		wantGoSub      string
+		forbidGoRun    bool
 	}{
 		{
 			name:      "pkgs_e2e_timeout_auto_verbose_passes",
@@ -1442,15 +1457,68 @@ esac
 			wantRC:      1,
 			forbidGoRun: true,
 		},
+		{
+			name:           "pkgs_wildcard_e2e_suffix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_wildcard_e2_prefix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./e2...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_module_e2_prefix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps example.com/custom/e2...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:        "pkgs_go_list_large_output_e2e_first_avoids_sigpipe",
+			pkgs:        "./alias_target",
+			goMod:       "module example.com/custom\n\ngo 1.24\n",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			extraEnv:    []string{"MOCK_GO_LIST_FILE=" + largeGoListFile},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
 	}
 
 	for _, tc := range pkgsCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			scriptPath := makeX11Repo(t, tc.e2eFiles...)
+			repoDir := filepath.Dir(filepath.Dir(filepath.Dir(scriptPath)))
 			if tc.goMod != "" {
-				repoDir := filepath.Dir(filepath.Dir(filepath.Dir(scriptPath)))
 				if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte(tc.goMod), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.withNativeDeps {
+				ndDir := filepath.Join(repoDir, "internal", "nativedeps")
+				if err := os.MkdirAll(ndDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(ndDir, "stub.go"), []byte("package nativedeps\n"), 0o644); err != nil {
 					t.Fatal(err)
 				}
 			}

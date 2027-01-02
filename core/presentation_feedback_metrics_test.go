@@ -450,6 +450,64 @@ func TestProfileCloseLifecycle(t *testing.T) {
 			t.Fatal("metricFlushPending did not clear queued input metric")
 		}
 	})
+
+	t.Run("flush_pending_finalizes_without_closed_flag", func(t *testing.T) {
+		hc := corebridge.NewHeadless(corebridge.HeadlessConfig{
+			App:         NewApp(),
+			Root:        Div().Style(NewStyle().Width(100).Height(100).Build()),
+			Width:       100,
+			Height:      100,
+			Scale:       1,
+			ManualClock: true,
+		}).(*headlessCore)
+		defer hc.Close()
+		w := hc.win
+		w.metricSetHasPresentationBinder(true)
+		rec := w.enableMetrics()
+
+		// Stage one awaiting-feedback frame and seed committedInput while w.closed is still false
+		// (matching app teardown cleanup of unclosed windows and direct metricFlushPending calls).
+		subID := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(time.Now().Add(-4*time.Millisecond), 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(subID, time.Now().Add(-2*time.Millisecond))
+		w.metricManagedFrameEnd()
+		w.metrics.committedInput = inputMetrics{Events: 1, HasWait: true, Wait: time.Millisecond}
+
+		if w.closed {
+			t.Fatal("expected w.closed == false before direct metricFlushPending")
+		}
+		w.metricFlushPending()
+		if w.metrics.recorder != nil || w.metrics.stagedCount != 0 || w.metrics.committedInput.Events != 0 {
+			t.Fatalf("metricFlushPending with w.closed==false did not finalize: rec=%v staged=%d ev=%d",
+				w.metrics.recorder != nil, w.metrics.stagedCount, w.metrics.committedInput.Events)
+		}
+		frames := rec.Drain()
+		if len(frames) != 2 || !frames[0].NoFeedback || frames[1].Input.Events != 1 || frames[1].Input.HasDiscrete {
+			t.Fatalf("direct metricFlushPending frames = %+v, want [NoFeedback staged frame, count-only Events=1]", frames)
+		}
+
+		// While an input dispatch is still active (even when w.closed == false),
+		// metricFlushPending must defer finalize so the active input is not lost.
+		rec2 := w.enableMetrics()
+		sIn := w.metricPointerInputBegin(platform.PointerEvent{Phase: platform.PointerDown, Time: time.Now().Add(-3 * time.Millisecond)})
+		w.metricInvalidated()
+		w.metricFlushPending()
+		if w.metrics.recorder == nil {
+			t.Fatal("metricFlushPending finalized recorder while input dispatch was still active")
+		}
+		w.closed = true
+		w.metricInputEnd(sIn, true)
+		if w.metrics.recorder != nil {
+			t.Fatal("outer metricInputEnd did not finalize after deferred metricFlushPending")
+		}
+		frames2 := rec2.Drain()
+		if len(frames2) != 1 || frames2[0].Input.Events != 1 {
+			t.Fatalf("deferred finalize frames = %+v, want 1 count-only row with Events=1", frames2)
+		}
+	})
 }
 
 func TestProfileQueueBounded(t *testing.T) {

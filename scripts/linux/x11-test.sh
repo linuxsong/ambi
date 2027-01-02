@@ -106,6 +106,52 @@ if [[ ${AMBI_X11_GPU:-} == 1 ]]; then
   export AMBI_WGPU_LIB=${AMBI_WGPU_LIB:-${WGPU_NATIVE_LIB:-}}
 fi
 [[ $# -gt 0 ]] || set -- -v
+pkg_pattern_matches_e2e() {
+  AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 awk 'BEGIN {
+    pat = ENVIRON["AMBI_PKG_PAT"]
+    mod = ENVIRON["AMBI_PKG_MOD"]
+    if (pat == "all") exit 0
+    n = split(pat, raw, "/")
+    depth = 0
+    for (i = 1; i <= n; i++) {
+      seg = raw[i]
+      if (seg == "" || seg == ".") continue
+      if (seg == ".." && depth > 0 && parts[depth] != "..") {
+        depth--
+        continue
+      }
+      parts[++depth] = seg
+    }
+    if (depth == 0) exit 1
+    norm = parts[1]
+    for (i = 2; i <= depth; i++) norm = norm "/" parts[i]
+    trailing = 0
+    if (length(norm) >= 4 && substr(norm, length(norm) - 3) == "/...") {
+      trailing = 1
+      norm = substr(norm, 1, length(norm) - 4)
+    }
+    re = ""
+    len = length(norm)
+    for (i = 1; i <= len; ) {
+      if (substr(norm, i, 3) == "...") {
+        re = re ".*"
+        i += 3
+        continue
+      }
+      c = substr(norm, i, 1)
+      if (index("\\^$.*+?()[]{}|", c) > 0) re = re "\\" c
+      else re = re c
+      i++
+    }
+    if (trailing) re = re "(/.*)?"
+    re = "^" re "$"
+    if ("e2e" ~ re) exit 0
+    if (mod != "" && (mod "/e2e") ~ re) exit 0
+    if ("github.com/linuxsong/ambi/e2e" ~ re) exit 0
+    exit 1
+  }'
+}
+
 if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
   pkgs_include_e2e=0
@@ -116,22 +162,14 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
     fi
     x11_module=${x11_module:-github.com/linuxsong/ambi}
     for pkg_tok in $AMBI_X11_PKGS; do
-      norm_tok=$pkg_tok
-      while [[ $norm_tok == ./* ]]; do
-        norm_tok=${norm_tok#./}
-      done
-      while [[ $norm_tok == */ ]]; do
-        norm_tok=${norm_tok%/}
-      done
-      case "$norm_tok" in
-        ...|all|e2e|e2e/...|"$x11_module/..."|"$x11_module/e2e"|"$x11_module/e2e/..."|github.com/linuxsong/ambi/...|github.com/linuxsong/ambi/e2e|github.com/linuxsong/ambi/e2e/...)
-          pkgs_include_e2e=1
-          ;;
-      esac
+      if pkg_pattern_matches_e2e "$pkg_tok" "$x11_module"; then
+        pkgs_include_e2e=1
+      fi
     done
     if ((!pkgs_include_e2e)) && [[ -f go.mod ]]; then
       # shellcheck disable=SC2086
-      if go list ${tags[@]+"${tags[@]}"} -- $AMBI_X11_PKGS 2>/dev/null | grep -qx "$x11_module/e2e"; then
+      x11_list=$(go list ${tags[@]+"${tags[@]}"} -- $AMBI_X11_PKGS 2>/dev/null || true)
+      if grep -qx "$x11_module/e2e" <<<"$x11_list"; then
         pkgs_include_e2e=1
       fi
     fi

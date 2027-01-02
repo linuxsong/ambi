@@ -5210,7 +5210,8 @@ esac
 			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
 		}
 
-		// Verify full-repo defaults and full-module e2e forms fail explicitly when the e2e directory is absent.
+		// Verify full-repo defaults, full-module forms, and Go wildcard patterns fail
+		// explicitly before building when e2e/ is absent even alongside valid packages.
 		for _, targetArgs := range [][]string{
 			nil,
 			{"./..."},
@@ -5218,6 +5219,12 @@ esac
 			{"example.com/fixture/..."},
 			{"example.com/fixture/e2e"},
 			{"github.com/linuxsong/ambi/e2e"},
+			{"./internal/nativedeps", "./e2e..."},
+			{"./internal/nativedeps", "./e2..."},
+			{".", "./e2e..."},
+			{".", "./e2..."},
+			{"./internal/nativedeps", "example.com/fixture/e2..."},
+			{"./internal/nativedeps", "github.com/linuxsong/ambi/e2..."},
 		} {
 			if rc, out := run("scripts/windows/vm-test.sh", targetArgs, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
 				st.Fatalf("vm-test %v without e2e dir rc=%d, want 1\n%s", targetArgs, rc, out)
@@ -5638,8 +5645,11 @@ exec "$MOCK_REAL_GO" "$@"
 			{"./e2e"},
 			{"./..."},
 			{"..."},
+			{"./e2e..."},
+			{"./e2..."},
 			{"example.com/fixture/e2e"},
 			{"example.com/fixture/..."},
+			{"example.com/fixture/e2..."},
 			{"./scripts/../e2e"},
 		} {
 			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", targetArgs, append([]string{

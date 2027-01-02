@@ -1087,7 +1087,7 @@ func (w *Window) metricFlushPending() {
 		return
 	}
 	w.flushStagedForCloseOrDetach()
-	if w.canFinalizeClosedMetrics() {
+	if s.cur.active == nil && s.input.activeDepth == 0 {
 		w.finalizeClosedMetrics()
 	}
 }

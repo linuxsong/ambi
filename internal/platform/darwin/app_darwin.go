@@ -917,16 +917,7 @@ func (a *app) beginNativeFilePanel(
 			releaseOnce.Do(func() {
 				send(panel, "autorelease")
 			})
-			if sheetParentID != 0 && a.running && !a.shuttingDown {
-				a.Post(func() {
-					for _, w := range a.windows {
-						if w != nil && w.nsWindow == sheetParentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
-							w.reconcileChildAttachments()
-							break
-						}
-					}
-				})
-			}
+			a.onFilePanelClosedReconcile(sheetParentID, ownerID)
 			if runCancel, runOK := resolveFilePanelCompletionState(ctx, &slot.state); runCancel {
 				if slot.deferCancel.Load() && a.running && !a.shuttingDown {
 					a.trackPendingFilePanelCancel(slot)
@@ -948,6 +939,29 @@ func (a *app) beginNativeFilePanel(
 		}
 		block.Release()
 	})
+}
+
+func (a *app) onFilePanelClosedReconcile(sheetParentID, ownerID objc.ID) {
+	if a == nil || !a.running || a.shuttingDown {
+		return
+	}
+	if sheetParentID != 0 {
+		a.Post(func() {
+			for _, w := range a.windows {
+				if w != nil && w.nsWindow == sheetParentID && !w.closed && !w.destroyed && !w.hidden && !w.isFullScreenTransition() {
+					w.reconcileChildAttachments()
+					break
+				}
+			}
+		})
+		return
+	}
+	if ownerID == 0 {
+		withPool(func() {
+			a.reconcileAppModalUtilityLevels()
+		})
+		a.Post(a.reconcileQueuedSheets)
+	}
 }
 
 func resolveFilePanelCompletionState(ctx context.Context, state *atomic.Int32) (runCancel, runOK bool) {

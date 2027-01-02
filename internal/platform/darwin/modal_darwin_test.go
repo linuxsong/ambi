@@ -2096,4 +2096,106 @@ func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("unowned_file_panel_pre_sync_completion_restores_utility_and_queued_sheet", func(t *testing.T) {
+		if err := loadRuntime(); err != nil {
+			t.Fatal(err)
+		}
+		panelCls := registerTestFilePanelSpy()
+		levelSpyCls := registerTestLevelWindowSpy()
+		sheetSpyCls := registerTestSheetWindowSpy()
+
+		var (
+			demotedLvl, restoredLvl int64
+			stillDemoted            bool
+			sheetAttachBefore       windowAttachState
+			sheetAttachAfter        windowAttachState
+			panelRegistered         bool
+			panelCompleted          bool
+			panelErr                error
+		)
+
+		onAnyMain(t, func() {
+			resetTestFilePanelSpyState()
+			defer resetTestFilePanelSpyState()
+			withPool(func() {
+				clear(testLevelSpyLevels)
+				clear(testLevelSpyWinNums)
+				clear(testLevelSpyOrderBelow)
+				testBeginSheets = 0
+
+				uID := send(send(objc.ID(levelSpyCls), "alloc"), "init")
+				pID := send(send(objc.ID(sheetSpyCls), "alloc"), "init")
+				sID := send(send(objc.ID(sheetSpyCls), "alloc"), "init")
+				defer func() {
+					send(sID, "release")
+					send(pID, "release")
+					send(uID, "release")
+				}()
+				testLevelSpyLevels[uID] = 3
+				testLevelSpyWinNums[uID] = 301
+
+				a := &app{running: true, filePanels: make(map[objc.ID]*filePanelSlot)}
+				winU := &window{app: a, nsWindow: uID, kind: platform.WindowKindUtility, ready: true}
+				winP := &window{app: a, nsWindow: pID, ready: true}
+				winS := &window{
+					app: a, h: &recorder{}, parent: winP, nsWindow: sID, ready: true,
+					kind: platform.WindowKindDialog, modality: platform.WindowModalityWindow,
+					nativeSheet: true, attach: attachNone,
+				}
+				winP.children = []*window{winS}
+				a.windows = []*window{winU, winP, winS}
+
+				makePanel := func() objc.ID {
+					var id objc.ID
+					withPool(func() { id = send(send(objc.ID(panelCls), "alloc"), "init") })
+					return id
+				}
+				// Open an unowned (ownerID == 0, sheetParentID == 0) native file panel.
+				a.beginNativeFilePanel(context.Background(), nil, 0, makePanel, nil,
+					func(objc.ID, int64) { panelCompleted = true },
+					func() { panelCompleted = true },
+					func(err error) { panelErr = err },
+				)
+				if a.filePanels[0] == nil {
+					return
+				}
+				panelRegistered = true
+
+				// Pre-sync (without core SetModalBlockScope): Utility demotes to L0 and
+				// Sheet queues as attachSheetQueued under filePanels[0].
+				a.reconcileAppModalUtilityLevels()
+				demotedLvl = testLevelSpyLevels[uID]
+				winS.reconcileNativeAttachment()
+				sheetAttachBefore = winS.attach
+
+				// Unowned file panel completes: completion handler deletes filePanels[0]
+				// and triggers onFilePanelClosedReconcile(0, 0), restoring Utility level
+				// immediately and posting reconcileQueuedSheets to attach winS.
+				invokeTestFilePanelCompletion(a.filePanels[0].panel, 0, true)
+				restoredLvl = testLevelSpyLevels[uID]
+				stillDemoted = winU.windowLevelDemoted
+				a.drainPostedBatch(func() {})
+				sheetAttachAfter = winS.attach
+			})
+		})
+
+		if panelErr != nil {
+			t.Fatalf("unexpected unowned file panel err: %v", panelErr)
+		}
+		if !panelRegistered {
+			t.Fatal("expected unowned file panel registered at filePanels[0]")
+		}
+		if !panelCompleted {
+			t.Fatal("expected unowned file panel completion handler to run")
+		}
+		if demotedLvl != 0 || restoredLvl != 3 || stillDemoted {
+			t.Fatalf("unowned file panel Utility pre-sync recovery failed: demoted=%d restored=%d stillDemoted=%v",
+				demotedLvl, restoredLvl, stillDemoted)
+		}
+		if sheetAttachBefore != attachSheetQueued || sheetAttachAfter != attachSheetActive {
+			t.Fatalf("unowned file panel queued sheet recovery failed: before=%v after=%v, want queued->active",
+				sheetAttachBefore, sheetAttachAfter)
+		}
+	})
 }

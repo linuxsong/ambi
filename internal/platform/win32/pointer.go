@@ -163,6 +163,7 @@ type win32PointerEntry struct {
 	typ        platform.PointerType
 	primary    bool
 	inContact  bool
+	leaving    bool
 	buttons    platform.PointerButtons
 	lastX      float32
 	lastY      float32
@@ -200,13 +201,22 @@ func (s *win32PointerState) hasCrossTypeConflict(osID uint32, expectedType platf
 	return idx >= 0 && s.entries[idx].typ != expectedType
 }
 
+func (s *win32PointerState) hasPenHoverConflict(osID uint32) bool {
+	idx := s.indexByOSID(osID)
+	if idx < 0 {
+		return false
+	}
+	entry := &s.entries[idx]
+	return entry.typ != platform.PointerPen || entry.leaving
+}
+
 func (s *win32PointerState) hasDownConflict(osID uint32, expectedType platform.PointerType) bool {
 	idx := s.indexByOSID(osID)
 	if idx < 0 {
 		return false
 	}
 	entry := &s.entries[idx]
-	if entry.typ != expectedType || expectedType == platform.PointerTouch {
+	if entry.typ != expectedType || expectedType == platform.PointerTouch || entry.leaving {
 		return true
 	}
 	return entry.isContact()
@@ -219,7 +229,7 @@ func (s *win32PointerState) penStepIndex(osID uint32, trackedID int, expectedBut
 		return -1, false
 	}
 	entry := &s.entries[idx]
-	if entry.pointerID != trackedID || entry.buttons != expectedButtons {
+	if entry.leaving || entry.pointerID != trackedID || entry.buttons != expectedButtons {
 		return -1, false
 	}
 	return idx, true
@@ -294,6 +304,7 @@ func (s *win32PointerState) clearCancelMods() {
 func (s *win32PointerState) markHalfRetired(idx int) {
 	entry := &s.entries[idx]
 	entry.inContact = false
+	entry.leaving = true
 	entry.buttons = platform.PointerButtonsNone
 	entry.downClicks = [platform.PointerButtonCount]int{}
 	if entry.typ == platform.PointerTouch && !s.hasActiveTouchContact() {
@@ -307,7 +318,7 @@ func (s *win32PointerState) consumePendingLeave(pointerID int) bool {
 	}
 	for i := range s.entries {
 		if s.entries[i].pointerID == pointerID {
-			if s.entries[i].isContact() {
+			if !s.entries[i].leaving || s.entries[i].isContact() {
 				return false
 			}
 			s.removeAt(i)
@@ -360,14 +371,14 @@ func (s *win32PointerState) retireAt(idx int, mods platform.Modifiers, at time.T
 }
 
 // retireConflictingPointer retires any existing entry sharing osID except a
-// hovering pen session reused by a subsequent pen down or hover update.
+// live (non-leaving) hovering pen session reused by a subsequent pen down or hover update.
 func (s *win32PointerState) retireConflictingPointer(osID uint32, expectedType platform.PointerType, mods platform.Modifiers, at time.Time) win32PointerBatch {
 	idx := s.indexByOSID(osID)
 	if idx < 0 {
 		return win32PointerBatch{}
 	}
 	entry := &s.entries[idx]
-	if entry.typ == expectedType && expectedType == platform.PointerPen && !entry.isContact() {
+	if entry.typ == expectedType && expectedType == platform.PointerPen && !entry.isContact() && !entry.leaving {
 		return win32PointerBatch{}
 	}
 	return s.retireAt(idx, mods, at)
@@ -607,6 +618,9 @@ func (s *win32PointerState) stepPen(info *pointerPenInfo, in win32PointerInput) 
 
 func (s *win32PointerState) ensurePenHover(pi *pointerInfo, x, y float32) int {
 	if idx := s.indexByOSIDAndType(pi.pointerID, platform.PointerPen); idx >= 0 {
+		if s.entries[idx].leaving {
+			return -1
+		}
 		s.entries[idx].lastX, s.entries[idx].lastY = x, y
 		return idx
 	}
@@ -660,6 +674,8 @@ func (s *win32PointerState) penDownStep(
 		if idx < 0 {
 			return res
 		}
+	} else if s.entries[idx].leaving {
+		return res
 	}
 	entry := &s.entries[idx]
 	target := penButtonsFromFlags(pi.pointerFlags, penFlags)
@@ -693,6 +709,9 @@ func (s *win32PointerState) penUpdateStep(
 		if idx >= 0 {
 			res.batch = s.retireAt(idx, in.mods, in.at)
 		}
+		return res
+	}
+	if idx >= 0 && s.entries[idx].leaving {
 		return res
 	}
 	newButtons := penButtonsFromFlags(pi.pointerFlags, penFlags)
@@ -765,7 +784,7 @@ func (s *win32PointerState) penUpStep(
 	entry := &s.entries[idx]
 	entry.lastX, entry.lastY = x, y
 	if !entry.isContact() {
-		if !inRange {
+		if !inRange || entry.leaving {
 			res.batch.add(leaveEventForEntry(s.removeAt(idx), in.mods, in.at))
 		}
 		return res
@@ -865,12 +884,8 @@ func (s *win32PointerState) popNextTerminalEvent(mods platform.Modifiers) (platf
 	entry := &s.entries[0]
 	if entry.isContact() {
 		ev := cancelEventForEntry(*entry, frozenMods, time.Time{})
-		entry.inContact = false
-		entry.buttons = 0
+		s.markHalfRetired(0)
 		s.resetClicksFor(entry.typ)
-		if entry.typ == platform.PointerTouch && !s.hasActiveTouchContact() {
-			s.touchPrimaryActive = false
-		}
 		return ev, true
 	}
 	old := s.removeAt(0)

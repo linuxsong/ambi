@@ -838,4 +838,65 @@ func TestWin32PointerHalfRetiredAndCancelModsReset(t *testing.T) {
 	if s.cancelModsValid {
 		t.Fatal("stepPen must clear stale cancelModsValid")
 	}
+
+	// (d) Struct size lock: leaving bool fits in the 1 B padding hole after inContact (+0 B).
+	ptrSize := unsafe.Sizeof(uintptr(0))
+	if got := unsafe.Offsetof(win32PointerEntry{}.buttons) - unsafe.Offsetof(win32PointerEntry{}.typ); got != 4 {
+		t.Fatalf("win32PointerEntry typ..buttons span = %d, want 4 (+0 B padding fit)", got)
+	}
+	wantEntrySize := uintptr(44)
+	if ptrSize == 8 {
+		wantEntrySize = 72
+	}
+	if got := unsafe.Sizeof(win32PointerEntry{}); got != wantEntrySize {
+		t.Fatalf("sizeof(win32PointerEntry) = %d, want %d (+0 B)", got, wantEntrySize)
+	}
+
+	// (e) Half-retired pen (leaving == true) is never reused as a hovering pen session:
+	// conflicts force retirement with [Leave] first, and direct hover/down/update reject it.
+	var ps win32PointerState
+	penDown := testPenInfo(30, pointerFlagInRange|pointerFlagInContact|pointerFlagFirstButton, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonDown, 200)
+	downEvs := drivePen(&ps, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	if len(downEvs) != 1 {
+		t.Fatalf("pen down = %+v, want 1 event", downEvs)
+	}
+	oldPID := downEvs[0].PointerID
+	penUpOut := testPenInfo(30, 0, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeFirstButtonUp, 210)
+	upRes := ps.stepPen(&penUpOut, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 12, y: 22}, scale: 1})
+	if upRes.batch.pendingLeaveID != oldPID || len(ps.entries) != 1 || !ps.entries[0].leaving || ps.entries[0].isContact() {
+		t.Fatalf("out-of-range penUp must mark leaving: pending=%d entries=%+v", upRes.batch.pendingLeaveID, ps.entries)
+	}
+	if !ps.hasDownConflict(30, platform.PointerPen) || !ps.hasPenHoverConflict(30) {
+		t.Fatal("leaving pen must report both down conflict and hover conflict")
+	}
+	if _, ok := ps.penStepIndex(30, oldPID, 0); ok {
+		t.Fatal("penStepIndex must reject leaving pen")
+	}
+	penHover := testPenInfo(30, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 220)
+	if r := ps.stepPen(&penHover, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 14, y: 24}, scale: 1}); r.batch.n != 0 {
+		t.Fatalf("penEnter unexpectedly reused leaving pen: %+v", r.batch)
+	}
+	if r := ps.stepPen(&penHover, win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 14, y: 24}, scale: 1}); r.batch.n != 0 {
+		t.Fatalf("penUpdate unexpectedly reused leaving pen: %+v", r.batch)
+	}
+	if r := ps.stepPen(&penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 14, y: 24}, scale: 1}); r.batch.n != 0 {
+		t.Fatalf("penDown unexpectedly reused leaving pen: %+v", r.batch)
+	}
+	// penUpStep even with pointerFlagInRange retires a leaving pen with [Leave].
+	if r := ps.stepPen(&penHover, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 14, y: 24}, scale: 1}); r.batch.n != 1 || r.batch.events[0].Phase != platform.PointerLeave || ps.hasActive(30) {
+		t.Fatalf("leaving penUp(inRange) = (%+v, active=%v), want [Leave] and removed", r.batch, ps.hasActive(30))
+	}
+
+	// Re-seed leaving pen and verify retireConflictingPointer retires it with [Leave] so fresh pen down gets a new PointerID.
+	downEvs2 := drivePen(&ps, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	oldPID2 := downEvs2[0].PointerID
+	_ = ps.stepPen(&penUpOut, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 12, y: 22}, scale: 1})
+	retBatch := ps.retireConflictingPointer(30, platform.PointerPen, 0, time.Time{})
+	if retBatch.n != 1 || retBatch.events[0].Phase != platform.PointerLeave || retBatch.events[0].PointerID != oldPID2 || ps.hasActive(30) {
+		t.Fatalf("retireConflictingPointer on leaving pen = (%+v, active=%v), want [Leave(%d)] and removed", retBatch, ps.hasActive(30), oldPID2)
+	}
+	downEvs3 := drivePen(&ps, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 15, y: 25}, scale: 1})
+	if len(downEvs3) != 1 || downEvs3[0].PointerID == oldPID2 {
+		t.Fatalf("fresh pen down after leaving retirement = %+v, want new PointerID != %d", downEvs3, oldPID2)
+	}
 }

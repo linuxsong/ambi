@@ -484,4 +484,83 @@ func TestWin32PointerBatchReentrantCloseAndModalBlock(t *testing.T) {
 		t.Fatalf("touchUp reentrant SetModalBlocked = (events=%+v active=%d), want [Up Leave]/0",
 			h3.pointers, len(w3.pointers.entries))
 	}
+
+	// (d) First event panic in a pendingLeaveID batch still consumes pendingLeaveID,
+	// delivers terminal PointerLeave, removes the entry, and rethrows the first panic.
+	p4 := &plat{windows: make(map[uintptr]*window)}
+	h4 := &win32PointerSpyHandler{}
+	h4.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerUp {
+			panic("batch_first_up_boom")
+		}
+	}
+	w4 := &window{p: p4, h: h4}
+	seedActiveTouch(w4, 4)
+	ti4 := pointerTouchInfo{pointerInfo: pointerInfo{pointerType: ptTouch, pointerID: 4}}
+	bPanic := w4.pointers.handleTouch(&ti4, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 18, y: 36}, scale: 1})
+	var pvBatch any
+	func() {
+		defer func() { pvBatch = recover() }()
+		w4.dispatchPointerBatch(&bPanic)
+	}()
+	if pvBatch != "batch_first_up_boom" {
+		t.Fatalf("dispatchPointerBatch panic = %v, want batch_first_up_boom", pvBatch)
+	}
+	if len(w4.pointers.entries) != 0 || len(h4.pointers) != 2 ||
+		h4.pointers[0].Phase != platform.PointerUp || h4.pointers[1].Phase != platform.PointerLeave || p4.uiBusy != 0 {
+		t.Fatalf("first-event panic left dirty batch state: entries=%d events=%+v uiBusy=%d",
+			len(w4.pointers.entries), h4.pointers, p4.uiBusy)
+	}
+
+	// (e) Nested same-osID pen down and hover during a half-retired pen's PointerUp
+	// first retire the leaving pen with [Leave] and start a fresh pen session with a new PointerID.
+	p5 := &plat{windows: make(map[uintptr]*window)}
+	h5 := &win32PointerSpyHandler{}
+	w5 := &window{p: p5, h: h5}
+	penDown := pointerPenInfo{
+		pointerInfo: pointerInfo{
+			pointerType:      ptPen,
+			pointerID:        50,
+			pointerFlags:     pointerFlagInRange | pointerFlagInContact | pointerFlagFirstButton,
+			buttonChangeType: pointerChangeFirstButtonDown,
+		},
+	}
+	penUpOut := pointerPenInfo{
+		pointerInfo: pointerInfo{
+			pointerType:      ptPen,
+			pointerID:        50,
+			pointerFlags:     0,
+			buttonChangeType: pointerChangeFirstButtonUp,
+		},
+	}
+	penHover := pointerPenInfo{
+		pointerInfo: pointerInfo{
+			pointerType:  ptPen,
+			pointerID:    50,
+			pointerFlags: pointerFlagInRange,
+		},
+	}
+	w5.dispatchPenSteps(50, &penDown, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 10}, scale: 1})
+	oldPenID := h5.pointers[0].PointerID
+	nestedRan := false
+	h5.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerUp && !nestedRan {
+			nestedRan = true
+			// Reentrant hover on same osID while old pen is half-retired (leaving == true)
+			// must retire old pen via preparePenTransition before opening a new hover session.
+			if !w5.preparePenTransition(wmPointerUpdate, 50, penHover.pointerInfo.pointerFlags, 0, time.Time{}) {
+				t.Error("preparePenTransition(hover) failed unexpectedly")
+				return
+			}
+			w5.dispatchPenSteps(50, &penHover, win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 20, y: 20}, scale: 1})
+		}
+	}
+	w5.dispatchPenSteps(50, &penUpOut, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 12, y: 12}, scale: 1})
+	if !nestedRan || len(h5.pointers) != 4 ||
+		h5.pointers[1].Phase != platform.PointerUp || h5.pointers[1].PointerID != oldPenID ||
+		h5.pointers[2].Phase != platform.PointerLeave || h5.pointers[2].PointerID != oldPenID ||
+		h5.pointers[3].Phase != platform.PointerMove || h5.pointers[3].PointerID == oldPenID {
+		t.Fatalf("nested same-osID hover on leaving pen = %+v (oldID=%d), want [Down Up Leave(old) Move(new)]",
+			h5.pointers, oldPenID)
+	}
 }

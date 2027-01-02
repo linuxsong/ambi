@@ -181,9 +181,9 @@ func (w *window) preparePenTransition(m, osID, flags uint32, mods platform.Modif
 	if m == wmPointerDown {
 		return w.preparePointerDownTransition(osID, platform.PointerPen, flags, mods, at)
 	}
-	if (m == wmPointerEnter || m == wmPointerUpdate) && w.pointers.hasCrossTypeConflict(osID, platform.PointerPen) {
+	if (m == wmPointerEnter || m == wmPointerUpdate) && w.pointers.hasPenHoverConflict(osID) {
 		w.retireConflictingPointer(osID, platform.PointerPen, mods, at)
-		return !w.pointerInputBlocked() && !w.pointers.hasCrossTypeConflict(osID, platform.PointerPen)
+		return !w.pointerInputBlocked() && !w.pointers.hasPenHoverConflict(osID)
 	}
 	return true
 }
@@ -255,10 +255,11 @@ func (w *window) dispatchPointerEvent(ev platform.PointerEvent) {
 }
 
 func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
+	var firstPanic any
 	for i := range batch.n {
 		ev := batch.events[i]
 		if w.closed {
-			return
+			break
 		}
 		if ev.Phase == platform.PointerLeave && batch.pendingLeaveID != 0 && ev.PointerID == batch.pendingLeaveID {
 			if !w.pointers.consumePendingLeave(batch.pendingLeaveID) {
@@ -267,9 +268,18 @@ func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 		}
 		isTerminal := ev.Phase == platform.PointerCancel || ev.Phase == platform.PointerLeave
 		if !isTerminal && (w.hidden || w.modalBlocked) {
-			return
+			break
 		}
-		w.dispatchPointerEvent(ev)
+		if batch.pendingLeaveID != 0 {
+			firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+				w.dispatchPointerEvent(ev)
+			}))
+		} else {
+			w.dispatchPointerEvent(ev)
+		}
+	}
+	if firstPanic != nil {
+		panic(firstPanic)
 	}
 }
 

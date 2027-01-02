@@ -1601,43 +1601,38 @@ func (w *window) Hide() {
 	if w.geomPhase.isPending() {
 		w.geomPhase = win32PhaseIdle
 	}
-	w.cancelAllPointers(false)
-	if w.closed || w.hidden {
-		return
-	}
-	w.leaveExternalDrag()
-	if w.closed || w.hidden {
-		return
-	}
-	if w.geomPhase.isFullScreen() {
-		w.exitFullScreen(false)
-		if w.closed || w.hidden {
-			return
-		}
-	}
-	if !initializing {
-		w.refreshPlacement()
-	}
-	w.restoreOwnerFocusBeforeHide(w.parent)
-	if w.closed || w.hidden {
-		return
-	}
-	call(procShowWindow, w.hwnd, swHide)
-	if w.closed || w.hidden {
-		return
-	}
-	w.hidden = true
-	w.clearAccessibilityAnnouncements()
-	if initializing && w.geomPhase.isInitializing() {
-		w.geomPhase = win32PhaseIdle
-	}
 	firstPanic := w.cancelAllPointersRecover(false)
-	if !w.closed && w.hidden {
+	if !w.closed && !w.hidden {
+		firstPanic = win32MergePanic(firstPanic, win32CallRecover(w.leaveExternalDrag))
+	}
+	if !w.closed && !w.hidden && w.geomPhase.isFullScreen() {
 		firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
-			w.p.enterUI()
-			defer w.p.leaveUI()
-			w.h.VisibilityChanged(false)
+			w.exitFullScreen(false)
 		}))
+	}
+	if !w.closed && !w.hidden {
+		if !initializing {
+			w.refreshPlacement()
+		}
+		w.restoreOwnerFocusBeforeHide(w.parent)
+	}
+	if !w.closed && !w.hidden {
+		call(procShowWindow, w.hwnd, swHide)
+	}
+	if !w.closed && !w.hidden {
+		w.hidden = true
+		w.clearAccessibilityAnnouncements()
+		if initializing && w.geomPhase.isInitializing() {
+			w.geomPhase = win32PhaseIdle
+		}
+		firstPanic = win32MergePanic(firstPanic, w.cancelAllPointersRecover(false))
+		if !w.closed && w.hidden {
+			firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+				w.p.enterUI()
+				defer w.p.leaveUI()
+				w.h.VisibilityChanged(false)
+			}))
+		}
 	}
 	if firstPanic != nil {
 		panic(firstPanic)

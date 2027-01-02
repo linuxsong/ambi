@@ -554,4 +554,11 @@ func TestWin32NonActivatingShowCmdRecoverAndPendingLeave(t *testing.T) {
 	if s.consumePendingLeave(pid) {
 		t.Fatal("consumePendingLeave must return false after popNextTerminalEvent already drained entry")
 	}
+
+	// consumePendingLeave must also reject a live hovering pen (leaving == false && !isContact()).
+	penHover := testPenInfo(77, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 300)
+	hoverRes := s.stepPen(&penHover, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
+	if hoverRes.batch.n != 1 || s.consumePendingLeave(hoverRes.batch.events[0].PointerID) || !s.hasActive(77) {
+		t.Fatalf("consumePendingLeave must not remove live hovering pen: res=%+v active=%v", hoverRes.batch, s.hasActive(77))
+	}
 }

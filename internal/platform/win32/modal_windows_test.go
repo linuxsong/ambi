@@ -690,4 +690,54 @@ func TestWin32TeardownCompletesOnPointerCancelPanic(t *testing.T) {
 			wDestroy.closed, wDestroy.destroyed, hDestroy.closedCount, len(wDestroy.pointers.entries),
 			len(pDestroy.windows), len(pDestroy.order), pDestroy.uiBusy)
 	}
+
+	// (d) Hide() pre-hide pointer cancel panic still completes leaveExternalDrag,
+	// ShowWindow(swHide), w.hidden=true, VisibilityChanged(false), uiBusy==0, and rethrows first panic.
+	pPrePtr := &plat{windows: make(map[uintptr]*window)}
+	hPrePtr := &win32PointerSpyHandler{}
+	hPrePtr.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			panic("hide_pre_pointer_boom")
+		}
+	}
+	wPrePtr := &window{p: pPrePtr, h: hPrePtr, ready: true}
+	wPrePtr.drop = &dropTargetState{w: wPrePtr, active: true}
+	seedActiveTouch(wPrePtr, 41)
+	var pvPrePtr any
+	func() {
+		defer func() { pvPrePtr = recover() }()
+		wPrePtr.Hide()
+	}()
+	if pvPrePtr != "hide_pre_pointer_boom" {
+		t.Fatalf("Hide pre-pointer panic = %v, want hide_pre_pointer_boom", pvPrePtr)
+	}
+	if !wPrePtr.hidden || len(wPrePtr.pointers.entries) != 0 || len(hPrePtr.dragEvents) != 1 ||
+		pPrePtr.uiBusy != 0 || len(hPrePtr.visibility) != 1 || hPrePtr.visibility[0] {
+		t.Fatalf("Hide pre-pointer post-panic state = (hidden=%v entries=%d drags=%d uiBusy=%d vis=%v)",
+			wPrePtr.hidden, len(wPrePtr.pointers.entries), len(hPrePtr.dragEvents), pPrePtr.uiBusy, hPrePtr.visibility)
+	}
+
+	// (e) Hide() pre-hide external drag leave panic still completes ShowWindow(swHide),
+	// w.hidden=true, VisibilityChanged(false), uiBusy==0, and rethrows first panic.
+	pPreDrag := &plat{windows: make(map[uintptr]*window)}
+	hPreDrag := &win32PointerSpyHandler{}
+	hPreDrag.onDrag = func(e platform.ExternalDragEvent) {
+		if e.Kind == platform.ExternalDragLeave {
+			panic("hide_pre_drag_boom")
+		}
+	}
+	wPreDrag := &window{p: pPreDrag, h: hPreDrag, ready: true}
+	wPreDrag.drop = &dropTargetState{w: wPreDrag, active: true}
+	var pvPreDrag any
+	func() {
+		defer func() { pvPreDrag = recover() }()
+		wPreDrag.Hide()
+	}()
+	if pvPreDrag != "hide_pre_drag_boom" {
+		t.Fatalf("Hide pre-drag panic = %v, want hide_pre_drag_boom", pvPreDrag)
+	}
+	if !wPreDrag.hidden || pPreDrag.uiBusy != 0 || len(hPreDrag.visibility) != 1 || hPreDrag.visibility[0] {
+		t.Fatalf("Hide pre-drag post-panic state = (hidden=%v uiBusy=%d vis=%v)",
+			wPreDrag.hidden, pPreDrag.uiBusy, hPreDrag.visibility)
+	}
 }

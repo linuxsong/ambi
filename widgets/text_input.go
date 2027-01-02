@@ -122,7 +122,7 @@ func (c *textInputComponent) handleSubmit(cx *core.Cx) {
 
 func (c *textInputComponent) executeClear(cx *core.Cx) {
 	p := c.props.Peek()
-	if p.disabled || p.readOnly {
+	if p.disabled || fieldReadOnly(cx, p.readOnly) {
 		return
 	}
 	state, _ := c.activeState(&p)
@@ -142,6 +142,10 @@ func (c *textInputComponent) handleClearPointer(cx *core.Cx, event core.PointerE
 	if event.Phase != core.PointerDown || !event.Primary || event.Button != core.PointerButtonPrimary {
 		return false
 	}
+	p := c.props.Peek()
+	if p.disabled || fieldReadOnly(cx, p.readOnly) {
+		return false
+	}
 	inputID := c.inputRef.NodeID()
 	wasFocused := inputID.Valid() && cx.FocusedNode() == inputID
 	c.executeClear(cx)
@@ -156,7 +160,7 @@ func (c *textInputComponent) handleSearchKey(cx *core.Cx, event core.KeyEvent) b
 		return false
 	}
 	p := c.props.Peek()
-	if p.disabled || p.readOnly {
+	if p.disabled || fieldReadOnly(cx, p.readOnly) {
 		return false
 	}
 	if event.Repeat {
@@ -181,19 +185,23 @@ func textInputLineLimits(p *textInputProps) core.LineLimits {
 	return core.MultiLine(rows, p.maxRows)
 }
 
-func textInputRootStyle(cx *core.Cx, p *textInputProps, hasLeading, hasTrailingSlot bool) core.Style {
+func textInputRootStyle(cx *core.Cx, p *textInputProps, effectiveInvalid, hasLeading, hasTrailingSlot bool) core.Style {
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	borderColor := core.ColorBorder
-	if p.invalid {
+	if effectiveInvalid {
 		borderColor = core.ColorDanger
 	}
+	align := core.Center
+	if p.kind == textInputKindArea {
+		align = core.Stretch
+	}
 	style := core.NewStyle().
-		Row().AlignItems(core.Center).
+		Row().AlignItems(align).
 		Gap(metrics.gap).
 		MinHeight(metrics.minHeight).MinWidth(60).
 		Radius(metrics.radius).
 		Border(1, borderColor).
-		Background(core.ColorSurface).
+		DefaultBackground(core.ColorSurface).
 		TextColor(core.ColorText).
 		FontSize(metrics.fontSize).
 		FocusRing(core.FocusRingWithin).
@@ -240,11 +248,11 @@ func textInputEditableStyle(cx *core.Cx, hasLeading, hasTrailingSlot bool) core.
 	return style.Build()
 }
 
-func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state *core.TextFieldState, controlled core.ControlledText, hasLeading, hasTrailingSlot bool) core.Element {
+func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, fc FieldContext, effectiveReadOnly, effectiveInvalid bool, state *core.TextFieldState, controlled core.ControlledText, hasLeading, hasTrailingSlot bool) core.Element {
 	spec := core.EditableTextSpec{
 		State:            state,
 		LineLimits:       textInputLineLimits(p),
-		ReadOnly:         p.readOnly,
+		ReadOnly:         effectiveReadOnly,
 		AcceptsTab:       p.acceptsTab,
 		Placeholder:      p.placeholder,
 		InputFilter:      p.inputFilter,
@@ -286,15 +294,16 @@ func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state
 	}
 	semantics := core.NewSemantics().
 		Role(role).
-		ReadOnly(p.readOnly).
-		Invalid(p.invalid).
+		ReadOnly(effectiveReadOnly).
+		Invalid(effectiveInvalid).
 		Disabled(p.disabled)
 	if p.hasLabel {
 		semantics.Label(p.label)
-	} else if p.placeholder != "" {
+	} else if fc.LabelRef == nil && p.placeholder != "" {
 		semantics.Label(p.placeholder)
 	}
-	return core.Keyed("input", core.WithSemantics(semantics.Build(), input))
+	fc.ApplyTo(semantics, p.hasLabel)
+	return core.WithSemantics(semantics.Build(), input)
 }
 
 func (c *textInputComponent) buildClearButton(cx *core.Cx, p *textInputProps, metrics controlMetrics) core.Element {
@@ -311,6 +320,7 @@ func (c *textInputComponent) buildClearButton(cx *core.Cx, p *textInputProps, me
 			Radius(4).Cursor(core.CursorPointer).
 			HoverFunc(func(style *core.StyleBuilder) { style.Background(core.ColorSurfaceHover) }).
 			ActiveFunc(func(style *core.StyleBuilder) { style.Background(core.ColorSurfaceActive) }).
+			DisabledFunc(func(style *core.StyleBuilder) { style.Cursor(core.CursorDefault) }).
 			Build()).
 		OnPointer(c.handleClearPointer)
 	if p.common.ident.id != "" {
@@ -320,16 +330,32 @@ func (c *textInputComponent) buildClearButton(cx *core.Cx, p *textInputProps, me
 		Role(core.RoleButton).
 		Label(label).
 		OnActivate(func(ecx *core.Cx) { c.executeClear(ecx) })
-	return core.Keyed("clear", core.WithSemantics(semantics.Build(), button))
+	return core.WithSemantics(semantics.Build(), button)
+}
+
+func wrapTextInputSlot(scopeID, key string, child core.Element) core.Element {
+	if scopeID != "" {
+		child = core.WithScopeID(scopeID, child)
+	}
+	return core.Keyed(key, child)
+}
+
+func (c *textInputComponent) shouldShowClear(cx *core.Cx, p *textInputProps, effectiveReadOnly bool) bool {
+	if !p.clearable || p.disabled || effectiveReadOnly {
+		return false
+	}
+	if p.externalState != nil {
+		return p.externalState.Text(cx) != ""
+	}
+	return p.value != ""
 }
 
 func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
+	fc := ReadFieldContext(cx)
+	effectiveReadOnly := fieldReadOnly(cx, p.readOnly)
+	effectiveInvalid := p.invalid || fc.Invalid
 	state, controlled := c.activeState(&p)
-	currentText := state.Text(cx)
-	if p.externalState == nil {
-		currentText = p.value
-	}
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
 	leading := p.leading
@@ -338,30 +364,32 @@ func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 		leading = searchIconCanvas(metrics.fontSize)
 		hasLeading = true
 	}
-	hasClear := p.clearable && !p.disabled && !p.readOnly && currentText != ""
+	hasClear := c.shouldShowClear(cx, &p, effectiveReadOnly)
 	hasTrailingSlot := hasClear || p.hasTrailing
+	scopeID := p.common.ident.id
 
 	children := make([]core.Element, 0, 4)
 	if hasLeading {
-		children = append(children, core.Keyed("leading", leading))
+		children = append(children, wrapTextInputSlot(scopeID, "leading", leading))
 	}
-	children = append(children, c.buildEditable(cx, &p, state, controlled, hasLeading, hasTrailingSlot))
+	children = append(children, wrapTextInputSlot(scopeID, "input",
+		c.buildEditable(cx, &p, fc, effectiveReadOnly, effectiveInvalid, state, controlled, hasLeading, hasTrailingSlot)))
 	if hasClear {
-		children = append(children, c.buildClearButton(cx, &p, metrics))
+		children = append(children, wrapTextInputSlot(scopeID, "clear", c.buildClearButton(cx, &p, metrics)))
 	}
 	if p.hasTrailing {
-		children = append(children, core.Keyed("trailing", p.trailing))
+		children = append(children, wrapTextInputSlot(scopeID, "trailing", p.trailing))
 	}
 
 	root := core.Div(children...).Disabled(p.disabled)
 	if !p.disabled {
 		root.FocusDelegate(c.inputRef)
 	}
-	applyRootVisual(root, textInputRootStyle(cx, &p, hasLeading, hasTrailingSlot), p.common)
-	if p.common.ident.id != "" {
-		return core.WithScopeID(p.common.ident.id, root)
+	if hasActionCall(p.action) {
+		root.DeclareAction(p.action)
 	}
-	return root
+	applyRootVisual(root, textInputRootStyle(cx, &p, effectiveInvalid, hasLeading, hasTrailingSlot), p.common)
+	return ClearFieldContext(root)
 }
 
 func mountTextInput(p textInputProps) core.Element {

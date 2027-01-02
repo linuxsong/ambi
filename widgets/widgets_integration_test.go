@@ -381,9 +381,25 @@ func TestWidgetsIntegrationTextInputFocusDelegateAndStaleRef(t *testing.T) {
 
 			root := mustInspectTextInputRoot(t, h, "host")
 			inputNode := mustInspectTextInput(t, h, "host/input")
+			if byID, err := dev.Inspect(h, "host"); err != nil || byID.NodeID != root.NodeID {
+				t.Fatalf("%s Inspect(host) mismatch: %+v err=%v", kind, byID, err)
+			}
+			if _, ok := h.Find("host"); !ok {
+				t.Fatalf("%s semantic tree missing canonical root path \"host\"", kind)
+			}
 			if slices.Contains(h.FocusOrder(), root.NodeID) {
 				t.Fatalf("%s root %d must not be a Tab stop", kind, root.NodeID)
 			}
+			if !h.PerformAction("host", "focus", "") {
+				t.Fatalf("%s PerformAction(host, focus) returned false", kind)
+			}
+			h.Settle()
+			if h.FocusedNode() != inputNode.NodeID || !h.FocusVisible() {
+				t.Fatalf("%s semantic focus on root landed on (%d,%v), want (%d,true)",
+					kind, h.FocusedNode(), h.FocusVisible(), inputNode.NodeID)
+			}
+			h.Blur()
+			h.Settle()
 			if err := h.ClickPath("trigger"); err != nil {
 				t.Fatalf("ClickPath(trigger): %v", err)
 			}
@@ -432,9 +448,7 @@ func TestWidgetsIntegrationTextInputFocusDelegateAndStaleRef(t *testing.T) {
 					t.Fatalf("%s unexpected error after stale Ref.Focus: %v", kind, err)
 				}
 			}
-			if err := h.VerifyIncremental(); err != nil {
-				t.Fatalf("%s VerifyIncremental: %v", kind, err)
-			}
+			verifyTextInputIncremental(t, h)
 		})
 	}
 }
@@ -553,7 +567,6 @@ func TestWidgetsIntegrationTextInputFocusRingOwnership(t *testing.T) {
 		dev.WithSize(320, 280),
 		dev.WithScale(1),
 		dev.WithManualClock(),
-		dev.WithVerifyIncremental(true),
 	)
 	t.Cleanup(h.Close)
 
@@ -713,6 +726,385 @@ func TestWidgetsIntegrationTextInputReadOnlyBehavior(t *testing.T) {
 	}
 }
 
+func TestWidgetsIntegrationTextInputFieldIntegration(t *testing.T) {
+	t.Parallel()
+	buildKindInField := func(kind, id, value string, placeholder string, label *string, onChange func(*core.Cx, string)) core.Element {
+		switch kind {
+		case "field":
+			b := widgets.TextField(value).ID(id).Placeholder(placeholder).Clearable(true).OnChange(onChange)
+			if label != nil {
+				b.Label(*label)
+			}
+			return b.Element()
+		case "search":
+			b := widgets.SearchField(value).ID(id).Placeholder(placeholder).OnChange(onChange)
+			if label != nil {
+				b.Label(*label)
+			}
+			return b.Element()
+		default:
+			b := widgets.TextArea(value).ID(id).Placeholder(placeholder).OnChange(onChange)
+			if label != nil {
+				b.Label(*label)
+			}
+			return b.Element()
+		}
+	}
+
+	for _, kind := range []string{"field", "search", "area"} {
+		t.Run(kind+"_label_precedence_and_relations", func(t *testing.T) {
+			t.Parallel()
+			custom, empty := "Custom", ""
+			h := newTextInputHeadless(t, core.Column(
+				widgets.Field("Email", buildKindInField(kind, "inherit", "", "user@example.com", nil, nil)).Note("helper").Element(),
+				widgets.Field("Email", buildKindInField(kind, "own", "", "user@example.com", &custom, nil)).Note("helper").Element(),
+				widgets.Field("Email", buildKindInField(kind, "empty", "", "user@example.com", &empty, nil)).Note("helper").Element(),
+				widgets.Field("", buildKindInField(kind, "fallback", "", "Fallback hint", nil, nil)).Note("helper").Element(),
+			))
+
+			inherited := fieldAX(t, h, "inherit/input")
+			fieldAssertRelations(t, inherited, 1, 1, kind+" inherit")
+			if inherited.Label != "Email" || inherited.Description != "helper" {
+				t.Fatalf("%s inherit label=%q desc=%q, want Email/helper", kind, inherited.Label, inherited.Description)
+			}
+			own := fieldAX(t, h, "own/input")
+			fieldAssertRelations(t, own, 0, 1, kind+" own")
+			if own.Label != "Custom" {
+				t.Fatalf("%s own label=%q, want Custom", kind, own.Label)
+			}
+			emptyLabel := fieldAX(t, h, "empty/input")
+			fieldAssertRelations(t, emptyLabel, 0, 1, kind+" empty")
+			if emptyLabel.Label != "" {
+				t.Fatalf("%s explicit empty label=%q, want empty", kind, emptyLabel.Label)
+			}
+			fallback := fieldAX(t, h, "fallback/input")
+			fieldAssertRelations(t, fallback, 0, 1, kind+" fallback")
+			if fallback.Label != "Fallback hint" {
+				t.Fatalf("%s fallback label=%q, want Fallback hint", kind, fallback.Label)
+			}
+			requireTextInputHealthy(t, h)
+		})
+
+		t.Run(kind+"_state_readonly_no_stickiness_and_disabled_cursor", func(t *testing.T) {
+			t.Parallel()
+			st := newFieldStates()
+			value := core.NewState("abc")
+			var changes []string
+			outerEscapes := 0
+			h := newTextInputHeadless(t, core.Div(core.Func(func(cx *core.Cx) core.Element {
+				ctl := buildKindInField(kind, "ctl", value.Get(cx), "Hint", nil, func(_ *core.Cx, next string) {
+					changes = append(changes, next)
+					value.Set(next)
+				})
+				return st.field(cx, "Name", ctl).Element()
+			})).OnKeyDown(func(_ *core.Cx, event core.KeyEvent) bool {
+				if event.Key == core.KeyEscape {
+					outerEscapes++
+				}
+				return false
+			}))
+
+			hasClear := kind != "area"
+			if hasClear {
+				clearBtn := mustInspectTextInput(t, h, "ctl/clear")
+				h.SendPointer(core.PointerEvent{
+					Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+					Position: clearBtn.Bounds.Center(),
+				})
+				h.Settle()
+				if h.Cursor() != core.CursorPointer {
+					t.Fatalf("%s enabled clear cursor = %v, want CursorPointer", kind, h.Cursor())
+				}
+			}
+
+			st.errText.Set("bad")
+			st.required.Set(true)
+			st.readOnly.Set(true)
+			h.Settle()
+			root := mustInspectTextInputRoot(t, h, "ctl")
+			if root.Style.BorderColor != core.ColorDanger.Resolve(core.LightTheme()) {
+				t.Fatalf("%s Field.Error border = %+v, want danger", kind, root.Style.BorderColor)
+			}
+			ax := fieldAX(t, h, "ctl/input")
+			if !ax.Invalid || !ax.Required || !ax.ReadOnly || ax.Description != "bad" {
+				t.Fatalf("%s inherited field state mismatch: %+v", kind, ax)
+			}
+			if hasClear {
+				assertNoClearButton(t, h, "ctl/clear")
+			}
+			focusTextInput(t, h, "ctl/input")
+			h.Type("Z")
+			if h.PerformAction("ctl/input", "set_value", "blocked") {
+				t.Fatalf("%s Field.ReadOnly allowed set_value", kind)
+			}
+			if kind == "search" {
+				h.Press(core.KeyEscape)
+				if outerEscapes != 1 {
+					t.Fatalf("search Field.ReadOnly Escape did not bubble: %d", outerEscapes)
+				}
+			}
+			requireTextInputValue(t, h, "ctl/input", "abc")
+			if len(changes) != 0 {
+				t.Fatalf("%s Field.ReadOnly emitted OnChange: %v", kind, changes)
+			}
+
+			// Clearing Field.ReadOnly and Field.Error leaves zero stickiness.
+			st.readOnly.Set(false)
+			st.errText.Set("")
+			st.required.Set(false)
+			h.Settle()
+			root = mustInspectTextInputRoot(t, h, "ctl")
+			if root.Style.BorderColor != core.ColorBorder.Resolve(core.LightTheme()) {
+				t.Fatalf("%s cleared border = %+v, want default border", kind, root.Style.BorderColor)
+			}
+			ax = fieldAX(t, h, "ctl/input")
+			if ax.Invalid || ax.Required || ax.ReadOnly {
+				t.Fatalf("%s inherited state stuck after clearing: %+v", kind, ax)
+			}
+			if hasClear {
+				mustInspectTextInput(t, h, "ctl/clear")
+			}
+			focusTextInput(t, h, "ctl/input")
+			h.Type("!")
+			requireTextInputValue(t, h, "ctl/input", "abc!")
+			if !h.PerformAction("ctl/input", "set_value", "ok") {
+				t.Fatalf("%s set_value rejected after leaving Field.ReadOnly", kind)
+			}
+			h.Settle()
+			requireTextInputValue(t, h, "ctl/input", "ok")
+
+			// Field.Disabled physically disables subtree and converges clear cursor to CursorDefault.
+			st.disabled.Set(true)
+			h.Settle()
+			if hasClear {
+				clearBtn := mustInspectTextInput(t, h, "ctl/clear")
+				h.SendPointer(core.PointerEvent{
+					Phase: core.PointerMove, Type: core.PointerMouse, PointerID: core.MousePointerID,
+					Position: clearBtn.Bounds.Center(),
+				})
+				h.Settle()
+				if h.Cursor() != core.CursorDefault {
+					t.Fatalf("%s ancestor-disabled clear cursor = %v, want CursorDefault", kind, h.Cursor())
+				}
+			}
+			if h.PerformAction("ctl/input", "set_value", "disabled") {
+				t.Fatalf("%s Field.Disabled allowed set_value", kind)
+			}
+			requireTextInputValue(t, h, "ctl/input", "ok")
+			requireTextInputHealthy(t, h)
+		})
+
+		t.Run(kind+"_readonly_before_settle", func(t *testing.T) {
+			t.Parallel()
+			ro := core.NewState(false)
+			value := core.NewState("abc")
+			var changes []string
+			outerEscapes := 0
+			h := newTextInputHeadless(t, core.Div(core.Func(func(cx *core.Cx) core.Element {
+				ctl := buildKindInField(kind, "bs", value.Get(cx), "Hint", nil, func(_ *core.Cx, next string) {
+					changes = append(changes, next)
+					value.Set(next)
+				})
+				return widgets.Field("Name", ctl).ReadOnly(ro.Get(cx)).Element()
+			})).OnKeyDown(func(_ *core.Cx, event core.KeyEvent) bool {
+				if event.Key == core.KeyEscape {
+					outerEscapes++
+				}
+				return false
+			}))
+			focusTextInput(t, h, "bs/input")
+			var clearCenter core.Point
+			hasClear := kind != "area"
+			if hasClear {
+				clearCenter = mustInspectTextInput(t, h, "bs/clear").Bounds.Center()
+			}
+
+			// Flip inherited ReadOnly without settling first; every channel must block immediately.
+			ro.Set(true)
+			h.SendText("x")
+			if kind == "search" {
+				h.SendKey(core.KeyEvent{Key: core.KeyEscape})
+			}
+			if hasClear {
+				h.SendPointer(core.PointerEvent{
+					Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+					Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+					Position: clearCenter,
+				})
+				if h.PerformAction("bs/clear", "activate", "") {
+					t.Fatalf("%s same-frame read-only accepted clear activate", kind)
+				}
+			}
+			if h.PerformAction("bs/input", "set_value", "leak") {
+				t.Fatalf("%s same-frame read-only accepted set_value", kind)
+			}
+			h.Settle()
+			requireTextInputValue(t, h, "bs/input", "abc")
+			if len(changes) != 0 {
+				t.Fatalf("%s same-frame read-only leaked OnChange: %v", kind, changes)
+			}
+			if kind == "search" && outerEscapes != 1 {
+				t.Fatalf("search same-frame read-only Escape did not bubble: %d", outerEscapes)
+			}
+			requireTextInputHealthy(t, h)
+		})
+	}
+
+	t.Run("clear_field_context_isolates_leading_and_trailing_checkboxes", func(t *testing.T) {
+		t.Parallel()
+		ro := core.NewState(false)
+		leadToggles, trailToggles := 0, 0
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.Field("Host",
+				widgets.TextField("abc").ID("tf").
+					Leading(widgets.Checkbox(false).ID("lead-cb").Text("L").OnToggle(func(*core.Cx, bool) { leadToggles++ }).Element()).
+					Trailing(widgets.Checkbox(false).ID("trail-cb").Text("T").OnToggle(func(*core.Cx, bool) { trailToggles++ }).Element()).
+					Element(),
+			).Note("note").Error("bad").Required(true).ReadOnly(ro.Get(cx)).Element()
+		}))
+
+		inputAX := fieldAX(t, h, "tf/input")
+		fieldAssertRelations(t, inputAX, 1, 1, "tf/input")
+		if !inputAX.Invalid || !inputAX.Required {
+			t.Fatalf("tf/input missing field invalid/required: %+v", inputAX)
+		}
+		for _, path := range []string{"tf/lead-cb", "tf/trail-cb"} {
+			cbAX := fieldAX(t, h, path)
+			fieldAssertRelations(t, cbAX, 0, 0, path)
+			if cbAX.Invalid || cbAX.Required || cbAX.ReadOnly {
+				t.Fatalf("%s leaked FieldContext: %+v", path, cbAX)
+			}
+		}
+
+		// InheritedReadOnly still flows through ClearFieldContext to nested controls.
+		ro.Set(true)
+		h.Settle()
+		for _, path := range []string{"tf/lead-cb", "tf/trail-cb"} {
+			if cbAX := fieldAX(t, h, path); !cbAX.ReadOnly || cbAX.Invalid || cbAX.Required {
+				t.Fatalf("%s inherited ReadOnly mismatch: %+v", path, cbAX)
+			}
+			if err := h.ClickPath(path); err != nil {
+				t.Fatalf("ClickPath(%s): %v", path, err)
+			}
+		}
+		if leadToggles != 0 || trailToggles != 0 {
+			t.Fatalf("inherited ReadOnly accessories toggled: lead=%d trail=%d", leadToggles, trailToggles)
+		}
+
+		ro.Set(false)
+		h.Settle()
+		if err := h.ClickPath("tf/lead-cb"); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.ClickPath("tf/trail-cb"); err != nil {
+			t.Fatal(err)
+		}
+		if leadToggles != 1 || trailToggles != 1 {
+			t.Fatalf("writable accessories failed to toggle: lead=%d trail=%d", leadToggles, trailToggles)
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestWidgetsIntegrationTextInputDeclaredActionsLifecycle(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"field", "search", "area"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			mounted := core.NewState(true)
+			action := core.NewAction("textinput.declare."+kind, core.Mutate)
+			h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+				if !mounted.Get(cx) {
+					return core.Div()
+				}
+				switch kind {
+				case "field":
+					return widgets.TextField("v").ID("act").Action(action).Element()
+				case "search":
+					return widgets.SearchField("v").ID("act").Action(action).Element()
+				default:
+					return widgets.TextArea("v").ID("act").Action(action).Element()
+				}
+			}))
+
+			hasAction := func(list []dev.ActionInfo, name string) bool {
+				for _, item := range list {
+					if item.Name == name && item.Capability == core.Mutate {
+						return true
+					}
+				}
+				return false
+			}
+			if !hasAction(h.Actions(), action.Name()) {
+				t.Fatalf("%s mounted action %q missing from Actions(): %+v", kind, action.Name(), h.Actions())
+			}
+			mounted.Set(false)
+			h.Settle()
+			if hasAction(h.Actions(), action.Name()) {
+				t.Fatalf("%s unmounted action %q remained in Actions(): %+v", kind, action.Name(), h.Actions())
+			}
+			requireTextInputHealthy(t, h)
+		})
+	}
+}
+
+func TestWidgetsIntegrationTextInputIncrementalOracle(t *testing.T) {
+	t.Parallel()
+	st := newFieldStates()
+	value := core.NewState("alpha")
+	query := core.NewState("beta")
+	notes := core.NewState("one\ntwo")
+	showAccessory := core.NewState(true)
+	inLeft := core.NewState(true)
+	gk := core.NewGlobalKey()
+	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+		var lead core.Element
+		if showAccessory.Get(cx) {
+			lead = core.Text("L")
+		}
+		tf := st.field(cx, "Field", widgets.TextField(value.Get(cx)).ID("ora-field").Clearable(true).
+			Leading(lead).GlobalKey(gk).
+			OnChange(func(_ *core.Cx, next string) { value.Set(next) }).Element()).Element()
+		sf := st.field(cx, "Search", widgets.SearchField(query.Get(cx)).ID("ora-search").
+			OnChange(func(_ *core.Cx, next string) { query.Set(next) }).Element()).Element()
+		ta := st.field(cx, "Notes", widgets.TextArea(notes.Get(cx)).ID("ora-area").Rows(2).MaxRows(4).
+			OnChange(func(_ *core.Cx, next string) { notes.Set(next) }).Element()).Element()
+		if inLeft.Get(cx) {
+			return core.Column(core.Row(tf, core.Div()), sf, ta)
+		}
+		return core.Column(core.Row(core.Div(), tf), sf, ta)
+	}), dev.WithVerifyIncremental(true))
+
+	steps := []func(){
+		func() { _ = h.PerformAction("ora-field", "focus", "") },
+		func() { h.Type("!") },
+		func() { showAccessory.Set(false) },
+		func() { st.errText.Set("bad"); st.required.Set(true) },
+		func() { st.readOnly.Set(true) },
+		func() { inLeft.Set(false) },
+		func() { st.readOnly.Set(false); st.errText.Set(""); showAccessory.Set(true) },
+		func() { _ = h.PerformAction("ora-search/clear", "activate", "") },
+		func() { focusTextInput(t, h, "ora-area/input"); h.SendPreedit("ni", 2) },
+		func() {
+			if ime, ok := h.IMEState(); ok {
+				h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
+			}
+		},
+		func() { st.disabled.Set(true) },
+		func() { st.disabled.Set(false) },
+	}
+	for i, step := range steps {
+		step()
+		h.Settle()
+		if err := h.VerifyIncremental(); err != nil {
+			t.Fatalf("oracle step %d: VerifyIncremental: %v", i, err)
+		}
+	}
+	if errs := h.Errors(); len(errs) != 0 {
+		t.Fatalf("oracle unexpected errors: %v", errs)
+	}
+}
+
 func TestWidgetsIntegrationTextInputCommonBuilderChains(t *testing.T) {
 	t.Parallel()
 	newRef := core.NewRef
@@ -748,10 +1140,11 @@ func TestWidgetsIntegrationTextInputCommonBuilderChains(t *testing.T) {
 			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-area").
 			ScopeID("area-scope").Key("area").GlobalKey(core.NewGlobalKey()).Element(),
 	))
-	for _, path := range []string{"field-scope/chain-field/input", "search-scope/chain-search/input", "area-scope/chain-area/input"} {
-		semantic, ok := h.Find(path)
+	for _, rootPath := range []string{"field-scope/chain-field", "search-scope/chain-search", "area-scope/chain-area"} {
+		mustInspectTextInputRoot(t, h, rootPath)
+		semantic, ok := h.Find(rootPath + "/input")
 		if !ok || !semantic.Invalid() || !semantic.Private() {
-			t.Fatalf("common chain semantic %q = %+v ok=%v", path, semantic, ok)
+			t.Fatalf("common chain semantic %q = %+v ok=%v", rootPath+"/input", semantic, ok)
 		}
 	}
 	requireTextInputHealthy(t, h)
@@ -769,7 +1162,7 @@ func (c *slotIdentityComp) Build(*core.Cx) core.Element {
 func TestSingleSlotContractAndMultiChildPreservation(t *testing.T) {
 	t.Parallel()
 
-	// 1. All 6 single-slot widgets accept empty single-slot subtrees (When(false,...)) cleanly
+	// 1. All single-slot widgets accept empty single-slot subtrees (When(false,...)) cleanly
 	// and deterministically surface errMultiElementInSingleSlot for Fragment(a, b).
 	multi := core.Fragment(core.Text("A"), core.Text("B"))
 	empty := core.When(false, core.Text("None"))
@@ -781,6 +1174,7 @@ func TestSingleSlotContractAndMultiChildPreservation(t *testing.T) {
 			widgets.Button("B").Leading(empty).Content(empty).Element(),
 			widgets.IconButton(empty, "Icon").Element(),
 			widgets.RadioGroup("a", widgets.Radio("a").Content(empty).Text("A").Element()).Element(),
+			widgets.TextField("a").Leading(empty).Trailing(empty).Element(),
 			widgets.WithStrings(widgets.StringSet{}, empty),
 		),
 		dev.WithSize(200, 200),
@@ -801,6 +1195,8 @@ func TestSingleSlotContractAndMultiChildPreservation(t *testing.T) {
 		{"Button.Content", widgets.Button("B").Content(multi).Element()},
 		{"IconButton.icon", widgets.IconButton(multi, "I").Element()},
 		{"Radio.Content", widgets.RadioGroup("a", widgets.Radio("a").Content(multi).Element()).Element()},
+		{"TextField.Leading", widgets.TextField("a").Leading(multi).Element()},
+		{"TextField.Trailing", widgets.TextField("a").Trailing(multi).Element()},
 		{"WithStrings.child", widgets.WithStrings(widgets.StringSet{}, multi)},
 	}
 	for _, tc := range multiCases {

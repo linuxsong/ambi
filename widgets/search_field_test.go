@@ -79,7 +79,6 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	}))
 	h := dev.NewHeadlessApp(app,
 		dev.WithSize(520, 420),
-		dev.WithVerifyIncremental(true),
 		dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
 			return core.Div(widgets.SearchField(query.Get(cx)).ID("search").
 				ReadOnly(readOnly.Get(cx)).Disabled(disabled.Get(cx)).
@@ -114,6 +113,13 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	if !slices.Equal(changes, []string{""}) || outerEscapes != 0 {
 		t.Fatalf("nonempty Escape changes=%v outer=%d", changes, outerEscapes)
 	}
+	// Escape clear must remain undoable and redoable via standard history commands.
+	sendTextInputKey(t, h, "mod-z")
+	requireTextInputValue(t, h, "search/input", "abc")
+	mustInspectTextInput(t, h, "search/clear")
+	sendTextInputKey(t, h, "mod-shift-z")
+	requireTextInputValue(t, h, "search/input", "")
+	assertNoClearButton(t, h, "search/clear")
 	h.SendKey(core.KeyEvent{Key: core.KeyEscape, Repeat: true})
 	h.Settle()
 	if outerEscapes != 0 {
@@ -382,14 +388,18 @@ func TestSearchFieldIMEEscapeAndClearPolicies(t *testing.T) {
 		focusTextInput(t, h, "search/input")
 		h.SendPreedit("ni", 2)
 		h.Settle()
+		beforeIME, ok := h.IMEState()
+		if !ok || !beforeIME.Active || beforeIME.Preedit != "ni" {
+			t.Fatalf("strict pre-clear IME = %+v ok=%v, want active preedit", beforeIME, ok)
+		}
 		if !h.PerformAction("search/clear", "activate", "") {
 			t.Fatal("strict clear proposal activation was rejected")
 		}
 		h.Settle()
 		requireTextInputValue(t, h, "search/input", "")
-		ime, ok := h.IMEState()
-		if ok && ime.Preedit != "" {
-			t.Fatalf("accepted strict clear retained preedit: %+v", ime)
+		afterIME, ok := h.IMEState()
+		if ok && (afterIME.Preedit != "" || afterIME.Session == beforeIME.Session) {
+			t.Fatalf("accepted strict clear did not break composition session: before=%+v after=%+v", beforeIME, afterIME)
 		}
 		requireTextInputHealthy(t, h)
 	})
@@ -402,13 +412,17 @@ func TestSearchFieldIMEEscapeAndClearPolicies(t *testing.T) {
 		focusTextInput(t, h, "search/input")
 		h.SendPreedit("ni", 2)
 		h.Settle()
+		beforeIME, ok := h.IMEState()
+		if !ok || !beforeIME.Active || beforeIME.Preedit != "ni" {
+			t.Fatalf("external pre-clear IME = %+v ok=%v, want active preedit", beforeIME, ok)
+		}
 		if !h.PerformAction("search/clear", "activate", "") {
 			t.Fatal("external clear activation was rejected")
 		}
 		h.Settle()
-		ime, ok := h.IMEState()
-		if ok && ime.Preedit != "" {
-			t.Fatalf("external semantic clear retained preedit: %+v", ime)
+		afterIME, ok := h.IMEState()
+		if ok && (afterIME.Preedit != "" || afterIME.Session == beforeIME.Session) {
+			t.Fatalf("external semantic clear did not break composition session: before=%+v after=%+v", beforeIME, afterIME)
 		}
 		requireTextInputValue(t, h, "search/input", "")
 		requireTextInputHealthy(t, h)

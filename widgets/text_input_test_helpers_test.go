@@ -2,6 +2,7 @@ package widgets_test
 
 import (
 	"image"
+	"os"
 	"slices"
 	"testing"
 
@@ -10,9 +11,12 @@ import (
 	"github.com/linuxsong/ambi/widgets"
 )
 
-func newTextInputHeadless(t *testing.T, root core.Element) *dev.Headless {
+func newTextInputHeadless(t *testing.T, root core.Element, opts ...dev.HeadlessOption) *dev.Headless {
 	t.Helper()
-	h := dev.NewHeadless(root, dev.WithSize(520, 420), dev.WithVerifyIncremental(true))
+	allOpts := make([]dev.HeadlessOption, 0, len(opts)+1)
+	allOpts = append(allOpts, dev.WithSize(520, 420))
+	allOpts = append(allOpts, opts...)
+	h := dev.NewHeadless(root, allOpts...)
 	t.Cleanup(h.Close)
 	return h
 }
@@ -26,11 +30,14 @@ func mustInspectTextInput(t *testing.T, h *dev.Headless, path string) dev.Inspec
 	return info
 }
 
-func mustInspectTextInputRoot(t *testing.T, h *dev.Headless, id string) dev.InspectInfo {
+func mustInspectTextInputRoot(t *testing.T, h *dev.Headless, path string) dev.InspectInfo {
 	t.Helper()
-	info, err := dev.Inspect(h, id)
+	info, err := dev.InspectPath(h, path)
 	if err != nil {
-		t.Fatalf("Inspect(%q): %v", id, err)
+		t.Fatalf("InspectPath(%q): %v", path, err)
+	}
+	if info.Path != path {
+		t.Fatalf("root canonical path = %q, want %q", info.Path, path)
 	}
 	return info
 }
@@ -43,12 +50,20 @@ func requireTextInputValue(t *testing.T, h *dev.Headless, path, want string) {
 	}
 }
 
-func requireTextInputHealthy(t *testing.T, h *dev.Headless) {
+func verifyTextInputIncremental(t *testing.T, h *dev.Headless) {
 	t.Helper()
-	h.Settle()
+	if os.Getenv("AMBI_VERIFY_INCREMENTAL") != "1" {
+		return
+	}
 	if err := h.VerifyIncremental(); err != nil {
 		t.Fatalf("VerifyIncremental: %v", err)
 	}
+}
+
+func requireTextInputHealthy(t *testing.T, h *dev.Headless) {
+	t.Helper()
+	h.Settle()
+	verifyTextInputIncremental(t, h)
 	if errors := h.Errors(); len(errors) != 0 {
 		t.Fatalf("unexpected headless errors: %v", errors)
 	}

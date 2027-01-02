@@ -87,6 +87,26 @@ func TestTextAreaNilReceiverRowsAndGrowth(t *testing.T) {
 		}
 		requireTextInputHealthy(t, hFrozen)
 	})
+
+	t.Run("external_height_stretch_top_aligned", func(t *testing.T) {
+		t.Parallel()
+		hTall := newTextInputHeadless(t, widgets.TextArea("top line").ID("tall").Rows(2).
+			Style(core.NewStyle().Width(240).Height(200).Build()).Element())
+		root := mustInspectTextInputRoot(t, hTall, "tall")
+		input := mustInspectTextInput(t, hTall, "tall/input")
+		if root.Bounds.Height != 200 {
+			t.Fatalf("tall TextArea root height = %v, want 200", root.Bounds.Height)
+		}
+		if input.Bounds.Height != 198 || input.Bounds.Y != root.Bounds.Y+1 {
+			t.Fatalf("tall TextArea input did not stretch top-aligned inside root: root=%+v input=%+v", root.Bounds, input.Bounds)
+		}
+		focusTextInput(t, hTall, "tall/input")
+		caretRect, ok := hTall.QueryTextRect(0, 0)
+		if !ok || caretRect.Y > root.Bounds.Y+30 {
+			t.Fatalf("tall TextArea first line is not top-aligned: ok=%v caret=%+v root=%+v", ok, caretRect, root.Bounds)
+		}
+		requireTextInputHealthy(t, hTall)
+	})
 }
 
 func TestTextAreaEnterSubmitTabAndScroll(t *testing.T) {

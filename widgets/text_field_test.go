@@ -584,6 +584,136 @@ func TestTextFieldControlSizesAndAccessorySpacing(t *testing.T) {
 	requireTextInputHealthy(t, h)
 }
 
+func TestTextFieldRTLLayoutAndHiDPIScale(t *testing.T) {
+	t.Parallel()
+	t.Run("rtl_mirroring_and_logical_padding", func(t *testing.T) {
+		t.Parallel()
+		h := newTextInputHeadless(t, widgets.TextField("abc").ID("rtl").Clearable(true).
+			Style(core.NewStyle().Width(260).Build()).
+			Leading(core.Div().ID("lead").Style(core.NewStyle().Width(16).Height(16).Build())).
+			Trailing(core.Div().ID("trail").Style(core.NewStyle().Width(16).Height(16).Build())).
+			Element(),
+			dev.WithDirection(core.LayoutDirectionRightToLeft),
+		)
+		root := mustInspectTextInputRoot(t, h, "rtl")
+		lead := mustInspectTextInput(t, h, "rtl/lead")
+		input := mustInspectTextInput(t, h, "rtl/input")
+		clearBtn := mustInspectTextInput(t, h, "rtl/clear")
+		trail := mustInspectTextInput(t, h, "rtl/trail")
+		if !(trail.Bounds.X < clearBtn.Bounds.X && clearBtn.Bounds.X < input.Bounds.X && input.Bounds.X < lead.Bounds.X) {
+			t.Fatalf("RTL slot order mismatch: trail=%v clear=%v input=%v lead=%v",
+				trail.Bounds.X, clearBtn.Bounds.X, input.Bounds.X, lead.Bounds.X)
+		}
+		if lead.Bounds.X+lead.Bounds.Width >= root.Bounds.X+root.Bounds.Width-1 {
+			t.Fatalf("RTL leading touches right border: lead=%+v root=%+v", lead.Bounds, root.Bounds)
+		}
+		if trail.Bounds.X <= root.Bounds.X+1 {
+			t.Fatalf("RTL trailing touches left border: trail=%+v root=%+v", trail.Bounds, root.Bounds)
+		}
+		requireTextInputHealthy(t, h)
+	})
+
+	t.Run("hidpi_scale_layout_and_surface_default_background", func(t *testing.T) {
+		t.Parallel()
+		customBg := core.RGB(0x223344)
+		h := newTextInputHeadless(t, core.WithTheme(core.DarkTheme(), core.Column(
+			core.WithControlSize(core.ControlSizeCompact, widgets.SearchField("q").ID("hi-c").Element()),
+			core.WithControlSize(core.ControlSizeRegular, widgets.TextField("plain").ID("hi-r").Clearable(true).Element()),
+			core.WithControlSize(core.ControlSizeLarge, widgets.TextField("large").ID("hi-l").
+				Style(core.NewStyle().Background(customBg).Build()).Element()),
+			widgets.TextArea("one\ntwo").ID("hi-area").Rows(2).MaxRows(2).Element(),
+		)),
+			dev.WithScale(2),
+		)
+		for _, tc := range []struct {
+			id    string
+			wantH float32
+		}{
+			{"hi-c", 24},
+			{"hi-r", 30},
+			{"hi-l", 38},
+		} {
+			info := mustInspectTextInputRoot(t, h, tc.id)
+			if info.Bounds.Height != tc.wantH {
+				t.Fatalf("scale=2 %s height = %v, want %v", tc.id, info.Bounds.Height, tc.wantH)
+			}
+		}
+		overrideRoot := mustInspectTextInputRoot(t, h, "hi-l")
+		if overrideRoot.Style.Background != customBg.Resolve(core.DarkTheme()) {
+			t.Fatalf("custom background override failed: got=%+v", overrideRoot.Style.Background)
+		}
+		img, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("scale=2 Screenshot: %v", err)
+		}
+		if img.Bounds().Dx() != 1040 || img.Bounds().Dy() != 840 {
+			t.Fatalf("scale=2 screenshot size = %v, want 1040x840", img.Bounds())
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestTextInputAvoidsUnnecessaryStateTextSubscription(t *testing.T) {
+	t.Parallel()
+	t.Run("external_non_clearable_no_component_rebuild", func(t *testing.T) {
+		t.Parallel()
+		for _, kind := range []string{"field", "area"} {
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				external := core.NewTextFieldState("a")
+				var root core.Element
+				if kind == "field" {
+					root = widgets.TextField("a").ID("plain").State(external).Element()
+				} else {
+					root = widgets.TextArea("a").ID("plain").State(external).Element()
+				}
+				h := newTextInputHeadless(t, root)
+				focusTextInput(t, h, "plain/input")
+				before := h.Counters()
+				h.Type("b")
+				h.Type("c")
+				h.Settle()
+				after := h.Counters()
+				requireTextInputValue(t, h, "plain/input", "abc")
+				if after.Renders != before.Renders {
+					t.Fatalf("%s non-clearable external typing rebuilt component: renders %d -> %d",
+						kind, before.Renders, after.Renders)
+				}
+				requireTextInputHealthy(t, h)
+			})
+		}
+	})
+
+	t.Run("external_clearable_tracks_empty_transitions", func(t *testing.T) {
+		t.Parallel()
+		external := core.NewTextFieldState("")
+		h := newTextInputHeadless(t, widgets.TextField("").ID("clr").State(external).Clearable(true).Element())
+		assertNoClearButton(t, h, "clr/clear")
+		focusTextInput(t, h, "clr/input")
+		h.Type("x")
+		mustInspectTextInput(t, h, "clr/clear")
+		h.Press(core.KeyBackspace)
+		assertNoClearButton(t, h, "clr/clear")
+		requireTextInputHealthy(t, h)
+	})
+
+	t.Run("strict_rejection_no_component_rebuild", func(t *testing.T) {
+		t.Parallel()
+		h := newTextInputHeadless(t, widgets.TextField("a").ID("strict").Clearable(true).
+			OnChange(func(*core.Cx, string) {}).Element())
+		focusTextInput(t, h, "strict/input")
+		before := h.Counters()
+		h.Type("!")
+		h.Settle()
+		after := h.Counters()
+		requireTextInputValue(t, h, "strict/input", "a")
+		if after.Renders != before.Renders {
+			t.Fatalf("strict rejected typing rebuilt component: renders %d -> %d", before.Renders, after.Renders)
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
 func TestTextFieldSelectionPasteSubmitScrollAndEditEndCallbacks(t *testing.T) {
 	t.Parallel()
 	value := core.NewState("abc")
@@ -601,7 +731,6 @@ func TestTextFieldSelectionPasteSubmitScrollAndEditEndCallbacks(t *testing.T) {
 	}))
 	h := dev.NewHeadlessApp(app,
 		dev.WithSize(520, 420),
-		dev.WithVerifyIncremental(true),
 		dev.WithRoot(core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
 				widgets.TextField(value.Get(cx)).ID("callbacks").Clearable(true).

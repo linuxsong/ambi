@@ -74,6 +74,10 @@ func TestNumberFieldBuilderNilSafetyAndLocaleFreeze(t *testing.T) {
 		frozen := b.Element()
 
 		// Mutate caller slices/pointers and builder after Element().
+		// NumberField only observes numeric format fields of Locale (RegionalFormat,
+		// separators, grouping), so this checks that mutating caller-owned Locale
+		// fields and builder options after Element() leaves the frozen de-DE number
+		// format, bounds, and width intact without side effects.
 		langs[0] = "en-US"
 		wd = time.Friday
 		styles[0] = core.NewStyle().Width(400).Build()
@@ -166,7 +170,7 @@ func TestNumberFieldBuilderNilSafetyAndLocaleFreeze(t *testing.T) {
 		requireTextInputHealthy(t, hFull)
 	})
 
-	t.Run("control_sizes_and_zero_gap_sync_ack_slot", func(t *testing.T) {
+	t.Run("control_sizes_and_stable_stepper_bounds", func(t *testing.T) {
 		t.Parallel()
 		val := core.NewState(10.0)
 		h := newTextInputHeadless(t, core.Column(
@@ -260,6 +264,7 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 						OnSubmit(func(*core.Cx) { order = append(order, "submit") }).
 						Action(action).
 						OnEditEnd(func(_ *core.Cx, ev core.EditEndEvent) {
+							order = append(order, "editEnd")
 							editEnds = append(editEnds, ev)
 						}).Element(),
 					widgets.Button("Other").ID("other").Element(),
@@ -324,9 +329,20 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		// Valid commit on Blur commits first then forwards EditEndEvent{Disabled:false}.
 		replaceAllText(t, h, "num/input", "9.1")
 		h.Settle()
+		order = nil
+		changes = nil
 		editEnds = nil
 		h.Focus(other.NodeID)
 		h.Settle()
+		if val.Peek() != 9.1 || !slices.Equal(changes, []float64{9.1}) {
+			t.Fatalf("Blur commit value mismatch: val=%v changes=%v, want 9.1/[9.1]", val.Peek(), changes)
+		}
+		if len(editEnds) != 1 || editEnds[0].Disabled {
+			t.Fatalf("Blur EditEndEvent = %+v, want single non-disabled event", editEnds)
+		}
+		if !slices.Equal(order, []string{"change", "editEnd"}) {
+			t.Fatalf("Blur callback order = %v, want [change editEnd]", order)
+		}
 		requireTextInputValue(t, h, "num/input", "9.1")
 		// Deleting back to identical baseText in same locale exits draft silently with zero OnChange.
 		changes = nil
@@ -383,7 +399,7 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		requireTextInputHealthy(t, h)
 	})
 
-	t.Run("single_frame_sync_ack_and_on_edit_end_reentry", func(t *testing.T) {
+	t.Run("single_frame_sync_and_on_edit_end_reentry", func(t *testing.T) {
 		t.Parallel()
 		val := core.NewState(10.0)
 		var order []string
@@ -409,12 +425,13 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 
 		focusTextInput(t, h, "num/input")
 		h.SendKey(core.KeyEvent{Key: core.KeyUp})
-		h.Frame() // Single Frame(): FieldTextPath synchronized and previous ack settled to steady.
+		h.Frame() // Single Frame(): FieldTextPath synchronized and commit lifecycle completed.
 		requireTextInputValue(t, h, "num/input", "11")
 		rendersAfterAck := h.Counters().Renders
-		h.Settle() // 1 extra frame to unmount transparent ack sentinel, then 0 loop.
-		if h.Counters().Renders > rendersAfterAck+1 {
-			t.Fatalf("ack unmount did not converge in 1 frame: %d -> %d", rendersAfterAck, h.Counters().Renders)
+		h.Settle() // Exactly 1 follow-up frame cleans up the internal slot with zero extra loop.
+		if h.Counters().Renders != rendersAfterAck+1 {
+			t.Fatalf("post-sync cleanup renders = %d, want exactly %d (+1 frame)",
+				h.Counters().Renders, rendersAfterAck+1)
 		}
 
 		// Blur commits draft "20", then OnEditEnd re-enters increment -> converges to 21.
@@ -464,24 +481,31 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		requireTextInputHealthy(t, h)
 	})
 
-	t.Run("same_frame_replace_text_pending_reverting_and_cross_frame_promotion", func(t *testing.T) {
+	t.Run("same_frame_ime_edits_and_cross_frame_draft_retention", func(t *testing.T) {
 		t.Parallel()
 		val := core.NewState(1.0)
 		accept := true
 		loc := core.NewState(&core.Locale{RegionalFormat: "en-US"})
 		maxBound := core.NewState(math.Inf(1))
+		fieldDisabled := core.NewState(false)
 		var changes []float64
+		var editEnds []core.EditEndEvent
 		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
-				widgets.NumberField(val.Get(cx)).ID("num").
-					Max(maxBound.Get(cx)).
-					Locale(*loc.Get(cx)).
-					OnChange(func(_ *core.Cx, next float64) {
-						changes = append(changes, next)
-						if accept {
-							val.Set(next)
-						}
-					}).Element(),
+				widgets.Field("Num",
+					widgets.NumberField(val.Get(cx)).ID("num").
+						Max(maxBound.Get(cx)).
+						Locale(*loc.Get(cx)).
+						OnEditEnd(func(_ *core.Cx, ev core.EditEndEvent) {
+							editEnds = append(editEnds, ev)
+						}).
+						OnChange(func(_ *core.Cx, next float64) {
+							changes = append(changes, next)
+							if accept {
+								val.Set(next)
+							}
+						}).Element(),
+				).Disabled(fieldDisabled.Get(cx)).Element(),
 				widgets.Button("Other").ID("other").Element(),
 			)
 		}))
@@ -620,6 +644,51 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 			t.Fatalf("cross-frame promoted draft commit = %v, want 256", val.Peek())
 		}
 
+		// Cross-frame surviving promoted draft with invalid text must revert on blur (no sticking).
+		val.Set(1)
+		h.Settle()
+		replaceAllText(t, h, "num/input", "2")
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter})
+		h.ReplaceText(1, 1, "5")
+		h.Frame()
+		requireTextInputValue(t, h, "num/input", "25")
+		h.ReplaceText(0, 2, "bad")
+		h.Frame()
+		requireTextInputValue(t, h, "num/input", "bad")
+		h.Focus(other.NodeID)
+		h.Settle()
+		if val.Peek() != 2 {
+			t.Fatalf("invalid cross-frame promoted draft changed val to %v, want 2", val.Peek())
+		}
+		requireTextInputValue(t, h, "num/input", "2")
+
+		// Cross-frame surviving promoted draft interrupted by enclosing Field.Disabled(true)
+		// must receive EditEndEvent{Disabled:true}, discard draft without committing 25, and revert to "2".
+		val.Set(1)
+		h.Settle()
+		focusTextInput(t, h, "num/input")
+		replaceAllText(t, h, "num/input", "2")
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter})
+		h.ReplaceText(1, 1, "5")
+		h.Frame()
+		requireTextInputValue(t, h, "num/input", "25")
+		changes = nil
+		editEnds = nil
+		fieldDisabled.Set(true)
+		h.Settle()
+		if len(changes) != 0 || val.Peek() != 2 {
+			t.Fatalf("Field.Disabled on cross-frame promoted draft committed: changes=%v val=%v", changes, val.Peek())
+		}
+		if len(editEnds) != 1 || !editEnds[0].Disabled {
+			t.Fatalf("Field.Disabled on cross-frame promoted draft EditEndEvent = %+v, want Disabled=true", editEnds)
+		}
+		requireTextInputValue(t, h, "num/input", "2")
+		fieldDisabled.Set(false)
+		h.Settle()
+		focusTextInput(t, h, "num/input")
+
 		// 5-step cross-frame secondary pending -> drafting -> ReplaceText chain.
 		val.Set(1)
 		h.Settle()
@@ -652,10 +721,11 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		requireTextInputHealthy(t, h)
 	})
 
-	t.Run("reverting_reentry_no_1000x_explosion_and_preserved_base", func(t *testing.T) {
+	t.Run("invalid_commit_follow_up_preserves_locale_and_numeric_base", func(t *testing.T) {
 		t.Parallel()
-		// Part A: en-US "1.500" edited and deleted back to "1.500", switched to de-DE, Enter triggers
-		// reverting; OnSubmit re-enters increment -> must step from 1.5 to 2.5 (NOT 1501!).
+		// Part A: en-US "1.500" edited and deleted back to "1.500", switched to de-DE, then Enter.
+		// PerformAction queued inside OnSubmit runs after prepareDiscreteInput flushes the revert
+		// frame to "1,500", and stepping increments from 1.5 to 2.5 rather than misparsing as 1500.
 		valA := core.NewState(1.5)
 		locA := core.NewState(&core.Locale{RegionalFormat: "en-US"})
 		reenterIncA := false
@@ -680,13 +750,13 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		reenterIncA = true
 		hA.Press(core.KeyEnter)
 		if valA.Peek() != 2.5 {
-			t.Fatalf("reverting re-entrant increment exploded/mismatched: got %v, want 2.5", valA.Peek())
+			t.Fatalf("follow-up increment after locale-switch Enter = %v, want 2.5", valA.Peek())
 		}
 		requireTextInputHealthy(t, hA)
 
-		// Part B: pending(10) -> drafting("abc") -> Enter(reverting) -> OnSubmit re-enters
-		// set_value("1") must emit OnChange(1) (comparing against baseValueBits 10, not stale props 1),
-		// and same path re-entering increment must emit OnChange(11).
+		// Part B: commit 10 -> same-frame IME rewrite to "abc" -> Enter reverts invalid draft;
+		// queued follow-up action in OnSubmit runs after prepareDiscreteInput flushes the revert
+		// frame and must compare against 10 (emitting OnChange(1) or OnChange(11)).
 		for _, mode := range []string{"set_value_1", "increment_11"} {
 			valB := core.NewState(1.0)
 			var changesB []float64
@@ -714,17 +784,17 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 			replaceAllText(t, hB, "num/input", "10")
 			hB.Settle()
 			changesB = nil
-			hB.SendKey(core.KeyEvent{Key: core.KeyEnter}) // pending(10), emits OnChange(10)
-			hB.ReplaceText(0, 2, "abc")                   // promoted drafting: baseValueBits=10
+			hB.SendKey(core.KeyEvent{Key: core.KeyEnter}) // commits 10, emits OnChange(10)
+			hB.ReplaceText(0, 2, "abc")                   // same-frame IME rewrite over committed 10
 			fireOnSubmit = true
-			hB.SendKey(core.KeyEvent{Key: core.KeyEnter}) // reverting (baseValueBits=10) + OnSubmit re-entry
+			hB.SendKey(core.KeyEvent{Key: core.KeyEnter}) // flushes promoted draft, reverts "abc", queues follow-up in OnSubmit
 			hB.Settle()
 			want := []float64{10, 1}
 			if mode == "increment_11" {
 				want = []float64{10, 11}
 			}
 			if !slices.Equal(changesB, want) {
-				t.Fatalf("%s reverting re-entry changes = %v, want %v", mode, changesB, want)
+				t.Fatalf("%s follow-up changes = %v, want %v", mode, changesB, want)
 			}
 			requireTextInputHealthy(t, hB)
 		}
@@ -732,7 +802,7 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 
 	t.Run("step_plus_blur_external_state_swap_and_disabled_edit_end", func(t *testing.T) {
 		t.Parallel()
-		// 1. Same-frame Step + synchronous cx.Blur() inside OnChange (commitNumber sees pending and exits early without rollback).
+		// 1. Step + cx.Blur() inside OnChange: blur settles focus after the step frame without rolling back 6.
 		val := core.NewState(5.0)
 		blurInChange := true
 		hStep := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
@@ -788,50 +858,65 @@ func TestNumberFieldDraftLifecycleAndCommit(t *testing.T) {
 		requireTextInputValue(t, hExt, "num/input", "7")
 		requireTextInputHealthy(t, hExt)
 
-		// 3. Draft locked by ReadOnly / Field.ReadOnly / Field.Disabled / bare ancestor Div.Disabled.
+		// 3. Draft locked by ReadOnly / Field.ReadOnly / Field.Disabled / bare ancestor Div.Disabled,
+		//    including same-frame disable combined with external authority value change.
 		for _, mode := range []string{"own_readonly", "field_readonly", "field_disabled", "ancestor_div_disabled"} {
-			valD := core.NewState(10.0)
-			flag := core.NewState(false)
-			var changesD []float64
-			var editEndsD []core.EditEndEvent
-			hD := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
-				on := flag.Get(cx)
-				nf := widgets.NumberField(valD.Get(cx)).ID("num").
-					ReadOnly(mode == "own_readonly" && on).
-					OnChange(func(_ *core.Cx, next float64) {
-						changesD = append(changesD, next)
-						valD.Set(next)
-					}).
-					OnEditEnd(func(_ *core.Cx, ev core.EditEndEvent) {
-						editEndsD = append(editEndsD, ev)
-					}).Element()
-				switch mode {
-				case "field_readonly":
-					return widgets.Field("Qty", nf).ReadOnly(on).Element()
-				case "field_disabled":
-					return widgets.Field("Qty", nf).Disabled(on).Element()
-				case "ancestor_div_disabled":
-					return core.Div(nf).Disabled(on)
-				default:
-					return nf
+			for _, withExternalChange := range []bool{false, true} {
+				if withExternalChange && mode != "field_disabled" && mode != "ancestor_div_disabled" {
+					continue
 				}
-			}))
-			focusTextInput(t, hD, "num/input")
-			replaceAllText(t, hD, "num/input", "999")
-			hD.Settle()
-			requireTextInputValue(t, hD, "num/input", "999")
-			flag.Set(true)
-			hD.Settle()
-			if len(changesD) != 0 || valD.Peek() != 10 {
-				t.Fatalf("%s committed draft on disable/readonly: changes=%v val=%v", mode, changesD, valD.Peek())
-			}
-			requireTextInputValue(t, hD, "num/input", "10")
-			if mode == "field_disabled" || mode == "ancestor_div_disabled" {
-				if len(editEndsD) != 1 || !editEndsD[0].Disabled {
-					t.Fatalf("%s EditEndEvent = %+v, want Disabled=true", mode, editEndsD)
+				valD := core.NewState(10.0)
+				flag := core.NewState(false)
+				var changesD []float64
+				var editEndsD []core.EditEndEvent
+				hD := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+					on := flag.Get(cx)
+					nf := widgets.NumberField(valD.Get(cx)).ID("num").
+						ReadOnly(mode == "own_readonly" && on).
+						OnChange(func(_ *core.Cx, next float64) {
+							changesD = append(changesD, next)
+							valD.Set(next)
+						}).
+						OnEditEnd(func(_ *core.Cx, ev core.EditEndEvent) {
+							editEndsD = append(editEndsD, ev)
+						}).Element()
+					switch mode {
+					case "field_readonly":
+						return widgets.Field("Qty", nf).ReadOnly(on).Element()
+					case "field_disabled":
+						return widgets.Field("Qty", nf).Disabled(on).Element()
+					case "ancestor_div_disabled":
+						return core.Div(nf).Disabled(on)
+					default:
+						return nf
+					}
+				}))
+				focusTextInput(t, hD, "num/input")
+				replaceAllText(t, hD, "num/input", "999")
+				hD.Settle()
+				requireTextInputValue(t, hD, "num/input", "999")
+				wantVal := 10.0
+				wantText := "10"
+				if withExternalChange {
+					wantVal = 25.0
+					wantText = "25"
+					valD.Set(wantVal)
 				}
+				flag.Set(true)
+				hD.Settle()
+				if len(changesD) != 0 || valD.Peek() != wantVal {
+					t.Fatalf("%s (extChange=%v) committed draft on disable/readonly: changes=%v val=%v want=%v",
+						mode, withExternalChange, changesD, valD.Peek(), wantVal)
+				}
+				requireTextInputValue(t, hD, "num/input", wantText)
+				if mode == "field_disabled" || mode == "ancestor_div_disabled" {
+					if len(editEndsD) != 1 || !editEndsD[0].Disabled {
+						t.Fatalf("%s (extChange=%v) EditEndEvent = %+v, want Disabled=true",
+							mode, withExternalChange, editEndsD)
+					}
+				}
+				requireTextInputHealthy(t, hD)
 			}
-			requireTextInputHealthy(t, hD)
 		}
 	})
 }
@@ -1081,6 +1166,7 @@ func TestNumberFieldKeyboardAndPointerStepping(t *testing.T) {
 					val.Set(next)
 					if reenterDown {
 						reenterDown = false
+						// Enqueued inside OnChange and dispatched after prepareDiscreteInput flushes the Up step.
 						h.SendKey(core.KeyEvent{Key: core.KeyDown})
 					}
 				}).Element()
@@ -1161,7 +1247,7 @@ func TestNumberFieldKeyboardAndPointerStepping(t *testing.T) {
 			t.Fatalf("bounded End = %v, want 100", val.Peek())
 		}
 
-		// Re-entrant Up + Down back to original emits both OnChange(11) and OnChange(10).
+		// Up followed by queued KeyDown inside OnChange steps 10 -> 11 -> 10, emitting both OnChange(11) and OnChange(10).
 		minB.Set(math.Inf(-1))
 		maxB.Set(math.Inf(1))
 		val.Set(10)
@@ -1377,6 +1463,22 @@ func TestNumberFieldSpinButtonSemanticsAndIMEGates(t *testing.T) {
 		if !h.PerformAction("num/input", "set_value", "10") {
 			t.Fatal("idempotent set_value(10) returned false")
 		}
+		// set_value updates are undoable: Mod+Z restores prior displayed text and Enter re-commits it.
+		if !h.PerformAction("num/input", "set_value", "6") {
+			t.Fatal("set_value(6) returned false")
+		}
+		h.Settle()
+		if val.Peek() != 6 {
+			t.Fatalf("set_value(6) val = %v, want 6", val.Peek())
+		}
+		requireTextInputValue(t, h, "num/input", "6")
+		focusTextInput(t, h, "num/input")
+		sendTextInputKey(t, h, "mod-z")
+		requireTextInputValue(t, h, "num/input", "10")
+		h.Press(core.KeyEnter)
+		if val.Peek() != 10 {
+			t.Fatalf("re-commit after Mod+Z on set_value = %v, want 10", val.Peek())
+		}
 		for _, bad := range []string{"1,5", "NaN", "Inf", "abc", ""} {
 			if h.PerformAction("num/input", "set_value", bad) {
 				t.Fatalf("set_value(%q) unexpectedly succeeded", bad)
@@ -1433,20 +1535,36 @@ func TestNumberFieldSpinButtonSemanticsAndIMEGates(t *testing.T) {
 				t.Fatalf("commitOnBlur=%v: preedit damaged by blocked semantic action: %+v", commitOnBlur, ime)
 			}
 
-			// Up/Down/Enter during composition are owned by IME, not NumberField stepping.
+			// Up/Down/Enter during composition are owned by IME, not NumberField stepping or submit.
 			h.Press(core.KeyUp)
 			h.Press(core.KeyDown)
+			h.Press(core.KeyEnter)
 			if val.Peek() != 1 {
-				t.Fatalf("commitOnBlur=%v: Up/Down stepped during composition: val=%v", commitOnBlur, val.Peek())
+				t.Fatalf("commitOnBlur=%v: Up/Down/Enter mutated value during composition: val=%v", commitOnBlur, val.Peek())
+			}
+			if imeKey, ok := h.IMEState(); !ok || !imeKey.Active || imeKey.Preedit != "5" {
+				t.Fatalf("commitOnBlur=%v: Up/Down/Enter damaged preedit: %+v ok=%v", commitOnBlur, imeKey, ok)
 			}
 
-			// Clicking stepper button settles composition per platform commitOnBlur policy.
+			// Clicking stepper button settles composition per platform commitOnBlur policy:
+			// commitOnBlur=true commits "5" onto "1" -> "15" then increments to 16;
+			// commitOnBlur=false discards "5" leaving "1" then increments to 2.
 			if err := h.ClickPath("num/increment"); err != nil {
 				t.Fatal(err)
 			}
 			if imeAfter, ok := h.IMEState(); ok && imeAfter.Active {
 				t.Fatalf("commitOnBlur=%v: stepper click left composition active: %+v", commitOnBlur, imeAfter)
 			}
+			wantVal := 2.0
+			wantText := "2"
+			if commitOnBlur {
+				wantVal = 16.0
+				wantText = "16"
+			}
+			if val.Peek() != wantVal {
+				t.Fatalf("commitOnBlur=%v: stepper click val = %v, want %v", commitOnBlur, val.Peek(), wantVal)
+			}
+			requireTextInputValue(t, h, "num/input", wantText)
 			requireTextInputHealthy(t, h)
 		}
 	})
@@ -1503,19 +1621,22 @@ func TestNumberFieldFieldContextIntegration(t *testing.T) {
 		}
 	}
 
-	// Dynamic Field.ReadOnly hides stepper and blocks same-frame key/submit/semantic writes immediately.
+	// Dynamic Field.ReadOnly hides stepper and blocks pre-rebuild IME rewrite as well as key/submit/semantic writes.
 	focusTextInput(t, h, "num/input")
 	st.readOnly.Set(true)
-	// Same-frame before rebuild: peekProps(cx) must block key, submit, and set_value immediately.
+	// Direct IME ReplaceText bypasses prepareDiscreteInput before the Field rebuild runs;
+	// settling must discard any unacknowledged edit without emitting OnChange and block key/submit/set_value.
+	h.ReplaceText(0, 2, "88")
 	h.SendKey(core.KeyEvent{Key: core.KeyUp})
 	h.SendKey(core.KeyEvent{Key: core.KeyEnter})
 	if h.PerformAction("num/input", "set_value", "99") {
-		t.Fatal("same-frame Field.ReadOnly allowed set_value")
+		t.Fatal("Field.ReadOnly allowed set_value")
 	}
 	h.Settle()
 	if val.Peek() != 15 {
 		t.Fatalf("Field.ReadOnly allowed mutation: val=%v", val.Peek())
 	}
+	requireTextInputValue(t, h, "num/input", "15")
 	if _, err := dev.InspectPath(h, "num/increment"); err == nil {
 		t.Fatal("Field.ReadOnly did not hide stepper")
 	}
@@ -1602,6 +1723,7 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 		ovVal := core.NewState(1.0)
 		vsVal := core.NewState(2.0)
 		hdVal := core.NewState(3.0)
+		hdHidden := core.NewState(false)
 		boom := core.NewState(false)
 		anchorRef := core.NewRef()
 		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
@@ -1627,7 +1749,7 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 				core.Div(
 					widgets.NumberField(hdVal.Get(cx)).ID("hd-num").
 						OnChange(func(_ *core.Cx, next float64) { hdVal.Set(next) }).Element(),
-				).Style(core.NewStyle().Hidden(true).Build()),
+				).Style(core.NewStyle().Hidden(hdHidden.Get(cx)).Build()),
 				core.ErrorBoundary(
 					func(bcx *core.Cx) core.Element {
 						if boom.Get(bcx) {
@@ -1654,13 +1776,29 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 		h.Frame()
 		requireTextInputValue(t, h, "%kr0/vs-num/input", "3")
 
-		// DisplayNone subtree still runs sync-ack OnMount cleanly when props change.
+		// Enter drafting while visible, then hide into DisplayNone in the same frame as an
+		// external value update so needsSync mounts and runs OnMount while DisplayNone.
+		focusTextInput(t, h, "hd-num/input")
+		replaceAllText(t, h, "hd-num/input", "99")
+		h.Settle()
+		requireTextInputValue(t, h, "hd-num/input", "99")
+
+		hdHidden.Set(true)
 		hdVal.Set(4)
 		boom.Set(true)
+		h.Frame() // Single Frame(): DisplayNone subtree executes sync-ack OnMount.
+
+		hdHidden.Set(false)
 		h.Settle()
-		if ovVal.Peek() != 2 || vsVal.Peek() != 3 || hdVal.Peek() != 4 {
-			t.Fatalf("values = (%v,%v,%v), want (2,3,4)", ovVal.Peek(), vsVal.Peek(), hdVal.Peek())
+		requireTextInputValue(t, h, "hd-num/input", "4")
+		if !h.PerformAction("hd-num/input", "increment", "") {
+			t.Fatal("re-shown DisplayNone NumberField increment failed")
 		}
+		h.Settle()
+		if ovVal.Peek() != 2 || vsVal.Peek() != 3 || hdVal.Peek() != 5 {
+			t.Fatalf("values = (%v,%v,%v), want (2,3,5)", ovVal.Peek(), vsVal.Peek(), hdVal.Peek())
+		}
+		requireTextInputValue(t, h, "hd-num/input", "5")
 		requireTextInputHealthy(t, h)
 	})
 }

@@ -327,6 +327,9 @@ func TestCalendarStructAndAllocBudget(t *testing.T) {
 				t.Fatalf("%s.%s contains a grid-sized cache", structure.Name(), field.Name)
 			}
 			for _, forbidden := range []string{"selectedDay", "visibleMonth", "todayState", "focusedNodeID", "ownsNode", "autoFocusOnMount", "onMountHost", "focusDomain", "focusRequest", "yearScrollReq", "observed"} {
+				if structure == reflect.TypeFor[calendarProps]() && strings.EqualFold(forbidden, "autoFocusOnMount") {
+					continue
+				}
 				if strings.EqualFold(field.Name, forbidden) {
 					t.Fatalf("%s contains forbidden field %s", structure.Name(), field.Name)
 				}

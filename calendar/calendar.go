@@ -246,6 +246,7 @@ type calendarProps struct {
 	hasLabel             bool
 	readOnly             bool
 	disabled             bool
+	autoFocusOnMount     bool
 }
 
 // Element freezes the Calendar builder into an immutable core.Element.
@@ -269,6 +270,10 @@ func (element *CalendarElement) Element() core.Element {
 		readOnly:             element.readOnly,
 		disabled:             element.disabled,
 	}
+	return mountCalendar(props)
+}
+
+func mountCalendar(props calendarProps) core.Element {
 	return applyShellIdentity(core.Func(func(cx *core.Cx) core.Element {
 		environment := core.ReadEnvironment(cx, clockEnvKey)
 		firstWeekday := resolveFirstWeekday(cx, props)
@@ -655,6 +660,12 @@ func (component *calendarComp) transition(cx *core.Cx, next calendarView, force 
 	}
 }
 
+func (component *calendarComp) OnMount(cx *core.Cx) {
+	if component.props.Peek().autoFocusOnMount {
+		component.hostRef.Focus(cx)
+	}
+}
+
 func (component *calendarComp) synchronize(cx *core.Cx) func() {
 	props := component.props.Get(cx)
 	previous := component.view.Peek()
@@ -718,6 +729,9 @@ func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) 
 	props := component.props.Peek()
 	if !canSelectGridDay(previous, props, component.adoptedValue, renderedMonth, day) {
 		return false
+	}
+	if props.onAccept != nil {
+		return component.trySelect(cx, day)
 	}
 	component.boundaryKey = core.Keystroke{}
 	next := previous
@@ -1033,6 +1047,8 @@ func (component *calendarComp) buildGrid(
 		Style(core.NewStyle().Column().AlignItems(core.Stretch).Build())
 	if inverted {
 		grid.Ref(component.hostRef)
+	} else if props.onAccept != nil && !props.disabled {
+		grid.FocusDelegate(component.hostRef)
 	}
 	if props.common.ident.id != "" {
 		grid.ID("grid")
@@ -1093,7 +1109,9 @@ func (component *calendarComp) buildDayCell(
 		content = core.Text(strconv.Itoa(day.Day()))
 	}
 	content = core.IgnorePointer(core.Div(content).ExcludeFocus(true).Style(core.NewStyle().Row().AlignItems(core.Center).JustifyContent(core.Center).Build()))
-	cell := core.Div(content).Key(day.String()).Focusable(fits && !props.disabled).BlockActivation(!fits || unavailable || props.readOnly).
+	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
+	cellFocusable := fits && !props.disabled && !(props.onAccept != nil && state.OutsideMonth && canSelect)
+	cell := core.Div(content).Key(day.String()).Focusable(cellFocusable).BlockActivation(!fits || unavailable || props.readOnly).
 		Style(component.dayCellStyle(state, metrics, extent))
 	renderedMonth := calendarMonthStart(view.focusedDay)
 	if fits {
@@ -1103,14 +1121,13 @@ func (component *calendarComp) buildDayCell(
 			component.boundaryKey = core.Keystroke{}
 		})
 	}
-	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if fits && !props.disabled && state.OutsideMonth {
 		cell.OnPointer(func(pointerContext *core.Cx, event core.PointerEvent) bool {
 			if event.Phase == core.PointerDown && event.Primary && event.Button == core.PointerButtonPrimary {
 				if !canSelectGridDay(component.view.Peek(), component.props.Peek(), component.adoptedValue, renderedMonth, day) {
 					return true
 				}
-				if canSelect {
+				if canSelect && props.onAccept == nil {
 					component.hostRef.Focus(pointerContext)
 				}
 			}

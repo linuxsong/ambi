@@ -111,15 +111,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	effScale := t.effScale()
 	c := computeGridContainerConstants(style, inputs, t.activeRoundingScale, effScale)
 
-	var gridFF gridFeedForwardCtx
-	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && t.hasObservedInSubtree(node) && t.curFeedForward.valid {
-		selfFF := refineSelfFeedForward(style, inputs, t.curFeedForward, c.paddingBorderSize, t.effScale())
-		gridFF.innerFF = toInnerFeedForward(style, selfFF, c.paddingBorderSize, t.effScale())
-		gridFF.justifyContent = c.justifyContent
-		gridFF.alignContent = c.alignContent
-		gridFF.valid = gridFF.innerFF.valid
-	}
-
 	if inputs.runMode == runModeComputeSize {
 		if c.outerNodeSize.Width.isSome() && c.outerNodeSize.Height.isSome() {
 			return outputFromOuterSize(Size[float64]{
@@ -428,14 +419,6 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	// 9. Size, Align, and Position Grid Items.
 	// Only the first row's baseline group can affect a summary. Use the
 	// actual areas for those queries as well as for final child layouts.
-	var gridFFPtr *gridFeedForwardCtx
-	if gridFF.valid && inputs.runMode == runModePerformLayout {
-		gridFF.columns = columns
-		gridFF.rows = rows
-		gridFF.softColumns = newGridSoftAxis(columns, gridFF.innerFF.x, gridFF.justifyContent, colAutoReps > 0, effScale)
-		gridFF.softRows = newGridSoftAxis(rows, gridFF.innerFF.y, gridFF.alignContent, rowAutoReps > 0, effScale)
-		gridFFPtr = &gridFF
-	}
 	baselineItem := gridBaselineItem(items)
 	var baselineY, baseline float64
 	var itemOverflowRect Rect[float64]
@@ -459,7 +442,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			Left:   left,
 			Right:  right,
 		}
-		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, &c, gridFFPtr)
+		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, &c)
 		if it == baselineItem {
 			baselineY, baseline = box.location.Y, base
 		}

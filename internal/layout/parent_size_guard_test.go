@@ -27,21 +27,18 @@ var layoutParentSizeReads = map[string]struct {
 	count  int
 	reason string
 }{
-	"cache.go:cacheKeyFrom:layoutInput.parentSize":                        {1, "Derives the exact cache key from the node's parentSize input."},
-	"cache.go:packInput:layoutInput.parentSize":                           {1, "Snapshots parentSize into cachedInput for revalidation."},
-	"cache.go:(*cachedInput).key:cachedInput.parentSize":                  {1, "Rebuilds the cache key from the snapshotted parentSize."},
-	"cache.go:(*cachedInput).unpack:cachedInput.parentSize":               {1, "Restores parentSize when revalidating a cached question."},
-	"cache.go:makeCacheKey:param(parentSize)":                             {2, "Encodes parentSize.Width and parentSize.Height into cacheKey."},
-	"compute.go:refineSelfFeedForward:layoutInput.parentSize":             {3, "Resolves min, max and preferred size percentages for feed-forward constraint refinement."},
-	"compute.go:resolveKnownSizePair:param(parentSize)":                   {2, "Resolves known width and height percentages for feed-forward constraint refinement."},
-	"compute.go:(*Tree).recordObservedConstraints:layoutInput.parentSize": {2, "Resolves padding and quantized border percentages once for self and inner feed-forward constraints."},
-	"flexbox.go:(*Tree).computeFlexboxLayout:local(parentSize)":           {5, "Resolves padding, border, min, max and size percentages against parentSize."},
-	"flexbox.go:(*Tree).computePreliminary:layoutInput.parentSize":        {1, "Passes inputs.parentSize into computeConstants."},
-	"flexbox.go:(*Tree).computeConstants:param(parentSize)":               {4, "Resolves padding, border, min and max percentages against parentSize."},
-	"grid.go:computeGridContainerConstants:layoutInput.parentSize":        {5, "Resolves padding, border, min, max and preferred size percentages against parentSize."},
-	"leaf.go:(*Tree).computeLeafLayout:local(parentSize)":                 {5, "Resolves padding, border, size, min and max percentages against parentSize."},
-	"math.go:resolveSize:param(ctx)":                                      {2, "Resolves percentage Width and Height dimensions against parentSize."},
-	"tree.go:(*Tree).computeChildLayout:local(rawParentSize)":             {2, "Snapshots unnormalized parentSize for ambi_layoutcheck differential verification after L3a normalization."},
+	"cache.go:cacheKeyFrom:layoutInput.parentSize":                 {1, "Derives the exact cache key from the node's parentSize input."},
+	"cache.go:packInput:layoutInput.parentSize":                    {1, "Snapshots parentSize into cachedInput for revalidation."},
+	"cache.go:(*cachedInput).key:cachedInput.parentSize":           {1, "Rebuilds the cache key from the snapshotted parentSize."},
+	"cache.go:(*cachedInput).unpack:cachedInput.parentSize":        {1, "Restores parentSize when revalidating a cached question."},
+	"cache.go:makeCacheKey:param(parentSize)":                      {2, "Encodes parentSize.Width and parentSize.Height into cacheKey."},
+	"flexbox.go:(*Tree).computeFlexboxLayout:local(parentSize)":    {5, "Resolves padding, border, min, max and size percentages against parentSize."},
+	"flexbox.go:(*Tree).computePreliminary:layoutInput.parentSize": {1, "Passes inputs.parentSize into computeConstants."},
+	"flexbox.go:(*Tree).computeConstants:param(parentSize)":        {4, "Resolves padding, border, min and max percentages against parentSize."},
+	"grid.go:computeGridContainerConstants:layoutInput.parentSize": {5, "Resolves padding, border, min, max and preferred size percentages against parentSize."},
+	"leaf.go:(*Tree).computeLeafLayout:local(parentSize)":          {5, "Resolves padding, border, size, min and max percentages against parentSize."},
+	"math.go:resolveSize:param(ctx)":                               {2, "Resolves percentage Width and Height dimensions against parentSize."},
+	"tree.go:(*Tree).computeChildLayout:local(rawParentSize)":      {2, "Snapshots unnormalized parentSize for ambi_layoutcheck differential verification after L3a normalization."},
 }
 
 func TestLayoutParentSizeReadGuard(t *testing.T) {

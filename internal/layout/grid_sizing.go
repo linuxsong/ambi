@@ -207,7 +207,6 @@ func (t *Tree) trackSizingAlgorithm(
 	hasBaselineAlignedItem bool,
 ) optF64 {
 	effScale := t.effScale()
-
 	percentageBasis := innerNodeSize.getAbstract(axis).or(axisMinSize)
 	initializeTrackSizes(axisTracks, percentageBasis, effScale)
 
@@ -349,7 +348,7 @@ func (t *Tree) resolveItemBaselines(items []gridItem, rows, columns []gridTrack,
 		}
 		area := it.gridAreaSizeCached(abstractAxisBlock, rows, columns, inner, estimateMode, effScale)
 		var result gridItemLayout
-		t.layoutGridItem(runModeBaseline, it, area, &result, nil)
+		t.layoutGridItem(runModeBaseline, it, area, &result)
 		it.marginBoxBaseline = result.baseline + result.margin.Top.unwrapOr(0)
 	}
 	resolveGridShims(items, counts)

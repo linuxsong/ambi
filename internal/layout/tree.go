@@ -194,11 +194,11 @@ func (l Layout) ScrollWidth() float32 {
 	return f32Max(0, l.ContentSize.Width+f32Min(l.Scrollbar.Width, l.Size.Width)-l.Size.Width+l.Border.Left+l.Border.Right)
 }
 
-// ObservedConstraints holds the logical-pixel content-box bounds from the most
-// recent PerformLayout pass. Tight bounds are independent of the observed
-// subtree; loose maxima are soft offers which automatic minimum sizes may exceed.
-// Active is false when the node has not been laid out, is hidden/collapsed, or
-// had its subtree cache cleared.
+// ObservedConstraints holds the bounds of a node's content box in logical
+// pixels, derived from the latest final layout. Min and Max are equal if the
+// size is set from outside the node, or if no space is left beyond Min. Any
+// other Max is a soft limit that automatic minimum sizes may exceed. Active is
+// false if the latest layout gave the node no box.
 type ObservedConstraints struct {
 	MinWidth  float64
 	MaxWidth  float64
@@ -508,11 +508,10 @@ type Tree struct {
 	gridItemIdxPool   [][]int
 	gridOOFInfoPool   []*gridOOFInfo
 
-	// Lazy feed-forward constraint observation ledgers (zero cost when empty).
+	// Constraint observation: the observed nodes, and how many of them each
+	// subtree contains. Both are empty while nothing is observed.
 	observedConstraints map[NodeID]ObservedConstraints
 	observedSubtree     map[NodeID]int
-	observedFeedForward map[NodeID]feedForwardCtx
-	curFeedForward      feedForwardCtx
 }
 
 // NewTree returns an empty tree.
@@ -547,10 +546,6 @@ func (t *Tree) Reset() {
 	if len(t.observedSubtree) > 0 {
 		clear(t.observedSubtree)
 	}
-	if len(t.observedFeedForward) > 0 {
-		clear(t.observedFeedForward)
-	}
-	t.curFeedForward = feedForwardCtx{}
 	t.roots = t.roots[:0]
 	t.roundAll = false
 	t.activeRoundingScale = 0
@@ -818,9 +813,6 @@ func (t *Tree) InvalidateAll() {
 		t.clearCache(NodeID(i))
 		t.nodes[i].pending = false
 	}
-	if len(t.observedFeedForward) > 0 {
-		clear(t.observedFeedForward)
-	}
 	if len(t.observedConstraints) > 0 {
 		for id, obs := range t.observedConstraints {
 			obs.Active = false
@@ -850,7 +842,6 @@ func (t *Tree) Remove(id NodeID) {
 	if len(t.observedConstraints) > 0 {
 		delete(t.observedConstraints, id)
 		delete(t.observedSubtree, id)
-		delete(t.observedFeedForward, id)
 	}
 	for _, c := range n.children {
 		t.clearParent(c)
@@ -901,8 +892,8 @@ func (t *Tree) clearParent(id NodeID) {
 
 func (t *Tree) valid(id NodeID) bool { return uint64(id) < uint64(len(t.nodes)) && t.nodes[id].alive }
 
-// ObserveConstraints enables or disables feed-forward constraint observation
-// for id. It is idempotent and ignores invalid node handles.
+// ObserveConstraints enables or disables constraint observation for id.
+// It is idempotent and ignores invalid node handles.
 func (t *Tree) ObserveConstraints(id NodeID, enable bool) {
 	if !t.valid(id) {
 		return
@@ -936,10 +927,6 @@ func (t *Tree) ObservedConstraints(id NodeID) ObservedConstraints {
 		return ObservedConstraints{}
 	}
 	return t.observedConstraints[id]
-}
-
-func (t *Tree) hasObservedInSubtree(id NodeID) bool {
-	return len(t.observedConstraints) > 0 && t.observedSubtree[id] > 0
 }
 
 func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
@@ -1186,7 +1173,6 @@ func (t *Tree) clearSubtreeCaches(id NodeID) {
 	t.clearCache(id)
 	t.nodes[id].pending = false
 	if len(t.observedConstraints) > 0 {
-		delete(t.observedFeedForward, id)
 		if obs, ok := t.observedConstraints[id]; ok {
 			obs.Active = false
 			t.observedConstraints[id] = obs
@@ -1342,7 +1328,6 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		wasRoundAll := t.roundAll
 		t.roundAll = false
 		t.activeRoundingScale = 0
-		t.curFeedForward = feedForwardCtx{}
 		if completed {
 			t.physBorderUndo = t.physBorderUndo[:0]
 			t.unroundedUndo = t.unroundedUndo[:0]

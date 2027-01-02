@@ -2,7 +2,7 @@ package core
 
 import "testing"
 
-func TestLayoutBuilderSoftOfferBreakpointContentProbe(t *testing.T) {
+func TestLayoutBuilderContentDoesNotMoveItsConstraints(t *testing.T) {
 	contentWidth := NewState(float32(0))
 	builds := 0
 	var offers []float32
@@ -12,8 +12,8 @@ func TestLayoutBuilderSoftOfferBreakpointContentProbe(t *testing.T) {
 			if !IsVerifyReadOnly(cx) {
 				builds++
 				offers = append(offers, constraints.MaxWidth)
-				if constraints.MinWidth != 0 || constraints.MaxWidth != 400 {
-					t.Fatalf("soft offer = [%v..%v], want [0..400]", constraints.MinWidth, constraints.MaxWidth)
+				if constraints.MinWidth != 400 || constraints.MaxWidth != 400 {
+					t.Fatalf("constraints = [%v..%v], want tight 400", constraints.MinWidth, constraints.MaxWidth)
 				}
 			}
 			return Div().Style(NewStyle().Width(width).Height(20).Build())

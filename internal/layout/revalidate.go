@@ -61,7 +61,9 @@ func (t *Tree) revalidate(root NodeID) {
 			}
 			parent := n.parent
 			if n.cache.nonEmpty && n.cache.finalLayoutEntry.ok && n.evictedGen != t.nodes[parent].cacheGen {
-				if t.tryRevalidateCutoff(id, n) {
+				old := n.cache
+				t.clearCache(id)
+				if t.answersUnchanged(id, &old) {
 					continue
 				}
 			} else {
@@ -72,12 +74,6 @@ func (t *Tree) revalidate(root NodeID) {
 		}
 		t.byDepth[depth] = t.byDepth[depth][:0]
 	}
-}
-
-func (t *Tree) tryRevalidateCutoff(id NodeID, n *node) bool {
-	old := n.cache
-	t.clearCache(id)
-	return t.answersUnchanged(id, &old)
 }
 
 // answersUnchanged asks id the questions recorded in its old cache and reports

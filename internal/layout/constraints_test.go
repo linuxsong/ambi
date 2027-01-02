@@ -264,6 +264,162 @@ func TestConstraintsBesideFixedSiblings(t *testing.T) {
 	}
 }
 
+type constraintsCase struct {
+	name                   string
+	parent, box            func(*Style)
+	siblings               []func(*Style)
+	minW, maxW, minH, maxH float32
+}
+
+// runConstraintsCases checks that the observed box gets the expected
+// constraints with any content, and that its size agrees where they are tight.
+func runConstraintsCases(t *testing.T, tests []constraintsCase) {
+	t.Helper()
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			for _, size := range []float32{0, 100, 500} {
+				tree := NewTree()
+				observed, _ := observedBox(tree, fixedLeaf{w: size, h: 20}, test.box)
+				children := []NodeID{observed}
+				for _, sibling := range test.siblings {
+					children = append(children, tree.NewLeaf(mkStyle(sibling), fixedLeaf{w: 50, h: 20}))
+				}
+				root := tree.NewNode(mkStyle(test.parent), children...)
+				mustComputeObs(t, tree, root, Size[AvailableSpace]{Width: Definite(800), Height: Definite(600)})
+				got := tree.ObservedConstraints(observed)
+				if got.MinWidth != float64(test.minW) || got.MaxWidth != float64(test.maxW) || got.MinHeight != float64(test.minH) || got.MaxHeight != float64(test.maxH) {
+					t.Errorf("content %v: got [%v..%v] x [%v..%v], want [%v..%v] x [%v..%v], size %v", size, got.MinWidth, got.MaxWidth, got.MinHeight, got.MaxHeight,
+						test.minW, test.maxW, test.minH, test.maxH, tree.Layout(observed).Size)
+				}
+				n := &tree.nodes[observed]
+				box := n.contentBoxSize()
+				if n.isExternal(absoluteAxisHorizontal) && test.minW == test.maxW && !approxEqF32(float32(box.Width), test.minW, 1e-3) ||
+					n.isExternal(absoluteAxisVertical) && test.minH == test.maxH && !approxEqF32(float32(box.Height), test.minH, 1e-3) {
+					t.Errorf("content %v: size %v does not match the tight constraints", size, box)
+				}
+			}
+		})
+	}
+}
+
+func TestConstraintsOfFlexItems(t *testing.T) {
+	row := func(s *Style) { s.Size = lengthSize(400, 100) }
+	wrapping := func(s *Style) { s.Size, s.FlexWrap = lengthSize(400, 100), FlexWrapWrap }
+	fill := func(s *Style) { s.FlexGrow, s.FlexBasis = 1, Length(0) }
+	width := func(width, shrink float32) func(*Style) {
+		return func(s *Style) { s.Size.Width, s.FlexShrink = Length(width), shrink }
+	}
+	runConstraintsCases(t, []constraintsCase{
+		{"grows from its content", row, func(s *Style) { s.FlexGrow = 1 }, nil, 400, 400, 100, 100},
+		{"grows beside another", row, fill, []func(*Style){fill}, 200, 200, 100, 100},
+		{"grows beside an item that may shrink", row, func(s *Style) { s.FlexGrow = 1 }, []func(*Style){width(100, 1)}, 300, 300, 100, 100},
+		{"grows up to a maximum", row, func(s *Style) { fill(s); s.MaxSize.Width = Length(150) }, []func(*Style){fill}, 150, 150, 100, 100},
+		{"shrinks from its width", row, width(200, 1), []func(*Style){width(300, 1)}, 160, 160, 100, 100},
+		{"fixed width on a full line", row, width(200, 0), []func(*Style){width(300, 1)}, 200, 200, 100, 100},
+		{"content width", row, func(s *Style) { s.AlignSelf = AlignSelfStart }, nil, 0, 400, 0, 100},
+		{"minimum above the line", row, func(s *Style) { s.MinSize.Width, s.FlexShrink = Length(500), 0 }, nil, 500, 500, 100, 100},
+		{"scrolls along the line", row, func(s *Style) { fill(s); s.Overflow.X = OverflowScroll }, nil, 0, unboundedF32, 100, 100},
+		{"clips along the line", row, func(s *Style) { fill(s); s.Overflow.X = OverflowClip }, nil, 400, 400, 100, 100},
+		{"grows on a wrapping line", wrapping, fill, []func(*Style){width(300, 1)}, 100, 100, 0, 100},
+		{"content width on a wrapping line", wrapping, nil, []func(*Style){width(300, 1)}, 0, 400, 0, 100},
+		{"fixed width on its own line", wrapping, width(180, 0), []func(*Style){width(300, 0)}, 180, 180, 0, 100},
+		{"grows in a collapsing toolbar", func(s *Style) { row(s); s.ToolbarOverflow = true }, fill, []func(*Style){width(100, 1)}, 0, 400, 100, 100},
+		{"half of a fixed height", row, func(s *Style) { s.Size.Height = Percent(50) }, nil, 0, 400, 50, 50},
+		{"half of a content height", func(s *Style) { s.Size.Width, s.AlignSelf = Length(400), AlignSelfStart }, func(s *Style) { s.Size.Height = Percent(50) }, nil, 0, 400, 0, 600},
+	})
+}
+
+func TestConstraintsOfGridItems(t *testing.T) {
+	columns := func(align AlignContent, tracks ...TrackSizingFunction) func(*Style) {
+		return func(s *Style) {
+			s.Display, s.Size, s.JustifyContent = DisplayGrid, lengthSize(400, 100), align
+			components := make([]GridTemplateComponent, len(tracks))
+			for i, track := range tracks {
+				components[i] = GridTemplateSingle(track)
+			}
+			s.GridTemplateColumns = NewGridTemplateTracks(components...)
+		}
+	}
+	stretch := AlignContentStretch
+	halfFraction := TrackMinMax(MinTrackLengthFunc(0), MaxTrackFlexFunc(0.5))
+	second := func(s *Style) {
+		s.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(3)}
+	}
+	both := func(s *Style) {
+		s.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(1), End: GridPlacementLine(3)}
+	}
+	tests := []constraintsCase{
+		{"fraction", columns(stretch, TrackFlex(1)), nil, nil, 400, 400, 100, 100},
+		{"fraction from zero", columns(stretch, TrackMinMax(MinTrackLengthFunc(0), MaxTrackFlexFunc(1))), nil, nil, 400, 400, 100, 100},
+		{"fraction beside a fixed column", columns(stretch, TrackLength(100), TrackFlex(1)), second, nil, 300, 300, 100, 100},
+		{"percentage", columns(stretch, TrackPercent(50)), nil, nil, 200, 200, 100, 100},
+		{"only automatic column", columns(stretch, TrackAuto()), nil, nil, 400, 400, 100, 100},
+		{"automatic beside a fixed column", columns(stretch, TrackLength(100), TrackAuto()), second, nil, 300, 300, 100, 100},
+		{"automatic column that does not stretch", columns(AlignContentStart, TrackAuto()), nil, nil, 0, 400, 100, 100},
+		{"two automatic columns", columns(stretch, TrackAuto(), TrackAuto()), nil, []func(*Style){nil}, 0, 400, 100, 100},
+		{"automatic beside a fraction", columns(stretch, halfFraction, TrackAuto()), second, nil, 0, 400, 100, 100},
+		{"fit-content", columns(stretch, TrackFitContentLength(100)), nil, nil, 0, 400, 100, 100},
+		{"max-content minimum", columns(stretch, TrackMinMax(MinTrackMaxContentFunc(), MaxTrackAutoFunc())), nil, nil, 400, 400, 100, 100},
+		{"max-content minimum with a fraction", columns(stretch, TrackMinMax(MinTrackMaxContentFunc(), MaxTrackFlexFunc(1))), nil, nil, 400, 400, 100, 100},
+		{"fixed size in an automatic column", columns(stretch, TrackAuto(), TrackAuto()), func(s *Style) { s.Size = lengthSize(80, 50) }, []func(*Style){nil}, 80, 80, 50, 50},
+		{"aligned to the start", columns(stretch, TrackFlex(1)), func(s *Style) { s.JustifySelf = AlignSelfStart }, nil, 0, 400, 100, 100},
+		{"repeated columns", func(s *Style) {
+			s.Display, s.Size = DisplayGrid, lengthSize(400, 100)
+			s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(80)))
+		}, nil, nil, 80, 80, 100, 100},
+	}
+	for _, align := range []AlignContent{AlignContentSpaceBetween, AlignContentSpaceAround, AlignContentSpaceEvenly} {
+		tests = append(tests,
+			constraintsCase{fmt.Sprint("distributed span, safe ", align), columns(align.Safe(), TrackLength(100), TrackAuto()), both, nil, 0, 400, 100, 100},
+			constraintsCase{fmt.Sprint("distributed span, unsafe ", align), columns(align.Unsafe(), TrackLength(100), TrackAuto()), both, nil, 0, 400, 100, 100})
+	}
+	runConstraintsCases(t, tests)
+}
+
+func TestConstraintsOfAbsoluteItems(t *testing.T) {
+	parent := func(s *Style) { s.Size, s.Padding = lengthSize(500, 300), edges(Length(7)) }
+	absolute := func(mutate func(*Style)) func(*Style) {
+		return func(s *Style) {
+			s.Position, s.Inset = PositionAbsolute, edges(Auto())
+			mutate(s)
+		}
+	}
+	corner := func(s *Style) { s.Inset.Left, s.Inset.Top, s.MaxSize.Width = Length(20), Length(10), Length(240) }
+	runConstraintsCases(t, []constraintsCase{
+		{"all insets", parent, absolute(func(s *Style) {
+			s.Inset = Rect[Dimension]{Left: Length(20), Right: Length(30), Top: Length(10), Bottom: Length(40)}
+		}), nil, 450, 450, 250, 250},
+		{"placed at a corner", parent, absolute(corner), nil, 0, 240, 0, 290},
+		{"scrolls vertically", parent, absolute(func(s *Style) { corner(s); s.Overflow.Y = OverflowScroll }), nil, 0, 240, 0, unboundedF32},
+		{"percentages", parent, absolute(func(s *Style) { s.Size = Size[Dimension]{Width: Percent(50), Height: Percent(50)} }), nil, 250, 250, 150, 150},
+	})
+}
+
+func TestConstraintsOfRatioBoxes(t *testing.T) {
+	row := func(s *Style) { s.Size = lengthSize(400, 200) }
+	grid := func(column, line TrackSizingFunction) func(*Style) {
+		return func(s *Style) {
+			s.Display, s.Size, s.JustifyContent, s.AlignContent = DisplayGrid, lengthSize(400, 300), AlignContentStart, AlignContentStart
+			s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(column))
+			s.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(line))
+		}
+	}
+	ratio := func(value float32, mutate func(*Style)) func(*Style) {
+		return func(s *Style) {
+			s.AspectRatio = value
+			mutate(s)
+		}
+	}
+	start := func(s *Style) { s.AlignSelf, s.JustifySelf = AlignSelfStart, AlignSelfStart }
+	runConstraintsCases(t, []constraintsCase{
+		{"fixed width in a row", row, ratio(2, func(s *Style) { start(s); s.Size.Width, s.FlexShrink = Length(100), 0 }), nil, 100, 100, 50, 50},
+		{"percentage height in a fixed row", row, ratio(2, func(s *Style) { s.Size.Height, s.FlexShrink = Percent(50), 0 }), nil, 200, 200, 100, 100},
+		{"percentage width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { start(s); s.Size.Width = Percent(50) }), nil, 100, 100, 50, 50},
+		{"stretched width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { s.JustifySelf = AlignSelfStretch }), nil, 200, 200, 100, 100},
+		{"percentage minimum", grid(TrackLength(200), TrackLength(100)), ratio(2, func(s *Style) { start(s); s.MinSize.Width = Percent(25) }), nil, 0, 400, 0, 300},
+	})
+}
+
 // Content can move an external axis through the other axis. A second build
 // settles that here; rare trees take longer and rely on the caller's limit.
 func TestConstraintsSettleOnSecondBuild(t *testing.T) {

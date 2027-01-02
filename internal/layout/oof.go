@@ -626,29 +626,3 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 	t.setPhysBorder(candidate.node, physBorder)
 	return l, end
 }
-
-func buildOOFFeedForwardAxis(known, minSz, maxSz optF64, avail availableSpace64) feedForwardAxis {
-	lo := sanitizeFFNonNeg(minSz.unwrapOr(0))
-	if known.isSome() {
-		v := f64Max(maybeClampF(float64(known), minSz, maxSz), lo)
-		return tightFFAxis(v, true)
-	}
-	if maxSz.isSome() && float64(maxSz) <= lo {
-		return tightFFAxis(lo, true)
-	}
-	hi := posInf64
-	if avail.isDefinite() {
-		hi = sanitizeFFNonNeg(avail.Value)
-	}
-	if maxSz.isSome() {
-		hi = f64Min(hi, sanitizeFFNonNeg(float64(maxSz)))
-	}
-	return looseFFAxis(lo, hi, true, false)
-}
-
-func buildOOFFeedForward(known, minSize, maxSize Size[optF64], available Size[availableSpace64]) feedForwardCtx {
-	return newFeedForwardCtx(
-		buildOOFFeedForwardAxis(known.Width, minSize.Width, maxSize.Width, available.Width),
-		buildOOFFeedForwardAxis(known.Height, minSize.Height, maxSize.Height, available.Height),
-	)
-}

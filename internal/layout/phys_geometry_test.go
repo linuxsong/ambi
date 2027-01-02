@@ -688,7 +688,7 @@ func TestPhysChildFrameSubULPInsetsStayNested(t *testing.T) {
 		line[float64]{start: outer.snapped[frameContentStart], end: outer.snapped[frameContentEnd]}, 0, line[float64]{}, line[float64]{}, line[float64]{})
 	innerFrame := physicalFrame{x: innerAxis, y: innerAxis}
 	for _, rtl := range []bool{false, true} {
-		g := commitPhysicalNode(&nodeLayout64{}, &innerFrame, Rect[int32]{}, rtl)
+		g, _ := commitPhysicalNode(&nodeLayout64{}, &innerFrame, Rect[int32]{}, rtl)
 		if g.borderBox.X0 > g.borderBox.X1 || g.borderBox.Y0 > g.borderBox.Y1 {
 			t.Errorf("rtl=%v reversed borderBox: %+v", rtl, g.borderBox)
 		}
@@ -1637,12 +1637,15 @@ func TestPhysGeometryNegativeScrollbarClamped(t *testing.T) {
 			frameContentStart:    30,
 			frameContentEnd:      70,
 		}
-		geom := commitPhysicalNode(&nodeLayout64{}, &frame, Rect[int32]{Left: 5, Right: 5, Top: 5, Bottom: 5}, rtl)
+		geom, layoutPhys := commitPhysicalNode(&nodeLayout64{}, &frame, Rect[int32]{Left: 5, Right: 5, Top: 5, Bottom: 5}, rtl)
 		if geom.scrollbar.Width < 0 || geom.scrollbar.Height < 0 {
 			t.Fatalf("rtl=%v negative committed scrollbar: %+v", rtl, geom.scrollbar)
 		}
 		if geom.scrollbar != (Size[int32]{}) {
 			t.Fatalf("rtl=%v expected zero clamped scrollbar, got %+v", rtl, geom.scrollbar)
+		}
+		if layoutPhys.scrollbar != (Size[float64]{}) || math.Signbit(layoutPhys.scrollbar.Width) || math.Signbit(layoutPhys.scrollbar.Height) {
+			t.Fatalf("rtl=%v expected +0.0 clamped layoutPhys scrollbar, got %+v", rtl, layoutPhys.scrollbar)
 		}
 	}
 }
@@ -1737,6 +1740,15 @@ func TestPhysCommitAxisOverflowOrderingAndZeroTolNoise(t *testing.T) {
 			t.Fatalf("rtl=%v genuine negative overflow = (%d, %d), want (-50, -20)", rtl, qStart, qEnd)
 		}
 	}
+	// RTL sub-half boundary: origin + size just below 100.5 so subtracting
+	// negative noise crosses 100.5 and would snap delta to -1 without clamping.
+	rtlHalf := makeFrame(math.Nextafter(100.5, 0)-100, 100)
+	if got := rtlHalf.snap(rtlHalf.local[framePaddingEnd] - (-1e-13)); !(got > rtlHalf.snapped[framePaddingEnd]) {
+		t.Fatalf("rtl sub-half precondition failed: snap=%v <= snappedOrigin=%v", got, rtlHalf.snapped[framePaddingEnd])
+	}
+	if qStart, qEnd := commitAxisOverflow(&rtlHalf, 100, -1e-13, -1e-13, true); qStart != 0 || qEnd != 0 {
+		t.Fatalf("rtl sub-half zero-tol negative noise = (%d, %d), want (0, 0)", qStart, qEnd)
+	}
 }
 
 func TestPhysGeometryFullRangeSpanParity(t *testing.T) {
@@ -1757,7 +1769,7 @@ func TestPhysGeometryFullRangeSpanParity(t *testing.T) {
 				Bottom: float64(math.MaxInt32) + 100,
 			},
 		}
-		committed := commitPhysicalNode(&u, &frame, Rect[int32]{}, rtl)
+		committed, _ := commitPhysicalNode(&u, &frame, Rect[int32]{}, rtl)
 
 		tree := NewTree()
 		id := tree.NewLeaf(DefaultStyle(), nil)
@@ -1778,5 +1790,619 @@ func TestPhysGeometryFullRangeSpanParity(t *testing.T) {
 		if geom.ScrollMax != (Point[int32]{}) || geom.ScrollMin != (Point[int32]{}) {
 			t.Fatalf("rtl=%v expected zero scroll range at full span parity, got min=%+v max=%+v", rtl, geom.ScrollMin, geom.ScrollMax)
 		}
+	}
+}
+
+func TestLogicalPhysScalarBranches(t *testing.T) {
+	// Zero and negative zero canonicalize to +0.0.
+	for _, v := range []float64{0, math.Copysign(0, -1)} {
+		got := logicalPhysScalar(v, 1.5, 1.5)
+		if math.Float32bits(got) != 0 {
+			t.Fatalf("logicalPhysScalar(%v, 1.5) bits = 0x%08x, want +0.0", v, math.Float32bits(got))
+		}
+	}
+
+	// Within [MinInt32, MaxInt32], logicalPhysScalar matches float32(int32(v))/scale32 bit for bit.
+	scales := []float32{1, 0.25, 1.25, 1.5, 1.75, 2, 4, 1e-3}
+	intVals := []int32{math.MinInt32, -1234567, -1, 1, 1234567, math.MaxInt32}
+	for _, s := range scales {
+		for _, iv := range intVals {
+			got := logicalPhysScalar(float64(iv), float64(s), s)
+			want := float32(iv) / s
+			if math.Float32bits(got) != math.Float32bits(want) {
+				t.Fatalf("scale=%v v=%d: got bits 0x%08x (%v), want 0x%08x (%v)",
+					s, iv, math.Float32bits(got), got, math.Float32bits(want), want)
+			}
+		}
+	}
+
+	// Above MaxInt32 and below MinInt32 divide in float64 before narrowing to float32.
+	for _, tc := range []struct {
+		name  string
+		v     float64
+		scale float32
+		want  float32
+	}{
+		{"pos_1.5e10_1x", 1.5e10, 1, float32(1.5e10)},
+		{"pos_1.5e10_2x", 1.5e10, 2, float32(7.5e9)},
+		{"pos_4e38_2x_stays_finite", 4e38, 2, float32(2e38)},
+		{"pos_inf", math.Inf(1), 2, float32(math.Inf(1))},
+		{"neg_1.5e10_1x", -1.5e10, 1, float32(-1.5e10)},
+		{"neg_1.5e10_2x", -1.5e10, 2, float32(-7.5e9)},
+		{"neg_4e38_2x_stays_finite", -4e38, 2, float32(-2e38)},
+		{"neg_inf", math.Inf(-1), 2, float32(math.Inf(-1))},
+	} {
+		got := logicalPhysScalar(tc.v, float64(tc.scale), tc.scale)
+		if math.Float32bits(got) != math.Float32bits(tc.want) {
+			t.Fatalf("%s: got %v (0x%08x), want %v (0x%08x)",
+				tc.name, got, math.Float32bits(got), tc.want, math.Float32bits(tc.want))
+		}
+	}
+
+	// Direct clampPhysicalFloat64 and snappedScrollportBounds NaN/clamp guards.
+	if got := clampPhysicalFloat64(math.NaN()); got != 0 {
+		t.Fatalf("clampPhysicalFloat64(NaN) = %d, want 0", got)
+	}
+	if got := clampPhysicalFloat64(-1e20); got != math.MinInt32 {
+		t.Fatalf("clampPhysicalFloat64(-1e20) = %d, want MinInt32", got)
+	}
+	if got := clampPhysicalFloat64(1e20); got != math.MaxInt32 {
+		t.Fatalf("clampPhysicalFloat64(1e20) = %d, want MaxInt32", got)
+	}
+	if got := clampPhysicalFloat64(42); got != 42 {
+		t.Fatalf("clampPhysicalFloat64(42) = %d, want 42", got)
+	}
+	var nanAxis physicalAxisFrame
+	nanAxis.snapped[framePaddingStart] = math.NaN()
+	nanAxis.snapped[framePaddingEnd] = math.NaN()
+	nanAxis.snapped[frameScrollportStart] = math.NaN()
+	nanAxis.snapped[frameScrollportEnd] = math.NaN()
+	for _, rtl := range []bool{false, true} {
+		if _, _, span := nanAxis.snappedScrollportBounds(rtl); span != 0 || math.Signbit(span) {
+			t.Fatalf("rtl=%v NaN snappedScrollportBounds span = %v, want +0.0", rtl, span)
+		}
+	}
+}
+
+func TestPhysLayoutUnclampedOverflowMode1AndCoreParity(t *testing.T) {
+	// Isomorphic reproduction of core/effect_25d_test.go:1564-1629:
+	// 10x10 vertical ScrollView wrapping content box with child 10x10 + MarginBottom(1.5e10).
+	t.Run("core_effect_25d_parity", func(t *testing.T) {
+		tree := NewTree()
+		childStyle := DefaultStyle()
+		childStyle.FlexShrink = 0
+		childStyle.Size = lengthSize(10, 10)
+		childStyle.Margin.Bottom = Length(1.5e10)
+		contentStyle := DefaultStyle()
+		contentStyle.FlexDirection = FlexDirectionColumn
+		contentStyle.FlexShrink = 0
+		rootStyle := DefaultStyle()
+		rootStyle.FlexDirection = FlexDirectionColumn
+		rootStyle.Size = lengthSize(10, 10)
+		rootStyle.Overflow = Point[Overflow]{X: OverflowVisible, Y: OverflowScroll}
+		content := tree.NewNode(contentStyle, tree.NewLeaf(childStyle, nil))
+		root := tree.NewNode(rootStyle, content)
+		mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+
+		l := tree.Layout(root)
+		geom := mustPhysicalGeometry(t, tree, root)
+		if l.ContentSize.Height != float32(1.5e10) {
+			t.Fatalf("ContentSize.Height = %g, want %g", l.ContentSize.Height, float32(1.5e10))
+		}
+		if got := l.ScrollHeight(); got != float32(1.5e10) || got <= 1.2e10 {
+			t.Fatalf("ScrollHeight() = %g, want %g (> 1.2e10)", got, float32(1.5e10))
+		}
+		if geom.ContentSize.Height != math.MaxInt32 || geom.ScrollMax.Y != math.MaxInt32-10 {
+			t.Fatalf("PhysicalGeometry saturated invariants broken: ContentSize=%+v ScrollMax=%+v", geom.ContentSize, geom.ScrollMax)
+		}
+	})
+
+	// Horizontal/vertical, LTR/RTL, multiple scales including physical overflow
+	// when logical value < MaxInt32 (scale=4, ovEnd_logical=1e9) and sub-1 scales.
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, tc := range []struct {
+				name       string
+				scale      float32
+				ovLogical  float32
+				expectSatQ bool
+			}{
+				{"s1_1.5e10", 1, 1.5e10, true},
+				{"s0.25_1.5e10", 0.25, 1.5e10, true},
+				{"s1e-3_1.5e10", 1e-3, 1.5e10, false},
+				{"s1e-3_3e12", 1e-3, 3e12, true},
+				{"s4_1e9", 4, 1e9, true},
+				{"s4_1.5e10", 4, 1.5e10, true},
+			} {
+				t.Run(fmt.Sprintf("%s/%v/%s", axis, dir, tc.name), func(t *testing.T) {
+					tree := NewTree()
+					rootStyle := DefaultStyle()
+					rootStyle.Direction = dir
+					rootStyle.Size = lengthSize(10, 10)
+					rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					contentStyle := DefaultStyle()
+					contentStyle.Direction = dir
+					contentStyle.FlexShrink = 0
+					childStyle := DefaultStyle()
+					childStyle.FlexShrink = 0
+					childStyle.Size = lengthSize(10, 10)
+					if axis == "x" {
+						rootStyle.FlexDirection = FlexDirectionRow
+						contentStyle.FlexDirection = FlexDirectionRow
+						if dir == DirectionRTL {
+							childStyle.Margin.Left = Length(tc.ovLogical)
+						} else {
+							childStyle.Margin.Right = Length(tc.ovLogical)
+						}
+					} else {
+						rootStyle.FlexDirection = FlexDirectionColumn
+						contentStyle.FlexDirection = FlexDirectionColumn
+						childStyle.Margin.Bottom = Length(tc.ovLogical)
+					}
+					content := tree.NewNode(contentStyle, tree.NewLeaf(childStyle, nil))
+					root := tree.NewNode(rootStyle, content)
+					mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: tc.scale})
+
+					l := tree.Layout(root)
+					geom := mustPhysicalGeometry(t, tree, root)
+					var gotContent, gotScroll float32
+					var gotQContent int32
+					if axis == "x" {
+						gotContent = l.ContentSize.Width
+						gotScroll = l.ScrollWidth()
+						gotQContent = geom.ContentSize.Width
+					} else {
+						gotContent = l.ContentSize.Height
+						gotScroll = l.ScrollHeight()
+						gotQContent = geom.ContentSize.Height
+					}
+					if tc.expectSatQ && gotQContent != math.MaxInt32 {
+						t.Fatalf("expected saturated PhysicalGeometry.ContentSize == MaxInt32, got %d", gotQContent)
+					}
+					want := float64(tc.ovLogical)
+					if relErr := math.Abs(float64(gotContent)-want) / want; relErr > 1e-5 {
+						t.Fatalf("ContentSize = %g, want ~%g (relErr=%g)", gotContent, want, relErr)
+					}
+					if relErr := math.Abs(float64(gotScroll)-want) / want; relErr > 1e-5 {
+						t.Fatalf("ScrollMax = %g, want ~%g (relErr=%g)", gotScroll, want, relErr)
+					}
+				})
+			}
+		}
+	}
+
+	// Negative overflow -1.5e10 stays unclamped in Layout while saturating to -MaxInt32 in PhysicalGeometry.
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			t.Run(fmt.Sprintf("neg/%s/%v", axis, dir), func(t *testing.T) {
+				tree := NewTree()
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = dir
+				rootStyle.Size = lengthSize(100, 100)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				childStyle := DefaultStyle()
+				childStyle.Position = PositionAbsolute
+				childStyle.Size = lengthSize(20, 20)
+				if axis == "x" {
+					if dir == DirectionRTL {
+						childStyle.Inset.Right = Length(-1.5e10)
+					} else {
+						childStyle.Inset.Left = Length(-1.5e10)
+					}
+				} else {
+					childStyle.Inset.Top = Length(-1.5e10)
+				}
+				root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+				mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: 1})
+
+				l := tree.Layout(root)
+				geom := mustPhysicalGeometry(t, tree, root)
+				if axis == "x" {
+					if l.OverflowInlineStart != float32(-1.5e10) {
+						t.Fatalf("OverflowInlineStart = %g, want %g", l.OverflowInlineStart, float32(-1.5e10))
+					}
+					if geom.OverflowStart.X != -math.MaxInt32 || geom.ScrollMin.X != -math.MaxInt32 {
+						t.Fatalf("PhysicalGeometry negative overflow = %+v / %+v, want -MaxInt32", geom.OverflowStart, geom.ScrollMin)
+					}
+				} else {
+					if l.OverflowBlockStart != float32(-1.5e10) {
+						t.Fatalf("OverflowBlockStart = %g, want %g", l.OverflowBlockStart, float32(-1.5e10))
+					}
+					if geom.OverflowStart.Y != -math.MaxInt32 || geom.ScrollMin.Y != -math.MaxInt32 {
+						t.Fatalf("PhysicalGeometry negative overflow = %+v / %+v, want -MaxInt32", geom.OverflowStart, geom.ScrollMin)
+					}
+				}
+			})
+		}
+	}
+
+	// Extreme magnitudes (1e20, 1e38, 2e38@2x, +Inf, -Inf, NaN) in float64 -> logical float32 projection.
+	t.Run("extreme_magnitudes", func(t *testing.T) {
+		for _, rtl := range []bool{false, true} {
+			axis := physicalAxisFrame{origin: 0, end: 100, local: newAxisFrame(100, line[float64]{}, line[float64]{}, line[float64]{})}
+			for i, v := range axis.local {
+				axis.snapped[i] = snapPhys(v)
+			}
+			for _, tc := range []struct {
+				name       string
+				scale      float32
+				ovStart    float64
+				ovEnd      float64
+				wantStart  float32
+				wantEnd    float32
+				wantScroll float32
+				wantQStart int32
+				wantQEnd   int32
+			}{
+				{"1e20_1x", 1, 0, 1e20, 0, float32(1e20), float32(1e20), 0, math.MaxInt32},
+				{"1e38_1x", 1, 0, 1e38, 0, float32(1e38), float32(1e38), 0, math.MaxInt32},
+				{"2e38_at_2x", 2, 0, 4e38, 0, float32(2e38), float32(2e38), 0, math.MaxInt32},
+				{"pos_inf", 1, 0, math.Inf(1), 0, float32(math.Inf(1)), float32(math.Inf(1)), 0, math.MaxInt32},
+				{"neg_inf", 1, math.Inf(-1), 100, float32(math.Inf(-1)), 100, 0, -math.MaxInt32, 100},
+				{"nan", 1, math.NaN(), math.NaN(), 0, 0, 0, 0, 0},
+			} {
+				res := commitAxisOverflowAll(&axis, 100, tc.ovStart, tc.ovEnd, rtl)
+				scale64 := float64(tc.scale)
+				gotStart := logicalPhysScalar(res.startPhys, scale64, tc.scale)
+				gotEnd := logicalPhysScalar(res.contentEndPhys, scale64, tc.scale)
+				gotScroll := logicalPhysScalar(res.scrollMaxPhys, scale64, tc.scale)
+				if math.Float32bits(gotStart) != math.Float32bits(tc.wantStart) ||
+					math.Float32bits(gotEnd) != math.Float32bits(tc.wantEnd) ||
+					math.Float32bits(gotScroll) != math.Float32bits(tc.wantScroll) ||
+					res.qStart != tc.wantQStart || res.qContentEnd != tc.wantQEnd {
+					t.Fatalf("rtl=%v %s: got logical=(%g, %g, scroll=%g) q=(%d, %d), want logical=(%g, %g, scroll=%g) q=(%d, %d)",
+						rtl, tc.name, gotStart, gotEnd, gotScroll, res.qStart, res.qContentEnd,
+						tc.wantStart, tc.wantEnd, tc.wantScroll, tc.wantQStart, tc.wantQEnd)
+				}
+			}
+		}
+	})
+}
+
+func TestPhysLayoutSaturatedBoxMode2Parity(t *testing.T) {
+	// Mode 2a: RoundingOrigin = 2^31 - 128, Size = 200, Border = 10 at scale = 1, 1.75 (LTR/RTL).
+	// Because (2^31 - 128) * 1.75 is an exact integer, logical ContentSize and
+	// ScrollWidth/ScrollHeight must match an unsaturated RoundingOrigin = 0 twin bit for bit.
+	const satOrigin = float32(2147483520) // 2^31 - 128
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, scale := range []float32{1, 1.75} {
+				for _, mode := range []string{"exact_fit", "small_10px", "huge_1.5e10"} {
+					t.Run(fmt.Sprintf("origin_sat/%s/%v/s=%v/%s", axis, dir, scale, mode), func(t *testing.T) {
+						build := func(origin Point[float32]) (Layout, PhysicalGeometry) {
+							tree := NewTree()
+							rootStyle := DefaultStyle()
+							rootStyle.Direction = dir
+							rootStyle.Size = lengthSize(200, 200)
+							rootStyle.Border = edges(Length(10))
+							rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+							if axis == "y" {
+								rootStyle.FlexDirection = FlexDirectionColumn
+							}
+							var kids []NodeID
+							fitChild := DefaultStyle()
+							fitChild.FlexShrink = 0
+							fitChild.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
+							kids = append(kids, tree.NewLeaf(fitChild, nil))
+							switch mode {
+							case "small_10px":
+								extra := DefaultStyle()
+								extra.FlexShrink = 0
+								extra.Size = lengthSize(10, 10)
+								kids = append(kids, tree.NewLeaf(extra, nil))
+							case "huge_1.5e10":
+								extra := DefaultStyle()
+								extra.FlexShrink = 0
+								if axis == "x" {
+									extra.Size = Size[Dimension]{Width: Length(1.5e10), Height: Length(10)}
+								} else {
+									extra.Size = Size[Dimension]{Width: Length(10), Height: Length(1.5e10)}
+								}
+								kids = append(kids, tree.NewLeaf(extra, nil))
+							}
+							root := tree.NewNode(rootStyle, kids...)
+							mustCompute(t, tree, root, definiteAvailable(200, 200), Options{RoundingScale: scale, RoundingOrigin: origin})
+							return tree.Layout(root), mustPhysicalGeometry(t, tree, root)
+						}
+
+						var origin Point[float32]
+						if axis == "x" {
+							origin.X = satOrigin
+						} else {
+							origin.Y = satOrigin
+						}
+						satLayout, satGeom := build(origin)
+						refLayout, _ := build(Point[float32]{})
+
+						if satLayout.ContentSize != refLayout.ContentSize {
+							t.Fatalf("ContentSize = %+v, ref = %+v", satLayout.ContentSize, refLayout.ContentSize)
+						}
+						if math.Float32bits(satLayout.ScrollWidth()) != math.Float32bits(refLayout.ScrollWidth()) ||
+							math.Float32bits(satLayout.ScrollHeight()) != math.Float32bits(refLayout.ScrollHeight()) {
+							t.Fatalf("Scroll = (%g, %g), ref = (%g, %g)",
+								satLayout.ScrollWidth(), satLayout.ScrollHeight(), refLayout.ScrollWidth(), refLayout.ScrollHeight())
+						}
+						var gotScroll float32
+						if axis == "x" {
+							gotScroll = satLayout.ScrollWidth()
+							if satGeom.BorderBox.X1 != math.MaxInt32 {
+								t.Fatalf("precondition failed: expected saturated BorderBox.X1, got %+v", satGeom.BorderBox)
+							}
+						} else {
+							gotScroll = satLayout.ScrollHeight()
+							if satGeom.BorderBox.Y1 != math.MaxInt32 {
+								t.Fatalf("precondition failed: expected saturated BorderBox.Y1, got %+v", satGeom.BorderBox)
+							}
+						}
+						switch mode {
+						case "exact_fit":
+							if math.Float32bits(gotScroll) != 0 {
+								t.Fatalf("exact_fit scroll = %g (0x%08x), want +0.0", gotScroll, math.Float32bits(gotScroll))
+							}
+						case "small_10px":
+							wantSmall := float32(math.Ceil(10*float64(scale))) / scale
+							if math.Float32bits(gotScroll) != math.Float32bits(wantSmall) {
+								t.Fatalf("small_10px scroll = %g, want %g", gotScroll, wantSmall)
+							}
+						case "huge_1.5e10":
+							if relErr := math.Abs(float64(gotScroll)-1.5e10) / 1.5e10; relErr > 1e-5 {
+								t.Fatalf("huge_1.5e10 scroll = %g, want ~1.5e10", gotScroll)
+							}
+						}
+					})
+				}
+			}
+		}
+	}
+
+	// Mode 2b: Size = 3e9, Border = 10 at scale = 1 (LTR/RTL, x/y):
+	// exact-fit => +0.0; true overflow of 3e9 + 500 against (3e9 - 20) scrollport => exact 520.
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			for _, overflow := range []bool{false, true} {
+				name := "exact_fit"
+				if overflow {
+					name = "overflow_520"
+				}
+				t.Run(fmt.Sprintf("size_3e9/%s/%v/%s", axis, dir, name), func(t *testing.T) {
+					tree := NewTree()
+					rootStyle := DefaultStyle()
+					rootStyle.Direction = dir
+					rootStyle.Border = edges(Length(10))
+					rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+					var avail Size[AvailableSpace]
+					var kids []NodeID
+					if axis == "x" {
+						rootStyle.Size = lengthSize(3e9, 100)
+						avail = definiteAvailable(3e9, 100)
+					} else {
+						rootStyle.FlexDirection = FlexDirectionColumn
+						rootStyle.Size = lengthSize(100, 3e9)
+						avail = definiteAvailable(100, 3e9)
+					}
+					if !overflow {
+						fit := DefaultStyle()
+						fit.FlexShrink = 0
+						fit.Size = Size[Dimension]{Width: Percent(100), Height: Percent(100)}
+						kids = append(kids, tree.NewLeaf(fit, nil))
+					} else {
+						c1 := DefaultStyle()
+						c1.FlexShrink = 0
+						c2 := DefaultStyle()
+						c2.FlexShrink = 0
+						if axis == "x" {
+							c1.Size = lengthSize(3e9, 20)
+							c2.Size = lengthSize(500, 20)
+						} else {
+							c1.Size = lengthSize(20, 3e9)
+							c2.Size = lengthSize(20, 500)
+						}
+						kids = append(kids, tree.NewLeaf(c1, nil), tree.NewLeaf(c2, nil))
+					}
+					root := tree.NewNode(rootStyle, kids...)
+					mustCompute(t, tree, root, avail, Options{RoundingScale: 1})
+
+					l := tree.Layout(root)
+					geom := mustPhysicalGeometry(t, tree, root)
+					var gotScroll float32
+					if axis == "x" {
+						gotScroll = l.ScrollWidth()
+						if geom.BorderBox.X1 != math.MaxInt32 {
+							t.Fatalf("precondition failed: expected saturated BorderBox.X1, got %+v", geom.BorderBox)
+						}
+					} else {
+						gotScroll = l.ScrollHeight()
+						if geom.BorderBox.Y1 != math.MaxInt32 {
+							t.Fatalf("precondition failed: expected saturated BorderBox.Y1, got %+v", geom.BorderBox)
+						}
+					}
+					if !overflow {
+						if math.Float32bits(gotScroll) != 0 {
+							t.Fatalf("exact_fit scroll = %g (0x%08x), want +0.0", gotScroll, math.Float32bits(gotScroll))
+						}
+					} else {
+						if gotScroll != 520 {
+							t.Fatalf("overflow_520 scroll = %g, want 520", gotScroll)
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestPhysLayoutWideScrollbarUnclamped(t *testing.T) {
+	// Scrollbar wider than box (Size=10, Scrollbar=15) with child=1.5e10 (LTR/RTL, x/y).
+	for _, axis := range []string{"x", "y"} {
+		for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+			t.Run(fmt.Sprintf("wide_sb_15/%s/%v", axis, dir), func(t *testing.T) {
+				tree := NewTree()
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = dir
+				rootStyle.Size = lengthSize(10, 10)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = 15
+				childStyle := DefaultStyle()
+				childStyle.FlexShrink = 0
+				if axis == "x" {
+					childStyle.Size = lengthSize(1.5e10, 10)
+				} else {
+					rootStyle.FlexDirection = FlexDirectionColumn
+					childStyle.Size = lengthSize(10, 1.5e10)
+				}
+				root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+				mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+
+				l := tree.Layout(root)
+				if l.Scrollbar.Width != 15 || l.Scrollbar.Height != 15 {
+					t.Fatalf("Scrollbar = %+v, want {15 15}", l.Scrollbar)
+				}
+				if axis == "x" {
+					if l.ContentSize.Width != float32(1.5e10) || l.ScrollWidth() != float32(1.5e10) {
+						t.Fatalf("x content/scroll = (%g, %g), want %g", l.ContentSize.Width, l.ScrollWidth(), float32(1.5e10))
+					}
+				} else {
+					if l.ContentSize.Height != float32(1.5e10) || l.ScrollHeight() != float32(1.5e10) {
+						t.Fatalf("y content/scroll = (%g, %g), want %g", l.ContentSize.Height, l.ScrollHeight(), float32(1.5e10))
+					}
+				}
+			})
+		}
+	}
+
+	// Huge scrollbar widths: 3e9@1x and 2e38@2x stay unclamped and finite in Layout
+	// while PhysicalGeometry.Scrollbar saturates to MaxInt32.
+	for _, dir := range []Direction{DirectionLTR, DirectionRTL} {
+		for _, tc := range []struct {
+			name  string
+			sb    float32
+			scale float32
+		}{
+			{"3e9_1x", 3e9, 1},
+			{"2e38_2x", 2e38, 2},
+		} {
+			t.Run(fmt.Sprintf("%s/%v", tc.name, dir), func(t *testing.T) {
+				tree := NewTree()
+				rootStyle := DefaultStyle()
+				rootStyle.Direction = dir
+				rootStyle.Size = lengthSize(100, 100)
+				rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+				rootStyle.ScrollbarWidth = tc.sb
+				root := tree.NewLeaf(rootStyle, nil)
+				mustCompute(t, tree, root, definiteAvailable(100, 100), Options{RoundingScale: tc.scale})
+
+				l := tree.Layout(root)
+				geom := mustPhysicalGeometry(t, tree, root)
+				if l.Scrollbar.Width != tc.sb || l.Scrollbar.Height != tc.sb {
+					t.Fatalf("Layout.Scrollbar = %+v, want {%g %g}", l.Scrollbar, tc.sb, tc.sb)
+				}
+				if !isFinite(l.Scrollbar.Width) || !isFinite(l.Scrollbar.Height) {
+					t.Fatalf("Layout.Scrollbar must stay finite, got %+v", l.Scrollbar)
+				}
+				if geom.Scrollbar != (Size[int32]{Width: math.MaxInt32, Height: math.MaxInt32}) {
+					t.Fatalf("PhysicalGeometry.Scrollbar = %+v, want MaxInt32", geom.Scrollbar)
+				}
+			})
+		}
+	}
+}
+
+func TestPhysLayoutChangedSinceUnclampedAndSetStyleIsolation(t *testing.T) {
+	// ChangedSince must report true when unclamped overflow changes above MaxInt32
+	// (1.5e10 -> 1.6e10) even though PhysicalGeometry stays saturated at MaxInt32.
+	for _, axis := range []string{"x", "y"} {
+		t.Run("changed_since/"+axis, func(t *testing.T) {
+			tree := NewTree()
+			rootStyle := DefaultStyle()
+			rootStyle.Size = lengthSize(10, 10)
+			rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			contentStyle := DefaultStyle()
+			contentStyle.FlexShrink = 0
+			childStyle := DefaultStyle()
+			childStyle.FlexShrink = 0
+			childStyle.Size = lengthSize(10, 10)
+			if axis == "x" {
+				contentStyle.FlexDirection = FlexDirectionRow
+				childStyle.Margin.Right = Length(1.5e10)
+			} else {
+				rootStyle.FlexDirection = FlexDirectionColumn
+				contentStyle.FlexDirection = FlexDirectionColumn
+				childStyle.Margin.Bottom = Length(1.5e10)
+			}
+			child := tree.NewLeaf(childStyle, nil)
+			content := tree.NewNode(contentStyle, child)
+			root := tree.NewNode(rootStyle, content)
+			mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+			gen := tree.Generation()
+			geomBefore := mustPhysicalGeometry(t, tree, root)
+
+			if axis == "x" {
+				childStyle.Margin.Right = Length(1.6e10)
+			} else {
+				childStyle.Margin.Bottom = Length(1.6e10)
+			}
+			tree.SetStyle(child, childStyle)
+			mustCompute(t, tree, root, definiteAvailable(10, 10), Options{RoundingScale: 1})
+
+			geomAfter := mustPhysicalGeometry(t, tree, root)
+			if geomBefore != geomAfter {
+				t.Fatalf("precondition failed: expected identical saturated PhysicalGeometry, before=%+v after=%+v", geomBefore, geomAfter)
+			}
+			if !tree.ChangedSince(root, gen) {
+				t.Fatalf("ChangedSince must report true for unclamped overflow 1.5e10 -> 1.6e10")
+			}
+			l := tree.Layout(root)
+			if axis == "x" {
+				if l.ContentSize.Width != float32(1.6e10) || l.ScrollWidth() != float32(1.6e10) {
+					t.Fatalf("updated x layout = (%g, %g), want %g", l.ContentSize.Width, l.ScrollWidth(), float32(1.6e10))
+				}
+			} else {
+				if l.ContentSize.Height != float32(1.6e10) || l.ScrollHeight() != float32(1.6e10) {
+					t.Fatalf("updated y layout = (%g, %g), want %g", l.ContentSize.Height, l.ScrollHeight(), float32(1.6e10))
+				}
+			}
+		})
+	}
+
+	// Flipping Direction via SetStyle after Compute (without re-Compute) must not
+	// contaminate Tree.Layout's saturated slow path (which must read n.roundRTL).
+	for _, from := range []Direction{DirectionLTR, DirectionRTL} {
+		to := DirectionRTL
+		if from == DirectionRTL {
+			to = DirectionLTR
+		}
+		t.Run(fmt.Sprintf("set_style_isolation/from=%v", from), func(t *testing.T) {
+			tree := NewTree()
+			rootStyle := DefaultStyle()
+			rootStyle.Direction = from
+			rootStyle.Size = lengthSize(100, 100)
+			rootStyle.Border = Rect[Dimension]{Left: Length(20), Right: Length(5), Top: Length(2), Bottom: Length(2)}
+			rootStyle.Overflow = Point[Overflow]{X: OverflowScroll, Y: OverflowScroll}
+			rootStyle.ScrollbarWidth = 15
+			childStyle := DefaultStyle()
+			childStyle.FlexShrink = 0
+			childStyle.Size = lengthSize(3e9, 20)
+			root := tree.NewNode(rootStyle, tree.NewLeaf(childStyle, nil))
+			opts := Options{RoundingScale: 1.5, RoundingOrigin: Point[float32]{X: 0.3}}
+			mustCompute(t, tree, root, definiteAvailable(100, 100), opts)
+
+			geom := mustPhysicalGeometry(t, tree, root)
+			if geom.ContentSize.Width != math.MaxInt32 {
+				t.Fatalf("precondition failed: expected saturated horizontal overflow, got %d", geom.ContentSize.Width)
+			}
+			before := tree.Layout(root)
+			beforeSW := before.ScrollWidth()
+
+			flipped := rootStyle
+			flipped.Direction = to
+			tree.SetStyle(root, flipped)
+
+			after := tree.Layout(root)
+			afterSW := after.ScrollWidth()
+			if after != before || math.Float32bits(afterSW) != math.Float32bits(beforeSW) {
+				t.Fatalf("SetStyle Direction flip without Compute mutated Layout:\nbefore=%+v (sw=%g)\nafter=%+v (sw=%g)",
+					before, beforeSW, after, afterSW)
+			}
+		})
 	}
 }

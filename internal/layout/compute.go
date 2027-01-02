@@ -205,14 +205,14 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 		oldRTL := n.roundRTL
 		oldGeom := t.physGeoms[id]
 		border := t.physBorders[id]
-		newGeom := commitPhysicalNode(u, &selfFrame, border, rtl)
+		newGeom, layoutPhys := commitPhysicalNode(u, &selfFrame, border, rtl)
 		t.physGeoms[id] = newGeom
 		n.roundOrigin = origin
 		n.roundRTL = rtl
 		n.roundScale = scale
 		old := n.final
 		oldCollapsed := n.collapsed
-		roundInto(&n.final, u, parent, &selfFrame, &newGeom, scale64)
+		roundInto(&n.final, u, parent, &selfFrame, &layoutPhys, scale64)
 		n.collapsed = n.unroundedCollapsed
 		// A direction flip moves the scrollbar side or a collapsed padding box
 		// in PhysicalGeometry even if every stored box is unchanged.
@@ -242,7 +242,15 @@ func (t *Tree) roundLayoutInner(id NodeID, parent *physicalFrame, scale float32,
 	return changed
 }
 
-func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32], rtl bool) physNodeGeom {
+// committedLayoutPhys carries unclamped float64 physical scrollbar and overflow
+// values on the stack from commitPhysicalNode to roundInto so Layout stays in
+// one consistent float32 logical domain without enlarging node or physNodeGeom.
+type committedLayoutPhys struct {
+	scrollbar Size[float64]
+	overflow  Rect[float64]
+}
+
+func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32], rtl bool) (physNodeGeom, committedLayoutPhys) {
 	geom := physNodeGeom{
 		borderBox: clampPhysicalBox(PhysRect{
 			X0: roundPhysCoord(frame.x.snapped[frameBorderStart], 1),
@@ -251,16 +259,26 @@ func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32
 			Y1: roundPhysCoord(frame.y.snapped[frameBorderEnd], 1),
 		}, rtl),
 	}
+	var sbWPhys float64
 	if rtl {
+		sbWPhys = frame.x.snapped[frameScrollportStart] - frame.x.snapped[framePaddingStart]
 		geom.scrollbar.Width = subPhysicalCoord(
 			roundPhysCoord(frame.x.snapped[frameScrollportStart], 1),
 			roundPhysCoord(frame.x.snapped[framePaddingStart], 1),
 		)
 	} else {
+		sbWPhys = frame.x.snapped[framePaddingEnd] - frame.x.snapped[frameScrollportEnd]
 		geom.scrollbar.Width = subPhysicalCoord(
 			roundPhysCoord(frame.x.snapped[framePaddingEnd], 1),
 			roundPhysCoord(frame.x.snapped[frameScrollportEnd], 1),
 		)
+	}
+	if !(sbWPhys > 0) {
+		sbWPhys = 0
+	}
+	sbHPhys := frame.y.snapped[framePaddingEnd] - frame.y.snapped[frameScrollportEnd]
+	if !(sbHPhys > 0) {
+		sbHPhys = 0
 	}
 	geom.scrollbar.Height = subPhysicalCoord(
 		roundPhysCoord(frame.y.snapped[framePaddingEnd], 1),
@@ -272,16 +290,20 @@ func commitPhysicalNode(u *nodeLayout64, frame *physicalFrame, border Rect[int32
 	scrollport := insetPhysicalScrollport(padding, geom.scrollbar, rtl)
 	scrollportW := physicalAxisSpan(scrollport.X0, scrollport.X1)
 	scrollportH := physicalAxisSpan(scrollport.Y0, scrollport.Y1)
-	left, right := commitAxisOverflow(&frame.x, scrollportW, u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right, rtl)
-	top, bottom := commitAxisOverflow(&frame.y, scrollportH, u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom, false)
-	geom.overflow = Rect[int32]{Left: left, Right: right, Top: top, Bottom: bottom}
+	ovX := commitAxisOverflowAll(&frame.x, scrollportW, u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right, rtl)
+	ovY := commitAxisOverflowAll(&frame.y, scrollportH, u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom, false)
+	geom.overflow = Rect[int32]{Left: ovX.qStart, Right: ovX.qContentEnd, Top: ovY.qStart, Bottom: ovY.qContentEnd}
 	geom.content = clampPhysicalBox(PhysRect{
 		X0: min(max(roundPhysCoord(frame.x.snapped[frameContentStart], 1), scrollport.X0), scrollport.X1),
 		Y0: min(max(roundPhysCoord(frame.y.snapped[frameContentStart], 1), scrollport.Y0), scrollport.Y1),
 		X1: min(max(roundPhysCoord(frame.x.snapped[frameContentEnd], 1), scrollport.X0), scrollport.X1),
 		Y1: min(max(roundPhysCoord(frame.y.snapped[frameContentEnd], 1), scrollport.Y0), scrollport.Y1),
 	}, rtl)
-	return geom
+	layoutPhys := committedLayoutPhys{
+		scrollbar: Size[float64]{Width: sbWPhys, Height: sbHPhys},
+		overflow:  Rect[float64]{Left: ovX.startPhys, Right: ovX.contentEndPhys, Top: ovY.startPhys, Bottom: ovY.contentEndPhys},
+	}
+	return geom, layoutPhys
 }
 
 // logicalEdgeDiff projects a snapped physical integer span [startPhys, endPhys]
@@ -305,10 +327,27 @@ func logicalEdgeDiff(startPhys, endPhys, scale float64, scale32 float32) float32
 	return float32((endPhys - startPhys) / scale)
 }
 
+// logicalPhysScalar projects a committed physical scalar into logical float32
+// pixels. Within the int32 range it divides in float32 to match PhysicalGeometry
+// projections bit for bit; outside the int32 range it divides in float64 first
+// to preserve values up to the float32 logical domain without intermediate
+// overflow.
+func logicalPhysScalar(v, scale float64, scale32 float32) float32 {
+	if v == 0 {
+		return 0
+	}
+	if v >= math.MinInt32 && v <= math.MaxInt32 {
+		return float32(v) / scale32
+	}
+	return float32(v / scale)
+}
+
 // roundInto projects a physical-domain unrounded layout u into the logical
-// float32 rounded layout l from its committed physical frame. Overflow comes
-// directly from the integer geometry so no floating-point residual is added.
-func roundInto(l *nodeLayout, u *nodeLayout64, parent, self *physicalFrame, geom *physNodeGeom, scale float64) {
+// float32 rounded layout l from its committed physical frame. Scrollbar and
+// overflow values are projected from the unclamped float64 physical domain so
+// Layout remains consistent across the full float32 range while matching
+// PhysicalGeometry bit for bit within the int32 range.
+func roundInto(l *nodeLayout, u *nodeLayout64, parent, self *physicalFrame, layoutPhys *committedLayoutPhys, scale float64) {
 	scale32 := float32(scale)
 
 	l.order = u.order
@@ -324,13 +363,13 @@ func roundInto(l *nodeLayout, u *nodeLayout64, parent, self *physicalFrame, geom
 	l.padding.Right = logicalEdgeDiff(self.x.snapped[frameContentEnd], self.x.snapped[frameScrollportEnd], scale, scale32)
 	l.padding.Top = logicalEdgeDiff(self.y.snapped[frameScrollportStart], self.y.snapped[frameContentStart], scale, scale32)
 	l.padding.Bottom = logicalEdgeDiff(self.y.snapped[frameContentEnd], self.y.snapped[frameScrollportEnd], scale, scale32)
-	l.scrollbarSize.Width = float32(geom.scrollbar.Width) / scale32
-	l.scrollbarSize.Height = float32(geom.scrollbar.Height) / scale32
+	l.scrollbarSize.Width = logicalPhysScalar(layoutPhys.scrollbar.Width, scale, scale32)
+	l.scrollbarSize.Height = logicalPhysScalar(layoutPhys.scrollbar.Height, scale, scale32)
 	l.scrollableOverflowRect = Rect[float32]{
-		Left:   float32(geom.overflow.Left) / scale32,
-		Right:  float32(geom.overflow.Right) / scale32,
-		Top:    float32(geom.overflow.Top) / scale32,
-		Bottom: float32(geom.overflow.Bottom) / scale32,
+		Left:   logicalPhysScalar(layoutPhys.overflow.Left, scale, scale32),
+		Right:  logicalPhysScalar(layoutPhys.overflow.Right, scale, scale32),
+		Top:    logicalPhysScalar(layoutPhys.overflow.Top, scale, scale32),
+		Bottom: logicalPhysScalar(layoutPhys.overflow.Bottom, scale, scale32),
 	}
 	// Margins are never rounded.
 	l.margin = Rect[float32]{

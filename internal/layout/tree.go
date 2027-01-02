@@ -1563,10 +1563,11 @@ func (t *Tree) Layout(id NodeID) Layout {
 		if *l != (nodeLayout{}) {
 			if geom, ok := t.PhysicalGeometry(id); ok {
 				scale32 := n.roundScale
+				scale64 := float64(scale32)
 				result.hasPhysScroll = true
 				result.physScrollMax = Size[float32]{
-					Width:  float32(geom.ScrollMax.X) / scale32,
-					Height: float32(geom.ScrollMax.Y) / scale32,
+					Width:  t.layoutAxisScrollMax(id, &geom, scale64, scale32, false),
+					Height: t.layoutAxisScrollMax(id, &geom, scale64, scale32, true),
 				}
 			}
 		}
@@ -1600,6 +1601,73 @@ func (t *Tree) Layout(id NodeID) Layout {
 		},
 		Scrollbar: Size[float32]{Width: float32(u.scrollbarSize.Width), Height: float32(u.scrollbarSize.Height)},
 	}
+}
+
+func (t *Tree) layoutAxisScrollMax(id NodeID, geom *PhysicalGeometry, scale64 float64, scale32 float32, vertical bool) float32 {
+	qContentEnd := geom.ContentSize.Width
+	qScrollMax := geom.ScrollMax.X
+	if vertical {
+		qContentEnd = geom.ContentSize.Height
+		qScrollMax = geom.ScrollMax.Y
+	}
+	if qContentEnd < math.MaxInt32 {
+		return logicalPhysScalar(float64(qScrollMax), scale64, scale32)
+	}
+	return t.saturatedAxisScrollMax(id, geom, scale64, scale32, vertical)
+}
+
+func restoreSnappedEdge(qEdge int32, rawPhys float64) float64 {
+	if qEdge > math.MinInt32 && qEdge < math.MaxInt32 {
+		return float64(qEdge)
+	}
+	return snapPhys(rawPhys)
+}
+
+func (t *Tree) saturatedAxisScrollMax(id NodeID, geom *PhysicalGeometry, scale64 float64, scale32 float32, vertical bool) float32 {
+	n := &t.nodes[id]
+	u := &n.unrounded
+	end := t.physEnd(id)
+	var (
+		parentOrigin            float64
+		edges                   line[float64]
+		size                    float64
+		border, gutter, padding line[float64]
+		qStart, qEnd            int32
+		ovStart, ovEnd          float64
+		rtl                     bool
+	)
+	if vertical {
+		parentOrigin = n.roundOrigin.Y
+		edges = line[float64]{start: u.location.Y, end: end.Y}
+		size = u.size.Height
+		border = verticalEdges(u.border)
+		gutter = line[float64]{end: u.scrollbarSize.Height}
+		padding = verticalEdges(u.padding)
+		qStart, qEnd = geom.BorderBox.Y0, geom.BorderBox.Y1
+		ovStart, ovEnd = u.scrollableOverflowRect.Top, u.scrollableOverflowRect.Bottom
+	} else {
+		rtl = n.roundRTL
+		parentOrigin = n.roundOrigin.X
+		edges = line[float64]{start: u.location.X, end: end.X}
+		size = u.size.Width
+		border = horizontalEdges(u.border)
+		if rtl {
+			gutter = line[float64]{start: u.scrollbarSize.Width}
+		} else {
+			gutter = line[float64]{end: u.scrollbarSize.Width}
+		}
+		padding = horizontalEdges(u.padding)
+		qStart, qEnd = geom.BorderBox.X0, geom.BorderBox.X1
+		ovStart, ovEnd = u.scrollableOverflowRect.Left, u.scrollableOverflowRect.Right
+	}
+	snapped := line[float64]{
+		start: restoreSnappedEdge(qStart, parentOrigin+edges.start),
+		end:   restoreSnappedEdge(qEnd, parentOrigin+edges.end),
+	}
+	parent := physicalAxisFrame{origin: parentOrigin}
+	axis := parent.childFrame(edges, snapped, size, border, gutter, padding)
+	ov := commitAxisOverflowAll(&axis, 0, ovStart, ovEnd, rtl)
+	return logicalPhysScalar(ov.scrollMaxPhys, scale64, scale32)
 }
 
 // HasPendingInSubtree reports whether any node whose top-level root is root

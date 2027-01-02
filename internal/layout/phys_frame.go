@@ -386,28 +386,52 @@ func finiteOverflowEdge(v float64) float64 {
 	return v
 }
 
-// commitAxisOverflow commits one overflow axis in the integer physical domain.
-// ovStart and ovEnd are relative to the direction-aware scroll origin.
-func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd int32) {
+// axisOverflowResult holds one committed overflow axis in both the unclamped
+// float64 physical domain (for Layout projections) and the saturated int32
+// physical domain (for PhysicalGeometry).
+type axisOverflowResult struct {
+	startPhys      float64
+	contentEndPhys float64
+	scrollMaxPhys  float64
+	qStart         int32
+	qContentEnd    int32
+}
+
+// snappedScrollportBounds returns the direction-aware snapped scroll origin,
+// far scrollport edge, and non-negative scrollport span in float64 physical
+// pixels.
+func (f *physicalAxisFrame) snappedScrollportBounds(rtl bool) (snappedOrigin, snappedFar, span float64) {
+	if rtl {
+		snappedOrigin = f.snapped[framePaddingEnd]
+		farEdge := max(f.snapped[frameScrollportStart], f.snapped[framePaddingStart])
+		snappedFar = min(farEdge, snappedOrigin)
+		span = snappedOrigin - snappedFar
+	} else {
+		snappedOrigin = f.snapped[framePaddingStart]
+		farEdge := min(f.snapped[frameScrollportEnd], f.snapped[framePaddingEnd])
+		snappedFar = max(farEdge, snappedOrigin)
+		span = snappedFar - snappedOrigin
+	}
+	if !(span >= 0) {
+		span = 0
+	}
+	return snappedOrigin, snappedFar, span
+}
+
+// commitAxisOverflowAll commits one overflow axis in both unclamped float64
+// physical pixels and saturated int32 physical pixels. ovStart and ovEnd are
+// relative to the direction-aware scroll origin.
+func commitAxisOverflowAll(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) axisOverflowResult {
 	ovStart, ovEnd = finiteOverflowEdge(ovStart), finiteOverflowEdge(ovEnd)
 	if ovStart == 0 && ovEnd == 0 {
-		return 0, 0
+		return axisOverflowResult{}
 	}
 	originIndex, farIndex := framePaddingStart, frameScrollportEnd
 	if rtl {
 		originIndex, farIndex = framePaddingEnd, frameScrollportStart
 	}
 	origin := f.local[originIndex]
-	snappedOrigin := f.snapped[originIndex]
-	// A scrollbar wider than the box reverses the far edge past the origin;
-	// the scrollport is then empty, and measuring against the reversed edge
-	// would inflate the range by the width of the scrollbar.
-	snappedFar := f.snapped[farIndex]
-	if rtl {
-		snappedFar = min(snappedFar, snappedOrigin)
-	} else {
-		snappedFar = max(snappedFar, snappedOrigin)
-	}
+	snappedOrigin, snappedFar, snappedScrollportSpan := f.snappedScrollportBounds(rtl)
 	scrollportSpan := f.local[farIndex] - origin
 	if rtl {
 		scrollportSpan = -scrollportSpan
@@ -424,34 +448,54 @@ func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ov
 		localEnd = origin - ovEnd
 		localStart = origin - ovStart
 	}
+
+	var res axisOverflowResult
 	switch {
 	case rawPos > tol:
-		snappedOver := signedPhysicalDelta(f.snap(localEnd), snappedFar, rtl)
-		physOver := ovEnd - float64(qScrollportSpan)
-		ceilOver := roundPhysCoord(math.Ceil(max(physOver-tol, 0)), 1)
-		over := max(int32(1), max(ceilOver, snappedOver))
-		qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(over))
+		snappedOver := signedPhysicalDelta64(f.snap(localEnd), snappedFar, rtl)
+		physOver := ovEnd - snappedScrollportSpan
+		ceilOver := math.Ceil(max(physOver-tol, 0))
+		over := f64Max(1, f64Max(ceilOver, snappedOver))
+		res.scrollMaxPhys = over
+		res.contentEndPhys = snappedScrollportSpan + over
+		qOver := clampPhysicalFloat64(over)
+		res.qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(qOver))
 	case math.Abs(rawPos) <= tol && scrollportSpan >= 0:
-		qContentEnd = qScrollportSpan
+		res.contentEndPhys = snappedScrollportSpan
+		res.qContentEnd = qScrollportSpan
 	default:
-		qContentEnd = min(qScrollportSpan, signedPhysicalDelta(f.snap(localEnd), snappedOrigin, rtl))
+		endPhys := min(snappedScrollportSpan, signedPhysicalDelta64(f.snap(localEnd), snappedOrigin, rtl))
 		if ovEnd >= -tol {
-			qContentEnd = max(qContentEnd, 0)
+			endPhys = max(endPhys, 0)
 		}
+		res.contentEndPhys = endPhys
+		res.qContentEnd = min(qScrollportSpan, clampPhysicalFloat64(endPhys))
 	}
 
 	switch {
 	case ovStart < -tolStart:
-		snappedNeg := signedPhysicalDelta(snappedOrigin, f.snap(localStart), rtl)
-		ceilNeg := roundPhysCoord(math.Ceil(max(-ovStart-tolStart, 0)), 1)
-		qStart = -max(int32(1), max(ceilNeg, snappedNeg))
+		snappedNeg := signedPhysicalDelta64(snappedOrigin, f.snap(localStart), rtl)
+		ceilNeg := math.Ceil(max(-ovStart-tolStart, 0))
+		neg := f64Max(1, f64Max(ceilNeg, snappedNeg))
+		res.startPhys = -neg
+		res.qStart = -clampPhysicalFloat64(neg)
 	case ovStart > tolStart:
-		qStart = max(int32(0), signedPhysicalDelta(f.snap(localStart), snappedOrigin, rtl))
+		startPhys := max(0.0, signedPhysicalDelta64(f.snap(localStart), snappedOrigin, rtl))
+		res.startPhys = startPhys
+		res.qStart = clampPhysicalFloat64(startPhys)
 	}
 	if ovStart <= ovEnd {
-		qStart = min(qStart, qContentEnd)
+		res.startPhys = min(res.startPhys, res.contentEndPhys)
+		res.qStart = min(res.qStart, res.qContentEnd)
 	}
-	return qStart, qContentEnd
+	return res
+}
+
+// commitAxisOverflow commits one overflow axis in the integer physical domain.
+// ovStart and ovEnd are relative to the direction-aware scroll origin.
+func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd int32) {
+	res := commitAxisOverflowAll(f, qScrollportSpan, ovStart, ovEnd, rtl)
+	return res.qStart, res.qContentEnd
 }
 
 func physicalAxisSpan(start, end int32) int32 {
@@ -462,10 +506,23 @@ func physicalAxisSpan(start, end int32) int32 {
 	return clampPhysicalInt64(span)
 }
 
-func signedPhysicalDelta(value, origin float64, rtl bool) int32 {
+func signedPhysicalDelta64(value, origin float64, rtl bool) float64 {
 	delta := value - origin
 	if rtl {
 		delta = -delta
 	}
-	return roundPhysCoord(delta, 1)
+	return snapPhys(delta)
+}
+
+func clampPhysicalFloat64(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
 }

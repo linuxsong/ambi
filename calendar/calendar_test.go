@@ -1325,6 +1325,21 @@ func TestCalendarDayContentVisualOnly(t *testing.T) {
 	if strings.Contains(headless.SemanticTree().String(), "decor-text") {
 		t.Fatal("nil DayContent did not restore default visual content")
 	}
+	t.Run("decorative OnClick inside DayContent does not intercept cell selection", func(t *testing.T) {
+		innerClicks := 0
+		var selected []calendar.Date
+		host := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			OnChange(func(_ *core.Cx, day calendar.Date) { selected = append(selected, day) }).
+			DayContent(func(_ *core.Cx, day calendar.Date, _ calendar.DayState) core.Element {
+				return core.Div(core.Text(day.String())).OnClick(func(*core.Cx) { innerClicks++ })
+			}).Element())
+		if err := host.ClickPath("calendar/grid/2025-01-16"); err != nil {
+			t.Fatalf("click decorated cell: %v", err)
+		}
+		if innerClicks != 0 || len(selected) != 1 || selected[0] != calendarTestDate(2025, time.January, 16) {
+			t.Fatalf("DayContent pointer interception: innerClicks=%d selected=%v", innerClicks, selected)
+		}
+	})
 }
 
 func TestCalendarStyleIdentityAndPrivacy(t *testing.T) {
@@ -2567,5 +2582,120 @@ func TestCalendarTransitionInvariants(t *testing.T) {
 					grid.Description(), headless.FocusedNode(), outside.NodeID(), months)
 			}
 		})
+	})
+
+	t.Run("semantic activate select and set_value on adjacent month match pointer navigation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			action string
+			arg    string
+		}{
+			{"activate", "activate", ""},
+			{"select", "select", ""},
+			{"set_value", "set_value", "2025-02-01"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				value := core.NewState(calendarTestDate(2025, time.January, 15))
+				var changes []calendar.Date
+				var months []calendar.Date
+				headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+					return calendar.Calendar(value.Get(cx)).ID("calendar").
+						OnChange(func(_ *core.Cx, d calendar.Date) {
+							changes = append(changes, d)
+							value.Set(d)
+						}).
+						OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+				}))
+				if !headless.PerformAction("calendar/grid/2025-02-01", tc.action, tc.arg) {
+					t.Fatalf("semantic %s rejected available adjacent-month day", tc.action)
+				}
+				headless.Settle()
+				want := calendarTestNode(t, headless, "calendar/grid/2025-02-01")
+				if calendarTestNode(t, headless, "calendar/month").Label() != "February 2025" ||
+					headless.FocusedNode() != want.NodeID() ||
+					len(changes) != 1 || changes[0] != calendarTestDate(2025, time.February, 1) ||
+					len(months) != 1 || months[0] != calendarTestDate(2025, time.February, 1) {
+					t.Fatalf("semantic %s on adjacent day: month=%q focus=%d want=%d changes=%v months=%v",
+						tc.action, calendarTestNode(t, headless, "calendar/month").Label(), headless.FocusedNode(), want.NodeID(), changes, months)
+				}
+			})
+		}
+	})
+
+	t.Run("stale month semantic actions and adjacent pointer down during two-frame adoption are ignored", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			action string
+			arg    string
+		}{
+			{"activate", "activate", ""},
+			{"select", "select", ""},
+			{"set_value", "set_value", "2025-02-01"},
+		} {
+			t.Run("stale semantic "+tc.name, func(t *testing.T) {
+				value := core.NewState(calendarTestDate(2025, time.January, 15))
+				var changes []calendar.Date
+				var months []calendar.Date
+				headless := calendarTestHost(t, core.Row(
+					core.Func(func(cx *core.Cx) core.Element {
+						return calendar.Calendar(value.Get(cx)).ID("calendar").
+							OnChange(func(_ *core.Cx, d calendar.Date) { changes = append(changes, d) }).
+							OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+					}),
+					core.Div(core.Text("outside")).ID("outside").Focusable(true),
+				))
+				outside := calendarTestFocus(t, headless, "outside")
+				value.Set(calendarTestDate(2025, time.April, 20))
+				ok := headless.PerformAction("calendar/grid/2025-02-01", tc.action, tc.arg)
+				headless.Settle()
+				if tc.action == "set_value" && ok {
+					t.Fatal("stale set_value unexpectedly returned true")
+				}
+				if calendarTestNode(t, headless, "calendar/month").Label() != "April 2025" ||
+					headless.FocusedNode() != outside.NodeID() || len(changes) != 0 || len(months) != 0 {
+					t.Fatalf("stale semantic %s corrupted state: month=%q focus=%d want=%d changes=%v months=%v",
+						tc.action, calendarTestNode(t, headless, "calendar/month").Label(), headless.FocusedNode(), outside.NodeID(), changes, months)
+				}
+			})
+		}
+		t.Run("stale adjacent pointer down does not pull external focus into calendar", func(t *testing.T) {
+			value := core.NewState(calendarTestDate(2025, time.January, 15))
+			var changes []calendar.Date
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Row(
+				core.Func(func(cx *core.Cx) core.Element {
+					return calendar.Calendar(value.Get(cx)).ID("calendar").
+						OnChange(func(_ *core.Cx, d calendar.Date) { changes = append(changes, d) }).
+						OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+				}),
+				core.Div(core.Text("outside")).ID("outside").Focusable(true),
+			))
+			info, err := dev.InspectPath(headless, "calendar/grid/2025-02-01")
+			if err != nil {
+				t.Fatalf("inspect adjacent cell: %v", err)
+			}
+			center := info.Bounds.Center()
+			outside := calendarTestFocus(t, headless, "outside")
+			value.Set(calendarTestDate(2025, time.April, 20))
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.Settle()
+			if calendarTestNode(t, headless, "calendar/month").Label() != "April 2025" ||
+				headless.FocusedNode() != outside.NodeID() || len(changes) != 0 || len(months) != 0 {
+				t.Fatalf("stale adjacent pointer down pulled focus: month=%q focus=%d want=%d changes=%v months=%v",
+					calendarTestNode(t, headless, "calendar/month").Label(), headless.FocusedNode(), outside.NodeID(), changes, months)
+			}
+		})
+	})
+
+	t.Run("Finnish weekday column headers use standalone CLDR forms", func(t *testing.T) {
+		headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+			Locale(core.Locale{RegionalFormat: "fi-FI", Languages: []string{"fi-FI"}}).Element())
+		headerRow := calendarTestNode(t, headless, "calendar/grid").Child(0)
+		monday := headerRow.Child(0).Label()
+		sunday := headerRow.Child(6).Label()
+		if monday != "maanantai" || sunday != "sunnuntai" {
+			t.Fatalf("fi-FI weekday column headers = (%q, %q), want (maanantai, sunnuntai)", monday, sunday)
+		}
 	})
 }

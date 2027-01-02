@@ -713,11 +713,11 @@ func canSelectGridDay(view calendarView, props calendarProps, adoptedValue, rend
 		calendarFitsDay(day, props.minimum, props.maximum)
 }
 
-func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) {
+func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) bool {
 	previous := component.view.Peek()
 	props := component.props.Peek()
 	if !canSelectGridDay(previous, props, component.adoptedValue, renderedMonth, day) {
-		return
+		return false
 	}
 	component.boundaryKey = core.Keystroke{}
 	next := previous
@@ -727,7 +727,7 @@ func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) 
 		component.transition(cx, next, crossMonth)
 		component.reportVisibleMonth(cx, previous.focusedDay, day)
 	}
-	component.trySelect(cx, day)
+	return component.trySelect(cx, day)
 }
 
 func (component *calendarComp) stepMonth(cx *core.Cx, navigation calendarNavigation, rightToLeft bool) {
@@ -1000,11 +1000,11 @@ func (component *calendarComp) buildGrid(
 	headers := make([]core.Element, 7)
 	for column := range 7 {
 		weekday := time.Weekday((int(view.firstWeekday) + column) % 7)
-		header := core.Div(core.Text(dates.WeekdayName(weekday, cldr.Narrow, false))).
+		header := core.Div(core.Text(dates.WeekdayName(weekday, cldr.Narrow, true))).
 			Style(core.NewStyle().Row().Width(extent + 4).Height(extent).AlignItems(core.Center).
 				JustifyContent(core.Center).TextColor(core.ColorTextMuted).FontSize(metrics.fontSize).Build())
 		semantics := core.NewSemantics().Role(core.RoleColumnHeader).
-			Label(dates.WeekdayName(weekday, cldr.Wide, false)).RowIndex(0).ColumnIndex(column).
+			Label(dates.WeekdayName(weekday, cldr.Wide, true)).RowIndex(0).ColumnIndex(column).
 			PresentationalDescendants(true)
 		headers[column] = core.WithSemantics(semantics.Build(), header)
 	}
@@ -1091,9 +1091,10 @@ func (component *calendarComp) buildDayCell(
 	} else {
 		content = core.Text(strconv.Itoa(day.Day()))
 	}
-	content = core.Div(content).ExcludeFocus(true).Style(core.NewStyle().Row().AlignItems(core.Center).JustifyContent(core.Center).Build())
+	content = core.IgnorePointer(core.Div(content).ExcludeFocus(true).Style(core.NewStyle().Row().AlignItems(core.Center).JustifyContent(core.Center).Build()))
 	cell := core.Div(content).Key(day.String()).Focusable(fits && !props.disabled).BlockActivation(!fits || unavailable || props.readOnly).
 		Style(component.dayCellStyle(state, metrics, extent))
+	renderedMonth := calendarMonthStart(view.focusedDay)
 	if fits {
 		cell.OnFocus(func(focusContext *core.Cx) {
 			component.focusCell(focusContext, day)
@@ -1104,6 +1105,9 @@ func (component *calendarComp) buildDayCell(
 	if fits && !props.disabled && state.OutsideMonth {
 		cell.OnPointer(func(pointerContext *core.Cx, event core.PointerEvent) bool {
 			if event.Phase == core.PointerDown && event.Primary && event.Button == core.PointerButtonPrimary {
+				if !canSelectGridDay(component.view.Peek(), component.props.Peek(), component.adoptedValue, renderedMonth, day) {
+					return true
+				}
 				component.hostRef.Focus(pointerContext)
 			}
 			return false
@@ -1133,19 +1137,18 @@ func (component *calendarComp) buildDayCell(
 		Disabled(disabled || unavailable).Description(strings.Join(descriptions, ", "))
 	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if canSelect {
-		renderedMonth := calendarMonthStart(view.focusedDay)
 		cell.OnClick(func(clickContext *core.Cx) {
 			component.selectCell(clickContext, renderedMonth, day)
 		})
 		semantics.OnActivate(func(actionContext *core.Cx) {
-			component.trySelect(actionContext, day)
+			component.selectCell(actionContext, renderedMonth, day)
 		}).OnSelect(func(actionContext *core.Cx, selected bool) {
 			if selected {
-				component.trySelect(actionContext, day)
+				component.selectCell(actionContext, renderedMonth, day)
 			}
 		}).OnSetValue(func(actionContext *core.Cx, value string) bool {
 			parsed, err := ParseDate(value)
-			return err == nil && parsed == day && component.trySelect(actionContext, parsed)
+			return err == nil && parsed == day && component.selectCell(actionContext, renderedMonth, parsed)
 		})
 	}
 	return core.WithSemantics(semantics.Build(), cell)

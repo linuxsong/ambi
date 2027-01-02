@@ -183,8 +183,7 @@ func (p *Platform) handleImageDescriptionInfoEvent(proxy uintptr, o *output, out
 		state := deriveOutputColorState(o.color.staged)
 		o.color.staged = wlImageDescriptionInfo{}
 		p.applyOutputColorState(o, state)
-	case 1: // icc_file(fd, icc_size)
-		o.color.staged.hasICC = true
+	case 1: // icc_file(fd, icc_size): FD already closed above; ICC parsing is not performed here.
 	case 2: // primaries(r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y)
 		if len(a) >= 8 {
 			o.color.staged.primaries = decodeWLPrimaries(a)

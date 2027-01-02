@@ -431,23 +431,21 @@ func surfaceFormatSupportsPair(raw []vkSurfaceFormatKHR, format webgpu.TextureFo
 }
 
 func filterSurfaceFormatsAndColorSpaces(raw []vkSurfaceFormatKHR, allowP3 bool) ([]webgpu.TextureFormat, []webgpu.SurfaceColorSpace) {
-	var formats []webgpu.TextureFormat
-	var hasSRGB, hasP3 bool
-	addFormat := func(f webgpu.TextureFormat) {
-		if !slices.Contains(formats, f) {
-			formats = append(formats, f)
+	var srgbFormats, p3Formats []webgpu.TextureFormat
+	appendUnique := func(dst []webgpu.TextureFormat, f webgpu.TextureFormat) []webgpu.TextureFormat {
+		if !slices.Contains(dst, f) {
+			dst = append(dst, f)
 		}
+		return dst
 	}
 	for _, sf := range raw {
 		switch sf.colorSpace {
 		case vkColorSpaceSRGBNonlinearKHR:
 			switch sf.format {
 			case vkFormatUndefined, vkFormatB8G8R8A8Unorm:
-				addFormat(webgpu.TextureFormatBGRA8Unorm)
-				hasSRGB = true
+				srgbFormats = appendUnique(srgbFormats, webgpu.TextureFormatBGRA8Unorm)
 			case vkFormatR8G8B8A8Unorm:
-				addFormat(webgpu.TextureFormatRGBA8Unorm)
-				hasSRGB = true
+				srgbFormats = appendUnique(srgbFormats, webgpu.TextureFormatRGBA8Unorm)
 			}
 		case vkColorSpaceDisplayP3NonlinearEXT:
 			if !allowP3 {
@@ -455,22 +453,25 @@ func filterSurfaceFormatsAndColorSpaces(raw []vkSurfaceFormatKHR, allowP3 bool) 
 			}
 			switch sf.format {
 			case vkFormatB8G8R8A8Unorm:
-				addFormat(webgpu.TextureFormatBGRA8Unorm)
-				hasP3 = true
+				p3Formats = appendUnique(p3Formats, webgpu.TextureFormatBGRA8Unorm)
 			case vkFormatR8G8B8A8Unorm:
-				addFormat(webgpu.TextureFormatRGBA8Unorm)
-				hasP3 = true
+				p3Formats = appendUnique(p3Formats, webgpu.TextureFormatRGBA8Unorm)
 			}
 		}
 	}
-	var colorSpaces []webgpu.SurfaceColorSpace
-	if hasSRGB {
-		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceSRGB)
+	var bothFormats []webgpu.TextureFormat
+	for _, f := range srgbFormats {
+		if slices.Contains(p3Formats, f) {
+			bothFormats = append(bothFormats, f)
+		}
 	}
-	if hasP3 {
-		colorSpaces = append(colorSpaces, webgpu.SurfaceColorSpaceDisplayP3)
+	if len(bothFormats) > 0 {
+		return bothFormats, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}
 	}
-	return formats, colorSpaces
+	if len(srgbFormats) > 0 {
+		return srgbFormats, []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB}
+	}
+	return nil, nil
 }
 
 func surfaceAlphaModes(mask uint32) []webgpu.AlphaMode {

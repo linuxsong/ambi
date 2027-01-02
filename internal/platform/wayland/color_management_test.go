@@ -163,9 +163,8 @@ func TestDeriveOutputColorStateGamutAndFallback(t *testing.T) {
 		},
 		{
 			name: "icc_only_falls_back_to_srgb",
-			info: wlImageDescriptionInfo{
-				hasICC: true,
-			},
+			// ICC profiles are not parsed; payloads without primaries fall back to sRGB.
+			info: wlImageDescriptionInfo{},
 			want: platform.ColorGamutSRGB,
 		},
 		{

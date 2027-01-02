@@ -125,7 +125,7 @@ func TestSurfaceCapabilitiesExactPairsAndX11Gate(t *testing.T) {
 		defer dev.ReleaseSurface(surf)
 
 		caps := dev.SurfaceCapabilities(surf)
-		wantFormats := []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm}
+		wantFormats := []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm}
 		wantCS := []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3}
 		if !slices.Equal(caps.Formats, wantFormats) || !slices.Equal(caps.ColorSpaces, wantCS) {
 			t.Fatalf("caps = (formats=%v cs=%v), want (%v, %v)", caps.Formats, caps.ColorSpaces, wantFormats, wantCS)
@@ -177,6 +177,113 @@ func TestSurfaceCapabilitiesExactPairsAndX11Gate(t *testing.T) {
 		}
 		if got := dev.SurfaceCapabilities(surf); got.Formats != nil || got.ColorSpaces != nil {
 			t.Fatalf("expected empty caps for unsupported enums, got %+v", got)
+		}
+	})
+
+	t.Run("asymmetric_driver_pairs_close_cartesian_product", func(t *testing.T) {
+		type pairCheck struct {
+			format     webgpu.TextureFormat
+			colorSpace webgpu.SurfaceColorSpace
+			wantVKCS   uint32
+			wantReject bool
+		}
+		cases := []struct {
+			name        string
+			raw         []vkSurfaceFormatKHR
+			wantFormats []webgpu.TextureFormat
+			wantCS      []webgpu.SurfaceColorSpace
+			checks      []pairCheck
+		}{
+			{
+				name: "disjoint_rgba8_srgb_and_bgra8_p3",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{webgpu.TextureFormatRGBA8Unorm},
+				wantCS:      []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB},
+				checks: []pairCheck{
+					{format: webgpu.TextureFormatRGBA8Unorm, colorSpace: webgpu.SurfaceColorSpaceSRGB, wantVKCS: vkColorSpaceSRGBNonlinearKHR},
+					{format: webgpu.TextureFormatBGRA8Unorm, colorSpace: webgpu.SurfaceColorSpaceSRGB, wantReject: true},
+				},
+			},
+			{
+				name: "shared_rgba8_both_spaces",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{webgpu.TextureFormatRGBA8Unorm},
+				wantCS:      []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceDisplayP3},
+				checks: []pairCheck{
+					{format: webgpu.TextureFormatRGBA8Unorm, colorSpace: webgpu.SurfaceColorSpaceSRGB, wantVKCS: vkColorSpaceSRGBNonlinearKHR},
+					{format: webgpu.TextureFormatRGBA8Unorm, colorSpace: webgpu.SurfaceColorSpaceDisplayP3, wantVKCS: vkColorSpaceDisplayP3NonlinearEXT},
+				},
+			},
+			{
+				name: "p3_only_without_srgb",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+				},
+				wantFormats: nil,
+				wantCS:      nil,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandP3Vulkan()
+				fake.surfaceFormats = tc.raw
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+
+				caps := dev.SurfaceCapabilities(surf)
+				if !slices.Equal(caps.Formats, tc.wantFormats) || !slices.Equal(caps.ColorSpaces, tc.wantCS) {
+					t.Fatalf("caps = (formats=%v cs=%v), want (%v, %v)",
+						caps.Formats, caps.ColorSpaces, tc.wantFormats, tc.wantCS)
+				}
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+				for _, ck := range tc.checks {
+					prevBundle := s.activeBundle
+					destroyBefore := fake.destroySwapchainCalls
+					err := dev.ConfigureSurfaceColor(surf, webgpu.SurfaceConfiguration{
+						Format:     ck.format,
+						Usage:      webgpu.TextureUsageRenderAttachment,
+						Width:      64,
+						Height:     48,
+						AlphaMode:  webgpu.AlphaModeOpaque,
+						ColorSpace: ck.colorSpace,
+					})
+					if ck.wantReject {
+						if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+							t.Fatalf("ConfigureSurfaceColor(%v, %v) = %v, want ErrSurfaceConfigRejected",
+								ck.format, ck.colorSpace, err)
+						}
+						if dev.Fault() != nil || s.activeBundle != prevBundle || fake.destroySwapchainCalls != destroyBefore {
+							t.Fatalf("rejected (%v, %v) had side effects: fault=%v sameBundle=%v destroys=%d/%d",
+								ck.format, ck.colorSpace, dev.Fault(), s.activeBundle == prevBundle, fake.destroySwapchainCalls, destroyBefore)
+						}
+						continue
+					}
+					if err != nil || dev.Fault() != nil {
+						t.Fatalf("ConfigureSurfaceColor(%v, %v) = (%v, fault=%v), want nil",
+							ck.format, ck.colorSpace, err, dev.Fault())
+					}
+					if s.activeBundle == nil || s.activeBundle.format != ck.format ||
+						s.activeBundle.colorSpace != ck.colorSpace || s.activeBundle.vkColorSpace != ck.wantVKCS {
+						t.Fatalf("bundle mismatch for (%v, %v): %+v", ck.format, ck.colorSpace, s.activeBundle)
+					}
+				}
+			})
 		}
 	})
 
@@ -650,7 +757,7 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 
 		// Non-DeviceLost retire fault on a regular (!sameShape) reconfigure must also clear
 		// activeBundle and transition away from surfaceReady into surfaceNeedRecreate.
-		t.Run("retire_fault_reconfigure_leaves_surface_ready", func(t *testing.T) {
+		t.Run("retire_fault_reconfigure_transitions_to_need_recreate", func(t *testing.T) {
 			fake := newFakeWaylandP3Vulkan()
 			dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
 			if err != nil {
@@ -774,6 +881,20 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 				wantKeptSRGB:      true,
 			},
 			{
+				name:              "surface_lost_retire_oom_fault_propagates_without_destroying_swapchain",
+				seedSRGB:          true,
+				reqCfg:            p3Cfg,
+				failCaps:          vkErrorSurfaceLostKHR,
+				failQueueWaitIdle: vkErrorOutOfDeviceMemory,
+				wantStage:         webgpu.StageDevice,
+				wantDeviceLost:    false,
+				wantFault:         true,
+				wantState:         surfaceNeedRecreate,
+				wantBundleNil:     true,
+				wantExtraDestroys: 0,
+				wantKeptSRGB:      true,
+			},
+			{
 				name:              "non_surface_lost_caps_error_records_fault",
 				seedSRGB:          true,
 				reqCfg:            p3Cfg,
@@ -802,6 +923,7 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 				defer dev.ReleaseSurface(surf)
 				s := dev.handles[uint64(surf)].(*surfaceRes)
 
+				var seedSnap surfaceConfigSnapshot
 				if tc.seedSRGB {
 					if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
 						t.Fatalf("seed sRGB failed: %v", err)
@@ -809,6 +931,7 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 					if s.state != surfaceReady || s.activeBundle == nil {
 						t.Fatalf("seed state mismatch: state=%d bundle=%v", s.state, s.activeBundle)
 					}
+					seedSnap = s.configSnapshot()
 				}
 
 				destroyBefore := fake.destroySwapchainCalls
@@ -849,9 +972,9 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 						fake.destroySwapchainCalls, destroyBefore+tc.wantExtraDestroys)
 				}
 				if tc.wantKeptSRGB {
-					if !s.configured || s.cfgFormat != webgpu.TextureFormatBGRA8Unorm || s.cfgColorSpace != webgpu.SurfaceColorSpaceSRGB {
-						t.Fatalf("prior sRGB config lost: configured=%v fmt=%v cs=%v",
-							s.configured, s.cfgFormat, s.cfgColorSpace)
+					if !s.configured || s.configSnapshot() != seedSnap {
+						t.Fatalf("prior sRGB config lost: configured=%v got=%+v want=%+v",
+							s.configured, s.configSnapshot(), seedSnap)
 					}
 				}
 			})

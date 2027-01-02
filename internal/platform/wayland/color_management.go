@@ -67,7 +67,6 @@ type wlImageDescriptionInfo struct {
 	hasLuminances    bool
 	targetMaxLum     uint32 // cd/m^2
 	hasTargetLum     bool
-	hasICC           bool
 }
 
 // wlOutputColorState holds the orthogonal color-management domain committed on

@@ -89,9 +89,13 @@ func (p *framePipeline) flushPostFrameReconcileDirty() {
 	t.postFrameReconcileDirty = t.postFrameReconcileDirty[:0]
 }
 
-func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
+func (s *nodeSubscriber) onInvalidate(pass *notifyPass, dirty bool) {
 	if s.recording {
 		return
+	}
+	rollback := pass != nil && pass.unwindRollback
+	if rollback {
+		dirty = true
 	}
 	if dirty {
 		s.state = computedDirty
@@ -102,11 +106,11 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		return
 	}
 	app := s.tree.app
-	otherTreeBuilding := app != nil && app.motion.activeBuildTree != nil && app.motion.activeBuildTree != s.tree
+	otherTreeBuilding := !rollback && app != nil && app.motion.activeBuildTree != nil && app.motion.activeBuildTree != s.tree
 	if otherTreeBuilding {
 		app.pendingOverflowWake = true
 	}
-	inBuild := app != nil && app.effectivePhase() == phaseBuild && !otherTreeBuilding
+	inBuild := !rollback && app != nil && app.effectivePhase() == phaseBuild && !otherTreeBuilding
 	if s.isRoot {
 		if inBuild && app.motion.declarativeNotifyDepth > 0 {
 			if dirty {
@@ -117,7 +121,9 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		if dirty {
 			s.tree.fullDirtySeq++
 		}
-		s.wakeWindowIfNeeded()
+		if !rollback {
+			s.wakeWindowIfNeeded()
+		}
 		return
 	}
 	if s.kind == subReconcile && inBuild {
@@ -159,15 +165,13 @@ func (s *nodeSubscriber) onInvalidate(_ *notifyPass, dirty bool) {
 		}
 		s.tree.markDirty(target, flag)
 	case subVirtualRow:
-		flag := subDirtyPostLayout
-		if dirty {
-			flag = dirtyPostLayout
-		}
-		s.tree.markDirty(target, flag)
+		s.tree.markVirtualRowSubDirty(target, dirty)
 	default:
 		panic("core: invalid subscriberKind")
 	}
-	s.wakeWindowIfNeeded()
+	if !rollback {
+		s.wakeWindowIfNeeded()
+	}
 }
 
 func (s *nodeSubscriber) wakeWindowIfNeeded() {
@@ -221,6 +225,9 @@ func (s *nodeSubscriber) commitRecord() {
 		return
 	}
 	if s.tree == nil || !s.tree.arena.isVerifyArena {
+		if tx := s.tree.activeReactiveTx(); tx != nil {
+			tx.recordNodeSub(s)
+		}
 		for _, oldRec := range old {
 			if !containsDep(next, oldRec.dep) {
 				oldRec.dep.depUnsubscribe(s)
@@ -296,6 +303,7 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 	}
 	s.recording = false
 	next := s.nextReads.reads
+	recordedTx := false
 	for _, newRec := range next {
 		updated := false
 		for i := range s.deps {
@@ -307,6 +315,12 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 		}
 		if !updated {
 			if s.tree == nil || !s.tree.arena.isVerifyArena {
+				if !recordedTx {
+					if tx := s.tree.activeReactiveTx(); tx != nil {
+						tx.recordNodeSub(s)
+					}
+					recordedTx = true
+				}
 				newRec.dep.depSubscribe(s)
 			}
 			s.deps = append(s.deps, newRec)
@@ -995,6 +1009,7 @@ type textFieldHostEntry struct {
 type treeStore struct {
 	app                      *App
 	win                      *Window
+	pipeline                 *framePipeline
 	arena                    nodeArena
 	layout                   *layout.Tree
 	root                     NodeID
@@ -1002,8 +1017,12 @@ type treeStore struct {
 	globalKeys               map[scopedGlobalKey]NodeID
 	overlays                 []NodeID
 	overlayPlacedOrder       []NodeID
-	overlayHostCount         int
-	virtualScrollCount       int
+	overlayHostIDs           []NodeID
+	virtualScrollIDs         []NodeID
+	pendingCommitEffects     []*effectNode
+	frameCandidateEffects    []*effectNode
+	drainingCommitEffects    bool
+	reactiveTx               frameReactiveTx
 	nextOverlayOpenSeq       uint64
 	activeModalID            NodeID
 	refs                     map[*Ref]NodeID
@@ -1514,6 +1533,9 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 	n.dirty |= dirtySummary | dirtyPaint
 	bubble := subDirtySummary | subDirtyPaint
 	if n.kind == kindVirtualScroll {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty |= vsDirtyStyleLayout
+		}
 		n.dirty |= dirtyPostLayout
 		bubble |= subDirtyPostLayout
 	}
@@ -1537,6 +1559,11 @@ func (t *treeStore) markScrollOffsetDirty(n *RenderNode) {
 				ov.ovDirty |= toOverlayDirtyFlags(bubble)
 			}
 			bubble = subDirtyOverlay
+		}
+		if p.kind == kindVirtualScroll && bubble&subDirtyPostLayout != 0 {
+			if vc := p.virtualCold(); vc != nil {
+				vc.vsDirty |= vsDirtyStyleLayout
+			}
 		}
 		missing := bubble &^ p.dirty
 		if missing == 0 {
@@ -1581,6 +1608,11 @@ func (t *treeStore) markDirty(n *RenderNode, flags dirtyFlags) {
 		}
 	} else {
 		n.dirty |= flags
+		if n.kind == kindVirtualScroll && flags&(dirtyPostLayout|subDirtyPostLayout) != 0 {
+			if vc := n.virtualCold(); vc != nil && vc.vsDirty == 0 {
+				vc.vsDirty |= vsDirtyStyleLayout
+			}
+		}
 		bubble = subDirtyBubbleMask(flags)
 	}
 	if bubble == 0 {
@@ -1650,9 +1682,26 @@ func subDirtyBubbleMask(flags dirtyFlags) dirtyFlags {
 func absorbVirtualScrollBubble(host *RenderNode, srcFlags, bubble, absorbedMask dirtyFlags) dirtyFlags {
 	absorbed := bubble & absorbedMask
 	if absorbed == 0 {
+		if bubble&subDirtyPostLayout != 0 {
+			if vc := host.virtualCold(); vc != nil {
+				vc.vsDirty |= vsDirtyStyleLayout
+			}
+		}
 		return bubble
 	}
 	kept := bubble &^ absorbedMask
+	var vsMask virtualDirtyFlags
+	if absorbed&subDirtyReconcile != 0 || srcFlags&(dirtyReconcile|subDirtyReconcile) != 0 {
+		vsMask |= vsDirtyBuild
+	}
+	if absorbed&(subDirtyStyle|subDirtyLayout) != 0 || bubble&subDirtyPostLayout != 0 {
+		vsMask |= vsDirtyStyleLayout
+	}
+	if vsMask != 0 {
+		if vc := host.virtualCold(); vc != nil {
+			vc.vsDirty |= vsMask
+		}
+	}
 	if absorbed&(subDirtyStyle|subDirtyLayout) != 0 || srcFlags&dirtyReconcile != 0 {
 		host.dirty |= dirtyPostLayout
 	}
@@ -1700,7 +1749,11 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 		}
 		if target := t.arena.resolve(s.nodeID); target != nil && isDescendantOrSelf(target, ancestor) {
 			s.state = computedDirty
-			t.markDirty(target, subtreeSubscriberDirtyFlag(s.kind))
+			if s.kind == subVirtualRow {
+				t.markVirtualRowSubDirty(target, true)
+			} else {
+				t.markDirty(target, subtreeSubscriberDirtyFlag(s.kind))
+			}
 		}
 	case *effectNode:
 		if s == nil || !s.activated || s.disposed || s.running {
@@ -2184,11 +2237,11 @@ func markNodeDead(t *treeStore, n *RenderNode) {
 		n.layoutID = invalidLayoutID
 	}
 	if n.kind == kindOverlay {
-		t.overlayHostCount--
+		t.removeOverlayHostID(n.id)
 		t.removeOverlayID(n.id)
 	}
 	if n.kind == kindVirtualScroll {
-		t.virtualScrollCount--
+		t.removeVirtualScrollID(n.id)
 	}
 	if n.kind == kindEditableText {
 		t.editableNodeCount--

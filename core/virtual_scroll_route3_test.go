@@ -1371,7 +1371,7 @@ func TestVirtualScrollRoute3DeepCmdAppliedAndDepth18Settle(t *testing.T) {
 		d17Node.ensureScrollCold()
 		d17Node.ensureVirtualCold()
 		d16Node.children = append(d16Node.children, d17Node)
-		tr.virtualScrollCount++
+		tr.virtualScrollIDs = append(tr.virtualScrollIDs, d17Node.id)
 		d16Node.dirty &^= dirtyPostLayout
 		tr.markDirty(d17Node, dirtyPostLayout)
 		if d16Node.dirty&subDirtyPostLayout == 0 {
@@ -2160,7 +2160,7 @@ func TestVirtualScrollPrepB38aSeams(t *testing.T) {
 func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 	t.Run("p1_1d_last_overlay_vs_escape_clears_ov_dirty_post_layout", func(t *testing.T) {
 		// Case D: Last VirtualScroll inside an Overlay escapes into an in-overlay ErrorBoundary ->
-		// virtualScrollCount drops to 0 and clearStalePostLayoutDirtyWhenEmpty clears ovDirtyPostLayout!
+		// len(virtualScrollIDs) drops to 0 and clearStalePostLayoutDirtyWhenEmpty clears ovDirtyPostLayout!
 		sharedRefD := NewRef()
 		escapeD := NewState(false)
 		var ovEBErr error

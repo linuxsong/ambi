@@ -192,7 +192,7 @@ func clearPostLayoutDirtyRecursiveInLayer(n *RenderNode) {
 	if isStoppedLayerNode(n) {
 		return
 	}
-	n.dirty &^= dirtyPostLayout | subDirtyPostLayout
+	clearVirtualScrollPostLayoutBits(n, dirtyPostLayout|subDirtyPostLayout)
 	for _, ch := range n.children {
 		clearPostLayoutDirtyRecursiveInLayer(ch)
 	}

@@ -337,6 +337,7 @@ type presentRestartState struct {
 	vpChangedEver          bool
 	overlayOrderPublished  bool
 	skipPaint              bool
+	ponrReached            bool
 	publishStage           framePublishStage
 	emptyRootStaged        bool
 	width                  float32
@@ -634,18 +635,20 @@ func (p *framePipeline) commitStagedFinalFrameState(_ *RenderNode, st *presentRe
 // runPresentStagesWithRestart is a thin wrapper over the shared staged + PONR
 // commit core used by Oracle verification and white-box tests.
 func (p *framePipeline) runPresentStagesWithRestart(st *presentRestartState) *RenderNode {
-	normalReturn := false
+	if st != nil {
+		st.ponrReached = false
+	}
 	defer func() {
-		if !normalReturn {
+		if st == nil || !st.ponrReached {
 			p.unwindPresentFailure(st)
 		}
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
+	p.tree.beginFrameReactiveTx()
 	root := p.runPresentStagesStaged(st)
 	p.stageFinalFrameBindings(root, st)
 	p.commitFramePublish(root, st, false)
-	normalReturn = true
 	return root
 }
 
@@ -733,7 +736,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			(p.win != nil && !p.verifyOnly && p.win.scroll.offsetsDirty) ||
 			root.dirty&subDirtyOverlay != 0
 		if needOverlay {
-			if p.tree.overlayHostCount == 0 && len(p.tree.overlays) == 0 {
+			if len(p.tree.overlayHostIDs) == 0 && len(p.tree.overlays) == 0 {
 				clearOverlaySubDirty(root)
 				p.tree.activeModalID = 0
 				st.fastPathPanic = nil
@@ -875,11 +878,11 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 	if p.handleIndex.open && len(p.tree.overlayPlacedOrder) > 0 {
 		return false
 	}
-	hasVirtual := p.tree.virtualScrollCount > 0
+	hasVirtual := len(p.tree.virtualScrollIDs) > 0
 	if hasVirtual && st != nil && st.scrollBatch.hasUnconsumed() {
 		return false
 	}
-	if p.tree.overlayHostCount != len(p.tree.overlays) {
+	if len(p.tree.overlayHostIDs) != len(p.tree.overlays) {
 		return false
 	}
 	multiOverlay := len(p.tree.overlayPlacedOrder) > 1

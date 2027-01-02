@@ -378,6 +378,7 @@ type App struct {
 	postQueue              []func()
 	pendingEffects         []pendingReaction
 	pendingSel             []*selectorCore
+	activeReactiveTx       *frameReactiveTx
 	errLedger              errorLedger
 	onError                func(error)
 	pendingOnErrors        []error

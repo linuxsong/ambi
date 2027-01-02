@@ -505,12 +505,107 @@ func (a *Animated[T]) Set(v T) {
 	a.src.notifyChanged()
 }
 
+func (a *Animated[T]) recordAnimatedTx(app *App, prevOwnerApp *App) {
+	tx := activeTxForApp(app)
+	if tx == nil || tx.hasAnimatedKey(a) {
+		return
+	}
+	prevVer := a.src.version
+	prevCh := a.ch
+	prevTarget := a.targetRaw
+	prevFrom := a.fromRaw
+	var prevKeys []T
+	if len(a.keysRaw) > 0 {
+		prevKeys = slices.Clone(a.keysRaw)
+	}
+	prevTotalDur := a.totalDur
+	prevLoopDelay := a.loopDelay
+	prevStartEpoch := a.startEpoch
+	prevAxis := a.axis
+	prevLoop := a.loop
+	prevLoopThemeTime := a.loopThemeTime
+	prevSuppressedLoop := a.suppressedLoop
+	prevSettle := a.settle
+	prevSettleWin := a.settleWin
+	prevSettleOwner := a.settleOwner
+	prevSettleKey := a.settleKey
+	prevSettleGen := a.settleGen
+	prevSettleAt := a.settleAt
+	prevSettleFn := a.settleFn
+	prevSettleMeta := a.settleMeta
+	var prevTimerAt time.Time
+	hasPrevTimer := false
+	if prevSettleGen != 0 {
+		if w := prevSettleWin.Value(); w != nil {
+			prevTimerAt, hasPrevTimer = w.timers.peekInternalTimerAt(internalTimerAnimSettle, prevSettleKey)
+		}
+	}
+	tx.addAnimatedEntry(
+		a,
+		func() {
+			sameActiveTimer := prevSettleGen != 0 &&
+				a.settleGen == prevSettleGen &&
+				a.settleKey == prevSettleKey &&
+				a.settleWin == prevSettleWin
+			if !sameActiveTimer && a.settleGen != 0 {
+				if curW := a.settleWin.Value(); curW != nil {
+					curW.timers.cancelInternalTimer(internalTimerAnimSettle, a.settleKey)
+				}
+			}
+			a.src.ownerApp = prevOwnerApp
+			a.src.version = prevVer
+			a.ch = prevCh
+			a.targetRaw = prevTarget
+			a.fromRaw = prevFrom
+			a.keysRaw = prevKeys
+			a.totalDur = prevTotalDur
+			a.loopDelay = prevLoopDelay
+			a.startEpoch = prevStartEpoch
+			a.axis = prevAxis
+			a.loop = prevLoop
+			a.loopThemeTime = prevLoopThemeTime
+			a.suppressedLoop = prevSuppressedLoop
+			a.settle = prevSettle
+			a.settleWin = prevSettleWin
+			a.settleOwner = prevSettleOwner
+			a.settleKey = prevSettleKey
+			a.settleGen = prevSettleGen
+			a.settleAt = prevSettleAt
+			a.settleFn = prevSettleFn
+			a.settleMeta = prevSettleMeta
+			if !sameActiveTimer && prevSettleGen != 0 {
+				if w, ok := a.liveSettleWindow(); ok {
+					fireAt := prevSettleAt
+					if hasPrevTimer {
+						fireAt = prevTimerAt
+					}
+					a.settleGen = w.timers.scheduleInternalTimerWithMeta(
+						w,
+						internalTimerAnimSettle,
+						a.settleKey,
+						fireAt,
+						a.settleOwner,
+						a.settleMeta,
+						a.fireSettled,
+					)
+				} else {
+					a.settleGen = 0
+				}
+			}
+		},
+		func(pass *notifyPass) {
+			a.src.notifyRollback(pass)
+		},
+	)
+}
+
 // AnimateTo animates a toward target with timing t.
 // Calling AnimateTo declaratively with the same non-loop target is a no-op.
 func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	if a == nil {
 		return nil
 	}
+	prevOwnerApp := a.src.ownerApp
 	app, win, th, now, skip := a.checkDeclarativeWrite(cx, "Animated.AnimateTo")
 	if skip || !isValidAnimatedValue(target) {
 		return a
@@ -528,6 +623,9 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	// never resurrect a channel settled across a motion-epoch bump.
 	keyframesInFlight := len(a.keysRaw) >= 2 && a.ch.phase != animSettled && now.Before(a.ch.end) && a.startEpoch == curEpoch && motionModeAllowsAxis(mode, axis)
 	if !a.loop && !a.suppressedLoop && !keyframesInFlight && a.targetRaw == target {
+		if a.axis != axis || a.startEpoch != curEpoch || len(a.keysRaw) > 0 || prevOwnerApp != a.src.ownerApp {
+			a.recordAnimatedTx(app, prevOwnerApp)
+		}
 		a.axis = axis
 		if a.startEpoch != curEpoch || len(a.keysRaw) > 0 {
 			if a.startEpoch != curEpoch && a.settle == settlePending {
@@ -546,6 +644,7 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	curVec, dims := animatedToVec4(curVal, th)
 	toVec, _ := animatedToVec4(target, th)
 
+	a.recordAnimatedTx(app, prevOwnerApp)
 	a.cancelPendingSettle()
 	a.loop = false
 	a.loopThemeTime = false
@@ -581,6 +680,7 @@ func (a *Animated[T]) Keyframes(cx *Cx, t Timing, values ...T) *Animated[T] {
 	if a == nil || len(values) == 0 {
 		return a
 	}
+	prevOwnerApp := a.src.ownerApp
 	app, win, th, now, skip := a.checkDeclarativeWrite(cx, "Animated.Keyframes")
 	if skip {
 		return a
@@ -599,6 +699,7 @@ func (a *Animated[T]) Keyframes(cx *Cx, t Timing, values ...T) *Animated[T] {
 	curEpoch := effectiveMotionEpoch(app).versionFor(axis)
 	lastVal := values[len(values)-1]
 
+	a.recordAnimatedTx(app, prevOwnerApp)
 	a.cancelPendingSettle()
 	a.loop = false
 	a.loopThemeTime = false
@@ -647,6 +748,7 @@ func (a *Animated[T]) Loop(cx *Cx, t Timing, values ...T) *Animated[T] {
 	if a == nil || len(values) == 0 {
 		return a
 	}
+	prevOwnerApp := a.src.ownerApp
 	app, win, th, now, skip := a.checkDeclarativeWrite(cx, "Animated.Loop")
 	if skip {
 		return a
@@ -665,8 +767,12 @@ func (a *Animated[T]) Loop(cx *Cx, t Timing, values ...T) *Animated[T] {
 	// Step 1: restricted motion mode takes highest precedence.
 	if !motionModeAllowsAxis(mode, motionAxisMovement) {
 		if a.matchesStationaryLoop(curEpoch, values[0], true) {
+			if prevOwnerApp != a.src.ownerApp {
+				a.recordAnimatedTx(app, prevOwnerApp)
+			}
 			return a
 		}
+		a.recordAnimatedTx(app, prevOwnerApp)
 		a.cancelPendingSettle()
 		a.targetRaw = values[0]
 		a.fromRaw = values[0]
@@ -694,14 +800,21 @@ func (a *Animated[T]) Loop(cx *Cx, t Timing, values ...T) *Animated[T] {
 
 	// Step 3: universal sameLoop idempotency guard.
 	if sameBase && a.totalDur == dur && a.loopThemeTime == themeTime {
+		if prevOwnerApp != a.src.ownerApp {
+			a.recordAnimatedTx(app, prevOwnerApp)
+		}
 		return a
 	}
 
 	// Step 4: degenerate single-value or non-positive duration stops at values[0].
 	if len(values) == 1 || dur <= 0 {
 		if a.matchesStationaryLoop(curEpoch, values[0], false) {
+			if prevOwnerApp != a.src.ownerApp {
+				a.recordAnimatedTx(app, prevOwnerApp)
+			}
 			return a
 		}
+		a.recordAnimatedTx(app, prevOwnerApp)
 		a.cancelPendingSettle()
 		a.loop = false
 		a.loopThemeTime = false
@@ -717,6 +830,7 @@ func (a *Animated[T]) Loop(cx *Cx, t Timing, values ...T) *Animated[T] {
 		a.notifyDeclarativeChanged(app)
 		return a
 	}
+	a.recordAnimatedTx(app, prevOwnerApp)
 	a.cancelPendingSettle()
 
 	// Step 5: start loop explicitly recording ch.ease, start, and targetRaw.
@@ -781,11 +895,15 @@ func (a *Animated[T]) OnSettled(fn func(*Cx)) {
 	}
 	w, ok := a.liveSettleWindow()
 	if !ok {
+		a.recordAnimatedTx(app, a.src.ownerApp)
 		a.clearSettleTimerRefs()
 		a.settle = settleNone
 		return
 	}
 	if fn == nil {
+		if a.settleGen != 0 || a.settleFn != nil {
+			a.recordAnimatedTx(app, a.src.ownerApp)
+		}
 		if a.settleGen != 0 {
 			w.timers.cancelInternalTimer(internalTimerAnimSettle, a.settleKey)
 			a.settleGen = 0
@@ -793,6 +911,7 @@ func (a *Animated[T]) OnSettled(fn func(*Cx)) {
 		a.settleFn = nil
 		return
 	}
+	a.recordAnimatedTx(app, a.src.ownerApp)
 	if a.settleGen != 0 {
 		a.settleFn = fn
 		return

@@ -774,6 +774,14 @@ func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBou
 	return false
 }
 
+func ensureVirtualScrollSubDirtyFloor(n *RenderNode) {
+	if n != nil && n.kind == kindVirtualScroll && n.dirty&subDirtyPostLayout != 0 {
+		if vc := n.virtualCold(); vc != nil && vc.vsDirty == 0 {
+			vc.vsDirty = vsDirtyStyleLayout
+		}
+	}
+}
+
 func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
@@ -781,8 +789,15 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n.kind == kindErrorBoundary || n.dirty&dirtyPostLayout != 0 {
 		return true
 	}
-	if n.kind == kindVirtualScroll && resolveVirtualScrollRowsLogicalWork(t, n) {
-		return true
+	if n.kind == kindVirtualScroll {
+		if resolveVirtualScrollRowsLogicalWork(t, n) {
+			return true
+		}
+		if n.dirty&dirtyPostLayout == 0 {
+			if vc := n.virtualCold(); vc != nil {
+				vc.vsDirty &^= vsDirtyBuild
+			}
+		}
 	}
 	anyChildStillDirty := false
 	for _, ch := range n.children {
@@ -793,15 +808,18 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 			continue
 		}
 		if resolvePostLayoutLogicalWork(t, ch) {
+			ensureVirtualScrollSubDirtyFloor(n)
 			return true
 		}
 		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 {
 			anyChildStillDirty = true
 		}
 	}
-	if !anyChildStillDirty {
-		n.dirty &^= subDirtyPostLayout
+	if anyChildStillDirty {
+		ensureVirtualScrollSubDirtyFloor(n)
+		return false
 	}
+	clearVirtualScrollPostLayoutBits(n, subDirtyPostLayout)
 	return false
 }
 
@@ -813,13 +831,13 @@ func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool 
 	for i := range vc.mountedRows {
 		entry := vc.mountedRows[i]
 		if entry.rowSub != nil && entry.rowSub.needsRun(t.app) {
-			t.markDirty(vsNode, dirtyPostLayout)
+			t.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 			return true
 		}
 		rowNode := t.arena.resolve(entry.nodeID)
 		if rowNode != nil && rowNode.flags&flagDead == 0 && rowNode.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 			if resolveCheckOnlyDirtySubtree(t, rowNode) {
-				t.markDirty(vsNode, dirtyPostLayout)
+				t.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 				return true
 			}
 		}

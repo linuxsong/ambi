@@ -70,10 +70,10 @@ func (st *phase1State) allocNode(kind nodeKind) *RenderNode {
 	n := st.tree.arena.alloc()
 	n.kind = kind
 	if kind == kindOverlay {
-		st.tree.overlayHostCount++
+		st.tree.overlayHostIDs = append(st.tree.overlayHostIDs, n.id)
 	}
 	if kind == kindVirtualScroll {
-		st.tree.virtualScrollCount++
+		st.tree.virtualScrollIDs = append(st.tree.virtualScrollIDs, n.id)
 	}
 	if kind == kindEditableText {
 		st.tree.editableNodeCount++
@@ -349,7 +349,14 @@ func childCxForNode(parentCx *Cx, n *RenderNode) *Cx {
 	cp := *parentCx
 	if hasEnv {
 		// Re-link the outermost node scope whenever an ancestor environment may have changed.
-		c.envScopes[0].scope.parent = parentCx.env
+		if c.envScopes[0].scope.parent != parentCx.env {
+			if parentCx.tree == nil || !parentCx.tree.arena.isVerifyArena {
+				if tx := parentCx.app.activeTx(); tx != nil {
+					tx.recordEnvParent(c.envScopes[0].scope)
+				}
+			}
+			c.envScopes[0].scope.parent = parentCx.env
+		}
 		cp.env = c.envScopes[len(c.envScopes)-1].scope
 	}
 	if hasTheme {
@@ -636,7 +643,7 @@ func (t *treeStore) markRestoredSubtreeReconcileDirty(n *RenderNode) {
 		if vc := n.virtualCold(); vc != nil {
 			vc.specDirty = true
 		}
-		t.markDirty(n, dirtyPostLayout)
+		t.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 		return
 	default:
 	}
@@ -790,7 +797,7 @@ func (t *treeStore) repairGlobalKeysAfterUnwind(st *phase1State, reachable map[N
 }
 
 func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
-	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
+	if len(t.overlays) == 0 && len(t.virtualScrollIDs) == 0 {
 		t.commitTextFieldHosts(st.seenTextStates)
 		return
 	}
@@ -812,7 +819,7 @@ func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {
 }
 
 func (t *treeStore) commitPhase1Refs(st *phase1State) {
-	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
+	if len(t.overlays) == 0 && len(t.virtualScrollIDs) == 0 {
 		t.commitRefs(st.seenRefs)
 		return
 	}
@@ -843,7 +850,16 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 	baseCx := t.baseCx()
 
 	t.app.Batch(func() {
+		t.beginFrameReactiveTx()
+		ponrReached := false
+		defer func() {
+			if !ponrReached {
+				t.rollbackFrameReactiveTx()
+			}
+		}()
 		st := t.runRootPhase1(rootEl, baseCx, forceRun, nil)
+		t.commitFrameReactiveTx()
+		ponrReached = true
 		commitReconcileLifecycle(t, st, baseCx)
 		t.rebuildIDIndex()
 	})
@@ -2035,13 +2051,35 @@ func (t *treeStore) markActiveScrollbarDirtyOnIgnorePointer(n *RenderNode) {
 	}
 }
 
+func envScopesUnchanged(old []nodeEnvScope, next []envScopeSpec) bool {
+	if len(old) != len(next) {
+		return false
+	}
+	for i, spec := range next {
+		if old[i].scope.keyID != spec.keyID || !spec.equal(old[i].scope.val, spec.val) {
+			return false
+		}
+	}
+	return true
+}
+
 func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envScopeSpec) {
 	c := n.cold
 	if c == nil && len(next) == 0 {
 		return
 	}
-	old := c.envScopes
+	var old []nodeEnvScope
+	if c != nil {
+		old = c.envScopes
+	}
+	tx := t.activeReactiveTx()
 	if len(next) == 0 {
+		if len(old) == 0 {
+			return
+		}
+		if tx != nil {
+			tx.recordEnvScope(n)
+		}
 		// Detach scopes before notifying so any observer inspecting the node sees the updated chain.
 		c.envScopes = nil
 		for _, entry := range old {
@@ -2052,12 +2090,35 @@ func (t *treeStore) reconcileEnvScopes(n *RenderNode, parentCx *Cx, next []envSc
 	}
 
 	curParent := parentCx.env
+	if envScopesUnchanged(old, next) {
+		for i := range old {
+			sc := old[i].scope
+			if sc.parent != curParent {
+				if tx != nil {
+					tx.recordEnvParent(sc)
+				}
+				sc.parent = curParent
+			}
+			old[i].equal = next[i].equal
+			curParent = sc
+		}
+		return
+	}
+
+	if tx != nil {
+		tx.recordEnvScope(n)
+	}
 	out := make([]nodeEnvScope, len(next))
 	var removed []*sourceCore
 	for i, spec := range next {
 		if i < len(old) && old[i].scope.keyID == spec.keyID {
 			sc := old[i].scope
-			sc.parent = curParent
+			if sc.parent != curParent {
+				if tx != nil {
+					tx.recordEnvParent(sc)
+				}
+				sc.parent = curParent
+			}
 			if !spec.equal(sc.val, spec.val) {
 				sc.val = spec.val
 				sc.dep.notifyChanged()
@@ -2102,9 +2163,13 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 	if c == nil && nextTheme == nil {
 		return
 	}
+	tx := t.activeReactiveTx()
 	if nextTheme == nil {
 		if c.theme == nil || c.theme.override == nil {
 			return
+		}
+		if tx != nil {
+			tx.recordThemeScope(n)
 		}
 		t.recordThemeShellTx(n)
 		oldDep := c.theme.dep
@@ -2123,6 +2188,9 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 	}
 	norm := normalizeTheme(nextTheme)
 	if c.theme == nil {
+		if tx != nil {
+			tx.recordThemeScope(n)
+		}
 		t.recordThemeShellTx(n)
 		c.theme = &themeScopeCold{
 			override: norm,
@@ -2136,6 +2204,9 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 		return
 	}
 	if c.theme.override == nil {
+		if tx != nil {
+			tx.recordThemeScope(n)
+		}
 		t.recordThemeShellTx(n)
 		c.theme.override = norm
 		c.theme.dep = &sourceCore{ownerApp: t.app}
@@ -2147,6 +2218,9 @@ func (t *treeStore) reconcileThemeScope(n *RenderNode, parentCx *Cx, nextTheme *
 		return
 	}
 	if *c.theme.override != *norm {
+		if tx != nil {
+			tx.recordThemeScope(n)
+		}
 		t.recordThemeShellTx(n)
 		c.theme.override = norm
 		if c.theme.dep != nil {
@@ -2558,15 +2632,15 @@ func (t *treeStore) reconcileVirtualScroll(st *phase1State, elem *VirtualScrollE
 	vc.rawAxisInvalid = rawAxisInvalid
 	vc.specDirty = true
 
-	dirty := dirtyPostLayout
+	var extraDirty dirtyFlags
 	if created {
-		dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+		extraDirty = dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
 	} else if axisChanged {
-		dirty |= dirtyStyle | dirtyLayout | dirtyPaint | dirtySummary
+		extraDirty = dirtyStyle | dirtyLayout | dirtyPaint | dirtySummary
 	} else if visChanged {
-		dirty |= dirtyPaint
+		extraDirty = dirtyPaint
 	}
-	t.markDirty(node, dirty)
+	t.markVirtualScrollDirty(node, extraDirty, vsDirtyBuild)
 	t.syncNodeStyle(node, elem.style, elem.paint, nodePrevText, nodePrevTheme)
 	node.dirty &^= dirtyReconcile | subDirtyReconcile
 	return node

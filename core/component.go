@@ -70,19 +70,48 @@ func (ic *InitContext) registerScopeResource(r scopedLifecycle) {
 	ic.resources = append(ic.resources, r)
 }
 
+type effectQueueKind uint8
+
+const (
+	effQueueNone effectQueueKind = iota
+	effQueueApp
+	effQueueTreeCommit
+	effQueueFrameCandidate
+)
+
 type effectNode struct {
-	app        *App
-	scope      Scope
-	env        *envScope
-	fn         func(cx *Cx) (cleanup func())
-	cleanup    func()
-	deps       []depRecord
-	state      computedState
-	readsScope bool
-	activated  bool
-	queued     bool
-	running    bool
-	disposed   bool
+	app               *App
+	scope             Scope
+	env               *envScope
+	fn                func(cx *Cx) (cleanup func())
+	cleanup           func()
+	deps              []depRecord
+	state             computedState
+	readsScope        bool
+	activated         bool
+	queueKind         effectQueueKind
+	running           bool
+	disposed          bool
+	preFrameState     computedState
+	deferToNextCommit bool
+}
+
+func (n *effectNode) ownerTree() *treeStore {
+	if n == nil {
+		return nil
+	}
+	if slot, ok := n.scope.(*componentSlot); ok && slot != nil {
+		return slot.ownerTree
+	}
+	return nil
+}
+
+func (n *effectNode) isEligibleForInvalidation() bool {
+	return n != nil && n.activated && !n.disposed && !n.running
+}
+
+func (n *effectNode) isLiveInQueue(kind effectQueueKind) bool {
+	return n != nil && !n.disposed && n.queueKind == kind
 }
 
 func (n *effectNode) activate(cx *Cx) {
@@ -98,7 +127,9 @@ func (n *effectNode) activate(cx *Cx) {
 	}
 	n.activated = true
 	n.state = computedDirty
-	n.queued = false
+	n.queueKind = effQueueNone
+	n.preFrameState = computedClean
+	n.deferToNextCommit = false
 	n.runIfDirty(cx)
 }
 
@@ -113,7 +144,9 @@ func (n *effectNode) dispose() {
 		return
 	}
 	n.disposed = true
-	n.queued = false
+	n.queueKind = effQueueNone
+	n.preFrameState = computedClean
+	n.deferToNextCommit = false
 	n.state = computedClean
 	n.clearDeps()
 	if slot, ok := n.scope.(*componentSlot); ok {
@@ -164,9 +197,17 @@ func (n *effectNode) reactionApp() *App { return n.app }
 
 func (n *effectNode) reactionDisposed() bool { return n.disposed }
 
-func (n *effectNode) reactionQueued() bool { return n.queued }
+func (n *effectNode) reactionQueued() bool { return n.queueKind != effQueueNone }
 
-func (n *effectNode) setReactionQueued(q bool) { n.queued = q }
+func (n *effectNode) setReactionQueued(q bool) {
+	if q {
+		if n.queueKind == effQueueNone {
+			n.queueKind = effQueueApp
+		}
+	} else if n.queueKind == effQueueApp {
+		n.queueKind = effQueueNone
+	}
+}
 
 func (n *effectNode) markDirtyOrCheck(dirty bool) {
 	if dirty {
@@ -185,6 +226,12 @@ func (n *effectNode) markCheckIfClean() {
 func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 	if n.disposed || n.running {
 		return
+	}
+	if pass != nil && pass.unwindRollback {
+		return
+	}
+	if tx := n.app.activeTx(); tx != nil {
+		tx.recordEffectState(n)
 	}
 	pass.addReaction(n, dirty)
 }
@@ -528,12 +575,33 @@ func (p *propsSlot[P]) Peek() P {
 	return p.value
 }
 
+func (p *propsSlot[P]) recordPropsTx(tx *frameReactiveTx) {
+	if tx.hasPropsKey(p) {
+		return
+	}
+	prevVal := p.value
+	prevVer := p.src.version
+	tx.addPropsEntry(
+		p,
+		func() {
+			p.value = prevVal
+			p.src.version = prevVer
+		},
+		func(pass *notifyPass) {
+			p.src.notifyRollback(pass)
+		},
+	)
+}
+
 func (p *propsSlot[P]) updateInReconcile(next P) bool {
 	if p == nil {
 		return false
 	}
 	if equalAnyWithKind(p.cmp, p.value, next) {
 		return false
+	}
+	if tx := activeTxForApp(p.src.ownerApp); tx != nil {
+		p.recordPropsTx(tx)
 	}
 	p.value = next
 	p.src.notifyChanged()

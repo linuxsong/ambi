@@ -240,7 +240,7 @@ func (p *framePipeline) cacheVirtualScrollInheritedStyle(
 		vc.pendingInhMask |= childInh | diffMask
 	}
 	if ctxChanged || childInh != 0 || hadSubDirty || forceAll {
-		p.tree.markDirty(n, dirtyPostLayout)
+		p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 	}
 }
 

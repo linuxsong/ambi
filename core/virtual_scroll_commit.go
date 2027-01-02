@@ -296,7 +296,7 @@ func (p *framePipeline) commitEmptyVirtualScrollContainer(
 		true,
 		scrollChanged,
 	)
-	vsNode.dirty &^= dirtyPostLayout
+	clearVirtualScrollSelfDirty(p.tree, vsNode)
 	if unmountedAny || topoChanged {
 		p.handleIndex.openFrame()
 	}
@@ -485,7 +485,7 @@ func (p *framePipeline) runVirtualScrollStep2(
 			clearOverlaySubtreeLayoutDirty(rowNode)
 		}
 	}
-	vsNode.dirty &^= dirtyPostLayout
+	clearVirtualScrollSelfDirty(p.tree, vsNode)
 	if step2Changed || placedAny {
 		if st != nil {
 			st.hadPostLayoutReconcile = true
@@ -928,7 +928,7 @@ func (p *framePipeline) resetFailedVirtualScrollContainer(
 		vsNode.children = vsNode.children[:0]
 	}
 	if vsNode != nil {
-		p.tree.markDirty(vsNode, dirtyPostLayout)
+		p.tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 	}
 }
 
@@ -1272,7 +1272,7 @@ func (p *framePipeline) revertPendingPostLayoutDiagnostics() {
 		if vc := n.virtualCold(); vc != nil {
 			vc.diagSig = e.prev
 		}
-		p.tree.markDirty(n, dirtyPostLayout)
+		p.tree.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 	}
 	sc.pendingDiagSigUndo = shrinkOrClearSlice(sc.pendingDiagSigUndo)
 	sc.pendingDiagErrors = shrinkOrClearSlice(sc.pendingDiagErrors)

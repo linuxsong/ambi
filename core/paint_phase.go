@@ -140,7 +140,7 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 		}
 		fonts = fs
 	}
-	return &framePipeline{
+	p := &framePipeline{
 		tree:   tree,
 		fonts:  fonts,
 		render: newRenderBridge(),
@@ -149,6 +149,8 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 			nextDrawableAxes: make(map[NodeID]uint8),
 		},
 	}
+	tree.pipeline = p
+	return p
 }
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -318,7 +320,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	normalReturn := false
 	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
@@ -334,7 +335,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
+		if !presentSt.ponrReached {
 			p.unwindPresentFailure(&presentSt)
 			return
 		}
@@ -345,6 +346,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
+	p.tree.beginFrameReactiveTx()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -386,7 +388,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	prevSem, semSaved = p.beginFrameSemantics(gen)
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
-	normalReturn = true
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {
@@ -1674,7 +1675,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	hadHandles := subtreeHasAnyHandle(n.children)
 	// Overlays, VirtualScroll rows, PinnedRows, queued scroll commands and
 	// ActiveDescendant focus rings resolve handles before Paint, so a handle change needs another pass.
-	hasHandleConsumers := tx != nil && (p.tree.overlayHostCount > 0 || p.tree.virtualScrollCount > 0 ||
+	hasHandleConsumers := tx != nil && (len(p.tree.overlayHostIDs) > 0 || len(p.tree.virtualScrollIDs) > 0 ||
 		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed() || tx.resolvedFocusRing.watchesHandles)
 	if hadDeferredHost || (hasHandleConsumers && hadHandles) {
 		p.overlayUnmountedInPaint = true

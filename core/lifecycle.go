@@ -599,7 +599,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		defer func() { p.oracle = nil }()
 	}
 
-	normalReturn := false
 	hiddenDismissEnqueued := false
 	hadPendingBindingsSync := p.pendingBindingsSync
 	presentSt := presentRestartState{
@@ -613,7 +612,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
+		if !presentSt.ponrReached {
 			p.unwindPresentFailure(&presentSt)
 			return
 		}
@@ -624,6 +623,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
+	p.tree.beginFrameReactiveTx()
 	root := p.tree.rootNode()
 	if p.tree.rootSub.needsRun(app) || (root != nil && root.dirty&(dirtyReconcile|subDirtyReconcile) != 0) {
 		if !p.verifyOnly && p.win != nil {
@@ -660,7 +660,6 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 	}
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
-	normalReturn = true
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {

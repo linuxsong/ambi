@@ -1723,7 +1723,7 @@ func clearPrunedSemanticsDirty(b *semBuilder, n *RenderNode, reason semPruneReas
 		}
 		return
 	}
-	if !b.nodeSelfDirty(n) && !b.nodeSubDirty(n) && b.lookupCache(n.id) == nil && (reason != semPruneHidden || b.tree.overlayHostCount == 0) {
+	if !b.nodeSelfDirty(n) && !b.nodeSubDirty(n) && b.lookupCache(n.id) == nil && (reason != semPruneHidden || len(b.tree.overlayHostIDs) == 0) {
 		return
 	}
 	b.recordClearedNode(n)

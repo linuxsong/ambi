@@ -1175,6 +1175,9 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	tree.commitScrollControllers(nil)
 	unboundNotify = tree.unbindOverflowStatesForClose()
 	tree.clearOverlays()
+	tree.clearEffectsOnClose()
+	tree.overlayHostIDs = nil
+	tree.virtualScrollIDs = nil
 	pipe.drainArenaPendingFree()
 	tree.rootSub.clearDeps()
 	tree.root = 0

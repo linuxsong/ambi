@@ -627,25 +627,24 @@ func validateSurfaceCapsCompatibility(
 	return validateSurfaceNonColorCaps(q, usage, alpha)
 }
 
-func (d *Device) handleNonColorCapsMismatchLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, reason string) error {
-	sameShape := s.configured &&
+func (s *surfaceRes) sameConfigShape(cfg webgpu.SurfaceConfiguration) bool {
+	return s.configured &&
 		cfg.Format == s.cfgFormat &&
 		cfg.ColorSpace == s.cfgColorSpace &&
 		cfg.Usage == s.cfgUsage &&
 		cfg.AlphaMode == s.cfgAlpha
-	if sameShape {
-		// Reconfiguring with the same (format, colorSpace, usage, alpha) shape
-		// (for example deferred reconfigurePending in gpu.Surface) degrades only
-		// this surface to surfaceLost on capability loss instead of faulting the whole device.
-		d.retireActiveBundleLocked(s)
-		if d.unusableLocked() {
-			return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
-		}
-		s.state = surfaceLost
-		return nil
+}
+
+func (d *Device) degradeSameShapeSurfaceLostLocked(s *surfaceRes) error {
+	// Reconfiguring with the same (format, colorSpace, usage, alpha) shape
+	// (for example deferred reconfigurePending in gpu.Surface) degrades only
+	// this surface to surfaceLost on capability loss instead of faulting the whole device.
+	d.retireActiveBundleLocked(s)
+	if d.unusableLocked() {
+		return webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
-	d.failValidation("ConfigureSurface %s", reason)
-	return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+	s.state = surfaceLost
+	return nil
 }
 
 // ConfigureSurface delegates to ConfigureSurfaceColor, discarding recoverable
@@ -664,38 +663,60 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	s, err := d.configureSurfaceColorLocked(surface, cfg)
+	if d.DeviceLost() {
+		if s != nil {
+			d.retireActiveBundleLocked(s)
+			if s.state != surfaceLost {
+				s.state = surfaceNeedRecreate
+			}
+		}
+		return webgpu.ForceStage(webgpu.StageDeviceLost, d.unusableSurfaceErr())
+	}
+	return err
+}
+
+func (d *Device) configureSurfaceColorLocked(surface webgpu.Surface, cfg webgpu.SurfaceConfiguration) (*surfaceRes, error) {
 	if d.unusableLocked() {
-		return webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
+		return nil, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	s, ok := lookup[*surfaceRes](d, uint64(surface), "ConfigureSurface")
 	if !ok {
-		return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+		return nil, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	if s.state == surfaceLost {
-		return nil
+		return s, nil
 	}
 	if !d.validateSurfaceHardConfigLocked(cfg) {
-		return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	vkFmt, vkCS, rejErr := d.resolveSurfaceColorPairLocked(s, cfg)
 	if rejErr != nil {
-		return rejErr
+		return s, rejErr
 	}
 	q, res, err := d.querySurfaceCapsLocked(s)
 	if err != nil {
 		d.handleSurfaceQueryResultLocked(s, "ConfigureSurface(caps)", res)
 		if res == vkErrorSurfaceLostKHR {
-			return webgpu.WrapStage(webgpu.StageSurface, err)
+			return s, webgpu.WrapStage(webgpu.StageSurface, err)
 		}
-		return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
+	sameShape := s.sameConfigShape(cfg)
 	if !surfaceFormatSupportsPair(q.formats, cfg.Format, vkCS) {
-		return fmt.Errorf("%w: vulkannative: surface does not support format %v with color space %v",
+		if sameShape {
+			return s, d.degradeSameShapeSurfaceLostLocked(s)
+		}
+		return s, fmt.Errorf("%w: vulkannative: surface does not support format %v with color space %v",
 			webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
 	}
 	compAlpha, reason, compatOK := validateSurfaceNonColorCaps(q, cfg.Usage, cfg.AlphaMode)
 	if !compatOK {
-		return d.handleNonColorCapsMismatchLocked(s, cfg, reason)
+		if sameShape {
+			return s, d.degradeSameShapeSurfaceLostLocked(s)
+		}
+		d.failValidation("ConfigureSurface %s", reason)
+		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 
 	hadPrev := s.configured
@@ -704,7 +725,7 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 
 	d.retireActiveBundleLocked(s)
 	if d.unusableLocked() {
-		return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	s.applyConfigSnapshot(surfaceConfigSnapshot{
 		width:      cfg.Width,
@@ -718,9 +739,9 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 	actualW, actualH, extentState := resolveSurfaceExtent(q.caps, cfg.Width, cfg.Height)
 	if extentState != surfaceReady {
 		s.state = extentState
-		return nil
+		return s, nil
 	}
-	return d.installConfiguredBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, cfg, compAlpha, hadPrev, switching, prevCfg)
+	return s, d.installConfiguredBundleLocked(s, q.caps, actualW, actualH, vkFmt, vkCS, cfg, compAlpha, hadPrev, switching, prevCfg)
 }
 
 func (d *Device) installConfiguredBundleLocked(
@@ -745,19 +766,10 @@ func (d *Device) installConfiguredBundleLocked(
 		if s.state != surfaceLost {
 			s.state = surfaceNeedRecreate
 		}
-		return webgpu.WrapStage(webgpu.StageDeviceLost, d.Fault())
+		return webgpu.ForceStage(webgpu.StageDeviceLost, d.unusableSurfaceErr())
 	}
 	if switching {
 		return d.rollbackSurfaceConfigLocked(s, prevCfg, res, err)
-	}
-	if !hadPrev && cfg.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
-		s.configured = false
-		if res == vkErrorSurfaceLostKHR {
-			s.state = surfaceLost
-		} else {
-			s.state = surfaceUnconfigured
-		}
-		return fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, err)
 	}
 	switch res {
 	case vkErrorSurfaceLostKHR:
@@ -767,11 +779,16 @@ func (d *Device) installConfiguredBundleLocked(
 		s.state = surfaceNeedRecreate
 		return nil
 	default:
+		if !hadPrev && cfg.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
+			s.configured = false
+			s.state = surfaceUnconfigured
+			return fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, err)
+		}
 		if s.state != surfaceLost {
 			s.state = surfaceNeedRecreate
 		}
 		d.recordVKResult("vkCreateSwapchainKHR", res)
-		return webgpu.WrapStage(webgpu.StageSurface, d.Fault())
+		return webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 }
 
@@ -782,15 +799,19 @@ func (d *Device) rollbackSurfaceConfigLocked(
 	failErr error,
 ) error {
 	s.applyConfigSnapshot(prevCfg)
+	if failRes == vkErrorSurfaceLostKHR {
+		s.state = surfaceLost
+		return fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRecoveryFailed, failErr)
+	}
 	q, qRes, qErr := d.querySurfaceCapsLocked(s)
 	if qErr != nil {
 		if qRes == vkErrorDeviceLost || d.DeviceLost() {
 			if !d.DeviceLost() {
 				d.recordDeviceLost(fmt.Errorf("vulkannative: ConfigureSurface(restore caps): VkResult %d", qRes))
 			}
-			return webgpu.WrapStage(webgpu.StageDeviceLost, d.Fault())
+			return webgpu.ForceStage(webgpu.StageDeviceLost, d.unusableSurfaceErr())
 		}
-		if failRes == vkErrorSurfaceLostKHR || qRes == vkErrorSurfaceLostKHR {
+		if qRes == vkErrorSurfaceLostKHR {
 			s.state = surfaceLost
 		} else {
 			s.state = surfaceNeedRecreate
@@ -803,9 +824,7 @@ func (d *Device) rollbackSurfaceConfigLocked(
 	compAlpha, reason, compatOK := validateSurfaceCapsCompatibility(q, prevCfg.format, prevVKCS, prevCfg.usage, prevCfg.alpha)
 	prevW, prevH, extentState := resolveSurfaceExtent(q.caps, prevCfg.width, prevCfg.height)
 	if !fmtOK || !csOK || !compatOK || extentState != surfaceReady {
-		if failRes == vkErrorSurfaceLostKHR {
-			s.state = surfaceLost
-		} else if extentState == surfaceMinimized {
+		if extentState == surfaceMinimized {
 			s.state = surfaceMinimized
 		} else {
 			s.state = surfaceNeedRecreate
@@ -831,9 +850,9 @@ func (d *Device) rollbackSurfaceConfigLocked(
 		if s.state != surfaceLost {
 			s.state = surfaceNeedRecreate
 		}
-		return webgpu.WrapStage(webgpu.StageDeviceLost, d.Fault())
+		return webgpu.ForceStage(webgpu.StageDeviceLost, d.unusableSurfaceErr())
 	}
-	if failRes == vkErrorSurfaceLostKHR || restoreRes == vkErrorSurfaceLostKHR {
+	if restoreRes == vkErrorSurfaceLostKHR {
 		s.state = surfaceLost
 	} else {
 		s.state = surfaceNeedRecreate

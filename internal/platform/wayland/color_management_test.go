@@ -7,6 +7,12 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+var ciePrimariesSRGB = cieTriangle{
+	{0.64, 0.33},
+	{0.30, 0.60},
+	{0.15, 0.06},
+}
+
 func scalePrimaries(t cieTriangle) wlColorPrimaries {
 	return wlColorPrimaries{
 		rx:    int32(math.Round(t[0].x * ciePrimariesScale)),

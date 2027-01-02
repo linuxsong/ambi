@@ -494,6 +494,453 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 			})
 		}
 	})
+
+	t.Run("same_shape_format_revocation_degrades_to_surface_lost", func(t *testing.T) {
+		cases := []struct {
+			name         string
+			colorSpace   webgpu.SurfaceColorSpace
+			preState     surfaceState
+			revokeFormat func(*fakeVulkanState)
+		}{
+			{
+				name:       "display_p3_ready",
+				colorSpace: webgpu.SurfaceColorSpaceDisplayP3,
+				preState:   surfaceReady,
+				revokeFormat: func(f *fakeVulkanState) {
+					f.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					}
+				},
+			},
+			{
+				name:       "srgb_ready",
+				colorSpace: webgpu.SurfaceColorSpaceSRGB,
+				preState:   surfaceReady,
+				revokeFormat: func(f *fakeVulkanState) {
+					f.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					}
+				},
+			},
+			{
+				name:       "display_p3_need_recreate_without_bundle",
+				colorSpace: webgpu.SurfaceColorSpaceDisplayP3,
+				preState:   surfaceNeedRecreate,
+				revokeFormat: func(f *fakeVulkanState) {
+					f.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					}
+				},
+			},
+			{
+				name:       "srgb_minimized_without_bundle",
+				colorSpace: webgpu.SurfaceColorSpaceSRGB,
+				preState:   surfaceMinimized,
+				revokeFormat: func(f *fakeVulkanState) {
+					f.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					}
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandP3Vulkan()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+
+				cfg := webgpu.SurfaceConfiguration{
+					Format:     webgpu.TextureFormatBGRA8Unorm,
+					Usage:      webgpu.TextureUsageRenderAttachment,
+					Width:      64,
+					Height:     48,
+					AlphaMode:  webgpu.AlphaModeOpaque,
+					ColorSpace: tc.colorSpace,
+				}
+				switch tc.preState {
+				case surfaceNeedRecreate:
+					fake.surfaceCaps.currentExtent = vkExtent2D{width: 32, height: 32}
+				case surfaceMinimized:
+					fake.surfaceCaps.currentExtent = vkExtent2D{width: 0, height: 0}
+				}
+				if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+					t.Fatalf("seed configure failed: %v", err)
+				}
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+				if s.state != tc.preState {
+					t.Fatalf("pre-state = %d, want %d", s.state, tc.preState)
+				}
+				hadBundle := s.activeBundle != nil
+				if (tc.preState == surfaceReady) != hadBundle {
+					t.Fatalf("pre-state bundle mismatch: state=%d bundle=%v", s.state, s.activeBundle)
+				}
+
+				fake.surfaceCaps.currentExtent = vkExtent2D{width: vkExtentSpecialValue, height: vkExtentSpecialValue}
+				tc.revokeFormat(fake)
+				destroyBefore := fake.destroySwapchainCalls
+				cfg.Width = 96
+				cfg.Height = 72
+				if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+					t.Fatalf("same-shape revoked format err = %v, want nil", err)
+				}
+				if dev.Fault() != nil || dev.DeviceLost() || s.state != surfaceLost || s.activeBundle != nil {
+					t.Fatalf("same-shape revoked format state mismatch: fault=%v lost=%v state=%d bundle=%v",
+						dev.Fault(), dev.DeviceLost(), s.state, s.activeBundle)
+				}
+				if hadBundle && fake.destroySwapchainCalls != destroyBefore+1 {
+					t.Fatalf("same-shape degradation did not retire active swapchain: destroys=%d, want %d",
+						fake.destroySwapchainCalls, destroyBefore+1)
+				}
+			})
+		}
+
+		// Verify retire failure during same-shape degradation propagates unusable surface error.
+		t.Run("retire_fault_propagates_surface_error", func(t *testing.T) {
+			fake := newFakeWaylandP3Vulkan()
+			dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dev.Close()
+			surf, err := dev.CreateSurface(testWaylandTarget())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dev.ReleaseSurface(surf)
+			cfg := webgpu.SurfaceConfiguration{
+				Format:     webgpu.TextureFormatBGRA8Unorm,
+				Usage:      webgpu.TextureUsageRenderAttachment,
+				Width:      64,
+				Height:     48,
+				AlphaMode:  webgpu.AlphaModeOpaque,
+				ColorSpace: webgpu.SurfaceColorSpaceDisplayP3,
+			}
+			if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+				t.Fatal(err)
+			}
+			fake.surfaceFormats = []vkSurfaceFormatKHR{
+				{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+			}
+			fake.failQueueWaitIdle = vkErrorOutOfDeviceMemory
+			err = dev.ConfigureSurfaceColor(surf, cfg)
+			fake.failQueueWaitIdle = vkSuccess
+			if err == nil || dev.Fault() == nil {
+				t.Fatalf("retire fault = (%v, fault=%v), want surface fault error", err, dev.Fault())
+			}
+		})
+	})
+
+	t.Run("initial_display_p3_transient_surface_errors_match_srgb", func(t *testing.T) {
+		p3Cfg := webgpu.SurfaceConfiguration{
+			Format:     webgpu.TextureFormatBGRA8Unorm,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     48,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: webgpu.SurfaceColorSpaceDisplayP3,
+		}
+
+		cases := []struct {
+			name           string
+			createRes      int32
+			wantRejected   bool
+			wantConfigured bool
+			wantState      surfaceState
+		}{
+			{
+				name:           "surface_lost_returns_nil",
+				createRes:      vkErrorSurfaceLostKHR,
+				wantRejected:   false,
+				wantConfigured: true,
+				wantState:      surfaceLost,
+			},
+			{
+				name:           "out_of_date_returns_nil_and_recovers",
+				createRes:      vkErrorOutOfDateKHR,
+				wantRejected:   false,
+				wantConfigured: true,
+				wantState:      surfaceNeedRecreate,
+			},
+			{
+				name:           "other_error_rejects_and_unconfigures",
+				createRes:      vkErrorOutOfDeviceMemory,
+				wantRejected:   true,
+				wantConfigured: false,
+				wantState:      surfaceUnconfigured,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandP3Vulkan()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+
+				fake.createSwapchainHook = func() int32 { return tc.createRes }
+				err = dev.ConfigureSurfaceColor(surf, p3Cfg)
+				fake.createSwapchainHook = nil
+
+				if tc.wantRejected {
+					if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+						t.Fatalf("err = %v, want ErrSurfaceConfigRejected", err)
+					}
+				} else if err != nil {
+					t.Fatalf("err = %v, want nil", err)
+				}
+				if dev.Fault() != nil || dev.DeviceLost() || s.configured != tc.wantConfigured || s.state != tc.wantState || s.activeBundle != nil {
+					t.Fatalf("state mismatch: fault=%v lost=%v configured=%v state=%d bundle=%v",
+						dev.Fault(), dev.DeviceLost(), s.configured, s.state, s.activeBundle)
+				}
+
+				if tc.createRes == vkErrorOutOfDateKHR {
+					tex, st := dev.CurrentTexture(surf)
+					if tex == 0 || st != webgpu.SurfaceStatusOptimal || s.activeBundle == nil ||
+						s.activeBundle.colorSpace != webgpu.SurfaceColorSpaceDisplayP3 {
+						t.Fatalf("post-OUT_OF_DATE recovery failed: tex=%d st=%d bundle=%+v", tex, st, s.activeBundle)
+					}
+					dev.ReleaseTexture(tex)
+				}
+			})
+		}
+	})
+
+	t.Run("rollback_short_circuits_on_surface_lost_without_caps_requery", func(t *testing.T) {
+		fake := newFakeWaylandP3Vulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+
+		srgbCfg := webgpu.SurfaceConfiguration{
+			Format:     webgpu.TextureFormatBGRA8Unorm,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     48,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+		}
+		p3Cfg := srgbCfg
+		p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+		p3Cfg.Width = 80
+		p3Cfg.Height = 60
+
+		if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
+			t.Fatal(err)
+		}
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+		capsBefore := fake.surfaceCapsCalls
+		scBefore := len(fake.observedSwapchainInfos)
+
+		fake.createSwapchainHook = func() int32 { return vkErrorSurfaceLostKHR }
+		err = dev.ConfigureSurfaceColor(surf, p3Cfg)
+		fake.createSwapchainHook = nil
+
+		if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) || !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("err = %v, want ErrSurfaceConfigRecoveryFailed", err)
+		}
+		if dev.Fault() != nil || dev.DeviceLost() || !s.configured || s.state != surfaceLost ||
+			s.cfgWidth != 64 || s.cfgHeight != 48 || s.cfgColorSpace != webgpu.SurfaceColorSpaceSRGB || s.activeBundle != nil {
+			t.Fatalf("rollback short-circuit state mismatch: fault=%v lost=%v configured=%v state=%d cfg=(%dx%d,%v) bundle=%v",
+				dev.Fault(), dev.DeviceLost(), s.configured, s.state, s.cfgWidth, s.cfgHeight, s.cfgColorSpace, s.activeBundle)
+		}
+		if fake.surfaceCapsCalls != capsBefore+1 {
+			t.Fatalf("rollback unexpectedly requeried caps on SURFACE_LOST: calls=%d, want %d",
+				fake.surfaceCapsCalls, capsBefore+1)
+		}
+		if len(fake.observedSwapchainInfos) != scBefore+1 {
+			t.Fatalf("rollback unexpectedly attempted swapchain rebuild on SURFACE_LOST: infos=%d, want %d",
+				len(fake.observedSwapchainInfos), scBefore+1)
+		}
+	})
+
+	t.Run("async_device_lost_priority_and_bundle_cleanup", func(t *testing.T) {
+		srgbCfg := webgpu.SurfaceConfiguration{
+			Format:     webgpu.TextureFormatBGRA8Unorm,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     48,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+		}
+		p3Cfg := srgbCfg
+		p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+		p3Cfg.Width = 80
+		p3Cfg.Height = 60
+
+		cases := []struct {
+			name               string
+			injectPoint        string
+			priorFault         bool
+			reqCfg             webgpu.SurfaceConfiguration
+			wantExtraDestroys  int
+			wantExtraSCCreates int
+		}{
+			{
+				name:               "caps_query_during_format_reject",
+				injectPoint:        "caps",
+				reqCfg:             webgpu.SurfaceConfiguration{Format: webgpu.TextureFormatRGBA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 64, Height: 48, AlphaMode: webgpu.AlphaModeOpaque, ColorSpace: webgpu.SurfaceColorSpaceDisplayP3},
+				wantExtraDestroys:  1, // active sRGB bundle retired at exit
+				wantExtraSCCreates: 0,
+			},
+			{
+				name:               "caps_query_after_prior_fault",
+				injectPoint:        "caps",
+				priorFault:         true,
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  1, // active sRGB bundle retired before create
+				wantExtraSCCreates: 0,
+			},
+			{
+				name:               "prior_fault_then_lost_before_call",
+				injectPoint:        "before_call",
+				priorFault:         true,
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  0, // rejected at entry without mutating surface
+				wantExtraSCCreates: 0,
+			},
+			{
+				name:               "switch_swapchain_create_success",
+				injectPoint:        "switch_create_ok",
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  2, // old sRGB bundle + newly created P3 bundle
+				wantExtraSCCreates: 1,
+			},
+			{
+				name:               "switch_swapchain_create_success_after_prior_fault",
+				injectPoint:        "switch_create_ok",
+				priorFault:         true,
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  2,
+				wantExtraSCCreates: 1,
+			},
+			{
+				name:               "rollback_swapchain_create_success",
+				injectPoint:        "rollback_create_ok",
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  2, // old sRGB bundle + newly created rollback bundle
+				wantExtraSCCreates: 2,
+			},
+			{
+				name:               "rollback_swapchain_create_success_after_prior_fault",
+				injectPoint:        "rollback_create_ok",
+				priorFault:         true,
+				reqCfg:             p3Cfg,
+				wantExtraDestroys:  2,
+				wantExtraSCCreates: 2,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandP3Vulkan()
+				if tc.injectPoint == "caps" && !tc.priorFault {
+					// Make (RGBA8, DisplayP3) unsupported so Defense 2 would return ErrSurfaceConfigRejected.
+					fake.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+						{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					}
+				}
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
+					t.Fatal(err)
+				}
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+
+				injectLost := func() {
+					if tc.priorFault {
+						dev.recordFault(errors.New("prior non-lost fault"))
+					}
+					dev.recordDeviceLost(errors.New("async timeline device lost"))
+				}
+
+				destroyBefore := fake.destroySwapchainCalls
+				scBefore := len(fake.observedSwapchainInfos)
+
+				switch tc.injectPoint {
+				case "before_call":
+					injectLost()
+				case "caps":
+					fake.surfaceCapsHook = func() int32 {
+						injectLost()
+						return vkSuccess
+					}
+				case "switch_create_ok":
+					fake.createSwapchainHook = func() int32 {
+						injectLost()
+						return vkSuccess
+					}
+				case "rollback_create_ok":
+					calls := 0
+					fake.createSwapchainHook = func() int32 {
+						calls++
+						if calls == 1 {
+							return vkErrorOutOfDeviceMemory
+						}
+						injectLost()
+						return vkSuccess
+					}
+				}
+
+				err = dev.ConfigureSurfaceColor(surf, tc.reqCfg)
+				fake.surfaceCapsHook = nil
+				fake.createSwapchainHook = nil
+
+				if err == nil || !dev.DeviceLost() {
+					t.Fatalf("async lost not latched: err=%v lost=%v", err, dev.DeviceLost())
+				}
+				if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDeviceLost {
+					t.Fatalf("stage = (%v, %v), want StageDeviceLost (err=%v)", st, ok, err)
+				}
+				if errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+					t.Fatalf("async DeviceLost masked by ErrSurfaceConfigRejected: %v", err)
+				}
+				if tc.injectPoint != "before_call" {
+					if s.state == surfaceReady || s.state != surfaceNeedRecreate || s.activeBundle != nil {
+						t.Fatalf("post-async-lost surface leaked ready/bundle state: state=%d bundle=%v", s.state, s.activeBundle)
+					}
+				}
+				if fake.destroySwapchainCalls != destroyBefore+tc.wantExtraDestroys {
+					t.Fatalf("destroySwapchainCalls = %d, want %d", fake.destroySwapchainCalls, destroyBefore+tc.wantExtraDestroys)
+				}
+				if len(fake.observedSwapchainInfos) != scBefore+tc.wantExtraSCCreates {
+					t.Fatalf("observedSwapchainInfos = %d, want %d", len(fake.observedSwapchainInfos), scBefore+tc.wantExtraSCCreates)
+				}
+			})
+		}
+	})
 }
 
 func TestTryRecoverSurfacePreservesDisplayP3(t *testing.T) {

@@ -34,11 +34,6 @@ type cieXY struct {
 type cieTriangle [3]cieXY
 
 var (
-	ciePrimariesSRGB = cieTriangle{
-		{0.64, 0.33},
-		{0.30, 0.60},
-		{0.15, 0.06},
-	}
 	ciePrimariesDisplayP3 = cieTriangle{
 		{0.68, 0.32},
 		{0.265, 0.69},

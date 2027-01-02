@@ -27,6 +27,7 @@ type renderWatchdog struct {
 
 	mu              sync.Mutex
 	timer           watchdogTimer
+	timerArmed      bool
 	busy            bool
 	stopped         bool
 	lastReportedSeq uint64
@@ -80,17 +81,20 @@ func (w *renderWatchdog) markBusy(windowID uint64) {
 	}
 	w.busy = true
 	w.windowID = windowID
-	wait := w.stallThreshold()
-	if w.timer == nil {
-		after := w.afterFunc
-		if after == nil {
-			after = func(d time.Duration, fn func()) watchdogTimer {
-				return time.AfterFunc(d, fn)
+	if !w.timerArmed {
+		wait := w.stallThreshold()
+		if w.timer == nil {
+			after := w.afterFunc
+			if after == nil {
+				after = func(d time.Duration, fn func()) watchdogTimer {
+					return time.AfterFunc(d, fn)
+				}
 			}
+			w.timer = after(wait, w.onTick)
+		} else {
+			w.timer.Reset(wait)
 		}
-		w.timer = after(wait, w.onTick)
-	} else {
-		w.timer.Reset(wait)
+		w.timerArmed = true
 	}
 	w.mu.Unlock()
 }
@@ -102,8 +106,19 @@ func (w *renderWatchdog) markIdle() {
 	w.busyFast.Store(false)
 	w.mu.Lock()
 	w.busy = false
-	if w.timer != nil {
-		w.timer.Stop()
+	w.mu.Unlock()
+}
+
+func (w *renderWatchdog) disarmIfIdle() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if !w.busy && w.timerArmed {
+		if w.timer != nil {
+			w.timer.Stop()
+		}
+		w.timerArmed = false
 	}
 	w.mu.Unlock()
 }
@@ -115,6 +130,7 @@ func (w *renderWatchdog) stop() {
 	w.busyFast.Store(false)
 	w.mu.Lock()
 	w.busy = false
+	w.timerArmed = false
 	w.stopped = true
 	if w.timer != nil {
 		w.timer.Stop()
@@ -124,11 +140,12 @@ func (w *renderWatchdog) stop() {
 }
 
 func (w *renderWatchdog) onTick() {
-	if w == nil || !w.busyFast.Load() {
+	if w == nil {
 		return
 	}
 	w.mu.Lock()
-	if w.stopped || !w.busy {
+	if w.stopped || !w.busy || !w.busyFast.Load() {
+		w.timerArmed = false
 		w.mu.Unlock()
 		return
 	}

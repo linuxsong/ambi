@@ -1182,11 +1182,11 @@ func (wh *realWindowHost) scheduleRetryWake() {
 	wh.onNeedsFrame()
 }
 
-func (wh *realWindowHost) clearAnimBackpressureAndWake(inSyncWait bool, wakes *[]*realWindowHost) {
+func (wh *realWindowHost) clearAnimBackpressureAndWake(inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
 	wasBackpressured := wh.animBackpressured
 	wh.animBackpressured = false
 	if !wasBackpressured || !wh.isOpen() || !wh.platVisible || wh.isOccluded() || !wh.win.pipeline.needsAnimationFrame() {
-		return
+		return wakes
 	}
 	if inSyncWait {
 		wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
@@ -1195,13 +1195,13 @@ func (wh *realWindowHost) clearAnimBackpressureAndWake(inSyncWait bool, wakes *[
 			surfaceGen:  wh.surfaceGen,
 			deviceEpoch: wh.appHost.currentDeviceEpoch(),
 		})
-		return
+		return wakes
 	}
 	if wakes != nil {
-		*wakes = append(*wakes, wh)
-		return
+		return append(wakes, wh)
 	}
 	wh.onNeedsFrame()
+	return wakes
 }
 
 func (wh *realWindowHost) applyPresentedVisualState(
@@ -1209,10 +1209,10 @@ func (wh *realWindowHost) applyPresentedVisualState(
 	submitGen uint64,
 	acquireStalled bool,
 	inSyncWait bool,
-	wakes *[]*realWindowHost,
-) {
+	wakes []*realWindowHost,
+) []*realWindowHost {
 	if wh == nil || wh.appHost == nil {
-		return
+		return wakes
 	}
 	switch kind {
 	case receiptSurfaceReady:
@@ -1220,7 +1220,7 @@ func (wh *realWindowHost) applyPresentedVisualState(
 			wh.surfaceState = realSurfaceReady
 		}
 	case receiptSlotFreed:
-		wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
+		return wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
 	case receiptFramePresented:
 		if submitGen > wh.visualGen {
 			wh.visualGen = submitGen
@@ -1229,9 +1229,10 @@ func (wh *realWindowHost) applyPresentedVisualState(
 		if acquireStalled && wh.win != nil {
 			slog.Debug("core: render acquire stalled", "window_id", wh.win.id)
 		}
-		wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
+		return wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
 	case receiptSurfaceCreateFailed, receiptWindowClosed, receiptScreenshotDone:
 	}
+	return wakes
 }
 
 func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {

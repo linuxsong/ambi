@@ -4,6 +4,7 @@ import (
 	"errors"
 	"image"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -100,27 +101,24 @@ type statusBackend interface {
 // closeLease is the single-owner handle for an asynchronous window destroy hold.
 // UI allocates it once when HoldDestroy returns non-nil and hands it uniquely to
 // either a live slot or a slotless close command. Step A1/A2 settles it at most
-// once via completeOnce.
+// once via settled.CompareAndSwap(false, true).
 type closeLease struct {
-	hold         func()
-	counted      bool
-	completeOnce sync.Once
+	hold    func()
+	counted bool
+	settled atomic.Bool
 }
 
-func (l *closeLease) settle(abandoned bool, onCounted func(), platCallbacks *[]platCallbackItem) {
-	if l == nil {
-		return
+func (l *closeLease) settle(exec *threadedRenderExecutor) func() {
+	if l == nil || !l.settled.CompareAndSwap(false, true) {
+		return nil
 	}
-	l.completeOnce.Do(func() {
-		if l.counted && onCounted != nil {
-			onCounted()
-		}
-		if !abandoned && l.hold != nil && platCallbacks != nil {
-			*platCallbacks = append(*platCallbacks, platCallbackItem{
-				releaseDestroy: l.hold,
-			})
-		}
-	})
+	if l.counted && exec != nil {
+		exec.onAsyncCloseReleased()
+	}
+	if exec != nil && exec.isDestroyAbandoned() {
+		return nil
+	}
+	return l.hold
 }
 
 type screenshotTicketOwner interface {
@@ -425,7 +423,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	wh.presentGen++
 	wh.submittedGen = wh.presentGen
 	wh.lastAckedGen = wh.presentGen
-	wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false, nil)
+	_ = wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false, nil)
 }
 
 func isFatalRenderErr(err error, fromConfigure bool) bool {

@@ -156,9 +156,10 @@ type threadedRenderExecutor struct {
 	done         chan struct{}
 
 	// Render-thread exclusive state.
-	gpu      gpuBackend
-	raster   *text.GlyphRasterizer
-	watchdog *renderWatchdog
+	gpu              gpuBackend
+	needsNativeScope bool
+	raster           *text.GlyphRasterizer
+	watchdog         *renderWatchdog
 
 	// Optional test overrides for bounded waits.
 	stopWindowTimeout time.Duration
@@ -915,7 +916,7 @@ func (exec *threadedRenderExecutor) drainReceipts(h *realAppHost, inSyncWait boo
 			clear(batch)
 			exec.drainBuf = batch[:0]
 		}()
-		_ = h.drainReceiptBatchPhaseA(batch, exec.isDestroyAbandoned, exec.onAsyncCloseReleased, false, inSyncWait)
+		_ = h.drainReceiptBatchPhaseA(batch, exec, false, inSyncWait)
 	}
 	if !inSyncWait {
 		h.drainPendingEffects()
@@ -937,7 +938,7 @@ func (exec *threadedRenderExecutor) drainTerminalPhaseA(h *realAppHost) any {
 		return nil
 	}
 	defer clear(batch)
-	return h.drainReceiptBatchPhaseA(batch, exec.isDestroyAbandoned, exec.onAsyncCloseReleased, true, true)
+	return h.drainReceiptBatchPhaseA(batch, exec, true, true)
 }
 
 func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason string) any {
@@ -1102,6 +1103,9 @@ func (exec *threadedRenderExecutor) nextWorkLocked() (
 			sub, notifyFreed = exec.claimCandidateLocked(chosen)
 			return renderCommand{}, false, chosen, sub, notifyFreed, false, false
 		}
+		// Render thread is truly idle before parking on cond.Wait: disarm the
+		// watchdog timer so idle windows incur zero background timer wakeups.
+		exec.watchdog.disarmIfIdle()
 		exec.cond.Wait()
 	}
 }
@@ -1222,11 +1226,16 @@ func (exec *threadedRenderExecutor) ensureBackend() error {
 		return err
 	}
 	exec.gpu = be
+	exec.needsNativeScope = false
 	if wb, ok := be.(watchBackend); ok {
 		wb.setRenderWatch(&exec.watchdog.watch)
 	}
 	if db, ok := be.(diagnosticsBackend); ok {
-		exec.watchdog.setBackendMeta(formatAdapterDriver(db.adapterInfo()), db.presentMode())
+		info := db.adapterInfo()
+		exec.watchdog.setBackendMeta(formatAdapterDriver(info), db.presentMode())
+		if _, isNativeCtx := be.(*gpuContextBackend); isNativeCtx && info.Name != "webgputest" {
+			exec.needsNativeScope = true
+		}
 	}
 	return nil
 }
@@ -1471,6 +1480,7 @@ func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
 	if exec.gpu != nil {
 		g := exec.gpu
 		exec.gpu = nil
+		exec.needsNativeScope = false
 		g.close()
 	}
 }
@@ -1550,58 +1560,15 @@ func (exec *threadedRenderExecutor) executeFrame(chosen *renderWindowSlot, sub r
 	exec.watchdog.markBusy(winID)
 	var cfgErr error
 	var renderErr error
-	presented := false
-	acquireStalled := false
-
-	withRenderThreadAutoreleasePool(func() {
-		if surf == nil || !chosen.frameValidFn() {
-			renderErr = gpu.ErrRevoked
-			return
-		}
-		vs, _ := surf.(validatingSurface)
-		as, _ := surf.(acquireStallSurface)
-		needCfg := sub.needConfig || !chosen.configured || chosen.configuredW != sub.physW || chosen.configuredH != sub.physH
-		if needCfg {
-			if vs != nil {
-				vs.SetNextValidator(chosen.frameValidFn)
-			}
-			cfgErr = withRenderConfigureTransaction(func() error {
-				return surf.Configure(sub.physW, sub.physH)
-			})
-			if vs != nil {
-				vs.SetNextValidator(nil)
-			}
-			if cfgErr != nil {
-				return
-			}
-			chosen.configured = true
-			chosen.configuredW = sub.physW
-			chosen.configuredH = sub.physH
-		}
-		if !chosen.frameValidFn() {
-			renderErr = gpu.ErrRevoked
-			return
-		}
-		surf.SetNextPresentation(sub.presentFrame)
-		surf.SetNextFrame(sub.submitGen)
-		if as != nil && sub.acquireStallThreshold > 0 {
-			as.SetAcquireStallThreshold(sub.acquireStallThreshold)
-		}
-		if vs != nil {
-			vs.SetNextValidator(chosen.frameValidFn)
-		}
-		renderErr = renderSurfaceFrame(surf, sub.sc, exec.raster)
-		if vs != nil {
-			vs.SetNextValidator(nil)
-		}
-		flushRenderPendingTransaction()
-		if renderErr == nil {
-			presented = true
-			if as != nil {
-				acquireStalled = as.AcquireStalled()
-			}
-		}
-	})
+	var presented bool
+	var acquireStalled bool
+	if exec.needsNativeScope {
+		withRenderThreadAutoreleasePool(func() {
+			presented, acquireStalled, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
+		})
+	} else {
+		presented, acquireStalled, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
+	}
 	exec.watchdog.markIdle()
 
 	recErr := renderErr
@@ -1636,6 +1603,65 @@ func (exec *threadedRenderExecutor) executeFrame(chosen *renderWindowSlot, sub r
 	})
 	exec.mu.Unlock()
 	exec.notifyUIAfterReceipt()
+}
+
+func (exec *threadedRenderExecutor) executeFrameBody(
+	chosen *renderWindowSlot,
+	surf renderSurface,
+	sub renderSubmission,
+) (presented, acquireStalled bool, cfgErr, renderErr error) {
+	if surf == nil || !chosen.frameValidFn() {
+		return false, false, nil, gpu.ErrRevoked
+	}
+	vs, _ := surf.(validatingSurface)
+	as, _ := surf.(acquireStallSurface)
+	needCfg := sub.needConfig || !chosen.configured || chosen.configuredW != sub.physW || chosen.configuredH != sub.physH
+	if needCfg {
+		if vs != nil {
+			vs.SetNextValidator(chosen.frameValidFn)
+		}
+		if exec.needsNativeScope {
+			cfgErr = withRenderConfigureTransaction(func() error {
+				return surf.Configure(sub.physW, sub.physH)
+			})
+		} else {
+			cfgErr = surf.Configure(sub.physW, sub.physH)
+		}
+		if vs != nil {
+			vs.SetNextValidator(nil)
+		}
+		if cfgErr != nil {
+			return false, false, cfgErr, nil
+		}
+		chosen.configured = true
+		chosen.configuredW = sub.physW
+		chosen.configuredH = sub.physH
+	}
+	if !chosen.frameValidFn() {
+		return false, false, nil, gpu.ErrRevoked
+	}
+	surf.SetNextPresentation(sub.presentFrame)
+	surf.SetNextFrame(sub.submitGen)
+	if as != nil && sub.acquireStallThreshold > 0 {
+		as.SetAcquireStallThreshold(sub.acquireStallThreshold)
+	}
+	if vs != nil {
+		vs.SetNextValidator(chosen.frameValidFn)
+	}
+	renderErr = renderSurfaceFrame(surf, sub.sc, exec.raster)
+	if vs != nil {
+		vs.SetNextValidator(nil)
+	}
+	if exec.needsNativeScope && (needCfg || renderErr != nil) {
+		flushRenderPendingTransaction()
+	}
+	if renderErr == nil {
+		presented = true
+		if as != nil {
+			acquireStalled = as.AcquireStalled()
+		}
+	}
+	return presented, acquireStalled, nil, renderErr
 }
 
 func (exec *threadedRenderExecutor) drainStopTeardown() {

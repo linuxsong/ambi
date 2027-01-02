@@ -101,12 +101,13 @@ type Platform struct {
 	latestGeom    geomState
 	recoveryEpoch uint32
 
-	// Preferences, locale, display, clipboard, file dialogs, agent sessions, and application handler.
+	// Preferences, locale, display, clipboard, file dialogs, OpenURL, agent sessions, and application handler.
 	prefs             webPrefsState
 	locale            webLocaleState
 	display           webDisplayState
 	clip              webClipboardState
 	files             webFileState
+	openURL           webOpenURLState
 	agent             webAgentState
 	agentHandlerBound bool
 	appHandler        platform.AppHandler
@@ -235,6 +236,7 @@ func (p *Platform) Run(ready func()) error {
 	p.callHostSafe("setClipboardHandler", p.jsFuncs[2])
 	p.callHostSafe("setFileHandler", p.jsFuncs[3])
 	p.callHostSafe("setHostHandler", p.jsFuncs[5])
+	p.callHostSafe("setOpenURLHandler", p.jsFuncs[6])
 	if p.hasAgentHandler() {
 		p.bindAgentHandlerIfRunning()
 	}
@@ -258,6 +260,7 @@ func (p *Platform) Run(ready func()) error {
 func (p *Platform) teardown() {
 	p.state.Store(platClosing)
 	p.outbound.BeginShutdown()
+	p.openURL.clearForTeardown()
 	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 
@@ -291,6 +294,7 @@ func (p *Platform) minimalTeardownOnFatal() {
 	p.outbound.Abort()
 	p.state.Store(platClosing)
 	p.quitRequested.Store(true)
+	p.openURL.clearForTeardown()
 	p.agent.closeAll()
 	p.files.abortAllIO(platform.ErrCanceled)
 	p.prefs.clearWatchers()
@@ -344,8 +348,11 @@ func (p *Platform) installJSFuncs() {
 	onHost := js.FuncOf(func(_ js.Value, args []js.Value) any {
 		return p.handleJSHost(args)
 	})
+	onOpenURL := js.FuncOf(func(_ js.Value, args []js.Value) any {
+		return p.handleJSOpenURL(args)
+	})
 	p.mu.Lock()
-	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent, onHost}
+	p.jsFuncs = []js.Func{onMessage, onRAF, onClipboard, onFile, onAgent, onHost, onOpenURL}
 	p.mu.Unlock()
 	p.liveFuncCnt.Store(int32(len(p.jsFuncs)))
 }
@@ -768,8 +775,10 @@ func (p *Platform) applyPageLifecycle(msg ControlMessage) {
 	}
 	switch msg.Phase {
 	case LifecycleSuspend:
+		p.abortOpenURLOnSuspend()
 		p.setDocVisible(false)
 	case LifecycleResume:
+		p.openURL.setSuspended(false)
 		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
 		if w := p.win; w != nil && !w.closed {
@@ -976,15 +985,6 @@ func (p *Platform) SaveFile(ctx context.Context, _ platform.SaveOptions, done fu
 		err = platform.ErrCanceled
 	}
 	p.Post(func() { done("", err) })
-}
-
-// OpenURL implements platform.Launcher. Browser workers have no unrestricted
-// native launcher; this settles asynchronously via OutboundBarrier.
-func (p *Platform) OpenURL(ctx context.Context, _ string, _ platform.Window, done func(error)) {
-	if p == nil {
-		return
-	}
-	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
 }
 
 // OpenFile implements platform.Launcher. Browser workers cannot launch local

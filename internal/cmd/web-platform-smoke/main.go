@@ -19,6 +19,7 @@
 //   - Width == 661: Session H (ADR-084 stage 5B-2 GPU startup + clean exit smoke).
 //   - Width == 663: Session I (ADR-084 stage 4B-1 window.__ambiAgent + SSE/POST/Unix relay).
 //   - Width == 665: Session J (ADR-084 stage 3C-1 HostWebView controlled iframe).
+//   - Width == 667: Session K (ADR-084 Web OpenURL direct window.open + independent relay bar).
 package main
 
 import (
@@ -64,6 +65,7 @@ const (
 	stageSessionH
 	stageSessionI
 	stageSessionJ
+	stageSessionK
 	stageDone
 )
 
@@ -141,6 +143,9 @@ type smokeApp struct {
 
 	jPort      string
 	jModalOpen bool
+
+	kPort   int
+	kCancel context.CancelFunc
 }
 
 func (a *smokeApp) fail(msg string) {
@@ -338,6 +343,8 @@ func (a *smokeApp) Resized(width, height, scale float32) {
 			a.stage = stageDone
 			a.plat.Post(a.finishSessionI)
 		}
+	case stageSessionK:
+		a.handleSessionKResize(int(width), int(height))
 	default:
 	}
 }
@@ -438,6 +445,129 @@ func (a *smokeApp) finishSessionJ() {
 	a.win.Close()
 	fmt.Printf("SMOKE_J_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
 	a.plat.Quit()
+}
+
+func (a *smokeApp) finishSessionK() {
+	if a.kCancel != nil {
+		a.kCancel()
+		a.kCancel = nil
+	}
+	a.win.Close()
+	fmt.Printf("SMOKE_K_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	a.plat.Quit()
+}
+
+func (a *smokeApp) runSessionKOpen(ctx context.Context, tag, rawURL string) {
+	a.plat.OpenURL(ctx, rawURL, a.win, func(err error) {
+		fmt.Printf("SMOKE_K_OPEN_DONE tag=%s err=%v\n", tag, err)
+	})
+}
+
+func (a *smokeApp) runSessionKRejectChecks() {
+	var wg sync.WaitGroup
+	var errMu sync.Mutex
+	var failures []string
+	record := func(msg string) {
+		errMu.Lock()
+		failures = append(failures, msg)
+		errMu.Unlock()
+	}
+
+	wg.Add(6)
+	a.plat.OpenURL(context.Background(), "javascript:alert(1)", a.win, func(err error) {
+		defer wg.Done()
+		if err == nil || errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("javascript err=%v", err))
+		}
+	})
+	a.plat.OpenURL(context.Background(), "file:///etc/passwd", a.win, func(err error) {
+		defer wg.Done()
+		if err == nil || errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("file err=%v", err))
+		}
+	})
+	a.plat.OpenURL(context.Background(), "slack://open", a.win, func(err error) {
+		defer wg.Done()
+		if !errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("custom scheme err=%v", err))
+		}
+	})
+	a.plat.OpenFile(context.Background(), "/tmp/a", a.win, func(err error) {
+		defer wg.Done()
+		if !errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("OpenFile err=%v", err))
+		}
+	})
+	a.plat.RevealFile(context.Background(), "/tmp/a", a.win, func(err error) {
+		defer wg.Done()
+		if !errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("RevealFile err=%v", err))
+		}
+	})
+	a.plat.TrashFile(context.Background(), "/tmp/a", a.win, func(err error) {
+		defer wg.Done()
+		if !errors.Is(err, platform.ErrUnsupported) {
+			record(fmt.Sprintf("TrashFile err=%v", err))
+		}
+	})
+	go func() {
+		wg.Wait()
+		a.plat.Post(func() {
+			if len(failures) > 0 {
+				a.fail("session K rejects failed: " + strings.Join(failures, "; "))
+				return
+			}
+			fmt.Printf("SMOKE_K_REJECTS_OK port=%d\n", a.kPort)
+		})
+	}()
+}
+
+func (a *smokeApp) sessionKTargetURL(tag string) string {
+	return fmt.Sprintf("http://127.0.0.1:%d/openurl-target.html?case=%s", a.kPort, tag)
+}
+
+func (a *smokeApp) handleSessionKResize(w, h int) {
+	if w >= 700 && w <= 955 && h >= 500 && h <= 755 {
+		a.kPort = ((w - 700) << 8) | (h - 500)
+		a.runSessionKRejectChecks()
+		return
+	}
+	switch w {
+	case 670:
+		ctx, cancel := context.WithCancel(context.Background())
+		a.kCancel = cancel
+		a.runSessionKOpen(ctx, "ctx-cancel", a.sessionKTargetURL("ctx-cancel"))
+	case 671:
+		if a.kCancel != nil {
+			a.kCancel()
+			a.kCancel = nil
+		}
+	case 672:
+		a.runSessionKOpen(context.Background(), "bfcache", a.sessionKTargetURL("bfcache"))
+	case 673:
+		a.runSessionKOpen(context.Background(), "relay-click", a.sessionKTargetURL("relay-click"))
+	case 674:
+		a.runSessionKOpen(context.Background(), "relay-escape", a.sessionKTargetURL("relay-escape"))
+	case 675:
+		a.runSessionKOpen(context.Background(), "relay-cancel", a.sessionKTargetURL("relay-cancel"))
+	case 676:
+		a.stage = stageDone
+		a.plat.Post(a.finishSessionK)
+	}
+}
+
+func (a *smokeApp) handleSessionKPointer(ev platform.PointerEvent) {
+	if ev.Phase != platform.PointerUp || !ev.Primary || a.kPort <= 0 {
+		return
+	}
+	switch {
+	case ev.X < 220:
+		a.runSessionKOpen(context.Background(), "direct-http", a.sessionKTargetURL("direct-http"))
+	case ev.X < 440:
+		a.runSessionKOpen(context.Background(), "mailto", "mailto:smoke@example.com?subject=AmbiSmoke")
+	default:
+		a.runSessionKOpen(context.Background(), "tel", "tel:+1-555-0100")
+	}
 }
 
 func (a *smokeApp) publishSessionJTree() {
@@ -920,6 +1050,9 @@ func (a *smokeApp) Pointer(ev platform.PointerEvent) {
 	fmt.Printf("SMOKE_PTR phase=%d type=%d primary=%t btn=%d btns=%d id=%d x=%.1f y=%.1f clicks=%d mods=%d %s\n",
 		ev.Phase, ev.Type, ev.Primary, ev.Button, ev.Buttons, ev.PointerID,
 		ev.X, ev.Y, ev.Clicks, ev.Mods, formatEventTime(ev.Time))
+	if a.stage == stageSessionK {
+		a.handleSessionKPointer(ev)
+	}
 }
 
 func (a *smokeApp) Scroll(ev platform.ScrollEvent) {
@@ -991,6 +1124,10 @@ func (a *smokeApp) Key(ev platform.KeyEvent) bool {
 	}
 	if ev.Down && a.stage == stageSessionJ {
 		a.handleSessionJKey(ev.Key)
+	}
+	if ev.Down && a.stage == stageSessionK && ev.Key == "f10" {
+		a.stage = stageDone
+		a.plat.Post(a.finishSessionK)
 	}
 	return false
 }
@@ -1488,6 +1625,13 @@ func main() {
 				return
 			}
 			fmt.Printf("SMOKE_SESSION_J_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
+			return
+		}
+		if int(lw) == 667 {
+			app.stage = stageSessionK
+			w.Activate()
+			w.SetTitle("Ambi Smoke Session K OpenURL")
+			fmt.Printf("SMOKE_SESSION_K_READY w=%.0f h=%.0f scale=%.2f\n", lw, lh, scale)
 			return
 		}
 		if int(lw) == 661 {

@@ -1117,7 +1117,7 @@ async function testWorkerModule(mod) {
     wasmInst: { exports: { mem: new WebAssembly.Memory({ initial: 1 }) } },
     createGPUExecutor: () => ({ dispose() { gpuDisposedCount += 1; } }),
   });
-  assert.equal(Object.keys(rt2.host).length, 37);
+  assert.equal(Object.keys(rt2.host).length, 40);
   const ex1 = globalObj.__ambiCreateGPUExecutor();
   const ex2 = globalObj.__ambiCreateGPUExecutor();
   assert.equal(rt2.getState().activeGPUExecutorsSize, 2);
@@ -8683,6 +8683,415 @@ async function testDisplayProtocolHostAndWorker(hostMod, workerMod) {
   assert.equal(rtStop.getState().hasPendingDisplay, false);
 }
 
+async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
+  const { createHostController, validateHostOpenURL } = hostMod;
+  const { createWorkerRuntime } = workerMod;
+
+  // 1. Host URL allowlist deep validation (validateHostOpenURL).
+  const okCases = [
+    ["http://127.0.0.1:8080/target", "http:"],
+    ["https://example.com/a?b=1#c", "https:"],
+    ["HTTPS://[::1]:8443/v6", "https:"],
+    ["mailto:user@example.com?subject=hi", "mailto:"],
+    ["tel:+1-555-0100", "tel:"],
+    ["https://example.com/" + "a".repeat(8192 - "https://example.com/".length), "https:"],
+  ];
+  for (const [raw, wantProto] of okCases) {
+    const parsed = validateHostOpenURL(raw);
+    assert.ok(parsed, `expected valid URL: ${raw}`);
+    assert.equal(parsed.protocol, wantProto);
+  }
+  const badCases = [
+    "",
+    null,
+    123,
+    " https://example.com",
+    "https://example.com/\x00bad",
+    "https://example.com/\u0085bad",
+    "https://example.com/\uD800lone",
+    "https://example.com/" + "a".repeat(8192),
+    "not a url",
+    "file:///etc/passwd",
+    "javascript:alert(1)",
+    "data:text/html,<h1>x</h1>",
+    "blob:https://example.com/id",
+    "about:blank",
+    "vbscript:msgbox(1)",
+    "filesystem:https://example.com/temporary/a",
+    "slack://open",
+    "https:example.com",
+    "https:///path-only",
+    "https://evil.com\\@good.com/",
+    "mailto:",
+    "mailto://user@example.com",
+    "tel:",
+    "tel://+15550100",
+  ];
+  for (const raw of badCases) {
+    assert.equal(validateHostOpenURL(raw), null, `expected rejected URL: ${String(raw)}`);
+  }
+
+  // 2. Worker runtime: openURL / cancelOpenURL / setOpenURLHandler / openURLResult / localStop / finishTerminal.
+  {
+    const posted = [];
+    const received = [];
+    const rt = createWorkerRuntime({ post(msg) { posted.push(msg); } });
+    assert.equal(rt.getState().hasOpenURLHandler, false);
+
+    // Inbound openURLResult without handler is safely dropped.
+    rt.enqueueStructuredMessage({ type: "openURLResult", reqID: 1, errCode: 0 });
+    rt.host.setOpenURLHandler(null);
+    assert.equal(rt.getState().hasOpenURLHandler, false);
+    rt.host.setOpenURLHandler((msg) => received.push(msg));
+    assert.equal(rt.getState().hasOpenURLHandler, true);
+
+    // Invalid reqID or url rejected cleanly.
+    assert.equal(rt.host.openURL(0, "https://example.com"), false);
+    assert.equal(rt.host.openURL(-1, "https://example.com"), false);
+    assert.equal(rt.host.openURL(Number.MAX_SAFE_INTEGER + 1, "https://example.com"), false);
+    assert.equal(rt.host.openURL(1, ""), false);
+    assert.equal(rt.host.openURL(1, "https://example.com/\uD800"), false);
+    assert.equal(rt.host.openURL(1, "https://example.com/" + "x".repeat(8192)), false);
+    rt.host.cancelOpenURL(0);
+    assert.equal(posted.length, 0);
+
+    // Valid openURL and cancelOpenURL forwarded.
+    assert.equal(rt.host.openURL(7, "https://example.com/ok"), true);
+    rt.host.cancelOpenURL(7);
+    assert.deepEqual(posted, [
+      { type: "openURL", reqID: 7, url: "https://example.com/ok" },
+      { type: "cancelOpenURL", reqID: 7 },
+    ]);
+
+    // Inbound openURLResult validation and dispatch.
+    rt.enqueueStructuredMessage({ type: "openURLResult", reqID: 0, errCode: 0 });
+    rt.enqueueStructuredMessage({ type: "openURLResult", reqID: 7, errCode: -1 });
+    rt.enqueueStructuredMessage({ type: "openURLResult", reqID: 7, errCode: 0 });
+    assert.deepEqual(received, [{ type: "openURLResult", reqID: 7, errCode: 0 }]);
+
+    // localStop clears openURLHandler immediately and blocks subsequent dispatches.
+    rt.localStop();
+    assert.equal(rt.getState().hasOpenURLHandler, false);
+    assert.equal(rt.host.openURL(8, "https://example.com/after-stop"), false);
+    rt.host.cancelOpenURL(8);
+    rt.host.setOpenURLHandler(() => {});
+    assert.equal(rt.getState().hasOpenURLHandler, false);
+
+    // finishTerminal also clears openURLHandler even when called directly.
+    const rtTerm = createWorkerRuntime({ post() {} });
+    rtTerm.host.setOpenURLHandler(() => {});
+    assert.equal(rtTerm.getState().hasOpenURLHandler, true);
+    rtTerm.finishTerminal(0, "");
+    assert.equal(rtTerm.getState().hasOpenURLHandler, false);
+  }
+
+  // Helper to construct a host controller harness with configurable userActivation and win.open.
+  const makeOpenURLHarness = (opts = {}) => {
+    const winTarget = makeFakeTarget();
+    const docTarget = makeFakeTarget();
+    const createdElements = [];
+    const posted = [];
+    const openedCalls = [];
+    const worker = {
+      onmessage: null,
+      onerror: null,
+      postMessage(msg) { posted.push(msg); },
+      terminate() {},
+    };
+    const canvas = makeFakeElement("canvas");
+    canvas._rect = { left: 0, top: 0, width: 640, height: 480 };
+    canvas.focus = () => {
+      canvas.focused = true;
+      doc.activeElement = canvas;
+    };
+    const body = makeFakeElement("body");
+    const doc = {
+      visibilityState: "visible",
+      activeElement: canvas,
+      body,
+      documentElement: body,
+      title: "",
+      hasFocus: () => true,
+      createElement: opts.noCreateElement
+        ? undefined
+        : (tag) => {
+            const el = makeFakeElement(tag);
+            el.clicked = 0;
+            el.click = () => {
+              el.clicked += 1;
+              if (opts.onElClick) opts.onElClick(el);
+              el.emit("click", {});
+            };
+            if (tag === "input") {
+              el.oncancel = null;
+            }
+            createdElements.push(el);
+            return el;
+          },
+      addEventListener: docTarget.addEventListener.bind(docTarget),
+      emit: docTarget.emit.bind(docTarget),
+    };
+    const nav = opts.noUserActivation
+      ? {}
+      : { userActivation: { isActive: Boolean(opts.userActive) } };
+    const win = {
+      devicePixelRatio: 1,
+      innerWidth: 640,
+      innerHeight: 480,
+      navigator: nav,
+      open: opts.noWinOpen
+        ? undefined
+        : (u, target, features) => {
+            openedCalls.push({ url: u, target, features });
+            if (opts.throwOnOpen) throw new Error("open failed");
+            // Return null to mirror WHATWG noopener/noreferrer contract.
+            return null;
+          },
+      addEventListener: winTarget.addEventListener.bind(winTarget),
+      emit: winTarget.emit.bind(winTarget),
+      matchMedia: () => ({ matches: false, addEventListener() {} }),
+    };
+    const ctrl = createHostController({
+      win,
+      doc,
+      canvas,
+      container: body,
+      createWorker: () => worker,
+      createResizeObserver: () => ({ observe() {}, disconnect() {} }),
+    });
+    ctrl.start();
+    worker.onmessage({ data: { type: "setVisible", visible: true } });
+    return {
+      ctrl, win, doc, canvas, body, worker, winTarget, docTarget, createdElements, posted, openedCalls,
+      openURLResults(reqID) {
+        return posted.filter((m) => m && m.type === "openURLResult" && (reqID === undefined || m.reqID === reqID));
+      },
+    };
+  };
+
+  // 3. Direct path: missing userActivation API and isActive===true; null return from window.open is OK;
+  //    mailto/tel use temporary <a target="_blank" rel="noopener noreferrer">; exceptions map to UNAVAILABLE;
+  //    invalid URLs map to INVALID without calling window.open.
+  {
+    const hNoAPI = makeOpenURLHarness({ noUserActivation: true });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 1, url: "https://example.com/no-api" } });
+    assert.deepEqual(hNoAPI.openedCalls, [
+      { url: "https://example.com/no-api", target: "_blank", features: "noopener,noreferrer" },
+    ]);
+    assert.deepEqual(hNoAPI.openURLResults(1), [{ type: "openURLResult", reqID: 1, errCode: 0 }]);
+    assert.equal(hNoAPI.ctrl.getState().openURLRelayActive, false);
+    // Invalid reqID ignored; invalid URL rejected without calling win.open.
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 0, url: "https://example.com" } });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 2, url: "javascript:alert(1)" } });
+    assert.equal(hNoAPI.openedCalls.length, 1);
+    assert.deepEqual(hNoAPI.openURLResults(2), [{ type: "openURLResult", reqID: 2, errCode: 3 }]);
+    hNoAPI.ctrl.finalize(0, "");
+  }
+  {
+    const hActive = makeOpenURLHarness({ userActive: true });
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 10, url: "http://127.0.0.1:8080/ok" } });
+    assert.deepEqual(hActive.openURLResults(10), [{ type: "openURLResult", reqID: 10, errCode: 0 }]);
+
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 11, url: "mailto:user@example.com?subject=hi" } });
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 12, url: "tel:+1-555-0100" } });
+    const anchors = hActive.createdElements.filter((e) => e.tagName === "A");
+    assert.equal(anchors.length, 2);
+    for (const a of anchors) {
+      assert.equal(a.target, "_blank");
+      assert.equal(a.rel, "noopener noreferrer");
+      assert.equal(a.clicked, 1);
+      assert.equal(a.removed, true);
+    }
+    assert.deepEqual(hActive.openURLResults(11), [{ type: "openURLResult", reqID: 11, errCode: 0 }]);
+    assert.deepEqual(hActive.openURLResults(12), [{ type: "openURLResult", reqID: 12, errCode: 0 }]);
+    hActive.ctrl.finalize(0, "");
+  }
+  {
+    const hThrow = makeOpenURLHarness({ userActive: true, throwOnOpen: true, onElClick(el) { if (el.tagName === "A") throw new Error("anchor click failed"); } });
+    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 20, url: "https://example.com/throw" } });
+    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 21, url: "mailto:a@b.com" } });
+    assert.deepEqual(hThrow.openURLResults(20), [{ type: "openURLResult", reqID: 20, errCode: 2 }]);
+    assert.deepEqual(hThrow.openURLResults(21), [{ type: "openURLResult", reqID: 21, errCode: 2 }]);
+    hThrow.ctrl.finalize(0, "");
+  }
+  {
+    const hMissing = makeOpenURLHarness({ userActive: true, noWinOpen: true, noCreateElement: true });
+    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 22, url: "https://example.com/no-open" } });
+    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 23, url: "mailto:a@b.com" } });
+    assert.deepEqual(hMissing.openURLResults(22), [{ type: "openURLResult", reqID: 22, errCode: 2 }]);
+    assert.deepEqual(hMissing.openURLResults(23), [{ type: "openURLResult", reqID: 23, errCode: 2 }]);
+    hMissing.ctrl.finalize(0, "");
+  }
+  {
+    const hNoDocRelay = makeOpenURLHarness({ userActive: false, noCreateElement: true });
+    hNoDocRelay.worker.onmessage({ data: { type: "openURL", reqID: 24, url: "https://example.com/no-doc-relay" } });
+    assert.deepEqual(hNoDocRelay.openURLResults(24), [{ type: "openURLResult", reqID: 24, errCode: 2 }]);
+    hNoDocRelay.ctrl.finalize(0, "");
+  }
+
+  // 4. Route B independent openURLRelay (!isActive):
+  //    - Real <a href target="_blank" rel="noopener noreferrer">Open link</a> + Cancel button
+  //    - Strictly isolated from file pendingDialogs / relayBar (can coexist cleanly)
+  //    - Single reply per reqID, Escape (with IME composing guard & coexistence priority),
+  //      cancelOpenURL (active & queued), 64 cap, FocusArbiter focus restoration & external preservation.
+  {
+    const h = makeOpenURLHarness({ userActive: false });
+
+    // Mount file relayBar first (no showPicker on fake input), then mount openURLRelay alongside it.
+    h.worker.onmessage({ data: { type: "openFileDialog", reqID: 1, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+
+    h.worker.onmessage({ data: { type: "openURL", reqID: 101, url: "https://example.com/relay-1" } });
+    assert.equal(h.ctrl.getState().relayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 0);
+
+    const relayDiv = h.createdElements.find((e) => e.className === "ambi-openurl-relay");
+    assert.ok(relayDiv, "expected independent ambi-openurl-relay element");
+    assert.equal(relayDiv.getAttribute("role"), "dialog");
+    const linkEl = relayDiv.children.find((c) => c.tagName === "A");
+    const cancelBtn = relayDiv.children.find((c) => c.tagName === "BUTTON" && c.textContent === "Cancel");
+    assert.ok(linkEl && cancelBtn);
+    assert.equal(linkEl.href, "https://example.com/relay-1");
+    assert.equal(linkEl.target, "_blank");
+    assert.equal(linkEl.rel, "noopener noreferrer");
+    assert.equal(linkEl.textContent, "Open link");
+
+    // Focus inside openURLRelay -> Escape dismisses ONLY openURLRelay, leaving file relayBar intact.
+    h.doc.activeElement = linkEl;
+    h.docTarget.emit("focusin", { target: linkEl });
+    // Composing Escape must NOT dismiss openURLRelay.
+    h.winTarget.emit("keydown", makePreventableEvent({ key: "Escape", code: "Escape", isComposing: true }));
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    // Real Escape dismisses openURLRelay, replies ABORTED (1), restores canvas focus, keeps file relayBar.
+    const escEv = makePreventableEvent({ key: "Escape", code: "Escape" });
+    h.winTarget.emit("keydown", escEv);
+    assert.equal(escEv.defaultPrevented, true);
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+    assert.equal(h.ctrl.getState().relayActive, true);
+    assert.equal(h.doc.activeElement, h.canvas);
+    assert.deepEqual(h.openURLResults(101), [{ type: "openURLResult", reqID: 101, errCode: 1 }]);
+    h.winTarget.emit("keyup", makePreventableEvent({ key: "Escape", code: "Escape" }));
+
+    // Next Escape dismisses file relayBar.
+    h.winTarget.emit("keydown", makePreventableEvent({ key: "Escape", code: "Escape" }));
+    assert.equal(h.ctrl.getState().relayActive, false);
+    h.winTarget.emit("keyup", makePreventableEvent({ key: "Escape", code: "Escape" }));
+
+    // Clicking <a> settles OK (0) strictly once, restores focus, and advances queued item.
+    h.worker.onmessage({ data: { type: "openURL", reqID: 102, url: "https://example.com/relay-2" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 103, url: "https://example.com/relay-3" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 104, url: "https://example.com/relay-4" } });
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 2);
+
+    // cancelOpenURL on queued item (reqID 103) cancels only 103 without touching active 102.
+    h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 0 } }); // invalid ignored
+    h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 103 } });
+    assert.deepEqual(h.openURLResults(103), [{ type: "openURLResult", reqID: 103, errCode: 1 }]);
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 1);
+
+    const relay2 = h.createdElements.filter((e) => e.className === "ambi-openurl-relay").at(-1);
+    const link2 = relay2.children.find((c) => c.tagName === "A");
+    const cancel2 = relay2.children.find((c) => c.tagName === "BUTTON");
+    h.doc.activeElement = link2;
+    h.docTarget.emit("focusin", { target: link2 });
+    link2.click();
+    // Repeated clicks on removed link / cancel must NOT emit duplicate openURLResult.
+    link2.click();
+    cancel2.click();
+    assert.deepEqual(h.openURLResults(102), [{ type: "openURLResult", reqID: 102, errCode: 0 }]);
+    assert.equal(relay2.removed, true);
+    // Queue pumped reqID 104 automatically.
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 0);
+
+    // Cancel button on reqID 104 settles ABORTED (1) once and reclaims focus when hadFocus dropped to body.
+    const relay4 = h.createdElements.filter((e) => e.className === "ambi-openurl-relay").at(-1);
+    const cancel4 = relay4.children.find((c) => c.tagName === "BUTTON");
+    h.doc.activeElement = cancel4;
+    h.docTarget.emit("focusin", { target: cancel4 });
+    h.doc.activeElement = h.doc.body;
+    h.canvas.focused = false;
+    cancel4.click();
+    cancel4.click();
+    assert.deepEqual(h.openURLResults(104), [{ type: "openURLResult", reqID: 104, errCode: 1 }]);
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+    assert.equal(h.doc.activeElement, h.canvas);
+
+    // External DOM focus preservation: if focus is on an unrelated external input and
+    // openURLRelay was never focused (hadFocus=false), cancelOpenURL must NOT steal focus.
+    const extInput = makeFakeElement("input");
+    h.body.appendChild(extInput);
+    h.worker.onmessage({ data: { type: "openURL", reqID: 105, url: "https://example.com/relay-5" } });
+    h.doc.activeElement = extInput;
+    h.docTarget.emit("focusin", { target: extInput });
+    h.canvas.focused = false;
+    h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 105 } });
+    assert.deepEqual(h.openURLResults(105), [{ type: "openURLResult", reqID: 105, errCode: 1 }]);
+    assert.equal(h.doc.activeElement, extInput);
+    assert.equal(h.canvas.focused, false);
+
+    // Pending capacity cap (64) rejects 65th with UNAVAILABLE (2).
+    for (let i = 0; i < 64; i += 1) {
+      h.worker.onmessage({ data: { type: "openURL", reqID: 200 + i, url: `https://example.com/q/${i}` } });
+    }
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 63);
+    h.worker.onmessage({ data: { type: "openURL", reqID: 300, url: "https://example.com/overflow" } });
+    assert.deepEqual(h.openURLResults(300), [{ type: "openURLResult", reqID: 300, errCode: 2 }]);
+
+    // BFCache pagehide(persisted=true) aborts active + all 63 queued items with ABORTED (1),
+    // does not steal focus, rejects new requests while suspended, and pageshow restores availability.
+    const relayBeforeSuspend = h.createdElements.filter((e) => e.className === "ambi-openurl-relay").at(-1);
+    const linkBeforeSuspend = relayBeforeSuspend.children.find((c) => c.tagName === "A");
+    h.doc.activeElement = linkBeforeSuspend;
+    h.docTarget.emit("focusin", { target: linkBeforeSuspend });
+    h.winTarget.emit("pagehide", { persisted: true });
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+    assert.equal(h.ctrl.getState().openURLRelayQueueLen, 0);
+    for (let i = 0; i < 64; i += 1) {
+      assert.deepEqual(h.openURLResults(200 + i), [{ type: "openURLResult", reqID: 200 + i, errCode: 1 }]);
+    }
+    h.worker.onmessage({ data: { type: "openURL", reqID: 301, url: "https://example.com/during-suspend" } });
+    assert.deepEqual(h.openURLResults(301), [{ type: "openURLResult", reqID: 301, errCode: 1 }]);
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+
+    // Resume via pageshow(persisted=true) restores OpenURL relay immediately.
+    h.winTarget.emit("pageshow", { persisted: true });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 302, url: "https://example.com/after-resume" } });
+    assert.equal(h.ctrl.getState().openURLRelayActive, true);
+
+    // finalize() unmounts relay synchronously with zero extra openURLResult.
+    const beforeFinalize = h.openURLResults().length;
+    h.ctrl.finalize(0, "");
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+    assert.equal(h.openURLResults().length, beforeFinalize);
+  }
+
+  // 5. mountFatal() and hard pagehide(persisted=false) unmount openURLRelay synchronously with zero replies.
+  {
+    const hFatal = makeOpenURLHarness({ userActive: false });
+    hFatal.worker.onmessage({ data: { type: "openURL", reqID: 401, url: "https://example.com/fatal" } });
+    assert.equal(hFatal.ctrl.getState().openURLRelayActive, true);
+    const beforeFatal = hFatal.openURLResults().length;
+    hFatal.worker.onmessage({ data: { type: "showFatal", title: "Err", message: "boom" } });
+    assert.equal(hFatal.ctrl.getState().openURLRelayActive, false);
+    assert.equal(hFatal.openURLResults().length, beforeFatal);
+    hFatal.ctrl.finalize(0, "");
+
+    const hUnload = makeOpenURLHarness({ userActive: false });
+    hUnload.worker.onmessage({ data: { type: "openURL", reqID: 402, url: "https://example.com/unload" } });
+    assert.equal(hUnload.ctrl.getState().openURLRelayActive, true);
+    const beforeUnload = hUnload.openURLResults().length;
+    hUnload.winTarget.emit("pagehide", { persisted: false });
+    assert.equal(hUnload.ctrl.getState().openURLRelayActive, false);
+    assert.equal(hUnload.openURLResults().length, beforeUnload);
+    hUnload.ctrl.finalize(0, "");
+  }
+}
+
 async function main() {
   testVerifyNoStaticImportsSelfCheck();
   verifyNoStaticImports("host.mjs", hostSource);
@@ -8720,6 +9129,7 @@ async function main() {
   await testHostWebView3C1(hostMod, workerMod);
   await testHostFocusResetR3(hostMod, workerMod);
   await testDisplayProtocolHostAndWorker(hostMod, workerMod);
+  await testOpenURLProtocolAndRelay(hostMod, workerMod);
 
   if (useExternalV8Cov) {
     testRealTimerSubprocess();
@@ -9166,6 +9576,36 @@ async function main() {
     ["worker:display_enqueue_slot", workerCov, workerSource, "pendingDisplay = u8.slice();", "function enqueueMessage(buf) {"],
     ["worker:display_drain_slot", workerCov, workerSource, "if (pendingDisplay !== null) {\n          const next = pendingDisplay;", "function drainInbox() {", "const next = pendingDisplay;"],
     ["worker:display_clear_inbox", workerCov, workerSource, "pendingDisplay = null;", "function clearInbox() {"],
+
+    // OpenURL protocol & independent relay bar checks (D3612 precise coverage).
+    ["host:openurl_validate_control_reject", hostCov, hostSource, "if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;", "function hasOpenURLControlChars(str) {", "return true;"],
+    ["host:openurl_validate_http_ok", hostCov, hostSource, "if (authority === \"\" || authority.includes(\"\\\\\")) {\n      return null;\n    }\n    return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
+    ["host:openurl_validate_opaque_ok", hostCov, hostSource, "if (rest.startsWith(\"//\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }\n  return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
+    ["host:openurl_validate_opaque_reject", hostCov, hostSource, "if (rest.startsWith(\"//\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }", "export function validateHostOpenURL(raw) {", "return null;"],
+    ["host:openurl_direct_win_open", hostCov, hostSource, "win.open(validated.href, \"_blank\", \"noopener,noreferrer\");", "function openValidatedURLDirect(validated) {"],
+    ["host:openurl_direct_win_open_catch", hostCov, hostSource, "} catch {\n        return OPEN_URL_ERR_UNAVAILABLE;\n      }\n    }", "function openValidatedURLDirect(validated) {", "return OPEN_URL_ERR_UNAVAILABLE;"],
+    ["host:openurl_direct_anchor_click", hostCov, hostSource, "link.click();\n      return OPEN_URL_ERR_NONE;", "function openValidatedURLDirect(validated) {"],
+    ["host:openurl_direct_anchor_catch", hostCov, hostSource, "} catch {\n      return OPEN_URL_ERR_UNAVAILABLE;\n    } finally {", "function openValidatedURLDirect(validated) {", "return OPEN_URL_ERR_UNAVAILABLE;"],
+    ["host:openurl_relay_mount", hostCov, hostSource, "openURLRelay = state;", "function mountOpenURLRelay(item) {"],
+    ["host:openurl_relay_link_click", hostCov, hostSource, "settleOpenURLItem(state, OPEN_URL_ERR_NONE);", "function mountOpenURLRelay(item) {"],
+    ["host:openurl_relay_cancel_click", hostCov, hostSource, "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function mountOpenURLRelay(item) {"],
+    ["host:openurl_relay_escape_dismiss", hostCov, hostSource, "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function handleKeyDown(ev) {"],
+    ["host:openurl_relay_queue_push", hostCov, hostSource, "openURLRelayQueue.push(item);", "function handleOpenURL(msg) {"],
+    ["host:openurl_relay_cap_reject", hostCov, hostSource, "if (pendingTotal >= MAX_OPEN_URL_PENDING) {\n      replyOpenURL(msg.reqID, OPEN_URL_ERR_UNAVAILABLE);", "function handleOpenURL(msg) {", "replyOpenURL(msg.reqID, OPEN_URL_ERR_UNAVAILABLE);"],
+    ["host:openurl_cancel_active", hostCov, hostSource, "if (openURLRelay && openURLRelay.reqID === reqID) {\n      dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function handleCancelOpenURL(reqID) {", "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);"],
+    ["host:openurl_cancel_queued", hostCov, hostSource, "const [removed] = openURLRelayQueue.splice(i, 1);", "function handleCancelOpenURL(reqID) {"],
+    ["host:openurl_suspend_abort", hostCov, hostSource, "abortAllOpenURLOnSuspend();", "function bindWindowInputs(signal) {"],
+    ["host:openurl_unmount_reclaim_observe", hostCov, hostSource, "focusArbiter.runFocusTxn(\"unmountOpenURLRelay\", (txn) => {\n        txn.claimApp();", "function unmountOpenURLRelay(restoreFocus, reclaimIfInside = false) {", "txn.claimApp();"],
+    ["host:openurl_dom_focus_observed", hostCov, hostSource, "openURLRelay.hadFocus = true;", "onDOMFocusObserved: (el, ev) => {"],
+    ["host:openurl_release_sync_finalize", hostCov, hostSource, "releaseAllOpenURLResourcesSync();", "function finalize(code, errorMsg) {"],
+    ["host:openurl_release_sync_fatal", hostCov, hostSource, "releaseAllOpenURLResourcesSync();", "function mountFatal(title, message) {"],
+    ["host:openurl_release_sync_unload", hostCov, hostSource, "releaseAllOpenURLResourcesSync();", "function bindWindowInputs(signal) {"],
+    ["worker:openurl_set_handler", workerCov, workerSource, "openURLHandler = typeof fn === \"function\" ? fn : null;", "setOpenURLHandler(fn) {"],
+    ["worker:openurl_post", workerCov, workerSource, "post({ type: \"openURL\", reqID, url });", "openURL(reqID, url) {"],
+    ["worker:openurl_cancel_post", workerCov, workerSource, "post({ type: \"cancelOpenURL\", reqID });", "cancelOpenURL(reqID) {"],
+    ["worker:openurl_result_dispatch", workerCov, workerSource, "openURLHandler({ type: \"openURLResult\", reqID: data.reqID, errCode: data.errCode });", "function enqueueStructuredMessage(data) {"],
+    ["worker:openurl_local_stop_clear", workerCov, workerSource, "openURLHandler = null;", "function localStop() {"],
+    ["worker:openurl_terminal_clear", workerCov, workerSource, "openURLHandler = null;", "function finishTerminal(code, errMsg) {"],
   ];
 
   for (const [label, cov, src, snippet, scopeAnchor, innerTarget] of checks) {

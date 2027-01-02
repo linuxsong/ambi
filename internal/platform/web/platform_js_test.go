@@ -17,32 +17,43 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
+type mockOpenURLCall struct {
+	reqID uint64
+	url   string
+}
+
 type mockHost struct {
-	obj          js.Value
-	onMessage    js.Value
-	onRAF        js.Value
-	onClip       js.Value
-	onFile       js.Value
-	rafCalls     []uint64
-	cancels      int
-	titles       []string
-	cursors      []string
-	visibles     []bool
-	focusCalls   int
-	policies     [][2]uint64
-	textInputs   []map[string]any
-	clipWrites   []js.Value
-	clipClears   []uint64
-	clipReads    [][2]uint64
-	fileOpens    []uint64
-	fileSaves    []uint64
-	fileCancels  [][2]uint64
-	fileReleases []uint64
-	fileAborts   []uint64
-	axPatches    []js.Value
-	axClears     []uint64
-	axClearLinks []uint64
-	axAnnounces  []struct {
+	obj               js.Value
+	onMessage         js.Value
+	onRAF             js.Value
+	onClip            js.Value
+	onFile            js.Value
+	onOpenURL         js.Value
+	rafCalls          []uint64
+	cancels           int
+	titles            []string
+	cursors           []string
+	visibles          []bool
+	focusCalls        int
+	policies          [][2]uint64
+	textInputs        []map[string]any
+	clipWrites        []js.Value
+	clipClears        []uint64
+	clipReads         [][2]uint64
+	fileOpens         []uint64
+	fileSaves         []uint64
+	fileCancels       [][2]uint64
+	fileReleases      []uint64
+	fileAborts        []uint64
+	openURLCalls      []mockOpenURLCall
+	openURLCancels    []uint64
+	openURLRetFalse   bool
+	openURLAutoOK     bool
+	onOpenURLDispatch func(reqID uint64, rawURL string)
+	axPatches         []js.Value
+	axClears          []uint64
+	axClearLinks      []uint64
+	axAnnounces       []struct {
 		msg       string
 		assertive bool
 	}
@@ -239,6 +250,29 @@ func newMockHost(initObj map[string]any) *mockHost {
 		m.fileAborts = append(m.fileAborts, uint64(args[0].Float()))
 		return nil
 	})
+	add("setOpenURLHandler", func(args []js.Value) any {
+		m.onOpenURL = args[0]
+		return nil
+	})
+	add("openURL", func(args []js.Value) any {
+		if m.openURLRetFalse {
+			return false
+		}
+		reqID := uint64(args[0].Float())
+		rawURL := args[1].String()
+		m.openURLCalls = append(m.openURLCalls, mockOpenURLCall{reqID: reqID, url: rawURL})
+		if m.onOpenURLDispatch != nil {
+			m.onOpenURLDispatch(reqID, rawURL)
+		}
+		if m.openURLAutoOK && m.onOpenURL.Type() == js.TypeFunction {
+			m.sendOpenURLResult(reqID, OpenURLErrNone)
+		}
+		return true
+	})
+	add("cancelOpenURL", func(args []js.Value) any {
+		m.openURLCancels = append(m.openURLCancels, uint64(args[0].Float()))
+		return nil
+	})
 	add("showFatal", func(args []js.Value) any {
 		m.fatals = append(m.fatals, [2]string{args[0].String(), args[1].String()})
 		return nil
@@ -262,6 +296,14 @@ func (m *mockHost) sendBytes(data []byte) {
 	u8 := js.Global().Get("Uint8Array").New(len(data))
 	js.CopyBytesToJS(u8, data)
 	m.onMessage.Invoke(u8)
+}
+
+func (m *mockHost) sendOpenURLResult(reqID uint64, errCode uint8) {
+	obj := js.Global().Get("Object").New()
+	obj.Set("type", "openURLResult")
+	obj.Set("reqID", float64(reqID))
+	obj.Set("errCode", float64(errCode))
+	m.onOpenURL.Invoke(obj)
 }
 
 type recordingHandler struct {
@@ -1412,8 +1454,8 @@ func TestPlatformPrefsLocaleClipboardPasteAndFairness(t *testing.T) {
 	var order []string
 
 	err := p.Run(func() {
-		if p.LiveJSFuncs() != 6 {
-			t.Fatalf("LiveJSFuncs during Run = %d, want 6", p.LiveJSFuncs())
+		if p.LiveJSFuncs() != 7 {
+			t.Fatalf("LiveJSFuncs during Run = %d, want 7", p.LiveJSFuncs())
 		}
 		if _, err := p.NewWindow(platform.WindowOptions{}, h); err != nil {
 			t.Fatal(err)
@@ -3199,10 +3241,12 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 			"focused": true, "docVisible": true,
 		})
 		defer mh.release()
+		mh.openURLAutoOK = true
 
 		p := newWithHost(mh.obj)
 		h := &recordingHandler{}
 		var openErrs, cancelErrs, suspendErrs, resumeErrs [4]error
+		var inflightSuspendErr error
 		var openSyncCalls int
 
 		canceledCtx, cancel := context.WithCancel(context.Background())
@@ -3214,7 +3258,7 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			// done == nil must not enqueue any pending handle or post callback.
+			// done == nil must not enqueue any pending handle in OutboundBarrier.
 			p.OpenURL(context.Background(), "https://example.com/nil", w, nil)
 			p.OpenFile(context.Background(), "/tmp/nil", w, nil)
 			p.RevealFile(context.Background(), "/tmp/nil", w, nil)
@@ -3223,7 +3267,8 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 				t.Fatalf("done==nil entered pending: %d", p.outbound.PendingCount())
 			}
 
-			// Open phase: async ErrUnsupported on live ctx, async ErrCanceled on canceled ctx.
+			// Open phase: OpenURL succeeds via host bridge; shell/file calls stay ErrUnsupported;
+			// already-canceled ctx yields ErrCanceled asynchronously for all four.
 			p.OpenURL(context.Background(), "https://example.com/a", w, func(err error) { openSyncCalls++; openErrs[0] = err })
 			p.OpenFile(context.Background(), "/tmp/a", w, func(err error) { openSyncCalls++; openErrs[1] = err })
 			p.RevealFile(context.Background(), "/tmp/a", w, func(err error) { openSyncCalls++; openErrs[2] = err })
@@ -3237,20 +3282,29 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 			p.RevealFile(canceledCtx, "/tmp/c", w, func(err error) { cancelErrs[2] = err })
 			p.TrashFile(canceledCtx, "/tmp/c", w, func(err error) { cancelErrs[3] = err })
 
-			// BFCache suspend must NOT advance outbound phase or quitRequested.
+			// BFCache suspend must NOT advance outbound phase or quitRequested; it only
+			// cancels in-flight and suspended OpenURL calls while resume restores availability.
 			p.Post(func() {
+				mh.openURLAutoOK = false
+				p.OpenURL(context.Background(), "https://example.com/inflight-suspend", w, func(err error) {
+					inflightSuspendErr = err
+				})
 				mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
 				p.Post(func() {
 					if p.outbound.IsQuitting() || p.outbound.IsShuttingDown() || p.quitRequested.Load() {
 						t.Errorf("LifecycleSuspend advanced exit barrier: quitting=%v shutting=%v quit=%v",
 							p.outbound.IsQuitting(), p.outbound.IsShuttingDown(), p.quitRequested.Load())
 					}
+					if p.openURL.pendingCount() != 0 {
+						t.Errorf("LifecycleSuspend left pending OpenURL: %d", p.openURL.pendingCount())
+					}
 					p.OpenURL(context.Background(), "https://example.com/s", w, func(err error) { suspendErrs[0] = err })
 					p.OpenFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[1] = err })
 					p.RevealFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[2] = err })
 					p.TrashFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[3] = err })
 
-					// BFCache resume with recoveryEpoch=1 keeps outbound Open and orthogonal.
+					// BFCache resume with recoveryEpoch=1 keeps outbound Open and restores OpenURL.
+					mh.openURLAutoOK = true
 					mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 					p.Post(func() {
 						if p.recoveryEpoch != 1 || p.outbound.IsQuitting() || p.outbound.IsShuttingDown() {
@@ -3271,7 +3325,22 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		for i := range 4 {
+		if openErrs[0] != nil {
+			t.Fatalf("openErrs[0] (OpenURL) = %v, want nil", openErrs[0])
+		}
+		if !errors.Is(inflightSuspendErr, platform.ErrCanceled) {
+			t.Fatalf("inflightSuspendErr = %v, want ErrCanceled", inflightSuspendErr)
+		}
+		if !errors.Is(suspendErrs[0], platform.ErrCanceled) {
+			t.Fatalf("suspendErrs[0] (OpenURL during suspend) = %v, want ErrCanceled", suspendErrs[0])
+		}
+		if resumeErrs[0] != nil {
+			t.Fatalf("resumeErrs[0] (OpenURL after resume) = %v, want nil", resumeErrs[0])
+		}
+		if !errors.Is(cancelErrs[0], platform.ErrCanceled) {
+			t.Fatalf("cancelErrs[0] (OpenURL canceled) = %v, want ErrCanceled", cancelErrs[0])
+		}
+		for i := 1; i < 4; i++ {
 			if !errors.Is(openErrs[i], platform.ErrUnsupported) {
 				t.Fatalf("openErrs[%d] = %v, want ErrUnsupported", i, openErrs[i])
 			}
@@ -3347,6 +3416,7 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 			"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
 		})
 		defer mhUnload.release()
+		mhUnload.openURLAutoOK = true
 		pUnload := newWithHost(mhUnload.obj)
 		var duringTerminateErr error
 		var sawOpenInTerminate bool
@@ -3364,7 +3434,7 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if ah.terminated != 1 || !sawOpenInTerminate || !errors.Is(duringTerminateErr, platform.ErrUnsupported) ||
+		if ah.terminated != 1 || !sawOpenInTerminate || duringTerminateErr != nil ||
 			!pUnload.outbound.IsShuttingDown() || pUnload.outbound.PendingCount() != 0 {
 			t.Fatalf("handleUnload(appHandler) state: term=%d openInTerm=%v err=%v shutting=%v pending=%d",
 				ah.terminated, sawOpenInTerminate, duringTerminateErr,
@@ -3458,7 +3528,10 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 		if !slices.Equal(order, []int{0, 1, 2, 3, 4}) {
 			t.Fatalf("DrainOnShutdown order = %v, want [0 1 2 3 4]", order)
 		}
-		for i := range 4 {
+		if !errors.Is(results[0], platform.ErrCanceled) {
+			t.Fatalf("drained pending OpenURL result[0] = %v, want ErrCanceled", results[0])
+		}
+		for i := 1; i < 4; i++ {
 			if !errors.Is(results[i], platform.ErrUnsupported) {
 				t.Fatalf("drained open result[%d] = %v, want ErrUnsupported", i, results[i])
 			}
@@ -3466,9 +3539,9 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 		if !errors.Is(results[4], platform.ErrCanceled) {
 			t.Fatalf("drained quitting result[4] = %v, want ErrCanceled", results[4])
 		}
-		if p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
-			t.Fatalf("post-teardown state: pending=%d shutting=%v postQueue=%d",
-				p.outbound.PendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
+		if p.outbound.PendingCount() != 0 || p.openURL.pendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
+			t.Fatalf("post-teardown state: pending=%d openURLPending=%d shutting=%v postQueue=%d",
+				p.outbound.PendingCount(), p.openURL.pendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
 		}
 	})
 
@@ -3481,10 +3554,12 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 		p := newWithHost(mh.obj)
 		var callbacks int
 		var recovered any
+		fatalCtx, fatalCancel := context.WithCancel(context.Background())
+		defer fatalCancel()
 		func() {
 			defer func() { recovered = recover() }()
 			_ = p.Run(func() {
-				p.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { callbacks++ })
+				p.OpenURL(fatalCtx, "https://example.com/abort", nil, func(error) { callbacks++ })
 				p.OpenFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
 				p.RevealFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
 				p.TrashFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
@@ -3498,9 +3573,253 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 		// Post-abort calls remain silent.
 		p.OpenURL(context.Background(), "https://example.com/after-abort", nil, func(error) { callbacks++ })
 		p.TrashFile(context.Background(), "/tmp/after-abort", nil, func(error) { callbacks++ })
-		if callbacks != 0 || p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
-			t.Fatalf("minimalTeardownOnFatal leaked: callbacks=%d pending=%d shutting=%v postQueue=%d",
-				callbacks, p.outbound.PendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
+		if callbacks != 0 || p.outbound.PendingCount() != 0 || p.openURL.pendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
+			t.Fatalf("minimalTeardownOnFatal leaked: callbacks=%d pending=%d openURLPending=%d shutting=%v postQueue=%d",
+				callbacks, p.outbound.PendingCount(), p.openURL.pendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
+		}
+	})
+}
+
+type flipCancelContext struct {
+	context.Context
+	errCalls int
+}
+
+func (c *flipCancelContext) Err() error {
+	c.errCalls++
+	if c.errCalls >= 2 {
+		return context.Canceled
+	}
+	return nil
+}
+
+func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
+	t.Run("idle_platform_returns_unavailable_without_dispatch", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+		})
+		defer mh.release()
+		p := newWithHost(mh.obj)
+		var got error
+		p.OpenURL(context.Background(), "https://example.com/idle", nil, func(err error) { got = err })
+		for p.dispatchOnce() {
+		}
+		if !errors.Is(got, platform.ErrUnavailable) || len(mh.openURLCalls) != 0 {
+			t.Fatalf("idle OpenURL = (err=%v, calls=%d), want (ErrUnavailable, 0)", got, len(mh.openURLCalls))
+		}
+	})
+
+	t.Run("schemes_error_codes_cancel_host_fail_and_capacity", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 200, "height": 150, "scale": 1, "physWidth": 200, "physHeight": 150,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+
+		p := newWithHost(mh.obj)
+		var (
+			validErrs   [4]error
+			badScheme   error
+			customErr   error
+			codeErrs    [6]error
+			cancelErr   error
+			cancelCount int
+			flipErr     error
+			hostFailErr error
+			capErr      error
+		)
+		runtimeCtx, runtimeCancel := context.WithCancel(context.Background())
+		ffCtx, ffCancel := context.WithCancel(context.Background())
+
+		if err := p.Run(func() {
+			if mh.onOpenURL.Type() != js.TypeFunction {
+				t.Fatal("setOpenURLHandler not registered during Run")
+			}
+
+			// Invalid and custom schemes settle asynchronously without dispatching to host.
+			p.OpenURL(context.Background(), "javascript:alert(1)", nil, func(err error) { badScheme = err })
+			p.OpenURL(context.Background(), "slack://open", nil, func(err error) { customErr = err })
+			if len(mh.openURLCalls) != 0 {
+				t.Fatalf("rejected URLs dispatched to host: %+v", mh.openURLCalls)
+			}
+
+			// Valid allowlisted schemes dispatch to host and settle on openURLResult(OK).
+			mh.openURLAutoOK = true
+			urls := [4]string{
+				"http://127.0.0.1:8080/a",
+				"https://example.com/b?x=1",
+				"mailto:user@example.com?subject=hi",
+				"tel:+1-555-0100",
+			}
+			for i, u := range urls {
+				idx := i
+				p.OpenURL(context.Background(), u, nil, func(err error) { validErrs[idx] = err })
+			}
+			mh.openURLAutoOK = false
+
+			// Host error code mapping including malformed errCode.
+			codes := [5]uint8{
+				OpenURLErrNone,
+				OpenURLErrAborted,
+				OpenURLErrUnavailable,
+				OpenURLErrInvalid,
+				OpenURLErrUnsupported,
+			}
+			for i, code := range codes {
+				idx := i
+				before := len(mh.openURLCalls)
+				p.OpenURL(context.Background(), "https://example.com/code", nil, func(err error) { codeErrs[idx] = err })
+				mh.sendOpenURLResult(mh.openURLCalls[before].reqID, code)
+			}
+			badCodeStart := len(mh.openURLCalls)
+			p.OpenURL(context.Background(), "https://example.com/bad-code", nil, func(err error) { codeErrs[5] = err })
+			badCodeObj := js.Global().Get("Object").New()
+			badCodeObj.Set("type", "openURLResult")
+			badCodeObj.Set("reqID", float64(mh.openURLCalls[badCodeStart].reqID))
+			badCodeObj.Set("errCode", "bad-code")
+			mh.onOpenURL.Invoke(badCodeObj)
+
+			// Malformed inbound JS messages and unknown reqID are safely ignored.
+			mh.onOpenURL.Invoke()
+			mh.onOpenURL.Invoke(js.ValueOf("not-an-object"))
+			badType := js.Global().Get("Object").New()
+			badType.Set("type", "other")
+			mh.onOpenURL.Invoke(badType)
+			badReq := js.Global().Get("Object").New()
+			badReq.Set("type", "openURLResult")
+			badReq.Set("reqID", 0)
+			mh.onOpenURL.Invoke(badReq)
+			mh.sendOpenURLResult(999999, OpenURLErrNone)
+
+			// Runtime ctx cancellation sends cancelOpenURL and settles ErrCanceled once;
+			// late openURLResult for the same reqID is ignored.
+			cancelStart := len(mh.openURLCalls)
+			p.OpenURL(runtimeCtx, "https://example.com/cancel-live", nil, func(err error) {
+				cancelCount++
+				cancelErr = err
+			})
+			canceledReqID := mh.openURLCalls[cancelStart].reqID
+			runtimeCancel()
+
+			// Fire-and-forget with cancelable ctx also dispatches cancelOpenURL on cancel.
+			ffStart := len(mh.openURLCalls)
+			p.OpenURL(ffCtx, "https://example.com/ff-cancel", nil, nil)
+			ffReqID := mh.openURLCalls[ffStart].reqID
+			ffCancel()
+
+			// Context flipping to canceled right before irreversible host call dispatches nothing.
+			beforeFlip := len(mh.openURLCalls)
+			p.OpenURL(&flipCancelContext{Context: context.Background()}, "https://example.com/flip", nil, func(err error) {
+				flipErr = err
+			})
+			if len(mh.openURLCalls) != beforeFlip {
+				t.Fatalf("pre-dispatch canceled ctx called host openURL")
+			}
+
+			// If host settles synchronously while ctx cancels concurrently, AfterFunc sees taken==false
+			// and does not emit a duplicate cancelOpenURL or second callback.
+			raceCtx, raceCancel := context.WithCancel(context.Background())
+			raceCancelFired := false
+			mh.onOpenURLDispatch = func(reqID uint64, _ string) {
+				mh.onOpenURLDispatch = nil
+				mh.sendOpenURLResult(reqID, OpenURLErrNone)
+				raceCancel()
+			}
+			p.OpenURL(raceCtx, "https://example.com/sync-settle-race", nil, func(err error) {
+				raceCancelFired = true
+				if err != nil {
+					t.Errorf("sync-settle-race err = %v, want nil", err)
+				}
+			})
+
+			// If ctx cancels after AfterFunc is registered and entry is already taken by host,
+			// the AfterFunc callback observes taken==false cleanly.
+			lateCtx, lateCancel := context.WithCancel(context.Background())
+			lateStart := len(mh.openURLCalls)
+			p.OpenURL(lateCtx, "https://example.com/late-cancel", nil, func(err error) {
+				if err != nil {
+					t.Errorf("late-cancel err = %v, want nil", err)
+				}
+			})
+			lateReqID := mh.openURLCalls[lateStart].reqID
+			// Force AfterFunc to run even after take by detaching stopCancel in test.
+			p.openURL.mu.Lock()
+			if e := p.openURL.pending[lateReqID]; e != nil {
+				e.stopCancel = nil
+			}
+			p.openURL.mu.Unlock()
+			mh.sendOpenURLResult(lateReqID, OpenURLErrNone)
+			lateCancel()
+			_ = raceCancelFired
+
+			// Host bridge returning false rolls back pending entry and settles ErrUnavailable.
+			mh.openURLRetFalse = true
+			p.OpenURL(context.Background(), "https://example.com/host-false", nil, func(err error) {
+				hostFailErr = err
+			})
+			mh.openURLRetFalse = false
+
+			// Fill pending capacity to 64, verify 65th fails with ErrUnavailable, then resolve all 64.
+			p.Post(func() {
+				// Late result for canceled reqID must not double-invoke callback.
+				mh.sendOpenURLResult(canceledReqID, OpenURLErrNone)
+				if !slices.Contains(mh.openURLCancels, canceledReqID) || !slices.Contains(mh.openURLCancels, ffReqID) {
+					t.Errorf("missing cancelOpenURL calls: got=%v want=%d,%d", mh.openURLCancels, canceledReqID, ffReqID)
+				}
+				capStart := len(mh.openURLCalls)
+				for range maxPendingOpenURL {
+					p.OpenURL(context.Background(), "https://example.com/cap", nil, nil)
+				}
+				p.OpenURL(context.Background(), "https://example.com/cap-overflow", nil, func(err error) {
+					capErr = err
+				})
+				for _, call := range mh.openURLCalls[capStart:] {
+					mh.sendOpenURLResult(call.reqID, OpenURLErrNone)
+				}
+				p.Post(func() {
+					p.Quit()
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Inbound result after platClosed is silently ignored.
+		mh.sendOpenURLResult(1, OpenURLErrNone)
+
+		if badScheme == nil || errors.Is(badScheme, platform.ErrUnsupported) {
+			t.Fatalf("javascript: err = %v, want explicit rejection", badScheme)
+		}
+		if !errors.Is(customErr, platform.ErrUnsupported) {
+			t.Fatalf("slack:// err = %v, want ErrUnsupported", customErr)
+		}
+		for i, err := range validErrs {
+			if err != nil {
+				t.Fatalf("validErrs[%d] = %v, want nil", i, err)
+			}
+		}
+		if codeErrs[0] != nil ||
+			!errors.Is(codeErrs[1], platform.ErrCanceled) ||
+			!errors.Is(codeErrs[2], platform.ErrUnavailable) ||
+			!errors.Is(codeErrs[3], errOpenURLRejected) ||
+			!errors.Is(codeErrs[4], platform.ErrUnsupported) ||
+			!errors.Is(codeErrs[5], platform.ErrUnavailable) {
+			t.Fatalf("unexpected codeErrs: %+v", codeErrs)
+		}
+		if cancelCount != 1 || !errors.Is(cancelErr, platform.ErrCanceled) {
+			t.Fatalf("runtime cancel = (count=%d, err=%v), want (1, ErrCanceled)", cancelCount, cancelErr)
+		}
+		if !errors.Is(flipErr, platform.ErrCanceled) {
+			t.Fatalf("flipCancelContext err = %v, want ErrCanceled", flipErr)
+		}
+		if !errors.Is(hostFailErr, platform.ErrUnavailable) {
+			t.Fatalf("host openURL false err = %v, want ErrUnavailable", hostFailErr)
+		}
+		if !errors.Is(capErr, platform.ErrUnavailable) {
+			t.Fatalf("capacity overflow err = %v, want ErrUnavailable", capErr)
+		}
+		if p.LiveJSFuncs() != 0 || p.openURL.pendingCount() != 0 {
+			t.Fatalf("post-Run leak: live=%d pending=%d", p.LiveJSFuncs(), p.openURL.pendingCount())
 		}
 	})
 }

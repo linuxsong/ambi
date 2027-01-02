@@ -29,6 +29,12 @@ const FILE_ERR_DATA_TOO_LARGE = 5;
 const FILE_ERR_CLOSED = 6;
 const FILE_ERR_IO = 7;
 
+const OPEN_URL_ERR_NONE = 0;
+const OPEN_URL_ERR_ABORTED = 1;
+const OPEN_URL_ERR_UNAVAILABLE = 2;
+const OPEN_URL_ERR_INVALID = 3;
+const OPEN_URL_ERR_UNSUPPORTED = 4;
+
 const MAX_AGENT_QUEUE_LEN = 256;
 const MAX_AGENT_CLOSE_QUEUE_LEN = 64;
 const MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024;
@@ -1113,6 +1119,7 @@ export function createWorkerRuntime(deps = {}) {
   let callbacks = null;
   let clipboardHandler = null;
   let fileHandler = null;
+  let openURLHandler = null;
   let agentHandler = null;
   let hostHandler = null;
   let fileAbortAllSent = false;
@@ -1197,6 +1204,7 @@ export function createWorkerRuntime(deps = {}) {
     callbacks = null;
     clipboardHandler = null;
     fileHandler = null;
+    openURLHandler = null;
     agentHandler = null;
     hostHandler = null;
     workerFiles.clear();
@@ -1211,6 +1219,7 @@ export function createWorkerRuntime(deps = {}) {
   function finishTerminal(code, errMsg) {
     if (terminalSent) return;
     terminalSent = true;
+    openURLHandler = null;
     localStop();
 
     if (activeGPUExecutors.size > 0) {
@@ -1620,6 +1629,13 @@ export function createWorkerRuntime(deps = {}) {
     }
     if (data.type === "fileDialogResult") {
       handleInboundFileDialogResult(data);
+      return;
+    }
+    if (data.type === "openURLResult") {
+      if (typeof openURLHandler !== "function" || !isPositiveSafeInt(data.reqID) || !isNonNegSafeInt(data.errCode)) {
+        return;
+      }
+      openURLHandler({ type: "openURLResult", reqID: data.reqID, errCode: data.errCode });
       return;
     }
     if (
@@ -2105,6 +2121,28 @@ export function createWorkerRuntime(deps = {}) {
       hostHandler = typeof fn === "function" ? fn : null;
       scheduleDrain();
     },
+    setOpenURLHandler(fn) {
+      if (hostDisposed || terminalSent) return;
+      openURLHandler = typeof fn === "function" ? fn : null;
+    },
+    openURL(reqID, url) {
+      if (
+        hostDisposed ||
+        terminalSent ||
+        !isPositiveSafeInt(reqID) ||
+        typeof url !== "string" ||
+        url === "" ||
+        !isWellFormedUTF8WithinLimit(url, MAX_HOST_URL_BYTES)
+      ) {
+        return false;
+      }
+      post({ type: "openURL", reqID, url });
+      return true;
+    },
+    cancelOpenURL(reqID) {
+      if (hostDisposed || !isPositiveSafeInt(reqID)) return;
+      post({ type: "cancelOpenURL", reqID });
+    },
     syncHosts(patch) {
       if (hostDisposed || terminalSent || !patch || typeof patch !== "object") return;
       if (!isPositiveSafeInt(patch.syncSeq)) return;
@@ -2270,6 +2308,7 @@ export function createWorkerRuntime(deps = {}) {
         workerFilesBeforeStop,
         agentQueueLen: agentQueue.length,
         hostEventQueueLen: hostEventQueueCount,
+        hasOpenURLHandler: openURLHandler !== null,
         glyph: glyphEngine.getState(),
       };
     },
@@ -2496,6 +2535,7 @@ if (typeof WorkerGlobalScope !== "undefined" && self instanceof WorkerGlobalScop
           data.type === "fileWriteOpenResult" ||
           data.type === "fileWriteChunkResult" ||
           data.type === "fileWriteCommitResult" ||
+          data.type === "openURLResult" ||
           data.type === "agentOpen" ||
           data.type === "agentLine" ||
           data.type === "agentClose" ||

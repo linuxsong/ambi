@@ -137,6 +137,14 @@ const HOST_EVENT_MESSAGE = 4;
 const HOST_EVENT_FOCUS_IN = 5;
 const HOST_EVENT_FOCUS_OUT = 6;
 
+const OPEN_URL_ERR_NONE = 0;
+const OPEN_URL_ERR_ABORTED = 1;
+const OPEN_URL_ERR_UNAVAILABLE = 2;
+const OPEN_URL_ERR_INVALID = 3;
+const OPEN_URL_ERR_UNSUPPORTED = 4;
+const MAX_OPEN_URL_PENDING = 64;
+const OPEN_URL_ALLOWED_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
+
 const MAX_AGENT_PENDING_CALLS = 256;
 const MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_AGENT_OUTBOUND_BYTES = 64 * 1024 * 1024;
@@ -199,6 +207,50 @@ function isWellFormedUTF8WithinLimit(str, limit) {
   if (!wellFormed) return false;
   if (str.length * 3 <= limit) return true;
   return utf8ByteLength(str) <= limit;
+}
+
+function hasOpenURLControlChars(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    const cp = str.charCodeAt(i);
+    if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;
+  }
+  return false;
+}
+
+export function validateHostOpenURL(raw) {
+  if (typeof raw !== "string" || raw === "" || !isWellFormedUTF8WithinLimit(raw, MAX_HOST_URL_BYTES)) {
+    return null;
+  }
+  if (raw.trim() !== raw || hasOpenURLControlChars(raw)) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    return null;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (!OPEN_URL_ALLOWED_SCHEMES.has(protocol)) {
+    return null;
+  }
+  const rest = raw.slice(protocol.length);
+  if (protocol === "http:" || protocol === "https:") {
+    if (!rest.startsWith("//") || parsed.hostname === "") {
+      return null;
+    }
+    const afterSlashes = rest.slice(2);
+    const authEnd = afterSlashes.search(/[/?#]/);
+    const authority = authEnd < 0 ? afterSlashes : afterSlashes.slice(0, authEnd);
+    if (authority === "" || authority.includes("\\")) {
+      return null;
+    }
+    return { href: parsed.href, protocol };
+  }
+  if (rest.startsWith("//") || parsed.pathname.trim() === "") {
+    return null;
+  }
+  return { href: parsed.href, protocol };
 }
 
 function makeAgentError(code, message) {
@@ -5082,6 +5134,10 @@ export function createHostController(env = {}) {
   const downloadRecords = new Map();
   let nextDownloadID = 0;
 
+  // Independent OpenURL relay state (never mixed with file pendingDialogs / relayBar).
+  let openURLRelay = null;
+  const openURLRelayQueue = [];
+
   let textBridge = null;
   let ariaBridge = null;
   let focusArbiter = null;
@@ -6183,6 +6239,217 @@ export function createHostController(env = {}) {
     fallbackQuotaBytes = 0;
   }
 
+  function replyOpenURL(reqID, errCode) {
+    if (isFileHostStopped()) return;
+    postWorkerStructured({ type: "openURLResult", reqID, errCode });
+  }
+
+  function settleOpenURLItem(item, errCode) {
+    if (!item || item.replied) return;
+    item.replied = true;
+    replyOpenURL(item.reqID, errCode);
+  }
+
+  function openValidatedURLDirect(validated) {
+    if (validated.protocol === "http:" || validated.protocol === "https:") {
+      if (!win || typeof win.open !== "function") {
+        return OPEN_URL_ERR_UNAVAILABLE;
+      }
+      try {
+        // WHATWG HTML: window.open with noopener/noreferrer always returns null
+        // even on success, so never interpret a null return value as blocked.
+        win.open(validated.href, "_blank", "noopener,noreferrer");
+        return OPEN_URL_ERR_NONE;
+      } catch {
+        return OPEN_URL_ERR_UNAVAILABLE;
+      }
+    }
+    if (!doc || typeof doc.createElement !== "function") {
+      return OPEN_URL_ERR_UNAVAILABLE;
+    }
+    // Use a temporary <a target="_blank" rel="noopener noreferrer"> for mailto:/tel:
+    // so browsers never fire top-level beforeunload (which target-less anchors do in
+    // Chromium/Firefox) and Firefox avoids leaving blank tabs on mailto: (unlike window.open).
+    const link = doc.createElement("a");
+    link.href = validated.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.style.display = "none";
+    const parent = container || doc.body;
+    parent?.appendChild?.(link);
+    try {
+      link.click();
+      return OPEN_URL_ERR_NONE;
+    } catch {
+      return OPEN_URL_ERR_UNAVAILABLE;
+    } finally {
+      removeElementSafe(link);
+    }
+  }
+
+  function unmountOpenURLRelay(restoreFocus, reclaimIfInside = false) {
+    if (!openURLRelay) return null;
+    const old = openURLRelay;
+    openURLRelay = null;
+    const shouldReclaim = shouldReclaimRelayFocus(old, doc ? doc.activeElement : null);
+    if (old.abortCtrl) old.abortCtrl.abort();
+    removeElementSafe(old.el);
+    if (restoreFocus) {
+      restoreFocusIfAllowed(shouldReclaim);
+    } else if (reclaimIfInside && shouldReclaim && focusArbiter && !isFileHostStopped()) {
+      focusArbiter.runFocusTxn("unmountOpenURLRelay", (txn) => {
+        txn.claimApp();
+      }, { observeOnly: true });
+    }
+    return old;
+  }
+
+  function pumpOpenURLRelayQueue() {
+    while (!openURLRelay && openURLRelayQueue.length > 0) {
+      const next = openURLRelayQueue.shift();
+      mountOpenURLRelay(next);
+    }
+  }
+
+  function dismissOpenURLRelay(errCode, restoreFocus = true) {
+    const old = unmountOpenURLRelay(restoreFocus, !restoreFocus);
+    if (!old) return;
+    settleOpenURLItem(old, errCode);
+    if (!isFileHostStopped() && !pageSuspended) {
+      pumpOpenURLRelayQueue();
+    }
+  }
+
+  function mountOpenURLRelay(item) {
+    if (isFileHostStopped() || pageSuspended) {
+      settleOpenURLItem(item, OPEN_URL_ERR_ABORTED);
+      return;
+    }
+    if (!doc || typeof doc.createElement !== "function") {
+      settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);
+      return;
+    }
+    const ctrl = new AbortController();
+    const { signal } = ctrl;
+
+    const bar = doc.createElement("div");
+    const state = {
+      reqID: item.reqID,
+      href: item.href,
+      replied: item.replied,
+      el: bar,
+      abortCtrl: ctrl,
+      hadFocus: false,
+    };
+    bar.className = "ambi-openurl-relay";
+    bar.setAttribute("role", "dialog");
+    bar.setAttribute("aria-label", "Open external link");
+    bar.setAttribute("tabindex", "-1");
+    bar.style.position = "fixed";
+    bar.style.top = "16px";
+    bar.style.right = "16px";
+    bar.style.zIndex = "2147483646";
+    bar.style.display = "flex";
+    bar.style.alignItems = "center";
+    bar.style.gap = "8px";
+    bar.style.padding = "8px 12px";
+    bar.style.background = "#222";
+    bar.style.color = "#fff";
+    bar.style.borderRadius = "8px";
+
+    const link = doc.createElement("a");
+    link.className = "ambi-openurl-link";
+    link.href = item.href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = "Open link";
+    link.style.color = "#8cf";
+    link.addEventListener("click", () => {
+      if (signal.aborted || state.replied) return;
+      unmountOpenURLRelay(true, false);
+      settleOpenURLItem(state, OPEN_URL_ERR_NONE);
+      if (!isFileHostStopped() && !pageSuspended) {
+        pumpOpenURLRelayQueue();
+      }
+    }, { once: true, signal });
+
+    const cancelBtn = doc.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.addEventListener("click", () => {
+      if (signal.aborted || state.replied) return;
+      dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);
+    }, { once: true, signal });
+
+    bar.appendChild(link);
+    bar.appendChild(cancelBtn);
+    const parent = container || doc.body;
+    if (parent && typeof parent.appendChild === "function") {
+      parent.appendChild(bar);
+    }
+    openURLRelay = state;
+  }
+
+  function handleOpenURL(msg) {
+    if (!isPositiveSafeInt(msg.reqID)) return;
+    if (isFileHostStopped() || pageSuspended) {
+      replyOpenURL(msg.reqID, OPEN_URL_ERR_ABORTED);
+      return;
+    }
+    const validated = validateHostOpenURL(msg.url);
+    if (!validated) {
+      replyOpenURL(msg.reqID, OPEN_URL_ERR_INVALID);
+      return;
+    }
+    const userActivation = win?.navigator?.userActivation;
+    if (!userActivation || Boolean(userActivation.isActive)) {
+      replyOpenURL(msg.reqID, openValidatedURLDirect(validated));
+      return;
+    }
+    const pendingTotal = (openURLRelay ? 1 : 0) + openURLRelayQueue.length;
+    if (pendingTotal >= MAX_OPEN_URL_PENDING) {
+      replyOpenURL(msg.reqID, OPEN_URL_ERR_UNAVAILABLE);
+      return;
+    }
+    const item = { reqID: msg.reqID, href: validated.href, replied: false };
+    if (openURLRelay) {
+      openURLRelayQueue.push(item);
+      return;
+    }
+    mountOpenURLRelay(item);
+  }
+
+  function handleCancelOpenURL(reqID) {
+    if (!isPositiveSafeInt(reqID)) return;
+    if (openURLRelay && openURLRelay.reqID === reqID) {
+      dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);
+      return;
+    }
+    for (let i = 0; i < openURLRelayQueue.length; i += 1) {
+      if (openURLRelayQueue[i].reqID === reqID) {
+        const [removed] = openURLRelayQueue.splice(i, 1);
+        settleOpenURLItem(removed, OPEN_URL_ERR_ABORTED);
+        return;
+      }
+    }
+  }
+
+  function abortAllOpenURLOnSuspend() {
+    const queued = openURLRelayQueue.splice(0, openURLRelayQueue.length);
+    const active = unmountOpenURLRelay(false, true);
+    if (active) {
+      settleOpenURLItem(active, OPEN_URL_ERR_ABORTED);
+    }
+    for (let i = 0; i < queued.length; i += 1) {
+      settleOpenURLItem(queued[i], OPEN_URL_ERR_ABORTED);
+    }
+  }
+
+  function releaseAllOpenURLResourcesSync() {
+    openURLRelayQueue.length = 0;
+    unmountOpenURLRelay(false, false);
+  }
+
   function canAcceptPointerOrWheel() {
     return !finalized && !fatalShown && canvasVisible && !pageSuspended;
   }
@@ -6285,6 +6552,7 @@ export function createHostController(env = {}) {
     clipActiveCount = 0;
     clipActiveBytes = 0;
     releaseAllFileResourcesSync();
+    releaseAllOpenURLResourcesSync();
     agentBridge?.dispose();
     detachInputs();
     if (worker) {
@@ -6307,6 +6575,7 @@ export function createHostController(env = {}) {
     if (fatalShown) return;
     fatalShown = true;
     releaseAllFileResourcesSync();
+    releaseAllOpenURLResourcesSync();
     agentBridge?.dispose();
     hostBridge?.dispose();
     detachInputs();
@@ -6682,10 +6951,14 @@ export function createHostController(env = {}) {
         // Prior keyup was lost; allow this fresh non-repeat press through.
         suppressedRelayEscapeCodes.delete(escKey);
       }
-      if (relayBar !== null && isEscapeKey(ev)) {
+      if (isEscapeKey(ev) && (relayBar !== null || openURLRelay !== null)) {
         if (typeof ev.preventDefault === "function") ev.preventDefault();
         suppressedRelayEscapeCodes.add(escKey);
-        dismissRelayBar(FILE_ERR_USER_CANCEL);
+        if (openURLRelay !== null && (relayBar === null || isNodeWithin(doc?.activeElement, openURLRelay.el))) {
+          dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);
+        } else {
+          dismissRelayBar(FILE_ERR_USER_CANCEL);
+        }
         return;
       }
     }
@@ -7329,6 +7602,7 @@ export function createHostController(env = {}) {
             if (relayBar) {
               dismissRelayBar(FILE_ERR_ABORTED, false);
             }
+            abortAllOpenURLOnSuspend();
             agentBridge?.suspend();
           };
           if (focusArbiter) {
@@ -7352,6 +7626,7 @@ export function createHostController(env = {}) {
         ariaBridge?.destroy(false);
         agentBridge?.dispose();
         releaseAllFileResourcesSync();
+        releaseAllOpenURLResourcesSync();
       },
       { signal },
     );
@@ -7645,6 +7920,12 @@ export function createHostController(env = {}) {
       case "fileWriteAbort":
         if (!isFileHostStopped()) abortWriterRecord(hostWriters.get(msg.reqID));
         break;
+      case "openURL":
+        if (!isFileHostStopped()) handleOpenURL(msg);
+        break;
+      case "cancelOpenURL":
+        if (!isFileHostStopped()) handleCancelOpenURL(msg.reqID);
+        break;
       case "agentSend":
       case "agentClose":
         agentBridge?.handleWorkerMessage(msg);
@@ -7719,6 +8000,13 @@ export function createHostController(env = {}) {
       onPublishHostFocus: (prev, next) => hostBridge?.emitHostFocusTransition(prev, next),
       onPublishWindowFocus: (focused) => sendControl(encodeFocus(focused)),
       onDOMFocusObserved: (el, ev) => {
+        if (openURLRelay) {
+          if (isNodeWithin(el, openURLRelay.el)) {
+            openURLRelay.hadFocus = true;
+          } else if (ev.kind !== "NEUTRAL") {
+            openURLRelay.hadFocus = false;
+          }
+        }
         if (!relayBar) return;
         if (isNodeWithin(el, relayBar.el)) {
           relayBar.hadFocus = true;
@@ -7989,6 +8277,8 @@ export function createHostController(env = {}) {
         fallbackBytes: fallbackQuotaBytes,
         pendingObjectURLs: downloadRecords.size,
         relayActive: relayBar !== null,
+        openURLRelayActive: openURLRelay !== null,
+        openURLRelayQueueLen: openURLRelayQueue.length,
         downloadBarActive: hasActiveDownloadBar(),
         downloadBarCount: countActiveDownloadBar(),
         ariaActive: Boolean(ariaBridge?.isActive()),

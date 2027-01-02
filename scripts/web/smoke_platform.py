@@ -378,6 +378,19 @@ def install_routes(context, allowed_host: str, blocked_urls: list[str], inject_w
             blocked_urls.append(url)
             route.abort()
             return
+        if parsed.hostname == allowed_host and parsed.path == "/openurl-target.html":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'><title>OpenURL Target</title></head>"
+                "<body id='openurl-target'><span id='openurl-target-text'>OPENURL_TARGET_OK</span>"
+                "<script>window.__openerNull = (window.opener === null);</script>"
+                "</body></html>"
+            )
+            route.fulfill(
+                status=200,
+                headers={"content-type": "text/html; charset=utf-8", "cache-control": "no-store"},
+                body=body,
+            )
+            return
         if parsed.hostname == allowed_host and parsed.path == "/host-webview-child.html":
             body = (
                 "<!doctype html><html><head><meta charset='utf-8'></head>"
@@ -2789,7 +2802,7 @@ def run_session_i_4b1_agent(selected: set[str], bin_path: Path, dev_dir: Path, p
 
                 # Clean exit verifies LiveJSFuncs() == 0.
                 page.set_viewport_size({"width": 664, "height": 480})
-                wait_for_marker(page, logs, "SMOKE_I_CLOSED live_js_funcs=6")
+                wait_for_marker(page, logs, "SMOKE_I_CLOSED live_js_funcs=7")
                 wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
                 term_events, term_calls = wait_for_terminated(page)
                 assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
@@ -3140,7 +3153,7 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     )
 
     page.keyboard.press("F10")
-    wait_for_marker(page, logs, "SMOKE_J_CLOSED live_js_funcs=6")
+    wait_for_marker(page, logs, "SMOKE_J_CLOSED live_js_funcs=7")
     wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
     term_events, _ = wait_for_terminated(page)
     assert term_events[0]["code"] == 0, term_events
@@ -3149,6 +3162,293 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     assert not blocked_urls, f"[{label}] unexpected external urls: {blocked_urls}"
     context.close()
     print(f"SESSION_J_OK label={label}", flush=True)
+
+
+def _open_session_k_page(browser, url: str, parsed_url, blocked_urls: list[str]):
+    context = browser.new_context(viewport={"width": 667, "height": 480})
+    context.add_init_script(MAIN_PROBE_INIT)
+    context.add_init_script(
+        """(() => {
+      window.__openURLBeforeUnload = 0;
+      window.__openURLPageHide = 0;
+      window.addEventListener("beforeunload", () => { window.__openURLBeforeUnload += 1; });
+      window.addEventListener("pagehide", (ev) => { if (!ev.persisted) window.__openURLPageHide += 1; });
+      const observeRelay = () => {
+        if (!document.body) return;
+        new MutationObserver((muts) => {
+          for (const m of muts) {
+            for (const n of m.addedNodes) {
+              if (n && n.nodeType === 1 && n.classList && n.classList.contains("ambi-openurl-relay")) {
+                console.log("SMOKE_K_RELAY_MOUNTED");
+              }
+            }
+          }
+        }).observe(document.body, { childList: true, subtree: true });
+      };
+      if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", observeRelay, { once: true });
+      } else {
+        observeRelay();
+      }
+    })();"""
+    )
+    install_routes(context, parsed_url.hostname or "127.0.0.1", blocked_urls, inject_worker_probe=False)
+    popups: list = []
+    context.on("page", lambda pg: popups.append(pg))
+    logs: list[str] = []
+    errors: list[str] = []
+    page = context.new_page()
+    page.on("console", lambda msg: logs.append(msg.text))
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(url, wait_until="load")
+    wait_for_marker(page, logs, "SMOKE_SESSION_K_READY")
+    popups.clear()
+    port = parsed_url.port
+    assert port is not None and 1 <= port <= 65535, f"invalid port: {port}"
+    page.set_viewport_size({"width": 700 + (port >> 8), "height": 500 + (port & 0xFF)})
+    wait_for_marker(page, logs, f"SMOKE_K_REJECTS_OK port={port}")
+    return context, page, logs, errors, popups
+
+
+def _wait_openurl_popup_and_verify(context, page, popups: list, expected_substr: str, label: str) -> None:
+    deadline = time.monotonic() + 8.0
+    target_pg = None
+    while time.monotonic() < deadline:
+        for pg in popups:
+            if pg != page and not pg.is_closed():
+                target_pg = pg
+                break
+        if target_pg is not None:
+            break
+        page.wait_for_timeout(50)
+    assert target_pg is not None, f"[{label}] expected popup containing {expected_substr!r}, got none"
+    target_pg.wait_for_load_state("load", timeout=5000)
+    assert expected_substr in target_pg.url, f"[{label}] popup url={target_pg.url!r}, want {expected_substr!r}"
+    opener_null = target_pg.evaluate("() => Boolean(window.__openerNull)")
+    body_text = target_pg.evaluate("() => document.getElementById('openurl-target-text')?.textContent?.trim() || ''")
+    assert opener_null is True, f"[{label}] popup window.opener was not null (noopener violated)"
+    assert body_text == "OPENURL_TARGET_OK", f"[{label}] unexpected popup body: {body_text!r}"
+    target_pg.close()
+
+
+def _wait_click_or_relay_open(page, logs: list[str], mark: int, tag: str, label: str) -> str:
+    """Wait until either direct OpenURL completes or independent openURLRelay mounts; click relay if mounted."""
+    deadline = time.monotonic() + 8.0
+    done_marker = f"SMOKE_K_OPEN_DONE tag={tag} err=<nil>"
+    while time.monotonic() < deadline:
+        if any(done_marker in ln for ln in logs[mark:]):
+            return "direct"
+        if page.evaluate("() => Boolean(document.querySelector('div.ambi-openurl-relay a.ambi-openurl-link'))"):
+            page.locator("div.ambi-openurl-relay a.ambi-openurl-link").click()
+            wait_for_marker(page, logs, done_marker, since=mark)
+            return "relay"
+        page.wait_for_timeout(50)
+    raise AssertionError(f"[{label}] timed out waiting for OpenURL {tag!r}: {logs[mark:]}")
+
+
+def _finish_session_k_page(context, page, logs: list[str], errors: list[str], label: str, part: str) -> None:
+    page.set_viewport_size({"width": 676, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_K_CLOSED live_js_funcs=7")
+    wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
+    term_events, _ = wait_for_terminated(page)
+    assert term_events[0]["code"] == 0, f"[{label}:{part}] unexpected exit: {term_events}"
+    assert not errors, f"[{label}:{part}] page errors: {errors}"
+    context.close()
+
+
+def run_session_k_openurl(browser, label: str, url: str) -> None:
+    """Run ADR-084 Web OpenURL (Route B direct window.open + independent relay bar) checks across engines."""
+    parsed_url = urlparse(url)
+    blocked_urls: list[str] = []
+
+    # Part 1: Fresh inactive page -> ctx-cancel unmounts openURLRelay cleanly without touching file relayBar;
+    #         then real canvas clicks verify http, mailto, and tel (zero beforeunload, zero blank tab leaks).
+    context, page, logs, errors, popups = _open_session_k_page(browser, url, parsed_url, blocked_urls)
+    ctx_mark = len(logs)
+    page.set_viewport_size({"width": 670, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_K_RELAY_MOUNTED", since=ctx_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const st = window.__ambiHostController?.getState?.();
+      const link = document.querySelector('div.ambi-openurl-relay a.ambi-openurl-link');
+      return st && link ? {
+        openURLRelayActive: st.openURLRelayActive,
+        fileRelayActive: st.relayActive,
+        target: link.target,
+        rel: link.rel,
+        text: link.textContent,
+      } : null;
+    }""",
+        {
+            "openURLRelayActive": True,
+            "fileRelayActive": False,
+            "target": "_blank",
+            "rel": "noopener noreferrer",
+            "text": "Open link",
+        },
+        label,
+        "openURLRelay mounted for ctx-cancel",
+    )
+    page.set_viewport_size({"width": 671, "height": 480})
+    wait_for_marker(page, logs, "SMOKE_K_OPEN_DONE tag=ctx-cancel err=platform: operation canceled", since=ctx_mark)
+    wait_for_js_value(
+        page,
+        "() => ({ active: Boolean(window.__ambiHostController?.getState?.().openURLRelayActive), dom: document.querySelectorAll('div.ambi-openurl-relay').length })",
+        {"active": False, "dom": 0},
+        label,
+        "openURLRelay unmounted after ctx-cancel",
+    )
+
+    direct_mark = len(logs)
+    popups.clear()
+    page.mouse.click(110, 120)
+    http_mode = _wait_click_or_relay_open(page, logs, direct_mark, "direct-http", label)
+    _wait_openurl_popup_and_verify(context, page, popups, "/openurl-target.html?case=direct-http", label)
+
+    mailto_mark = len(logs)
+    popups.clear()
+    page.mouse.click(330, 120)
+    mailto_mode = _wait_click_or_relay_open(page, logs, mailto_mark, "mailto", label)
+    page.wait_for_timeout(250)
+    alive_extra_mailto = [pg.url for pg in context.pages if pg != page and not pg.is_closed()]
+    assert not alive_extra_mailto, f"[{label}] mailto left lingering blank tabs: {alive_extra_mailto}"
+
+    tel_mark = len(logs)
+    popups.clear()
+    page.mouse.click(550, 120)
+    tel_mode = _wait_click_or_relay_open(page, logs, tel_mark, "tel", label)
+    page.wait_for_timeout(250)
+    extra_tel_pages = [pg for pg in context.pages if pg != page and not pg.is_closed()]
+    if label.startswith("firefox"):
+        # Headless Firefox without a configured tel: handler leaves an empty placeholder tab
+        # for standard <a href="tel:..." target="_blank" rel="noopener noreferrer"> while
+        # avoiding top-level beforeunload; ensure no unexpected URL navigated and close it.
+        unexpected_tel = [pg.url for pg in extra_tel_pages if pg.url not in ("", "about:blank")]
+        assert not unexpected_tel, f"[{label}] tel opened unexpected pages: {unexpected_tel}"
+        for pg in extra_tel_pages:
+            pg.close()
+    else:
+        alive_extra_tel = [pg.url for pg in extra_tel_pages]
+        assert not alive_extra_tel, f"[{label}] tel left lingering blank tabs: {alive_extra_tel}"
+
+    ev_counts = page.evaluate("() => ({ bu: window.__openURLBeforeUnload, ph: window.__openURLPageHide })")
+    assert ev_counts == {"bu": 0, "ph": 0}, f"[{label}] mailto/tel triggered unload event: {ev_counts}"
+    _finish_session_k_page(context, page, logs, errors, label, "part1")
+
+    # Part 2: Fresh inactive page -> BFCache pagehide(persisted=true) aborts pending OpenURL without
+    #         advancing OutboundBarrier; pageshow(persisted=true) restores OpenURL immediately.
+    ctx_bf, page_bf, logs_bf, errs_bf, popups_bf = _open_session_k_page(browser, url, parsed_url, blocked_urls)
+    bf_mark = len(logs_bf)
+    page_bf.set_viewport_size({"width": 672, "height": 480})
+    wait_for_marker(page_bf, logs_bf, "SMOKE_K_RELAY_MOUNTED", since=bf_mark)
+    wait_for_js_value(
+        page_bf,
+        "() => Boolean(window.__ambiHostController?.getState?.().openURLRelayActive)",
+        True,
+        label,
+        "openURLRelay mounted before BFCache suspend",
+    )
+    _dispatch_page_transition(page_bf, "pagehide", True)
+    wait_for_marker(page_bf, logs_bf, "SMOKE_K_OPEN_DONE tag=bfcache err=platform: operation canceled", since=bf_mark)
+    wait_for_js_value(
+        page_bf,
+        "() => ({ active: Boolean(window.__ambiHostController?.getState?.().openURLRelayActive), dom: document.querySelectorAll('div.ambi-openurl-relay').length })",
+        {"active": False, "dom": 0},
+        label,
+        "openURLRelay unmounted on BFCache pagehide",
+    )
+    _dispatch_page_transition(page_bf, "pageshow", True)
+    wait_for_js_value(
+        page_bf,
+        "() => window.__ambiHostController?.getState?.().recoveryEpoch",
+        1,
+        label,
+        "recoveryEpoch incremented after pageshow",
+    )
+    after_bf_mark = len(logs_bf)
+    popups_bf.clear()
+    page_bf.mouse.click(110, 120)
+    _wait_click_or_relay_open(page_bf, logs_bf, after_bf_mark, "direct-http", label)
+    _wait_openurl_popup_and_verify(ctx_bf, page_bf, popups_bf, "/openurl-target.html?case=direct-http", label)
+    _finish_session_k_page(ctx_bf, page_bf, logs_bf, errs_bf, label, "part2")
+
+    # Part 3: Fresh inactive page -> clicking real <a target="_blank" rel="noopener noreferrer"> on openURLRelay
+    #         opens target tab with window.opener === null and unmounts relay.
+    ctx_rel, page_rel, logs_rel, errs_rel, popups_rel = _open_session_k_page(browser, url, parsed_url, blocked_urls)
+    relay_mark = len(logs_rel)
+    popups_rel.clear()
+    page_rel.set_viewport_size({"width": 673, "height": 480})
+    wait_for_marker(page_rel, logs_rel, "SMOKE_K_RELAY_MOUNTED", since=relay_mark)
+    wait_for_js_value(
+        page_rel,
+        "() => Boolean(document.querySelector('div.ambi-openurl-relay a.ambi-openurl-link'))",
+        True,
+        label,
+        "openURLRelay link ready for click",
+    )
+    page_rel.locator("div.ambi-openurl-relay a.ambi-openurl-link").click()
+    wait_for_marker(page_rel, logs_rel, "SMOKE_K_OPEN_DONE tag=relay-click err=<nil>", since=relay_mark)
+    _wait_openurl_popup_and_verify(ctx_rel, page_rel, popups_rel, "/openurl-target.html?case=relay-click", label)
+    wait_for_js_value(
+        page_rel,
+        "() => ({ active: Boolean(window.__ambiHostController?.getState?.().openURLRelayActive), dom: document.querySelectorAll('div.ambi-openurl-relay').length })",
+        {"active": False, "dom": 0},
+        label,
+        "openURLRelay unmounted after link click",
+    )
+    rel_ev = page_rel.evaluate("() => ({ bu: window.__openURLBeforeUnload, ph: window.__openURLPageHide })")
+    assert rel_ev == {"bu": 0, "ph": 0}, f"[{label}] relay link click triggered unload event: {rel_ev}"
+    _finish_session_k_page(ctx_rel, page_rel, logs_rel, errs_rel, label, "part3")
+
+    # Part 4: Fresh inactive page -> Escape dismisses openURLRelay and restores focus to CANVAS.
+    ctx_esc, page_esc, logs_esc, errs_esc, _ = _open_session_k_page(browser, url, parsed_url, blocked_urls)
+    esc_mark = len(logs_esc)
+    page_esc.set_viewport_size({"width": 674, "height": 480})
+    wait_for_marker(page_esc, logs_esc, "SMOKE_K_RELAY_MOUNTED", since=esc_mark)
+    wait_for_js_value(
+        page_esc,
+        "() => Boolean(document.querySelector('div.ambi-openurl-relay a.ambi-openurl-link'))",
+        True,
+        label,
+        "openURLRelay mounted for Escape",
+    )
+    page_esc.evaluate("() => document.querySelector('div.ambi-openurl-relay a.ambi-openurl-link')?.focus()")
+    page_esc.keyboard.press("Escape")
+    wait_for_marker(page_esc, logs_esc, "SMOKE_K_OPEN_DONE tag=relay-escape err=platform: operation canceled", since=esc_mark)
+    wait_for_js_value(
+        page_esc,
+        "() => ({ active: Boolean(window.__ambiHostController?.getState?.().openURLRelayActive), focus: document.activeElement?.tagName || '' })",
+        {"active": False, "focus": "CANVAS"},
+        label,
+        "Escape unmounted openURLRelay and restored CANVAS focus",
+    )
+    _finish_session_k_page(ctx_esc, page_esc, logs_esc, errs_esc, label, "part4")
+
+    # Part 5: Fresh inactive page -> Cancel button dismisses openURLRelay and restores focus to CANVAS.
+    ctx_can, page_can, logs_can, errs_can, _ = _open_session_k_page(browser, url, parsed_url, blocked_urls)
+    can_mark = len(logs_can)
+    page_can.set_viewport_size({"width": 675, "height": 480})
+    wait_for_marker(page_can, logs_can, "SMOKE_K_RELAY_MOUNTED", since=can_mark)
+    wait_for_js_value(
+        page_can,
+        "() => Boolean(document.querySelector('div.ambi-openurl-relay button'))",
+        True,
+        label,
+        "openURLRelay mounted for Cancel button",
+    )
+    page_can.locator("div.ambi-openurl-relay button").click()
+    wait_for_marker(page_can, logs_can, "SMOKE_K_OPEN_DONE tag=relay-cancel err=platform: operation canceled", since=can_mark)
+    wait_for_js_value(
+        page_can,
+        "() => ({ active: Boolean(window.__ambiHostController?.getState?.().openURLRelayActive), focus: document.activeElement?.tagName || '' })",
+        {"active": False, "focus": "CANVAS"},
+        label,
+        "Cancel unmounted openURLRelay and restored CANVAS focus",
+    )
+    _finish_session_k_page(ctx_can, page_can, logs_can, errs_can, label, "part5")
+    assert not blocked_urls, f"[{label}] unexpected external urls: {blocked_urls}"
+    print(f"SESSION_K_OK label={label} http={http_mode} mailto={mailto_mode} tel={tel_mode}", flush=True)
 
 
 def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
@@ -3173,6 +3473,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_g1_aria(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                         run_session_g2_aria_bridge(chromium, "chromium-editcontext", url, expect_backend="editcontext", use_cdp=True)
                         run_session_j_3c1_hostwebview(chromium, "chromium-hostwebview", url)
+                        run_session_k_openurl(chromium, "chromium-openurl", url)
                         meta = {
                             "bfcache_verified": bfcache_verified,
                             "unload_verified": unload_verified,
@@ -3203,6 +3504,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_g1_aria(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(firefox, "firefox-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_j_3c1_hostwebview(firefox, "firefox-hostwebview", url)
+                        run_session_k_openurl(firefox, "firefox-openurl", url)
                     finally:
                         firefox.close()
                 elif name == "webkit":
@@ -3215,6 +3517,7 @@ def _run_platform_worker(task: tuple[str, str, str, str]) -> dict:
                         run_session_g1_aria(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_g2_aria_bridge(webkit, "webkit-textarea", url, expect_backend="textarea", use_cdp=False)
                         run_session_j_3c1_hostwebview(webkit, "webkit-hostwebview", url)
+                        run_session_k_openurl(webkit, "webkit-openurl", url)
                     finally:
                         webkit.close()
                 else:

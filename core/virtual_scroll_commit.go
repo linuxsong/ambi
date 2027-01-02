@@ -670,7 +670,6 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 				if err := p.tree.layout.Compute(rowLID, avail, opts); err != nil {
 					panic(err)
 				}
-				p.resetFallbackPausedInScope()
 			}
 		}
 		p.placeNode(rowNode, item.rowX, item.rowY, ctx.scale, false)

@@ -308,10 +308,8 @@ type lbPipelineState struct {
 	styleSkip map[NodeID]struct{}
 	// limitEpochs records the latest frame in which each scope hit
 	// maxLayoutBuilderScopeIters, keyed by lbScopeSpec.scopeID (0 is the main tree).
-	limitEpochs            map[NodeID]uint64
-	syncedPausedBoundaries []*RenderNode
-	frameEpoch             uint64
-	pausedSyncDepth        int32
+	limitEpochs map[NodeID]uint64
+	frameEpoch  uint64
 }
 
 // advanceFrameEpoch starts a frame and drops limit records too old to silence a
@@ -451,7 +449,7 @@ func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, allowPath1 
 	if n.kind == kindVirtualScroll {
 		return n.dirty&dirtyPostLayout != 0 || resolveVirtualScrollRowsLogicalWork(t, n)
 	}
-	effectiveAllow := allowPath1 && n.flags&(flagStyleHidden|flagCollapsed) == 0 && !isPausedFallbackBoundary(n)
+	effectiveAllow := allowPath1 && n.flags&(flagStyleHidden|flagCollapsed) == 0
 	if n.isLayoutBuilder() {
 		lb := n.layoutBuilderCold()
 		if lb == nil || (lb.buildFn == nil && len(n.children) > 0) {
@@ -640,7 +638,7 @@ func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, t
 	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
-	if n.flags&(flagStyleHidden|flagCollapsed) != 0 || isPausedFallbackBoundary(n) {
+	if n.flags&(flagStyleHidden|flagCollapsed) != 0 {
 		return
 	}
 	if n.isLayoutBuilder() {
@@ -679,32 +677,6 @@ func (p *framePipeline) projectBlockedLBStateInScope(scope lbScopeSpec, tx *pres
 	default:
 		p.projectBlockedLBNode(scope.root, scope, tx)
 	}
-}
-
-func (p *framePipeline) resetFallbackPausedInScope() {
-	if len(p.lb.syncedPausedBoundaries) == 0 {
-		return
-	}
-	boundaries := p.lb.syncedPausedBoundaries
-	p.lb.syncedPausedBoundaries = p.lb.syncedPausedBoundaries[:0]
-	for _, bn := range boundaries {
-		p.tryUnpauseFallbackBoundary(bn)
-	}
-}
-
-func (p *framePipeline) tryUnpauseFallbackBoundary(bn *RenderNode) {
-	if !isPausedFallbackBoundary(bn) || bn.flags&(flagDead|flagStyleHidden) != 0 {
-		return
-	}
-	vis := firstLayoutVisualChild(bn)
-	if vis == nil || vis.layoutID == invalidLayoutID || p.tree.layout.Collapsed(vis.layoutID) {
-		return
-	}
-	l := p.tree.layout.Layout(vis.layoutID)
-	if l.Size.Width <= 0 || l.Size.Height <= 0 {
-		return
-	}
-	bn.boundaryCold().fallbackLayoutPaused = false
 }
 
 func enclosingDeferredReconcileHostNode(n *RenderNode) *RenderNode {
@@ -1339,24 +1311,13 @@ func (p *framePipeline) computeFallbackLayoutWithBuilders(
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
 		lid := p.syncLayoutTree(bn)
 		if lid == invalidLayoutID {
-			if b := bn.boundaryCold(); b != nil {
-				b.fallbackLayoutPaused = true
-			}
-			p.clearFallbackSubtreeLayoutIDs(bn)
 			return lbComputeOutcome{fbLID: invalidLayoutID}
 		}
 		pep, compErr := p.computeSubtreeLayoutSafe(lid, targetRect, scale)
 		if pep == nil && compErr == nil {
-			if b := bn.boundaryCold(); b != nil {
-				b.fallbackLayoutPaused = false
-			}
 			return lbComputeOutcome{fbLID: lid, computedVisible: true}
 		}
 		if pep == nil {
-			if b := bn.boundaryCold(); b != nil {
-				b.fallbackLayoutPaused = true
-			}
-			p.clearFallbackSubtreeLayoutIDs(bn)
 			fatalErr = wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
 			return lbComputeOutcome{fbLID: invalidLayoutID, compErr: compErr}
 		}

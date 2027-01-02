@@ -2815,7 +2815,6 @@ func (p *framePipeline) layoutAndPlaceOverlayCore(ovNode *RenderNode, ov *overla
 	if pep != nil {
 		return res, pep
 	}
-	p.resetFallbackPausedInScope()
 	if rootLID != invalidLayoutID {
 		p.counters.Layouts++
 	}

@@ -85,7 +85,7 @@ func rowSubtreeHasPendingLBWork(t *treeStore, rowNode *RenderNode) bool {
 		if isNilDeadOrLayerBoundaryHost(n) {
 			return false
 		}
-		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
+		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0
 		if effectiveAllow && n.layoutID != invalidLayoutID && t.layout.Collapsed(n.layoutID) {
 			effectiveAllow = false
 		}
@@ -151,7 +151,7 @@ func rowSubtreeEvaluateLBChecks(t *treeStore, rowNode *RenderNode) {
 		if isNilDeadOrLayerBoundaryHost(n) {
 			return
 		}
-		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
+		effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0
 		if effectiveAllow && n.layoutID != invalidLayoutID && t.layout.Collapsed(n.layoutID) {
 			effectiveAllow = false
 		}
@@ -205,7 +205,7 @@ func (p *framePipeline) collectLBWaveNode(n *RenderNode, depth int, allowPath1 b
 	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
-	effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0 && !isPausedFallbackBoundary(n)
+	effectiveAllow := allowPath1 && n.flags&flagStyleHidden == 0
 	if effectiveAllow && n.layoutID != invalidLayoutID && p.tree.layout.Collapsed(n.layoutID) {
 		effectiveAllow = false
 	}
@@ -430,9 +430,6 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 		}
 		scope.noLayout = out.noLayout
 		scope.layoutFailed = out.noLayout && out.compErr != nil
-		if scope.kind != lbScopeFallback {
-			p.resetFallbackPausedInScope()
-		}
 		if p.tree.layoutBuilderCount == 0 {
 			return res
 		}

@@ -598,7 +598,7 @@ func (t *treeStore) flushDueNodeDelayWake(n *RenderNode, rec delayWakeRec, now t
 }
 
 func isNodeAnimVisible(n *RenderNode) bool {
-	return n != nil && n.flags&(flagDead|flagHidden) == 0 && !nodeInInactiveOverlay(n) && !nodeInPausedFallback(n)
+	return n != nil && n.flags&(flagDead|flagHidden) == 0 && !nodeInInactiveOverlay(n)
 }
 
 // reconcileAnimatingState recomputes treeStore.anim.active strictly read-only

@@ -3002,7 +3002,6 @@ func (t *treeStore) reconcileErrorBoundary(st *phase1State, elem *ErrorBoundaryE
 	if resetChanged && b.failed {
 		b.failed = false
 		b.err = nil
-		b.fallbackLayoutPaused = false
 		if node.cold.buildSub != nil {
 			node.cold.buildSub.state = computedDirty
 		}
@@ -3308,7 +3307,6 @@ func (n *RenderNode) ensureRetryFn(t *treeStore) func() {
 		}
 		bc.failed = false
 		bc.err = nil
-		bc.fallbackLayoutPaused = false
 		if ovHost := enclosingOverlay(bn); ovHost != nil {
 			if ov := ovHost.overlayCold(); ov != nil && ov.faultDismiss == faultDismissPending {
 				ov.faultDismiss = faultDismissRetrying

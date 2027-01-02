@@ -104,15 +104,14 @@ func Fail(err error) Element {
 }
 
 type errorBoundaryCold struct {
-	failed               bool
-	err                  error
-	resetKey             any
-	hasResetKey          bool
-	build                func(cx *Cx) Element
-	fallback             func(err error, retry func()) Element
-	onError              func(error)
-	retryFn              func()
-	fallbackLayoutPaused bool
+	failed      bool
+	err         error
+	resetKey    any
+	hasResetKey bool
+	build       func(cx *Cx) Element
+	fallback    func(err error, retry func()) Element
+	onError     func(error)
+	retryFn     func()
 }
 
 type boundaryDoubleError struct {

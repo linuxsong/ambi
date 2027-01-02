@@ -1700,14 +1700,13 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 		}
 		if sc.boundary != nil {
 			dc.boundary = &errorBoundaryCold{
-				resetKey:             sc.boundary.resetKey,
-				hasResetKey:          sc.boundary.hasResetKey,
-				failed:               sc.boundary.failed,
-				err:                  sc.boundary.err,
-				build:                sc.boundary.build,
-				fallback:             sc.boundary.fallback,
-				onError:              sc.boundary.onError,
-				fallbackLayoutPaused: sc.boundary.fallbackLayoutPaused,
+				resetKey:    sc.boundary.resetKey,
+				hasResetKey: sc.boundary.hasResetKey,
+				failed:      sc.boundary.failed,
+				err:         sc.boundary.err,
+				build:       sc.boundary.build,
+				fallback:    sc.boundary.fallback,
+				onError:     sc.boundary.onError,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -5540,9 +5539,6 @@ func compareNodeBoundary(path string, mn, rn *RenderNode) error {
 	}
 	if mb == nil {
 		return nil
-	}
-	if mb.fallbackLayoutPaused != rb.fallbackLayoutPaused {
-		return mismatchf("%s errorBoundary fallbackLayoutPaused main=%v ref=%v", path, mb.fallbackLayoutPaused, rb.fallbackLayoutPaused)
 	}
 	if mb.failed != rb.failed || mb.hasResetKey != rb.hasResetKey || !oracleValuesEqual(mb.resetKey, rb.resetKey) {
 		return mismatchf("%s errorBoundary state main=(failed=%v hasRK=%v rk=%#v) ref=(failed=%v hasRK=%v rk=%#v)",

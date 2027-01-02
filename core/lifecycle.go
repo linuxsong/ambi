@@ -155,7 +155,6 @@ func (p *framePipeline) recoverBoundaryTx(
 	bn.children = nil
 	b.failed = true
 	b.err = err
-	b.fallbackLayoutPaused = false
 	trackPhase := p.shouldTrackPhase()
 	if trackPhase {
 		p.enqueueBoundaryError(b.onError, err)

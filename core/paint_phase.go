@@ -1707,12 +1707,6 @@ func (p *framePipeline) runFallbackInPaintTx(
 	pinnedRestart := vp != nil && vp.kind == kindPinnedRow
 	focusWithinRestart := p.focusWithinClearedInPaint || (hadFocusWithin && n.flags&(flagHasFocus|flagHasFocusWithin) == 0)
 	if topologyRestart || activeSelRestart || modalOrOvRootRestart || pinnedRestart || focusWithinRestart {
-		if topologyRestart && (origBounds.Width <= 0 || origBounds.Height <= 0) {
-			if b := n.boundaryCold(); b != nil {
-				b.fallbackLayoutPaused = true
-			}
-			p.clearFallbackSubtreeLayoutIDs(n)
-		}
 		flags := dirtyLayout | dirtyPaint | dirtySummary
 		if inVirtualRow {
 			flags |= dirtyStyle

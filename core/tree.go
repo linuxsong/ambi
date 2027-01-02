@@ -1370,18 +1370,6 @@ func nodeInInactiveOverlay(n *RenderNode) bool {
 	return false
 }
 
-func nodeInPausedFallback(n *RenderNode) bool {
-	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
-		if cur.kind != kindErrorBoundary {
-			continue
-		}
-		if b := cur.boundaryCold(); b != nil && b.failed && b.fallbackLayoutPaused {
-			return true
-		}
-	}
-	return false
-}
-
 func nodeBlockedByOwnOverlay(n *RenderNode) bool {
 	ignorePassThrough := false
 	for cur := n; cur != nil; cur = cur.parentPtr {

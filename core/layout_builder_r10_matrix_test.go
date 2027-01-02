@@ -37,7 +37,7 @@ func r10Hosts() []r10Host {
 				OverflowTrigger: Div().Style(NewStyle().Width(20).Height(20).Shrink(0).Build()),
 			}).Style(NewStyle().Width(pick(off, 130, 240)).Height(60).Build())
 		}},
-		{name: "paused fallback", mounted: false, wrap: func(_ *Cx, off bool, content func() Element) Element {
+		{name: "zero size fallback", mounted: false, wrap: func(_ *Cx, off bool, content func() Element) Element {
 			side := pick(off, 0, 120)
 			return box(side, side, false, ErrorBoundary(func(*Cx) Element {
 				return Div(Canvas(func(*Painter) {

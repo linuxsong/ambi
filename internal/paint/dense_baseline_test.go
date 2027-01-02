@@ -455,13 +455,15 @@ func TestDenseRowAndTwoLayerBaselineSHA256(t *testing.T) {
 
 func TestDenseCorpus6049MasksBaselineSHA256(t *testing.T) {
 	// Deterministic 6,049 Alpha8 masks (>= 4,470,000 pixels) corpus verified against
-	// the frozen v0.1.0-alpha.3 (1c15c5f) baseline without binary fixture bloat.
+	// the frozen baseline without binary fixture bloat. Group A case 1 (gi=1,5:
+	// CubicTo + JoinMiter) uses smooth round joins at flattened curve interior
+	// samples; all remaining 5,938 masks are byte-identical to v0.1.0-alpha.3 (1c15c5f).
 	const (
 		wantCorpusMasks     = 6049
 		minCorpusPixels     = 4_470_000
 		wantCorpusPixels    = 7742464
-		wantCorpusInputSHA  = "932927c1d40ff5cc17f7c5c96aa5d7d108c6d664cbe086c3b616da7b3a237bc8"
-		wantCorpusOutputSHA = "195df5b0e90ce3089e90bc85f1c2f26bc138b134fdb07b32c9b84b0045ff25a4"
+		wantCorpusInputSHA  = "8daf7b8c3d75b7613b8e88eb609103ddfc4d365f41483932f2b64f0b094292c1"
+		wantCorpusOutputSHA = "e68a4b3772d27543ac9ef4cb6adbb61ffa98279c6a10da6cd36ec34c315359fc"
 	)
 
 	inHash := sha256.New()

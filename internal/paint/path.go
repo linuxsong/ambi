@@ -215,8 +215,15 @@ func (t Transform) Finite() bool {
 // Contour is one flattened subpath. Pts has at least two points (possibly
 // equal: a zero-length subpath); a subpath that is only a MoveTo is
 // dropped.
+//
+// Smooth is optional: when nil, every vertex is treated as an explicit corner;
+// when non-nil, len(Smooth) == len(Pts) and Smooth[i] is true for interior
+// samples generated while flattening curves or arcs (explicit command vertices
+// such as MoveTo, LineTo, curve/arc endpoints, command junctions and Close
+// seams are false).
 type Contour struct {
 	Pts    []Pt
+	Smooth []bool
 	Closed bool
 }
 
@@ -230,10 +237,39 @@ func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 // approximated within tol pixels. ok is false, and nothing is returned,
 // when a coordinate, radius or angle is NaN or infinite.
 func Flatten(p *Path, t Transform, tol float64) (cs []Contour, ok bool) {
-	return flatten(p, t, tol, 0)
+	return flatten(p, t, tol, 0, false)
 }
 
-func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
+// growSmooth ensures len(s) >= n, padding new entries with false.
+func growSmooth(s []bool, n, capHint int) []bool {
+	if len(s) >= n {
+		return s
+	}
+	if cap(s) < n {
+		grown := make([]bool, n, max(n, capHint))
+		copy(grown, s)
+		return grown
+	}
+	prev := len(s)
+	s = s[:n]
+	clear(s[prev:n])
+	return s
+}
+
+// markCurveSmooth marks newly flattened interior curve vertices in
+// [startLen, endLen-1) as smooth while keeping the explicit endpoint false.
+func markCurveSmooth(s []bool, startLen, endLen, capHint int, track bool) []bool {
+	if !track || endLen <= startLen+1 {
+		return s
+	}
+	s = growSmooth(s, endLen, capHint)
+	for i := startLen; i < endLen-1; i++ {
+		s[i] = true
+	}
+	return s
+}
+
+func flatten(p *Path, t Transform, tol, hw float64, trackSmooth bool) (cs []Contour, ok bool) {
 	if p == nil || !t.Finite() {
 		return nil, false
 	}
@@ -252,13 +288,18 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 		strokeCosStep = 2*strokeCosHalf*strokeCosHalf - 1
 	}
 	var cur []Pt
+	var curSmooth []bool
 	var start, pen Pt
 	have := false // pen is valid
 	flush := func(closed bool) {
 		if len(cur) >= 2 {
-			cs = append(cs, Contour{Pts: cur, Closed: closed})
+			if curSmooth != nil {
+				curSmooth = growSmooth(curSmooth, len(cur), len(cur))
+			}
+			cs = append(cs, Contour{Pts: cur, Smooth: curSmooth, Closed: closed})
 		}
 		cur = nil
+		curSmooth = nil
 	}
 	xf := func(x, y float32) Pt {
 		return t.Apply(float64(x), float64(y))
@@ -309,7 +350,9 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 				return nil, false
 			}
 			begin(c)
+			startLen := len(cur)
 			cur = quad(cur, pen, c, q, tol, strokeCosStep, hw > 0)
+			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
 			pen = q
 		case vCubic:
 			c1, c2, q := xf(a[0], a[1]), xf(a[2], a[3]), xf(a[4], a[5])
@@ -318,7 +361,9 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 				return nil, false
 			}
 			begin(c1)
+			startLen := len(cur)
 			cur = cubic(cur, pen, c1, c2, q, tol, strokeCosHalf, hw > 0)
+			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
 			pen = q
 		case vArc:
 			cx, cy := float64(a[0]), float64(a[1])
@@ -344,7 +389,9 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 				}
 				begin(s)
 				cur = append(cur, s)
+				startLen := len(cur)
 				cur = arc(cur, c, pr, a0, a1, tol, hw)
+				curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
 				pen = cur[len(cur)-1]
 				continue
 			}
@@ -361,7 +408,9 @@ func flatten(p *Path, t Transform, tol, hw float64) (cs []Contour, ok bool) {
 			}
 			begin(s)
 			cur = append(cur, s)
+			startLen := len(cur)
 			cur = affineArc(cur, c, ux, uy, vx, vy, rEff, a0, a1, tol, hw)
+			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
 			pen = cur[len(cur)-1]
 		case vClose:
 			if cur != nil {
@@ -429,7 +478,7 @@ func polyTurnOK(cosLim float64, pts [4]Pt, n int) bool {
 			continue
 		}
 		u := Pt{dx / l, dy / l}
-		if have && prev.X*u.X+prev.Y*u.Y < cosLim {
+		if have && float64(prev.X*u.X)+float64(prev.Y*u.Y) < cosLim {
 			return false
 		}
 		prev, have = u, true

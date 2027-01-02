@@ -293,7 +293,7 @@ func (o *Operation) Shape() (*Shape, bool) {
 			// work per curve, and a zero tolerance would reset it to 0.25.
 			userTol = max(math.SmallestNonzeroFloat64, tol/maxScale)
 		}
-		cs, ok := flatten(o.Path, Transform{Scale: 1}, userTol, o.Stroke.Width/2)
+		cs, ok := flatten(o.Path, Transform{Scale: 1}, userTol, o.Stroke.Width/2, o.Stroke.Join != JoinRound)
 		if !ok {
 			return nil, false
 		}
@@ -307,10 +307,12 @@ func (o *Operation) Shape() (*Shape, bool) {
 		return s, true
 	}
 	var hw float64
+	trackSmooth := false
 	if o.Stroke != nil {
 		hw = o.Stroke.Width / 2
+		trackSmooth = o.Stroke.Join != JoinRound
 	}
-	cs, ok := flatten(o.Path, o.Transform, o.Tolerance, hw)
+	cs, ok := flatten(o.Path, o.Transform, o.Tolerance, hw, trackSmooth)
 	if !ok {
 		return nil, false
 	}
@@ -369,9 +371,9 @@ func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 	for i, c := range cs {
 		// Match the outliner's walk, including a closing edge and partial
 		// periods. Compact in place so the preflight needs no scratch.
-		o := outliner{pts: c.Pts, eps: eps}
-		pts := o.dedup(c.Pts, c.Closed)
-		cs[i].Pts = pts
+		o := outliner{pts: c.Pts, smooth: c.Smooth, eps: eps}
+		pts, smooth := o.dedup(c.Pts, c.Smooth, c.Closed)
+		cs[i].Pts, cs[i].Smooth = pts, smooth
 		if len(pts) < 2 {
 			continue
 		}

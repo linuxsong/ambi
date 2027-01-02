@@ -1511,8 +1511,10 @@ func TestNumberFieldSpinButtonSemanticsAndIMEGates(t *testing.T) {
 		t.Parallel()
 		for _, commitOnBlur := range []bool{true, false} {
 			val := core.NewState(1.0)
+			submits := 0
 			h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
 				return widgets.NumberField(val.Get(cx)).ID("num").
+					OnSubmit(func(*core.Cx) { submits++ }).
 					OnChange(func(_ *core.Cx, next float64) { val.Set(next) }).Element()
 			}))
 			h.SetCommitCompositionOnBlur(commitOnBlur)
@@ -1539,6 +1541,9 @@ func TestNumberFieldSpinButtonSemanticsAndIMEGates(t *testing.T) {
 			h.Press(core.KeyUp)
 			h.Press(core.KeyDown)
 			h.Press(core.KeyEnter)
+			if submits != 0 {
+				t.Fatalf("commitOnBlur=%v: KeyEnter triggered OnSubmit during composition: submits=%d", commitOnBlur, submits)
+			}
 			if val.Peek() != 1 {
 				t.Fatalf("commitOnBlur=%v: Up/Down/Enter mutated value during composition: val=%v", commitOnBlur, val.Peek())
 			}
@@ -1724,6 +1729,8 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 		vsVal := core.NewState(2.0)
 		hdVal := core.NewState(3.0)
 		hdHidden := core.NewState(false)
+		hdState := core.NewTextFieldState("")
+		var hdChanges []float64
 		boom := core.NewState(false)
 		anchorRef := core.NewRef()
 		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
@@ -1747,8 +1754,11 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 					},
 				}).Style(core.NewStyle().Width(220).Height(60).Build()),
 				core.Div(
-					widgets.NumberField(hdVal.Get(cx)).ID("hd-num").
-						OnChange(func(_ *core.Cx, next float64) { hdVal.Set(next) }).Element(),
+					widgets.NumberField(hdVal.Get(cx)).ID("hd-num").State(hdState).
+						OnChange(func(_ *core.Cx, next float64) {
+							hdChanges = append(hdChanges, next)
+							hdVal.Set(next)
+						}).Element(),
 				).Style(core.NewStyle().Hidden(hdHidden.Get(cx)).Build()),
 				core.ErrorBoundary(
 					func(bcx *core.Cx) core.Element {
@@ -1786,7 +1796,22 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 		hdHidden.Set(true)
 		hdVal.Set(4)
 		boom.Set(true)
-		h.Frame() // Single Frame(): DisplayNone subtree executes sync-ack OnMount.
+		h.Frame() // Single Frame(): DisplayNone subtree synchronizes text and runs ack OnMount before EditEnd.
+		// DisplayNone nodes leave the path index (collectIDEntries skips flagHidden), so inspect hdState directly.
+		if _, _, _, ok := h.FieldTextPath("hd-num/input"); ok {
+			t.Fatal("hd-num/input unexpectedly remained in visible path index while DisplayNone")
+		}
+		if got := hdState.PeekText(); got != "4" {
+			t.Fatalf("DisplayNone single-frame text sync = %q, want \"4\"", got)
+		}
+		if len(hdChanges) != 0 {
+			t.Fatalf("DisplayNone sync emitted unexpected OnChange: %v", hdChanges)
+		}
+		h.Settle() // Remain DisplayNone and confirm zero post-settle drift or spurious OnChange.
+		if got := hdState.PeekText(); got != "4" || len(hdChanges) != 0 || hdVal.Peek() != 4 {
+			t.Fatalf("DisplayNone settle drifted: text=%q changes=%v val=%v, want \"4\"/[]/4",
+				got, hdChanges, hdVal.Peek())
+		}
 
 		hdHidden.Set(false)
 		h.Settle()
@@ -1795,6 +1820,9 @@ func TestNumberFieldWindowLifecycleAndNegativePaths(t *testing.T) {
 			t.Fatal("re-shown DisplayNone NumberField increment failed")
 		}
 		h.Settle()
+		if !slices.Equal(hdChanges, []float64{5}) {
+			t.Fatalf("re-shown DisplayNone increment changes = %v, want [5]", hdChanges)
+		}
 		if ovVal.Peek() != 2 || vsVal.Peek() != 3 || hdVal.Peek() != 5 {
 			t.Fatalf("values = (%v,%v,%v), want (2,3,5)", ovVal.Peek(), vsVal.Peek(), hdVal.Peek())
 		}

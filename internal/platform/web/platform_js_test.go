@@ -3028,3 +3028,135 @@ func TestWebTextTransitionSyncReentrancy(t *testing.T) {
 		}
 	})
 }
+
+func TestPlatformDisplayManagerAndWindowDisplay(t *testing.T) {
+	// Nil safety for Platform and Window display helpers.
+	var nilPlat *Platform
+	if ds := nilPlat.Displays(); len(ds) != 1 || ds[0].ID != webDisplayID || ds[0].Scale != 1 {
+		t.Fatalf("(*Platform)(nil).Displays() = %+v", ds)
+	}
+	nilPlat.WatchDisplays(func() {})
+	var nilWin *Window
+	if id := nilWin.DisplayID(); id != "" {
+		t.Fatalf("(*Window)(nil).DisplayID() = %q, want empty", id)
+	}
+
+	initDisplayBytes := EncodeDisplay(true, platform.ColorGamutDisplayP3, 2560, 1440)
+	displayU8 := js.Global().Get("Uint8Array").New(len(initDisplayBytes))
+	js.CopyBytesToJS(displayU8, initDisplayBytes)
+
+	mh := newMockHost(map[string]any{
+		"width":         800,
+		"height":        600,
+		"scale":         2,
+		"physWidth":     1600,
+		"physHeight":    1200,
+		"focused":       true,
+		"docVisible":    true,
+		"displayPacket": displayU8,
+	})
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &recordingHandler{}
+	watchCalls := 0
+	var liveDisplayID, closedDisplayID string
+
+	if err := p.Run(func() {
+		w, err := p.NewWindow(platform.WindowOptions{}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wd, ok := w.(platform.WindowDisplay)
+		if !ok {
+			t.Fatal("Window does not implement platform.WindowDisplay")
+		}
+		liveDisplayID = wd.DisplayID()
+
+		dm, ok := platform.Platform(p).(platform.DisplayManager)
+		if !ok {
+			t.Fatal("Platform does not implement platform.DisplayManager")
+		}
+		ds := dm.Displays()
+		wantBounds := platform.Rect{W: 2560, H: 1440}
+		if len(ds) != 1 || ds[0].ID != webDisplayID || ds[0].Name != webDisplayName ||
+			!ds[0].Primary || ds[0].HasBounds || ds[0].HasWorkArea ||
+			ds[0].Bounds != wantBounds || ds[0].WorkArea != wantBounds ||
+			ds[0].Scale != 2 || !ds[0].HDR || ds[0].ColorGamut != platform.ColorGamutDisplayP3 ||
+			ds[0].HDRHeadroom != 1.0 || ds[0].SDRWhiteNits != 0 {
+			t.Fatalf("initial Displays() = %+v", ds)
+		}
+
+		dm.WatchDisplays(func() { watchCalls++ })
+
+		// Identical MsgDisplay must not notify.
+		p.handleInboundBatch(EncodeDisplay(true, platform.ColorGamutDisplayP3, 2560, 1440))
+		if watchCalls != 0 {
+			t.Fatalf("duplicate MsgDisplay notified: %d", watchCalls)
+		}
+
+		// Changed MsgDisplay updates snapshot and notifies once.
+		p.handleInboundBatch(EncodeDisplay(false, platform.ColorGamutRec2020, 3840, 2160))
+		if watchCalls != 1 {
+			t.Fatalf("changed MsgDisplay watchCalls = %d, want 1", watchCalls)
+		}
+		ds = dm.Displays()
+		if ds[0].HDR || ds[0].ColorGamut != platform.ColorGamutRec2020 ||
+			ds[0].Bounds.W != 3840 || ds[0].Bounds.H != 2160 {
+			t.Fatalf("updated Displays() = %+v", ds)
+		}
+
+		// Pure width/height resize (same scale) must NOT trigger WatchDisplays.
+		resizesBefore := len(h.resizes)
+		p.handleInboundBatch(EncodeResize(900, 700, 2, 1800, 1400))
+		if len(h.resizes) != resizesBefore+1 {
+			t.Fatalf("pure resize did not invoke Handler.Resized")
+		}
+		if watchCalls != 1 {
+			t.Fatalf("pure width/height resize spuriously triggered WatchDisplays: %d", watchCalls)
+		}
+
+		// Scale change resize triggers both Handler.Resized and WatchDisplays once.
+		p.handleInboundBatch(EncodeResize(900, 700, 1.5, 1350, 1050))
+		if watchCalls != 2 {
+			t.Fatalf("scale change watchCalls = %d, want 2", watchCalls)
+		}
+		if gotScale := dm.Displays()[0].Scale; gotScale != 1.5 {
+			t.Fatalf("Displays()[0].Scale = %v, want 1.5", gotScale)
+		}
+
+		// WatchDisplays(nil) stops further notifications.
+		dm.WatchDisplays(nil)
+		p.handleInboundBatch(EncodeDisplay(true, platform.ColorGamutSRGB, 1920, 1080))
+		p.handleInboundBatch(EncodeResize(900, 700, 3, 2700, 2100))
+		if watchCalls != 2 {
+			t.Fatalf("WatchDisplays(nil) still notified: %d", watchCalls)
+		}
+
+		// Re-install watcher so teardown verifies clearWatcher().
+		dm.WatchDisplays(func() { watchCalls++ })
+		w.Close()
+		closedDisplayID = wd.DisplayID()
+		p.Quit()
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if liveDisplayID != webDisplayID {
+		t.Fatalf("live DisplayID = %q, want %q", liveDisplayID, webDisplayID)
+	}
+	if closedDisplayID != "" {
+		t.Fatalf("closed DisplayID = %q, want empty", closedDisplayID)
+	}
+	if p.display.displayWatch != nil {
+		t.Fatal("teardown did not clear displayWatch")
+	}
+
+	// Verify minimalTeardownOnFatal also clears displayWatch.
+	pFatal := newWithHost(js.Undefined())
+	pFatal.WatchDisplays(func() {})
+	pFatal.minimalTeardownOnFatal()
+	if pFatal.display.displayWatch != nil {
+		t.Fatal("minimalTeardownOnFatal did not clear displayWatch")
+	}
+}

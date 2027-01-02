@@ -1223,6 +1223,7 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
     page.goto(url, wait_until="domcontentloaded")
     ready_line = wait_for_marker(page, logs, "SMOKE_SESSION_E_READY")
     assert "scale=1.00 blink=-1ns dbl=500ms drag=4.0 fka=true hasFka=false" in ready_line, ready_line
+    assert 'dispID="web-screen" winDispID="web-screen" dispCount=1 dispScale=1.00 dispHeadroom=1.0 dispNits=0.0' in ready_line, ready_line
     page.wait_for_function("() => window.__ambiHostController.getState().canvasVisible === true", timeout=5000)
     page.mouse.click(120, 120)
     wait_for_marker(page, logs, "SMOKE_FOCUS focused=true")
@@ -1241,6 +1242,21 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
         hc_line = wait_for_marker(page, logs, "hc=true fc=true", since=prefs_mark)
         assert hc_line, logs[prefs_mark:]
         assert sum(1 for ln in logs if "SMOKE_E_APPEAR " in ln) == appear_before, f"({label}) HC/FC fired WatchAppearance: {logs[prefs_mark:]}"
+
+        # DisplayManager WatchDisplays via DPR change (scale 1 -> 2 -> 1).
+        disp_mark = len(logs)
+        cdp.send("Emulation.setDeviceMetricsOverride", {
+            "width": 649,
+            "height": 480,
+            "deviceScaleFactor": 2,
+            "mobile": False,
+        })
+        disp_line = wait_for_marker(page, logs, 'SMOKE_E_DISPLAY id="web-screen"', since=disp_mark)
+        assert 'name="Browser Display" primary=true hasBounds=false hasWork=false' in disp_line and "scale=2.00" in disp_line and "headroom=1.0 nits=0.0" in disp_line, disp_line
+        disp_back_mark = len(logs)
+        cdp.send("Emulation.clearDeviceMetricsOverride")
+        wait_for_marker(page, logs, 'SMOKE_E_DISPLAY id="web-screen"', since=disp_back_mark)
+        wait_for_marker(page, logs, "scale=1.00", since=disp_back_mark)
     else:
         dark_mark = len(logs)
         page.emulate_media(color_scheme="dark", reduced_motion="reduce")
@@ -1368,7 +1384,8 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
     assert any(d["code"] == "KeyV" and d["prevented"] is True for d in msv_defs), f"({label}) Mod+Shift+V not prevented at source: {msv_defs}"
 
     page.set_viewport_size({"width": 650, "height": 480})
-    wait_for_marker(page, logs, "SMOKE_E_CLOSED live_js_funcs=")
+    closed_line = wait_for_marker(page, logs, "SMOKE_E_CLOSED live_js_funcs=")
+    assert 'winDispAfterClose=""' in closed_line, closed_line
     wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
     term_events, term_calls = wait_for_terminated(page)
     assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1

@@ -26,7 +26,7 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		mText2  = 1 << uiaSlotTextProvider2
 	)
 
-	// Verify every role in uiaRoleTable (all 64) produces exact expected base mask without panic.
+	// Verify every role in uiaRoleTable (all 65) produces exact expected base mask without panic.
 	wantBase := map[string]uint32{
 		"button":           mInvoke,
 		"link":             mInvoke,
@@ -54,8 +54,8 @@ func TestUIAPatternMasks64RolesAndEdgeRules(t *testing.T) {
 		"daterangefield":   mValue,
 		"spinbutton":       mValue,
 	}
-	if len(uiaRoleTable) != 64 {
-		t.Fatalf("len(uiaRoleTable) = %d, want 64", len(uiaRoleTable))
+	if len(uiaRoleTable) != 65 {
+		t.Fatalf("len(uiaRoleTable) = %d, want 65", len(uiaRoleTable))
 	}
 	for role := range uiaRoleTable {
 		node := &platform.AXNode{Role: role, Checked: -1}

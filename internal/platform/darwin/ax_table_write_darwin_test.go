@@ -19,6 +19,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 type axValueRecorder struct {
@@ -1924,4 +1925,298 @@ func TestGUIAXSetValueD4640NativeIMEAndControls(t *testing.T) {
 	if _, vals := rec.drainActionsAndValues(); !slices.Equal(vals, []string{"tf=after-unmark"}) {
 		t.Fatalf("after unmarkText values = %v, want [tf=after-unmark]", vals)
 	}
+}
+
+func TestDarwinTableContainerPredicatesAndRoleMap(t *testing.T) {
+	if axRoles["rowgroup"] != "AXGroup" {
+		t.Fatalf("axRoles[rowgroup] = %q, want AXGroup", axRoles["rowgroup"])
+	}
+	if isDarwinTableContainer(nil) || nextAXCollectionCtx(nil) != axCtxNone {
+		t.Fatal("nil node must not be treated as darwin table container")
+	}
+	cases := []struct {
+		name      string
+		node      *platform.AXNode
+		wantTable bool
+		wantCtx   axCollectionCtx
+	}{
+		{"table", &platform.AXNode{Role: "table"}, true, axCtxTable},
+		{"treegrid", &platform.AXNode{Role: "treegrid"}, true, axCtxTreeGrid},
+		{"data_grid", &platform.AXNode{Role: "grid"}, true, axCtxTable},
+		{"collection_gridview", &platform.AXNode{Role: "grid", GridView: true}, false, axCtxNone},
+		{"list", &platform.AXNode{Role: "list"}, false, axCtxNone},
+	}
+	for _, tc := range cases {
+		if got := isDarwinTableContainer(tc.node); got != tc.wantTable {
+			t.Errorf("%s: isDarwinTableContainer = %v, want %v", tc.name, got, tc.wantTable)
+		}
+		if got := nextAXCollectionCtx(tc.node); got != tc.wantCtx {
+			t.Errorf("%s: nextAXCollectionCtx = %v, want %v", tc.name, got, tc.wantCtx)
+		}
+	}
+}
+
+func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
+	useDefaultAccessibility(t)
+	requireGUI(t)
+	w := openWindow(t, platform.WindowOptions{Title: "ambi ax table wrappers", Width: 400, Height: 300, Hidden: true}, &recorder{})
+
+	onMain(t, func() {
+		// 1. Nested Neutral -> Retained(rowgroup) -> Neutral(scrollarea) -> DataList -> row,
+		// header row inside retained rowgroup, retained named scrollarea, and scrolling group.
+		h0 := &platform.AXNode{ID: "wt/h0", Role: "columnheader", Label: "Name", X: 0, Y: 0, W: 150, H: 24, Checked: -1}
+		h1 := &platform.AXNode{ID: "wt/h1", Role: "columnheader", Label: "Type", X: 150, Y: 0, W: 150, H: 24, Checked: -1}
+		hdrRow := &platform.AXNode{ID: "wt/hdr", Role: "row", X: 0, Y: 0, W: 300, H: 24, Checked: -1, Children: []*platform.AXNode{h0, h1}}
+		hdrRG := &platform.AXNode{ID: "wt/hdr-rg", Role: "rowgroup", Label: "HeaderSection", X: 0, Y: 0, W: 300, H: 24, Checked: -1, Children: []*platform.AXNode{hdrRow}}
+
+		row0 := &platform.AXNode{
+			ID: "wt/r0", Role: "row", Index: new(0), Selected: true, X: 0, Y: 40, W: 300, H: 24, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "wt/r0/c0", Role: "cell", Label: "Alpha", X: 0, Y: 40, W: 150, H: 24, Checked: -1},
+				{ID: "wt/r0/c1", Role: "cell", Label: "File", X: 150, Y: 40, W: 150, H: 24, Checked: -1},
+			},
+		}
+		row1 := &platform.AXNode{
+			ID: "wt/r1", Role: "row", Index: new(1), X: 0, Y: 70, W: 300, H: 24, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "wt/r1/c0", Role: "cell", Label: "Beta", X: 0, Y: 70, W: 150, H: 24, Checked: -1},
+			},
+		}
+		row2 := &platform.AXNode{ID: "wt/r2", Role: "row", Index: new(2), X: 0, Y: 100, W: 300, H: 24, Checked: -1}
+		dataList := &platform.AXNode{
+			ID: "wt/dl", Role: "list", Count: new(20), Focused: true, X: 0, Y: 24, W: 300, H: 120, Checked: -1,
+			Children: []*platform.AXNode{row0},
+		}
+		neutralSc := &platform.AXNode{
+			ID: "wt/nsc", Role: "scrollarea", Scroller: true, ShiftY: -10, X: 0, Y: 24, W: 300, H: 120, Checked: -1,
+			Children: []*platform.AXNode{dataList},
+		}
+		bodyRG := &platform.AXNode{
+			ID: "wt/body-rg", Role: "rowgroup", Label: "BodySection", Count: new(99), X: 0, Y: 24, W: 300, H: 120, Checked: -1,
+			Children: []*platform.AXNode{neutralSc},
+		}
+		outerNeutral := &platform.AXNode{
+			ID: "wt/outer-grp", Role: "group", X: 0, Y: 24, W: 300, H: 120, Checked: -1,
+			Children: []*platform.AXNode{bodyRG},
+		}
+		namedSc := &platform.AXNode{
+			ID: "wt/named-sc", Role: "scrollarea", Label: "PinnedStrip", Scroller: true, X: 0, Y: 60, W: 300, H: 60, Checked: -1,
+			Children: []*platform.AXNode{row1},
+		}
+		scrollGrp := &platform.AXNode{
+			ID: "wt/sc-grp", Role: "group", Scroller: true, X: 0, Y: 90, W: 300, H: 50, Checked: -1,
+			Children: []*platform.AXNode{row2},
+		}
+		tbl := &platform.AXNode{
+			ID: "wt", Role: "table", Label: "Items", X: 0, Y: 0, W: 300, H: 160, Checked: -1,
+			Children: []*platform.AXNode{hdrRG, outerNeutral, namedSc, scrollGrp},
+		}
+		root1 := &platform.AXNode{Role: "window", W: 400, H: 300, Checked: -1, Children: []*platform.AXNode{tbl}}
+		publishAXNow(w, root1)
+		checkAXElements(t, w, root1)
+
+		for _, elided := range []string{"wt/outer-grp", "wt/nsc", "wt/dl"} {
+			if w.ax.nodes[axKey{id: elided}] != nil {
+				t.Errorf("neutral wrapper %s was not elided", elided)
+			}
+		}
+		tblEl := w.ax.nodes[axKey{id: "wt"}].el
+		hdrRGInfo := w.ax.nodes[axKey{id: "wt/hdr-rg"}]
+		bodyRGInfo := w.ax.nodes[axKey{id: "wt/body-rg"}]
+		namedScInfo := w.ax.nodes[axKey{id: "wt/named-sc"}]
+		scGrpInfo := w.ax.nodes[axKey{id: "wt/sc-grp"}]
+		if hdrRGInfo == nil || bodyRGInfo == nil || namedScInfo == nil || scGrpInfo == nil {
+			mainFatalf("retained wrappers missing: hdr=%v body=%v sc=%v grp=%v", hdrRGInfo, bodyRGInfo, namedScInfo, scGrpInfo)
+		}
+		if hdrRGInfo.role != "AXGroup" || bodyRGInfo.role != "AXGroup" || namedScInfo.role != "AXScrollArea" || scGrpInfo.role != "AXGroup" {
+			t.Errorf("retained wrapper roles = (%s, %s, %s, %s)", hdrRGInfo.role, bodyRGInfo.role, namedScInfo.role, scGrpInfo.role)
+		}
+		hdrEl := w.ax.nodes[axKey{id: "wt/hdr"}].el
+		r0El := w.ax.nodes[axKey{id: "wt/r0"}].el
+		r1El := w.ax.nodes[axKey{id: "wt/r1"}].el
+		r2El := w.ax.nodes[axKey{id: "wt/r2"}].el
+		if send(hdrEl, "accessibilityParent") != hdrRGInfo.el || send(r0El, "accessibilityParent") != bodyRGInfo.el {
+			t.Errorf("rows under retained wrappers did not keep wrapper as AXParent")
+		}
+		if got := axArray(send(tblEl, "accessibilityRows")); !slices.Equal(got, []objc.ID{hdrEl, r0El, r1El, r2El}) {
+			t.Errorf("AXRows mismatch: got %v", got)
+		}
+		if got := axArray(send(tblEl, "accessibilitySelectedRows")); !slices.Equal(got, []objc.ID{r0El}) {
+			t.Errorf("AXSelectedRows mismatch: got %v", got)
+		}
+		if got := axArray(send(tblEl, "accessibilityColumnHeaderUIElements")); !slices.Equal(got, []objc.ID{w.ax.nodes[axKey{id: "wt/h0"}].el, w.ax.nodes[axKey{id: "wt/h1"}].el}) {
+			t.Errorf("AXColumnHeaderUIElements missed headers under retained rowgroup: got %v", got)
+		}
+		if got := int(send(tblEl, "accessibilityRowCount")); got != 21 {
+			t.Errorf("AXRowCount = %d, want 21 (1 header + 20 DataList)", got)
+		}
+		if got := int(send(tblEl, "accessibilityColumnCount")); got != 2 {
+			t.Errorf("AXColumnCount = %d, want 2", got)
+		}
+		if got := goString(send(r0El, "accessibilitySubrole")); got != "AXTableRow" {
+			t.Errorf("r0 subrole = %q, want AXTableRow", got)
+		}
+		if got := int(send(r0El, "accessibilityIndex")); got != 1 {
+			t.Errorf("r0 AXIndex = %d, want 1", got)
+		}
+		if got := msgRange(w.ax.nodes[axKey{id: "wt/r0/c1"}].el, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 1, Length: 1}) {
+			t.Errorf("r0/c1 row range = %+v, want {1,1}", got)
+		}
+		if w.axFocused() != r0El {
+			t.Errorf("focused element = %#x, want delegated r0 %#x", w.axFocused(), r0El)
+		}
+
+		// 2. Pointer reuse when inserting and removing a header row must refresh row AXIndex
+		// and cell AXRowIndexRange inside a retained wrapper (no stale fast-path skip).
+		sharedCell := &platform.AXNode{ID: "pr/c0", Role: "cell", Label: "V", X: 0, Y: 30, W: 100, H: 20, Checked: -1}
+		sharedRow := &platform.AXNode{ID: "pr/r0", Role: "row", X: 0, Y: 30, W: 100, H: 20, Checked: -1, Children: []*platform.AXNode{sharedCell}}
+		sharedWrap := &platform.AXNode{ID: "pr/wrap", Role: "rowgroup", Label: "Shared", X: 0, Y: 30, W: 100, H: 40, Checked: -1, Children: []*platform.AXNode{sharedRow}}
+		insHdr := &platform.AXNode{ID: "pr/hdr", Role: "row", X: 0, Y: 0, W: 100, H: 20, Checked: -1, Children: []*platform.AXNode{
+			{ID: "pr/h0", Role: "columnheader", Label: "H", X: 0, Y: 0, W: 100, H: 20, Checked: -1},
+		}}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "pr/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{sharedWrap}},
+		}})
+		prTblEl := w.ax.nodes[axKey{id: "pr/tbl"}].el
+		prRowEl := w.ax.nodes[axKey{id: "pr/r0"}].el
+		prCellEl := w.ax.nodes[axKey{id: "pr/c0"}].el
+		if got := int(send(prRowEl, "accessibilityIndex")); got != 0 {
+			t.Errorf("initial reused row AXIndex = %d, want 0", got)
+		}
+		if got := msgRange(prCellEl, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 0, Length: 1}) {
+			t.Errorf("initial reused cell row range = %+v, want {0,1}", got)
+		}
+		// Insert header while reusing sharedWrap, sharedRow, sharedCell pointers.
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "pr/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{insHdr, sharedWrap}},
+		}})
+		if got := int(send(prRowEl, "accessibilityIndex")); got != 1 {
+			t.Errorf("after header insert reused row AXIndex = %d, want 1", got)
+		}
+		if got := msgRange(prCellEl, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 1, Length: 1}) {
+			t.Errorf("after header insert reused cell row range = %+v, want {1,1}", got)
+		}
+		if len(axArray(send(prTblEl, "accessibilityRows"))) != 2 || len(axArray(send(prTblEl, "accessibilityColumnHeaderUIElements"))) != 1 {
+			t.Errorf("after header insert table rows/headers stale")
+		}
+		// Remove header while again reusing sharedWrap, sharedRow, sharedCell pointers.
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "pr/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{sharedWrap}},
+		}})
+		if got := int(send(prRowEl, "accessibilityIndex")); got != 0 {
+			t.Errorf("after header remove reused row AXIndex = %d, want 0", got)
+		}
+		if got := msgRange(prCellEl, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 0, Length: 1}) {
+			t.Errorf("after header remove reused cell row range = %+v, want {0,1}", got)
+		}
+		if len(axArray(send(prTblEl, "accessibilityRows"))) != 1 || len(axArray(send(prTblEl, "accessibilityColumnHeaderUIElements"))) != 0 {
+			t.Errorf("after header remove table rows/headers stale")
+		}
+
+		// 3. Non-GridView grid behaves as AXTable container while GridView grid keeps AXCollectionList.
+		dataGrid := &platform.AXNode{
+			ID: "dg", Role: "grid", Label: "DataGrid", Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "dg/rg", Role: "rowgroup", Label: "Rows", Checked: -1, Children: []*platform.AXNode{
+					{ID: "dg/r0", Role: "row", Checked: -1, Children: []*platform.AXNode{
+						{ID: "dg/c0", Role: "gridcell", Label: "G0", Checked: -1},
+					}},
+				}},
+			},
+		}
+		collGrid := &platform.AXNode{
+			ID: "cg", Role: "grid", GridView: true, Label: "Photos", Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "cg/r0", Role: "row", Checked: -1, Children: []*platform.AXNode{
+					{ID: "cg/c0", Role: "gridcell", GridView: true, Label: "Img0", Checked: -1},
+				}},
+			},
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{dataGrid, collGrid}})
+		dgEl := w.ax.nodes[axKey{id: "dg"}].el
+		if goString(send(dgEl, "accessibilityRole")) != "AXTable" || len(axArray(send(dgEl, "accessibilityRows"))) != 1 {
+			t.Errorf("non-GridView grid did not behave as AXTable")
+		}
+		if goString(send(w.ax.nodes[axKey{id: "dg/r0"}].el, "accessibilitySubrole")) != "AXTableRow" {
+			t.Errorf("non-GridView grid row missing AXTableRow subrole")
+		}
+		cgEl := w.ax.nodes[axKey{id: "cg"}].el
+		if goString(send(cgEl, "accessibilityRole")) != "AXList" || goString(send(cgEl, "accessibilitySubrole")) != "AXCollectionList" {
+			t.Errorf("GridView grid lost AXList/AXCollectionList mapping")
+		}
+
+		// 4. Moving a scrollarea with previously selected children into a table as a retained
+		// wrapper clears stale AXSelectedChildren without panicking when its child list flattens.
+		selScroll := &platform.AXNode{
+			ID: "mv-sc", Role: "scrollarea", Label: "ListScroll", Scroller: true, Checked: -1,
+			Children: []*platform.AXNode{
+				{ID: "mv-i0", Role: "row", Selected: true, Checked: -1},
+			},
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{selScroll}})
+		if len(axArray(send(w.ax.nodes[axKey{id: "mv-sc"}].el, "accessibilitySelectedChildren"))) != 1 {
+			t.Errorf("standalone scrollarea did not record selected child")
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "mv-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{
+				{
+					ID: "mv-sc", Role: "scrollarea", Label: "ListScroll", Scroller: true, Checked: -1,
+					Children: []*platform.AXNode{
+						{ID: "mv-dl", Role: "list", Checked: -1, Children: []*platform.AXNode{
+							{ID: "mv-r0", Role: "row", Selected: true, Checked: -1},
+							{ID: "mv-r1", Role: "row", Checked: -1},
+						}},
+					},
+				},
+			}},
+		}})
+		if len(axArray(send(w.ax.nodes[axKey{id: "mv-sc"}].el, "accessibilitySelectedChildren"))) != 0 {
+			t.Errorf("retained table scrollarea kept stale AXSelectedChildren")
+		}
+
+		// 5. Depth limit (MaxTableWalkDepth = 256/257), cycles, and duplicate IDs terminate cleanly.
+		buildDeep := func(idPrefix string, depth int) *platform.AXNode {
+			cur := &platform.AXNode{ID: idPrefix + "/leaf", Role: "row", Checked: -1}
+			for i := range depth {
+				cur = &platform.AXNode{Role: "group", Checked: -1, Children: []*platform.AXNode{cur}}
+				if i == depth-1 {
+					cur.Role = "rowgroup"
+					cur.Label = "Top"
+				}
+			}
+			return &platform.AXNode{ID: idPrefix + "/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{cur}}
+		}
+		listAtLimit := &platform.AXNode{
+			ID: "lim/dl", Role: "list", Checked: -1,
+			Children: []*platform.AXNode{{ID: "lim/r0", Role: "row", Checked: -1}},
+		}
+		for range axplan.MaxTableWalkDepth {
+			listAtLimit = &platform.AXNode{Role: "group", Checked: -1, Children: []*platform.AXNode{listAtLimit}}
+		}
+		limTbl := &platform.AXNode{ID: "lim/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{listAtLimit}}
+
+		cycWrap := &platform.AXNode{ID: "cyc/rg", Role: "rowgroup", Label: "Loop", Checked: -1}
+		cycRow := &platform.AXNode{ID: "cyc/r0", Role: "row", Checked: -1}
+		cycDupRow := &platform.AXNode{ID: "cyc/r0", Role: "row", Checked: -1}
+		cycTbl := &platform.AXNode{ID: "cyc/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{cycWrap, cycDupRow}}
+		cycWrap.Children = []*platform.AXNode{cycTbl, cycRow}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			buildDeep("ok256", axplan.MaxTableWalkDepth),
+			buildDeep("over257", axplan.MaxTableWalkDepth+1),
+			limTbl,
+			cycTbl,
+		}})
+		if len(axArray(send(w.ax.nodes[axKey{id: "ok256/tbl"}].el, "accessibilityRows"))) != 1 {
+			t.Errorf("depth == MaxTableWalkDepth table expected 1 row")
+		}
+		if len(axArray(send(w.ax.nodes[axKey{id: "over257/tbl"}].el, "accessibilityRows"))) != 0 {
+			t.Errorf("depth == MaxTableWalkDepth+1 table expected 0 rows")
+		}
+		if len(axArray(send(w.ax.nodes[axKey{id: "lim/tbl"}].el, "accessibilityRows"))) != 0 {
+			t.Errorf("DataList at MaxTableWalkDepth table expected 0 rows")
+		}
+		if len(axArray(send(w.ax.nodes[axKey{id: "cyc/tbl"}].el, "accessibilityRows"))) != 1 {
+			t.Errorf("cycle + duplicate row table expected 1 unique row")
+		}
+	})
 }

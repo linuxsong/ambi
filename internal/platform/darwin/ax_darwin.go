@@ -96,7 +96,7 @@ type axInfo struct {
 	selectedKeys     []axKey
 	collection       axCollection
 	table            *axTableState
-	tablePos         axTablePos
+	tablePos         axplan.CellPos
 	ext              axExtAttrs
 	titleUI          axTitleUIState
 
@@ -507,7 +507,7 @@ func (w *window) publishAX(root *platform.AXNode) {
 	prevFocusKey := ax.focusKey
 	prevFocusEl := w.axFocused()
 	w.markStandIns(pub)
-	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, axTablePos{}, true, pub)
+	kids, changed := w.axChildren(top, ax.topNodes, ax.top, axKey{}, w.view, 0, 0, axClip{}, axCtxNone, axplan.CellPos{}, true, pub)
 	if changed {
 		send(w.view, "setAccessibilityChildren:", axKidsArray(kids))
 	}
@@ -697,20 +697,23 @@ func (w *window) diffAXKids(out, prev []axKid, parentKey axKey, pub *axPublish) 
 // they were published as; same tells parent is the element they were
 // published under, at the same offset. It returns what nodes are published
 // as, and whether that changed.
-func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, parentRowPos axTablePos, same bool, pub *axPublish) ([]axKid, bool) {
+func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, parentRowPos axplan.CellPos, same bool, pub *axPublish) ([]axKid, bool) {
 	ax := &w.ax
 	clearPlacedStandIns(ax, kids, parentKey)
 	var out []axKid
 	if len(nodes) > 0 {
 		out = make([]axKid, len(nodes))
 	}
-	isTableRow := parentRowPos.hasRow
+	isTableRow := parentRowPos.HasRow
 	colSeq := 0
 	for i, n := range nodes {
 		if n == nil {
 			continue
 		}
-		childPos := tableChildPos(isTableRow, parentRowPos, n, &colSeq)
+		var childPos axplan.CellPos
+		if isTableRow {
+			childPos = axplan.NextCellPos(parentRowPos, n, &colSeq, 1, 1, nil)
+		}
 		if same && !isTableRow && !pub.full && i < len(prev) && i < len(kids) && prev[i] == n && kids[i].el != 0 && !kids[i].standIn && !pub.dirty[kids[i].key] {
 			out[i] = kids[i] // published unchanged at the same key
 			continue
@@ -721,7 +724,7 @@ func (w *window) axChildren(nodes, prev []*platform.AXNode, kids []axKid, parent
 			recordPlacedStandIn(ax, n.ID, parentKey)
 			continue
 		}
-		if el := w.axElement(n, key, parentKey, parent, dx, dy, clip, ctx, childPos, pub); el != 0 {
+		if el := w.axElement(n, key, parentKey, parent, dx, dy, clip, ctx, childPos, nil, 0, pub); el != 0 {
 			out[i] = axKid{key: key, el: el}
 		}
 	}
@@ -742,7 +745,7 @@ func axKidsArray(kids []axKid) objc.ID {
 // axElement publishes n at key under parent, offset by dx, dy into window
 // coordinates, and returns its element, or 0 for a key already published
 // (a duplicate).
-func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, tablePos axTablePos, pub *axPublish) objc.ID {
+func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc.ID, dx, dy float32, clip axClip, ctx axCollectionCtx, tablePos axplan.CellPos, tableCtx *axTableCtx, tableDepth int, pub *axPublish) objc.ID {
 	ax := &w.ax
 	info := ax.nodes[key]
 	var prev axInfo
@@ -750,7 +753,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 		if info.gen == pub.gen {
 			return 0 // duplicate key: publish the first occurrence only
 		}
-		if info.node == n && info.parent == parent && info.dx == dx && info.dy == dy &&
+		if tableCtx == nil && info.node == n && info.parent == parent && info.dx == dx && info.dy == dy &&
 			info.clip == clip && info.ctx == ctx && info.tablePos == tablePos && !pub.full && !pub.dirty[key] {
 			return info.el
 		}
@@ -762,7 +765,7 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	prevKids := prev.kids
 	el := prev.el
 	elemID := prev.elemID
-	isTable := isTableContainerRole(n.Role)
+	isTable := isDarwinTableContainer(n)
 	if el != 0 && axNeedsRebuild(prev, spec, n.Secure, isTable, tablePos) {
 		w.retireAX(key, pub)
 		el, elemID, existed, info = 0, 0, false, nil
@@ -780,12 +783,12 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	}
 	bx, by, bw, bh := clipNodeBounds(n, dx, dy, clip)
 	kdx, kdy, kclip := advanceTableSpace(n, dx, dy, clip)
-	kctx := nextAXCollectionCtx(n.Role)
-	var tablePlan axTablePlan
+	kctx := nextAXCollectionCtx(n)
+	var ownTableCtx axTableCtx
 	focused, focusActiveID := n.Focused, n.ActiveDescendantID
 	if isTable {
-		tablePlan = buildAXTablePlan(n, kdx, kdy, kclip)
-		focused, focusActiveID = tablePlan.focused, tablePlan.focusActiveID
+		ownTableCtx = newAXTableCtx(n, kctx)
+		focused, focusActiveID = ownTableCtx.plan.Focused, ownTableCtx.plan.FocusActiveID
 	}
 	inRegistry := syncAXRegistry(w, key, el, elemID, n, spec, existed, prev.inRegistry)
 	var titleUI axTitleUIState
@@ -829,15 +832,18 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	var kids []axKid
 	var changed bool
 	var children []*platform.AXNode
-	if isTable {
-		kids, changed = w.axTableChildren(tablePlan, prevKids, key, el, kctx, pub)
-	} else {
+	switch {
+	case isTable:
+		kids, changed = w.axTableChildren(n.Children, prevKids, key, el, kdx, kdy, kclip, &ownTableCtx, 0, pub)
+	case tableCtx != nil:
+		kids, changed = w.axTableChildren(n.Children, prevKids, key, el, kdx, kdy, kclip, tableCtx, tableDepth, pub)
+	default:
 		children = axElementChildren(n)
 		// A scroll shift, viewport clip change, collection context change, or
 		// table position change requires revisiting children even when pointers
 		// are shared.
 		same := existed && prev.kdx == kdx && prev.kdy == kdy && prev.kclip == kclip && prev.kctx == kctx && prev.tablePos == tablePos
-		var parentRowPos axTablePos
+		var parentRowPos axplan.CellPos
 		if n.Role == "row" && ctx != axCtxNone {
 			parentRowPos = tablePos
 		}
@@ -851,9 +857,14 @@ func (w *window) axElement(n *platform.AXNode, key, parentKey axKey, parent objc
 	if changed || (!existed && len(kids) > 0) {
 		send(el, "setAccessibilityChildren:", axKidsArray(kids))
 	}
-	if isTable {
-		info.table = w.syncAXTableAttrs(el, tablePlan, kids, prev.table, existed, pub)
-	} else {
+	switch {
+	case isTable:
+		info.table = w.syncAXTableAttrs(el, &ownTableCtx, prev.table, existed, pub)
+	case tableCtx != nil:
+		if len(prev.selectedKeys) > 0 {
+			info.selectedKeys = syncAXSelectedChildren(el, n, nil, nil, prev.selectedKeys, existed, pub)
+		}
+	default:
 		syncAXTabGroupTabs(el, n, children, kids, existed, changed)
 		info.selectedKeys = syncAXSelectedChildren(el, n, children, kids, prev.selectedKeys, existed, pub)
 	}

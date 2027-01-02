@@ -89,10 +89,18 @@ const (
 	axCtxTreeGrid
 )
 
-func nextAXCollectionCtx(role string) axCollectionCtx {
-	switch role {
+func nextAXCollectionCtx(n *platform.AXNode) axCollectionCtx {
+	if n == nil {
+		return axCtxNone
+	}
+	switch n.Role {
 	case "table":
 		return axCtxTable
+	case "grid":
+		if !n.GridView {
+			return axCtxTable
+		}
+		return axCtxNone
 	case "treegrid":
 		return axCtxTreeGrid
 	default:
@@ -382,6 +390,7 @@ var axRoles = map[string]string{
 	"tree":         "AXOutline",
 	"treeitem":     "AXRow",
 	"group":        "AXGroup",
+	"rowgroup":     "AXGroup",
 	"scrollarea":   "AXScrollArea",
 	"window":       "AXGroup",
 	"switch":       "AXCheckBox",
@@ -704,12 +713,12 @@ func axSortDirection(s string) int64 {
 	}
 }
 
-func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure, isTable bool, tablePos axTablePos) bool {
+func axNeedsRebuild(prev axInfo, spec axNodeSpec, secure, isTable bool, tablePos axplan.CellPos) bool {
 	return prev.role != spec.role || prev.subrole != spec.subrole ||
 		prev.secure != secure || prev.classKind != spec.classKind ||
 		(prev.table != nil) != isTable ||
-		(prev.tablePos.hasRow && !tablePos.hasRow) ||
-		(prev.tablePos.hasCol && !tablePos.hasCol)
+		(prev.tablePos.HasRow && !tablePos.HasRow) ||
+		(prev.tablePos.HasCol && !tablePos.HasCol)
 }
 
 func createAXElement(w *window, n *platform.AXNode, spec axNodeSpec) objc.ID {
@@ -880,7 +889,7 @@ func isCheckableAXRole(role string) bool {
 	}
 }
 
-func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, ctx axCollectionCtx, tablePos axTablePos, cur, was axCollection) {
+func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, ctx axCollectionCtx, tablePos axplan.CellPos, cur, was axCollection) {
 	if cur == was {
 		return
 	}
@@ -897,11 +906,11 @@ func syncAXCollectionAttrs(el objc.ID, n *platform.AXNode, subrole string, ctx a
 			msgSuperSetBool(sup, sel("setAccessibilityExpanded:"), cur.expanded == 2)
 		}
 	}
-	tableRow := n.Role == "row" && ctx != axCtxNone && tablePos.hasRow
+	tableRow := n.Role == "row" && ctx != axCtxNone && tablePos.HasRow
 	if !tableRow && cur.index != was.index {
 		send(el, "setAccessibilityIndex:", int64(max(cur.index-1, 0)))
 	}
-	if !isTableContainerRole(n.Role) && cur.count != was.count {
+	if !isDarwinTableContainer(n) && cur.count != was.count {
 		send(el, "setAccessibilityRowCount:", int64(max(cur.count-1, 0)))
 	}
 }

@@ -1002,12 +1002,16 @@ func TestTableSelectionEdgeAndErrorPaths(t *testing.T) {
 	if got := collectDirectSelectableChildren(lb, nil); len(got) != 1 || got[0] != opt {
 		t.Fatalf("collectDirectSelectableChildren(flat+cycle) = %v", got)
 	}
-	// Table passed with tp==nil auto-plans and skips retained wrapper + header rows while passing through DataList.
+	// Table passed with tp==nil auto-plans and skips retained wrappers (group/rowgroup/scrollarea)
+	// plus header rows while passing through neutral wrappers and DataList.
 	dataRow := &platform.AXNode{ID: "dr", Role: "row", Checked: -1}
 	hdrRow := &platform.AXNode{ID: "hr", Role: "row", Checked: -1, Children: []*platform.AXNode{{Role: "columnheader", Checked: -1}}}
-	retWrap := &platform.AXNode{ID: "rw", Role: "group", Label: "Wrap", Checked: -1, Children: []*platform.AXNode{{ID: "wr", Role: "row", Checked: -1}}}
+	retGrp := &platform.AXNode{ID: "rw", Role: "group", Label: "Wrap", Checked: -1, Children: []*platform.AXNode{{ID: "wr", Role: "row", Checked: -1}}}
+	retRG := &platform.AXNode{ID: "rrg", Role: "rowgroup", Label: "Section", Checked: -1, Children: []*platform.AXNode{{ID: "wrg", Role: "row", Checked: -1}}}
+	retSc := &platform.AXNode{ID: "rsc", Role: "scrollarea", Label: "Viewport", Scroller: true, Checked: -1, Children: []*platform.AXNode{{ID: "wsc", Role: "row", Checked: -1}}}
 	dataList := &platform.AXNode{ID: "dl", Role: "list", Checked: -1, Children: []*platform.AXNode{dataRow}}
-	tbl := &platform.AXNode{ID: "t", Role: "table", Checked: -1, Children: []*platform.AXNode{hdrRow, dataList, retWrap}}
+	neutralSc := &platform.AXNode{ID: "nsc", Role: "scrollarea", Scroller: true, Checked: -1, Children: []*platform.AXNode{dataList}}
+	tbl := &platform.AXNode{ID: "t", Role: "table", Checked: -1, Children: []*platform.AXNode{hdrRow, neutralSc, retGrp, retRG, retSc}}
 	if got := collectDirectSelectableChildren(tbl, nil); len(got) != 1 || got[0] != dataRow {
 		t.Fatalf("collectDirectSelectableChildren(table) = %v, want [dataRow]", got)
 	}

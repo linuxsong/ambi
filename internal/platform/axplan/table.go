@@ -36,12 +36,28 @@ type TableChild struct {
 	IsHeader bool
 }
 
+// TableWrapperKind classifies how a wrapper node inside a table container
+// participates in flattening and table-context propagation.
+type TableWrapperKind uint8
+
+const (
+	// TableWrapperNone indicates a node is not a table wrapper.
+	TableWrapperNone TableWrapperKind = iota
+	// TableWrapperNeutral marks a pure anonymous layout shell that adapters may
+	// elide (or mark role="none" / non-control) while forwarding table context
+	// and scroll geometry.
+	TableWrapperNeutral
+	// TableWrapperRetained marks a semantic table grouping wrapper that adapters
+	// retain in the accessibility tree while continuing to forward table context.
+	TableWrapperRetained
+)
+
 // TablePlan captures the flattened structure, logical dimensions, column header
-// mapping, wrapper set, and delegated focus projection of a table container.
+// mapping, wrapper classification, and delegated focus projection of a table container.
 type TablePlan struct {
 	Children                 []TableChild
 	RowPos                   map[*platform.AXNode]CellPos
-	Wrappers                 map[*platform.AXNode]struct{}
+	Wrappers                 map[*platform.AXNode]TableWrapperKind
 	ColumnHeaders            []*platform.AXNode
 	ColumnHeaderIndices      map[*platform.AXNode]int
 	DataList                 *platform.AXNode
@@ -55,6 +71,34 @@ type TablePlan struct {
 	DataListFocused          bool
 	DataListMultiselectable  bool
 	DataListActiveDescendant string
+}
+
+// WrapperKind returns the table wrapper classification for n, or
+// TableWrapperNone when p or n is nil or n is not a table wrapper in p.
+func (p *TablePlan) WrapperKind(n *platform.AXNode) TableWrapperKind {
+	if p == nil || n == nil {
+		return TableWrapperNone
+	}
+	return p.Wrappers[n]
+}
+
+// IsNeutralWrapper reports whether n is a neutral layout shell in p.
+func (p *TablePlan) IsNeutralWrapper(n *platform.AXNode) bool {
+	return p.WrapperKind(n) == TableWrapperNeutral
+}
+
+// IsRetainedWrapper reports whether n is a semantic retained wrapper in p.
+func (p *TablePlan) IsRetainedWrapper(n *platform.AXNode) bool {
+	return p.WrapperKind(n) == TableWrapperRetained
+}
+
+// ForwardsTableContext reports whether n forwards table context to its
+// descendants in p (either the primary DataList or any table wrapper).
+func (p *TablePlan) ForwardsTableContext(n *platform.AXNode) bool {
+	if p == nil || n == nil {
+		return false
+	}
+	return n == p.DataList || p.WrapperKind(n) != TableWrapperNone
 }
 
 // IsTableContainerRole reports whether role represents a table-like container.
@@ -161,9 +205,13 @@ func (b *tablePlanBuilder) visitChild(c *platform.AXNode, inDataList bool, depth
 			return
 		}
 		if b.plan.Wrappers == nil {
-			b.plan.Wrappers = make(map[*platform.AXNode]struct{})
+			b.plan.Wrappers = make(map[*platform.AXNode]TableWrapperKind)
 		}
-		b.plan.Wrappers[c] = struct{}{}
+		kind := TableWrapperRetained
+		if IsNeutralTableWrapper(c) {
+			kind = TableWrapperNeutral
+		}
+		b.plan.Wrappers[c] = kind
 		b.scan(c.Children, inDataList, depth+1)
 	case c.Role == "row":
 		b.addRow(c, inDataList)

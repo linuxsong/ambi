@@ -300,16 +300,24 @@ func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
 		t.Fatalf("flattened child parentRect = %+v, want relative to box (10,10)", aN.parentRect)
 	}
 
-	// All six preservation guards prevent flattening.
+	// Multiselectable alone does not block flattening of an anonymous group.
+	multiFlat := &platform.AXNode{Role: "group", Multiselectable: true, Checked: -1}
+	if !shouldFlattenGroup(multiFlat, false) {
+		t.Fatal("multiselectable-only anonymous group must flatten")
+	}
+	// All explicit container semantic preservation guards prevent flattening.
 	guards := []struct {
 		name string
 		grp  *platform.AXNode
 	}{
 		{"label", &platform.AXNode{Role: "group", Label: "Named", Checked: -1}},
 		{"count", &platform.AXNode{Role: "group", Count: new(2), Checked: -1}},
+		{"label_relation", &platform.AXNode{Role: "group", LabelFromRelation: true, LabelledByIDs: []string{"l1"}, Checked: -1}},
+		{"desc_relation", &platform.AXNode{Role: "group", DescFromRelation: true, DescribedByIDs: []string{"d1"}, Checked: -1}},
 		{"guard1_focused", &platform.AXNode{Role: "group", Focused: true, Checked: -1}},
 		{"guard1_active_desc", &platform.AXNode{Role: "group", ActiveDescendantID: "x", Checked: -1}},
 		{"guard2_live", &platform.AXNode{Role: "group", Live: "polite", Checked: -1}},
+		{"guard2_live_off", &platform.AXNode{Role: "group", Live: "off", Checked: -1}},
 		{"guard2_atomic", &platform.AXNode{Role: "group", LiveAtomic: true, Checked: -1}},
 		{"guard3_scroller", &platform.AXNode{Role: "group", Scroller: true, Checked: -1}},
 		{"guard4_description", &platform.AXNode{Role: "group", Description: "Help", Checked: -1}},
@@ -317,6 +325,10 @@ func TestAnonymousGroupFlattenSixGuards(t *testing.T) {
 		{"guard6_modal", &platform.AXNode{Role: "group", Modal: true, Checked: -1}},
 		{"guard6_busy", &platform.AXNode{Role: "group", Busy: true, Checked: -1}},
 		{"guard6_invalid", &platform.AXNode{Role: "group", Invalid: true, Checked: -1}},
+		{"expanded", &platform.AXNode{Role: "group", Expanded: new(false), Checked: -1}},
+		{"has_popup", &platform.AXNode{Role: "group", HasPopup: "menu", Checked: -1}},
+		{"selected", &platform.AXNode{Role: "group", Selected: true, Checked: -1}},
+		{"checked_0", &platform.AXNode{Role: "group", Checked: 0}},
 	}
 	for _, tc := range guards {
 		if shouldFlattenGroup(tc.grp, false) {
@@ -478,6 +490,89 @@ func TestTableWrapperPassthroughAndScrollerCoords(t *testing.T) {
 	}
 	if semRN == nil || semRN.parentID != semWrapN.id || semRN.role != RoleTableRow || !hasStateBit(semRN.states, StateSelectable) {
 		t.Fatalf("row under retained table wrapper lost table semantics: %+v", semRN)
+	}
+
+	// Retained rowgroup (RolePanel + xml-roles:rowgroup), retained scrollarea (RoleScrollPane),
+	// scrolling group/rowgroup retention, header row inside retained wrapper, and nested
+	// Neutral -> Retained -> Neutral -> DataList -> row chain.
+	hdrCell := &platform.AXNode{ID: "nr-h0", Role: "columnheader", Label: "Col", X: 10, Y: 0, W: 50, H: 20, Checked: -1}
+	hdrRow := &platform.AXNode{ID: "nr-hr", Role: "row", X: 10, Y: 0, W: 100, H: 20, Checked: -1, Children: []*platform.AXNode{hdrCell}}
+	hdrRG := &platform.AXNode{ID: "nr-hrg", Role: "rowgroup", Label: "HeaderGroup", X: 10, Y: 0, W: 100, H: 20, Checked: -1, Children: []*platform.AXNode{hdrRow}}
+
+	nestedRow := &platform.AXNode{
+		ID: "nr-r0", Role: "row", Index: new(0), X: 10, Y: 25, W: 100, H: 20, Checked: -1,
+		Children: []*platform.AXNode{{ID: "nr-c0", Role: "cell", X: 10, Y: 25, W: 50, H: 20, Checked: -1}},
+	}
+	nestedDL := &platform.AXNode{ID: "nr-dl", Role: "list", Count: new(20), X: 10, Y: 20, W: 100, H: 60, Checked: -1, Children: []*platform.AXNode{nestedRow}}
+	nestedNeutralSc := &platform.AXNode{
+		ID: "nr-sc", Role: "scrollarea", Scroller: true, ShiftY: -10, X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		Children: []*platform.AXNode{nestedDL},
+	}
+	nestedRetRG := &platform.AXNode{
+		ID: "nr-bodyrg", Role: "rowgroup", Label: "BodyGroup", Count: new(88), X: 10, Y: 20, W: 100, H: 60, Checked: -1,
+		Children: []*platform.AXNode{nestedNeutralSc},
+	}
+	nestedNeutralGrp := &platform.AXNode{ID: "nr-outer", Role: "group", X: 10, Y: 20, W: 100, H: 60, Checked: -1, Children: []*platform.AXNode{nestedRetRG}}
+	namedScRow := &platform.AXNode{ID: "nr-r1", Role: "row", Index: new(1), X: 10, Y: 50, W: 100, H: 20, Checked: -1}
+	namedSc := &platform.AXNode{
+		ID: "nr-namedsc", Role: "scrollarea", Label: "Viewport", Scroller: true, X: 10, Y: 45, W: 100, H: 40, Checked: -1,
+		Children: []*platform.AXNode{namedScRow},
+	}
+	scrollGrpRow := &platform.AXNode{ID: "nr-r2", Role: "row", Index: new(2), X: 10, Y: 70, W: 100, H: 20, Checked: -1}
+	scrollGrp := &platform.AXNode{
+		ID: "nr-scgrp", Role: "group", Scroller: true, X: 10, Y: 65, W: 100, H: 30, Checked: -1,
+		Children: []*platform.AXNode{scrollGrpRow},
+	}
+	nestedTbl := &platform.AXNode{
+		ID: "nr-tbl", Role: "table", X: 0, Y: 0, W: 120, H: 120, Checked: -1,
+		Children: []*platform.AXNode{hdrRG, nestedNeutralGrp, namedSc, scrollGrp},
+	}
+	nestedWin := &platform.AXNode{ID: "nr-win", Role: "window", W: 200, H: 200, Checked: -1, Children: []*platform.AXNode{nestedTbl}}
+	ws3, _, _ := buildWindowSnapshot(1, 3, 1, 1, nestedWin, false, 1, false, image.Rectangle{}, nil, &nextID, &nextInc)
+
+	if findPubByID(ws3, "nr-outer") != nil || findPubByID(ws3, "nr-sc") != nil || findPubByID(ws3, "nr-dl") != nil {
+		t.Fatal("neutral wrappers / DataList in nested table chain were not elided")
+	}
+	hdrRGN := findPubByID(ws3, "nr-hrg")
+	bodyRGN := findPubByID(ws3, "nr-bodyrg")
+	namedScN := findPubByID(ws3, "nr-namedsc")
+	scGrpN := findPubByID(ws3, "nr-scgrp")
+	if hdrRGN == nil || hdrRGN.role != RolePanel {
+		t.Fatalf("retained header rowgroup = %+v", hdrRGN)
+	}
+	if xr, ok := attrValue(hdrRGN, "xml-roles"); !ok || xr != "rowgroup" {
+		t.Fatalf("rowgroup xml-roles = (%q, %v), want rowgroup", xr, ok)
+	}
+	if bodyRGN == nil || bodyRGN.role != RolePanel || namedScN == nil || namedScN.role != RoleScrollPane || scGrpN == nil || scGrpN.role != RolePanel {
+		t.Fatalf("retained wrappers mismatch: body=%+v namedSc=%+v scGrp=%+v", bodyRGN, namedScN, scGrpN)
+	}
+	nrTblN := findPubByID(ws3, "nr-tbl")
+	if nrTblN.table == nil || nrTblN.table.colHeaders[0] != findPubByID(ws3, "nr-h0").id {
+		t.Fatalf("table colHeaders missed header inside retained rowgroup: %+v", nrTblN.table)
+	}
+	nrR0 := findPubByID(ws3, "nr-r0")
+	if nrR0 == nil || nrR0.parentID != bodyRGN.id || nrR0.role != RoleTableRow {
+		t.Fatalf("nested row lost parent/role: %+v", nrR0)
+	}
+	if sz, ok := attrValue(nrR0, "setsize"); !ok || sz != "20" {
+		t.Fatalf("nested row setsize = (%q, %v), want 20 (DataList.Count, not bodyrg Count=88)", sz, ok)
+	}
+	if findPubByID(ws3, "nr-r1").role != RoleTableRow || findPubByID(ws3, "nr-r2").role != RoleTableRow {
+		t.Fatal("rows under retained scrollarea / scrolling group lost RoleTableRow")
+	}
+	idCounts3 := scanUniqueIDs(nestedWin)
+	for _, kept := range []string{"nr-hrg", "nr-bodyrg", "nr-namedsc", "nr-scgrp", "nr-r0", "nr-r1", "nr-r2"} {
+		if idCounts3[kept] != 1 {
+			t.Errorf("scanUniqueIDs[%q] = %d, want 1", kept, idCounts3[kept])
+		}
+		if findUniqueAXNodeByID(nestedWin, kept) == nil {
+			t.Errorf("findUniqueAXNodeByID(%q) = nil, want non-nil", kept)
+		}
+	}
+	for _, elided := range []string{"nr-outer", "nr-sc", "nr-dl"} {
+		if idCounts3[elided] != 0 || findUniqueAXNodeByID(nestedWin, elided) != nil {
+			t.Errorf("elided wrapper %q remained visible to ID lookup", elided)
+		}
 	}
 	if sz, ok := attrValue(semRN, "setsize"); !ok || sz != "15" {
 		t.Fatalf("row under retained wrapper setsize = (%q, %v), want table.Count 15 (not wrapper Count 99)", sz, ok)

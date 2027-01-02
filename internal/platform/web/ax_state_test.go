@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/platform/axplan"
 )
 
 func newActiveAXState() *webAXState {
@@ -285,28 +286,29 @@ func TestAXStaticListAndTableElevationAndHeaderOffsets(t *testing.T) {
 		}
 	}
 
-	// Interactive table -> grid, dataList & hasTableContent wrapper -> role="none" with stripped tabindex/global ARIA,
+	// Interactive table -> grid, dataList & neutral scrollarea wrapper -> role="none" with stripped
+	// tabindex/global ARIA, named scrollarea wrapper -> retained role="rowgroup" with aria-label,
 	// auxiliary group untouched, headerCount shifts rowindex & rowcount, focusProxyID delegates ActionFocus.
-	auxGrp := &platform.AXNode{ID: "aux", Role: "group", Label: "Summary"}
+	auxGrp := &platform.AXNode{ID: "aux", Role: "group", Label: "Summary", Checked: -1}
 	dataRow := &platform.AXNode{
-		ID: "drow0", Role: "row", Index: new(0),
-		Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "A", Actions: []string{"press"}}},
+		ID: "drow0", Role: "row", Index: new(0), Checked: -1,
+		Children: []*platform.AXNode{{ID: "c0", Role: "cell", Label: "A", Checked: -1, Actions: []string{"press"}}},
 	}
 	dataList := &platform.AXNode{
-		ID: "dlist", Role: "list", Label: "ShouldStrip", Focused: true, Count: new(10),
+		ID: "dlist", Role: "list", Label: "ShouldStrip", Focused: true, Count: new(10), Checked: -1,
 		Actions: []string{"focus"}, Children: []*platform.AXNode{dataRow},
 	}
 	headerRow := &platform.AXNode{
-		ID: "hrow", Role: "row",
-		Children: []*platform.AXNode{{ID: "h0", Role: "columnheader", Label: "Col0"}},
+		ID: "hrow", Role: "row", Checked: -1,
+		Children: []*platform.AXNode{{ID: "h0", Role: "columnheader", Label: "Col0", Checked: -1}},
 	}
-	wrapper := &platform.AXNode{
-		ID: "wrap", Role: "scrollarea", Label: "WrapStrip", Scroller: true,
+	anonScroll := &platform.AXNode{
+		ID: "wrap", Role: "scrollarea", Scroller: true, Checked: -1,
 		Children: []*platform.AXNode{dataList},
 	}
 	tbl := &platform.AXNode{
-		ID: "tbl", Role: "table", Label: "Users",
-		Children: []*platform.AXNode{headerRow, wrapper, auxGrp},
+		ID: "tbl", Role: "table", Label: "Users", Checked: -1,
+		Children: []*platform.AXNode{headerRow, anonScroll, auxGrp},
 	}
 	s2 := newActiveAXState()
 	p2, ok, _ := s2.sync(tbl)
@@ -320,7 +322,7 @@ func TestAXStaticListAndTableElevationAndHeaderOffsets(t *testing.T) {
 	wu, _ := upsertBySemID(s2, p2, "wrap")
 	du, _ := upsertBySemID(s2, p2, "dlist")
 	if wu.role != "none" || wu.focusable || len(wu.attrs) != 0 {
-		t.Fatalf("wrapper not stripped: %+v", wu)
+		t.Fatalf("anonymous scrollarea wrapper not stripped: %+v", wu)
 	}
 	if du.role != "none" || du.focusable || len(du.attrs) != 0 {
 		t.Fatalf("dataList not stripped: %+v", du)
@@ -336,6 +338,33 @@ func TestAXStaticListAndTableElevationAndHeaderOffsets(t *testing.T) {
 	cu, _ := upsertBySemID(s2, p2, "c0")
 	if cu.role != "gridcell" || cu.attrs["aria-colindex"] != "1" {
 		t.Fatalf("gridcell = %+v", cu)
+	}
+	// Named scrollarea wrapper inside a table is retained as role="rowgroup" with aria-label
+	// while forwarding table context to descendant rows and cells.
+	namedScroll := &platform.AXNode{
+		ID: "wrap-named", Role: "scrollarea", Label: "WrapStrip", Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{dataList},
+	}
+	namedTbl := &platform.AXNode{
+		ID: "tbl-named", Role: "table", Label: "Users", Checked: -1,
+		Children: []*platform.AXNode{headerRow, namedScroll, auxGrp},
+	}
+	sNamed := newActiveAXState()
+	pNamed, okNamed, _ := sNamed.sync(namedTbl)
+	if !okNamed {
+		t.Fatal("sync namedTbl failed")
+	}
+	nwu, _ := upsertBySemID(sNamed, pNamed, "wrap-named")
+	if nwu.role != "rowgroup" || nwu.attrs["aria-label"] != "WrapStrip" || !nwu.scroller {
+		t.Fatalf("named scrollarea wrapper = %+v, want role=rowgroup aria-label=WrapStrip scroller=true", nwu)
+	}
+	nru, _ := upsertBySemID(sNamed, pNamed, "drow0")
+	if nru.role != "row" || nru.attrs["aria-rowindex"] != "2" {
+		t.Fatalf("row under named scrollarea wrapper = %+v, want role=row aria-rowindex=2", nru)
+	}
+	ncu, _ := upsertBySemID(sNamed, pNamed, "c0")
+	if ncu.role != "gridcell" || ncu.attrs["aria-colindex"] != "1" {
+		t.Fatalf("cell under named scrollarea wrapper = %+v, want role=gridcell aria-colindex=1", ncu)
 	}
 	// Focus proxy forwards ActionFocus from table (even without semanticID on table).
 	tbl.ID = ""
@@ -1589,5 +1618,155 @@ func TestAXTextBridgeSemanticDisabledFocusableMatrix(t *testing.T) {
 				t.Fatalf("eligible field without set_value must mirror aria-readonly: %+v", u)
 			}
 		})
+	}
+}
+
+func TestAXTableWrapperRetentionAndPointerReuse(t *testing.T) {
+	// Standalone rowgroup maps to ARIA role="rowgroup".
+	sRole := newActiveAXState()
+	pRole, ok, _ := sRole.sync(&platform.AXNode{ID: "standalone-rg", Role: "rowgroup", Label: "Section", Checked: -1})
+	if !ok {
+		t.Fatal("sync standalone rowgroup failed")
+	}
+	if u, found := upsertBySemID(sRole, pRole, "standalone-rg"); !found || u.role != "rowgroup" || u.attrs["aria-label"] != "Section" {
+		t.Fatalf("standalone rowgroup upsert = (%v, %+v)", found, u)
+	}
+
+	// Nested Neutral(group) -> Retained(rowgroup) -> Neutral(scrollarea) -> DataList -> row,
+	// plus header row inside retained rowgroup and scrolling group retention.
+	hdrCell := &platform.AXNode{ID: "w-h0", Role: "columnheader", Label: "Name", Checked: -1}
+	hdrRow := &platform.AXNode{ID: "w-hr", Role: "row", Checked: -1, Children: []*platform.AXNode{hdrCell}}
+	hdrRG := &platform.AXNode{ID: "w-hrg", Role: "rowgroup", Label: "Headers", Checked: -1, Children: []*platform.AXNode{hdrRow}}
+
+	row0 := &platform.AXNode{
+		ID: "w-r0", Role: "row", Index: new(0), Selected: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "w-c0", Role: "cell", Label: "Alpha", Checked: -1, Actions: []string{"press"}}},
+	}
+	dataList := &platform.AXNode{
+		ID: "w-dl", Role: "list", Focused: true, Count: new(15), Checked: -1,
+		Actions: []string{"focus"}, Children: []*platform.AXNode{row0},
+	}
+	neutralSc := &platform.AXNode{
+		ID: "w-nsc", Role: "scrollarea", Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{dataList},
+	}
+	bodyRG := &platform.AXNode{
+		ID: "w-brg", Role: "rowgroup", Label: "Body", Count: new(99), Checked: -1,
+		Children: []*platform.AXNode{neutralSc},
+	}
+	outerNeutral := &platform.AXNode{
+		ID: "w-ogrp", Role: "group", Checked: -1,
+		Children: []*platform.AXNode{bodyRG},
+	}
+	scrollGrpRow := &platform.AXNode{ID: "w-r1", Role: "row", Index: new(1), Checked: -1}
+	scrollGrp := &platform.AXNode{
+		ID: "w-sgrp", Role: "group", Scroller: true, Checked: -1,
+		Children: []*platform.AXNode{scrollGrpRow},
+	}
+	tbl := &platform.AXNode{
+		ID: "w-tbl", Role: "table", Label: "Items", Checked: -1,
+		Children: []*platform.AXNode{hdrRG, outerNeutral, scrollGrp},
+	}
+	s := newActiveAXState()
+	p, ok, _ := s.sync(tbl)
+	if !ok {
+		t.Fatal("sync nested wrapper table failed")
+	}
+	if u, _ := upsertBySemID(s, p, "w-tbl"); u.role != "grid" || u.attrs["aria-rowcount"] != "16" || u.attrs["aria-colcount"] != "1" {
+		t.Fatalf("table upsert = %+v", u)
+	}
+	for _, neutralID := range []string{"w-ogrp", "w-nsc", "w-dl"} {
+		if u, found := upsertBySemID(s, p, neutralID); !found || u.role != "none" || len(u.attrs) != 0 || u.focusable {
+			t.Fatalf("neutral wrapper %s not stripped: found=%v %+v", neutralID, found, u)
+		}
+	}
+	for _, tc := range []struct {
+		id, wantLabel string
+		wantScroller  bool
+	}{
+		{"w-hrg", "Headers", false},
+		{"w-brg", "Body", false},
+		{"w-sgrp", "", true},
+	} {
+		u, found := upsertBySemID(s, p, tc.id)
+		if !found || u.role != "rowgroup" || u.attrs["aria-label"] != tc.wantLabel || u.scroller != tc.wantScroller {
+			t.Fatalf("retained wrapper %s = (found=%v %+v)", tc.id, found, u)
+		}
+	}
+	if u, _ := upsertBySemID(s, p, "w-r0"); u.role != "row" || u.attrs["aria-rowindex"] != "2" {
+		t.Fatalf("nested data row = %+v, want role=row aria-rowindex=2", u)
+	}
+	if u, _ := upsertBySemID(s, p, "w-c0"); u.role != "gridcell" || u.attrs["aria-colindex"] != "1" {
+		t.Fatalf("nested cell = %+v, want role=gridcell aria-colindex=1", u)
+	}
+	if u, _ := upsertBySemID(s, p, "w-r1"); u.role != "row" || u.attrs["aria-rowindex"] != "3" {
+		t.Fatalf("scrolling group row = %+v, want role=row aria-rowindex=3", u)
+	}
+
+	// Pointer reuse on both neutral and retained wrappers when inserting/removing a header row,
+	// plus live Neutral <-> Retained role transition on the same wrapper ID.
+	sharedRow := &platform.AXNode{
+		ID: "pr-r0", Role: "row", Checked: -1,
+		Children: []*platform.AXNode{{ID: "pr-c0", Role: "cell", Label: "V", Checked: -1}},
+	}
+	sharedDL := &platform.AXNode{ID: "pr-dl", Role: "list", Checked: -1, Children: []*platform.AXNode{sharedRow}}
+	sharedNeutral := &platform.AXNode{ID: "pr-n", Role: "group", Checked: -1, Children: []*platform.AXNode{sharedDL}}
+	sharedRet := &platform.AXNode{ID: "pr-ret", Role: "rowgroup", Label: "Group", Checked: -1, Children: []*platform.AXNode{sharedNeutral}}
+	insHdr := &platform.AXNode{ID: "pr-hdr", Role: "row", Checked: -1, Children: []*platform.AXNode{
+		{ID: "pr-h0", Role: "columnheader", Label: "H", Checked: -1},
+	}}
+	st := newActiveAXState()
+	p1, _, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{sharedRet}})
+	if u, _ := upsertBySemID(st, p1, "pr-ret"); u.role != "rowgroup" {
+		t.Fatalf("initial retained wrapper role = %q, want rowgroup", u.role)
+	}
+	if u, _ := upsertBySemID(st, p1, "pr-n"); u.role != "none" {
+		t.Fatalf("initial neutral wrapper role = %q, want none", u.role)
+	}
+	if u, _ := upsertBySemID(st, p1, "pr-r0"); u.attrs["aria-rowindex"] != "1" {
+		t.Fatalf("initial rowindex = %q, want 1", u.attrs["aria-rowindex"])
+	}
+	p2, ok2, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{insHdr, sharedRet}})
+	if !ok2 {
+		t.Fatal("expected patch on header insert")
+	}
+	if u, found := upsertBySemID(st, p2, "pr-r0"); !found || u.attrs["aria-rowindex"] != "2" {
+		t.Fatalf("after header insert rowindex = (found=%v %q), want 2", found, u.attrs["aria-rowindex"])
+	}
+	p3, ok3, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{sharedRet}})
+	if !ok3 {
+		t.Fatal("expected patch on header remove")
+	}
+	if u, found := upsertBySemID(st, p3, "pr-r0"); !found || u.attrs["aria-rowindex"] != "1" {
+		t.Fatalf("after header remove rowindex = (found=%v %q), want 1", found, u.attrs["aria-rowindex"])
+	}
+	// Flip pr-ret from Retained -> Neutral by clearing Label (new node pointer with same ID).
+	demoted := &platform.AXNode{ID: "pr-ret", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{sharedNeutral}}
+	p4, ok4, _ := st.sync(&platform.AXNode{ID: "pr-t", Role: "table", Checked: -1, Children: []*platform.AXNode{demoted}})
+	if !ok4 {
+		t.Fatal("expected patch when retained wrapper becomes neutral")
+	}
+	if u, found := upsertBySemID(st, p4, "pr-ret"); !found || u.role != "none" || len(u.attrs) != 0 {
+		t.Fatalf("demoted wrapper = (found=%v %+v), want role=none with empty attrs", found, u)
+	}
+
+	// Cycle and MaxTableWalkDepth boundary terminate cleanly without panic or overflow.
+	cycWrap := &platform.AXNode{ID: "wc-rg", Role: "rowgroup", Label: "Loop", Checked: -1}
+	cycRow := &platform.AXNode{ID: "wc-r0", Role: "row", Checked: -1}
+	cycTbl := &platform.AXNode{ID: "wc-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{cycWrap}}
+	cycWrap.Children = []*platform.AXNode{cycTbl, cycRow}
+	sc := newActiveAXState()
+	if pc, okc, ovc := sc.sync(cycTbl); !okc || ovc {
+		t.Fatalf("cycle table sync failed: ok=%v ov=%v", okc, ovc)
+	} else if u, found := upsertBySemID(sc, pc, "wc-rg"); !found || u.role != "rowgroup" {
+		t.Fatalf("cycle retained wrapper = (found=%v %+v)", found, u)
+	}
+	deep := &platform.AXNode{ID: "wd-leaf", Role: "row", Checked: -1}
+	for i := range axplan.MaxTableWalkDepth + 1 {
+		deep = &platform.AXNode{ID: fmt.Sprintf("wd-%d", i), Role: "group", Checked: -1, Children: []*platform.AXNode{deep}}
+	}
+	sd := newActiveAXState()
+	if _, okd, ovd := sd.sync(&platform.AXNode{ID: "wd-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{deep}}); !okd || ovd {
+		t.Fatalf("deep wrapper table sync failed: ok=%v ov=%v", okd, ovd)
 	}
 }

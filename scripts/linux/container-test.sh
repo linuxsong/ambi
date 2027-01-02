@@ -674,10 +674,11 @@ run_group() {
             fi
             # The container desktop is controlled, so an idle-check attention is a failure.
             export AMBI_WINDOW_BACKEND=x11 AMBI_X11_TESTS=1 AMBI_GUI_TESTS=1 AMBI_E2E_STRICT_IDLE=1
-            x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/)
-            if [[ -d e2e ]]; then
-              x11_pkgs+=(./e2e/)
+            if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+              echo "container-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+              exit 1
             fi
+            x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/ ./e2e/)
             dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24 -noreset" \
               go test -p 1 -count=1 -v -timeout 900s \
               "${x11_pkgs[@]}" 2>&1 | tee /tmp/x11.log
@@ -692,6 +693,22 @@ run_group() {
               echo "real-window tests were skipped" >&2
               exit 1
             fi
+            for req_sub in agent default-cold-start; do
+              if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" /tmp/x11.log; then
+                echo "container-test: TestHelloInWindow/$req_sub did not report PASS" >&2
+                exit 1
+              fi
+            done
+            if ! grep -qE "^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(" /tmp/x11.log; then
+              echo "container-test: TestIdleWindowZeroFrameAndZeroAlloc did not report PASS" >&2
+              exit 1
+            fi
+            for req_sub in inline inline-redraw-control inline-alloc-control; do
+              if ! grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" /tmp/x11.log; then
+                echo "container-test: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS" >&2
+                exit 1
+              fi
+            done
             ;;
           loads)
             export AMBI_WINDOW_BACKEND=x11 AMBI_GUI_TESTS=1 AMBI_LOAD_TESTS=1 AMBI_LOAD_OUT=/tmp/loads

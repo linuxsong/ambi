@@ -93,64 +93,59 @@ if [[ -d ui ]]; then
 else
   echo "wayland-test: skipping ./ui/ checks (ui/ not present during next transition)"
 fi
-if [[ -d e2e ]]; then
-  e2e_parts=(HelloInWindow)
-  if [[ -f e2e/idle_window_test.go ]]; then
-    e2e_parts+=(IdleWindowZeroFrameAndZeroAlloc)
-  fi
-  if [[ -f e2e/on_next_frame_test.go ]]; then
-    e2e_parts+=(OnNextFrameInWindow)
-  fi
-  if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
-    e2e_parts+=(WaylandOnNextFrameInWindow)
-  fi
-  if [[ -f e2e/wayland_linux_test.go ]]; then
-    e2e_parts+=('Wayland(Backpressure|DesktopServices)')
-  fi
-  if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
-    e2e_parts+=(WaylandTrayPanelReopen)
-  fi
-  e2e_run="^Test($(IFS='|'; echo "${e2e_parts[*]}"))$"
-  strict_test -timeout 10m -tags ambi_wayland_test -run "$e2e_run" ./e2e/
-  for req_sub in agent default-cold-start; do
-    grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestHelloInWindow/$req_sub" >&2; exit 1; }
+if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+  echo "wayland-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+  exit 1
+fi
+e2e_parts=(HelloInWindow IdleWindowZeroFrameAndZeroAlloc)
+if [[ -f e2e/on_next_frame_test.go ]]; then
+  e2e_parts+=(OnNextFrameInWindow)
+fi
+if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
+  e2e_parts+=(WaylandOnNextFrameInWindow)
+fi
+if [[ -f e2e/wayland_linux_test.go ]]; then
+  e2e_parts+=('Wayland(Backpressure|DesktopServices)')
+fi
+if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
+  e2e_parts+=(WaylandTrayPanelReopen)
+fi
+e2e_run="^Test($(IFS='|'; echo "${e2e_parts[*]}"))$"
+strict_test -timeout 10m -tags ambi_wayland_test -run "$e2e_run" ./e2e/
+for req_sub in agent default-cold-start; do
+  grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestHelloInWindow/$req_sub" >&2; exit 1; }
+done
+grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc" >&2; exit 1; }
+for req_sub in inline inline-redraw-control inline-alloc-control; do
+  grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
+done
+if [[ -f e2e/on_next_frame_test.go ]]; then
+  grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestOnNextFrameInWindow" >&2; exit 1; }
+fi
+if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
+  grep -qE '^--- PASS: TestWaylandOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestWaylandOnNextFrameInWindow" >&2; exit 1; }
+fi
+if [[ -f e2e/wayland_linux_test.go ]]; then
+  for req_test in TestWaylandBackpressure TestWaylandDesktopServices; do
+    grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
   done
-  if [[ -f e2e/idle_window_test.go ]]; then
-    grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc" >&2; exit 1; }
-    for req_sub in inline inline-redraw-control inline-alloc-control; do
-      grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$work/test.log" || { echo "Missing PASS for TestIdleWindowZeroFrameAndZeroAlloc/$req_sub" >&2; exit 1; }
-    done
-  fi
-  if [[ -f e2e/on_next_frame_test.go ]]; then
-    grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestOnNextFrameInWindow" >&2; exit 1; }
-  fi
-  if [[ -f e2e/on_next_frame_wayland_test.go ]]; then
-    grep -qE '^--- PASS: TestWaylandOnNextFrameInWindow \(' "$work/test.log" || { echo "Missing PASS for TestWaylandOnNextFrameInWindow" >&2; exit 1; }
-  fi
-  if [[ -f e2e/wayland_linux_test.go ]]; then
-    for req_test in TestWaylandBackpressure TestWaylandDesktopServices; do
-      grep -qE "^--- PASS: $req_test \\(" "$work/test.log" || { echo "Missing PASS for $req_test" >&2; exit 1; }
-    done
-  fi
-  if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
-    grep -qE '^--- PASS: TestWaylandTrayPanelReopen \(' "$work/test.log" || { echo "Missing PASS for TestWaylandTrayPanelReopen" >&2; exit 1; }
-  fi
+fi
+if [[ -f e2e/wayland_tray_panel_linux_test.go ]]; then
+  grep -qE '^--- PASS: TestWaylandTrayPanelReopen \(' "$work/test.log" || { echo "Missing PASS for TestWaylandTrayPanelReopen" >&2; exit 1; }
+fi
 
-  if [[ -d e2e/testdata/wayland ]]; then
-    # Use one binary, one Mesa driver and one output scale for both measurements.
-    go build -tags ambi_metrics -o "$work/frame-bench" ./e2e/testdata/wayland
-    AMBI_PROFILE="$work/wayland" timeout 120 "$work/frame-bench" -frames 512
-    AMBI_WINDOW_BACKEND=x11 AMBI_PROFILE="$work/x11" xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
-      timeout 120 "$work/frame-bench" -frames 512
-    # Capture timing feedback separately to avoid charging tracing to produceFrame.
-    timeout 120 python3 scripts/linux/wayland-frame-bench.py --trace "$work"
-    python3 scripts/linux/wayland-frame-bench.py "$work"
-  fi
-  if [[ -f e2e/wayland_linux_test.go ]]; then
-    stop_weston
-    start_weston 2
-    strict_test -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
-  fi
-else
-  echo "wayland-test: skipping ./e2e/ and wayland frame-bench (e2e/ not present during next transition)"
+if [[ -d e2e/testdata/wayland ]]; then
+  # Use one binary, one Mesa driver and one output scale for both measurements.
+  go build -tags ambi_metrics -o "$work/frame-bench" ./e2e/testdata/wayland
+  AMBI_PROFILE="$work/wayland" timeout 120 "$work/frame-bench" -frames 512
+  AMBI_WINDOW_BACKEND=x11 AMBI_PROFILE="$work/x11" xvfb-run -a -s '-screen 0 1280x800x24 -noreset' \
+    timeout 120 "$work/frame-bench" -frames 512
+  # Capture timing feedback separately to avoid charging tracing to produceFrame.
+  timeout 120 python3 scripts/linux/wayland-frame-bench.py --trace "$work"
+  python3 scripts/linux/wayland-frame-bench.py "$work"
+fi
+if [[ -f e2e/wayland_linux_test.go ]]; then
+  stop_weston
+  start_weston 2
+  strict_test -timeout 2m -tags ambi_wayland_test -run '^TestWaylandOutputScale$' ./e2e/
 fi

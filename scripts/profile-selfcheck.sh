@@ -3,8 +3,8 @@
 # phase 1a, step 3):
 #
 #  1. symbols: the default build of an example links no profiling, frame
-#     metrics, runtime/pprof, flight recorder or run loop trace code; the
-#     ambi_metrics build does;
+#     metrics, idle probe, runtime/pprof, flight recorder or run loop trace
+#     code; the ambi_metrics builds do;
 #  2. overhead: BenchmarkProfileOverhead alternates default test binaries
 #     with ambi_metrics ones recording into a session (ADR-009 §2.9 style),
 #     compared with benchstat. allocs/op can differ by one between runs at
@@ -16,41 +16,54 @@
 #   BENCHTIME=100x scripts/profile-selfcheck.sh 20
 set -euo pipefail
 cd "$(dirname "$0")/.."
-if [[ ! -d examples/hello || ! -f core/profile_on.go ]]; then
-  echo "profile-selfcheck: skipping (waiting for core/profile_on.go in M1.7b-1B)"
-  exit 0
+if [[ ! -d examples/hello || ! -f core/profile_on.go || ! -f e2e/testdata/idleprobe/main.go ]]; then
+  echo "profile-selfcheck: missing required files (examples/hello, core/profile_on.go, e2e/testdata/idleprobe/main.go)" >&2
+  exit 1
 fi
 rounds=${1:-10}
 work=$(mktemp -d "${TMPDIR:-/tmp}/ambi-profile-check.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-forbidden='ui\.\(\*profileSession\)|ui\.processStartTime|ui\.processInitTime|ui\.filetimeToTime|ui\.startupTimeline|ui\.firstFrameStartupMetrics|ui\.noteRunEnter|ui\.\(\*startupTimeline\)|ui\.\(\*App\)\.profile(Window|AttachStartup|Ready|FirstWindowStart|FirstWindowEnd|ImageDecode)|ui\.\(\*windowRuntime\)\.profileFirstSubmit|ui\.captureFirstFrameMetrics|ui\.anchorProcessStart|ui\.appendStartupInfo|ui\.frameMetrics|ui\.nextMetricsSubmitID|ui\.\(\*windowRuntime\)\.metric|ui\.(\(\*renderMetricsReceipt\)|renderMetricsReceipt)\.presentTime|ui\.idleProbe|uibridge\.(RegisterIdleProbe|IdleProbe|RegisterViewBuilds|viewBuildsFunc)|gpu\.\(\*Surface\)\.RenderMeasured|gpu\.traceRenderPhase|runtime/pprof\.|runtime/trace\.\(\*FlightRecorder\)|runtime/metrics\.Read|darwin\.presentProbe|darwin\.\(\*presentProbeState\)|darwin\.initPresentProbe|darwin\.finishPresentProbe|darwin\.pinDiagnosticScreen|ui\.metricBeginSurfaceFrame|ui\.metricEndSurfaceFrame|ui\.renderMetricsSubmit\.|ui\.\(\*renderMetricsSubmit\)\.|ui\.renderMetricsReceipt\.|ui\.\(\*renderMetricsReceipt\)\.|ui\.\(\*inputMetrics\)|ui\.(appendInputMetrics|earlierInput|sinceInput|pointerInputDiscrete)|ui\.\(\*platformHandler\)\.NoteInputTime|ui\.\(\*windowRuntime\)\.(beginInput|keyInputDiscrete)|ui\.\(\*metricsState\)\.foldInput|platform\.(EventTimeFromAge|MillisAge|MillisEventTime)|darwin\.eventTime|linuxdesktop\.MonotonicEventTime|runlooptrace\.|darwin\.\(\*app\)\.traceRunLoop'
+core_forbidden='core\.\(\*profileSession\)|core\.processStartTime|core\.processInitTime|core\.filetimeToTime|core\.startupTimeline|core\.firstFrameStartupMetrics|core\.noteRunEnter|core\.\(\*startupTimeline\)|core\.\(\*App\)\.profile(AttachWindow|AttachStartup|Ready|WindowOpenStart)|core\.\(\*Window\)\.profileFirstSubmit|core\.captureFirstFrameMetrics|core\.anchorProcessStart|core\.appendStartupInfo|core\.frameMetrics|core\.\(\*Window\)\.metric|core\.idleProbe|idleprobe\.|gpu\.\(\*Surface\)\.RenderMeasured|gpu\.traceRenderPhase|runtime/pprof\.|runtime/trace\.\(\*FlightRecorder\)|runtime/metrics\.Read|darwin\.presentProbe|darwin\.\(\*presentProbeState\)|darwin\.initPresentProbe|darwin\.finishPresentProbe|darwin\.pinDiagnosticScreen|core\.\(\*inputMetrics\)|core\.(appendInputMetrics|earlierInput|sinceInput|pointerInputDiscrete)|core\.\(\*Window\)\.(beginInput|keyEventDiscrete)|core\.\(\*metricsState\)\.foldInput|platform\.(EventTimeFromAge|MillisAge|MillisEventTime)|darwin\.eventTime|linuxdesktop\.MonotonicEventTime|runlooptrace\.|darwin\.\(\*app\)\.traceRunLoop|core\.currentOSThreadID|darwin\.CurrentOSThreadID|core\.testAfterWallTimerClaim|core\.\(\*timerQueue\)\.(finishWallCallbackInFlight|hasWallCallbackInFlight)'
+hello_default_forbidden='core/webview\.|darwin\.loadWebKit|darwin\.\(\*window\)\.makeWebHost|win32\.\(\*plat\)\.(startWebHost|createWebEnvironment)|linuxwpe\.\(\*Runtime\)\.newWebKitWebView|encoding/json\.(Marshal|MarshalIndent|Unmarshal|NewEncoder|NewDecoder)$|encoding/json\.\(\*Decoder\)\.Decode$|encoding/json/v2\.(Marshal|MarshalWrite|Unmarshal|UnmarshalRead|UnmarshalDecode)$|net/http|cldr'
+
 go build -o "$work/hello.default" ./examples/hello
 go build -tags ambi_metrics -o "$work/hello.metrics" ./examples/hello
+go build -tags ambi_metrics -o "$work/idleprobe.metrics" ./e2e/testdata/idleprobe
 go tool nm "$work/hello.default" >"$work/default.nm"
 go tool nm "$work/hello.metrics" >"$work/metrics.nm"
-if grep -E "$forbidden" "$work/default.nm"; then
-  echo "profile-selfcheck: the default build links profiling code (above)" >&2
+go tool nm "$work/idleprobe.metrics" >"$work/idleprobe.nm"
+
+if grep -E "$core_forbidden" "$work/default.nm"; then
+  echo "profile-selfcheck: the default build links profiling or idle-probe code (above)" >&2
   exit 1
 fi
-if ! grep -qE 'ui\.\(\*profileSession\)\.writeFrame' "$work/metrics.nm"; then
-  echo "profile-selfcheck: the ambi_metrics build has no profiling session" >&2
+if grep -E "$hello_default_forbidden" "$work/default.nm"; then
+  echo "profile-selfcheck: the default hello build links forbidden heavy subsystems (above)" >&2
   exit 1
 fi
-if ! grep -qE 'ui\.appendStartupInfo' "$work/metrics.nm"; then
-  echo "profile-selfcheck: the ambi_metrics build has no startup breakdown" >&2
-  exit 1
-fi
-if ! grep -qE 'ui\.idleProbeNotePresentReceipt' "$work/metrics.nm"; then
-  echo "profile-selfcheck: the ambi_metrics build has no idle probe" >&2
-  exit 1
-fi
-if ! grep -qE 'ui\.appendInputMetrics' "$work/metrics.nm"; then
-  echo "profile-selfcheck: the ambi_metrics build has no input latency columns" >&2
-  exit 1
-fi
+for sym in \
+  'core\.\(\*profileSession\)\.writeFrame' \
+  'core\.appendStartupInfo' \
+  'core\.appendInputMetrics' \
+  'core\.idleProbeNotePresent' \
+  'idleprobe\.DispatchFirstPresent' \
+  'gpu\.\(\*Surface\)\.RenderMeasured'; do
+  if ! grep -qE "$sym" "$work/metrics.nm"; then
+    echo "profile-selfcheck: the ambi_metrics hello build lacks required symbol ($sym)" >&2
+    exit 1
+  fi
+done
+for sym in \
+  'core\.\(\*idleProbeController\)\.QueryAppState' \
+  'idleprobe\.SnapshotNow'; do
+  if ! grep -qE "$sym" "$work/idleprobe.nm"; then
+    echo "profile-selfcheck: the ambi_metrics idleprobe build lacks required symbol ($sym)" >&2
+    exit 1
+  fi
+done
 for nm_file in "$work/default.nm" "$work/metrics.nm"; do
-  for sym in 'ui\.nextPresentationSubmitSeq' 'gpu\.\(\*renderPresentationGuard\)\.'; do
+  for sym in 'core\.nextPresentationSubmitSeq' 'gpu\.\(\*renderPresentationGuard\)\.'; do
     if ! grep -qE "$sym" "$nm_file"; then
       echo "profile-selfcheck: $(basename "$nm_file") lacks presentation feedback symbol ($sym)" >&2
       exit 1
@@ -67,9 +80,15 @@ case "$(uname -s)" in
         fi
       done
     done
-    if [[ $(uname -m) == arm64 ]] && ! grep -qE 'runlooptrace\.InterceptSendEvent' "$work/metrics.nm"; then
-      echo "profile-selfcheck: the ambi_metrics build has no run loop trace (D3523)" >&2
-      exit 1
+    if [[ $(uname -m) == arm64 ]]; then
+      if ! grep -qE 'runlooptrace\.InterceptSendEvent' "$work/metrics.nm"; then
+        echo "profile-selfcheck: the ambi_metrics build has no run loop trace (D3523)" >&2
+        exit 1
+      fi
+      if ! grep -qE 'darwin\.CurrentOSThreadID' "$work/idleprobe.nm"; then
+        echo "profile-selfcheck: the ambi_metrics idleprobe build lacks darwin.CurrentOSThreadID" >&2
+        exit 1
+      fi
     fi
     ;;
   Linux)
@@ -92,11 +111,11 @@ if ! awk -v v="$max_overhead_pct" 'BEGIN { x = v + 0; exit !(v ~ /^([0-9]+(\.[0-
   exit 1
 fi
 
-go test -c -o "$work/default.test" ./ui
-go test -c -tags ambi_metrics -o "$work/metrics.test" ./ui
+go test -c -o "$work/default.test" ./core
+go test -c -tags ambi_metrics -o "$work/metrics.test" ./core
 for ((i = 1; i <= rounds; i++)); do
   for build in default metrics; do
-    (cd ui && "$work/$build.test" -test.run '^$' -test.bench '^BenchmarkProfileOverhead$' -test.benchmem \
+    (cd core && "$work/$build.test" -test.run '^$' -test.bench '^BenchmarkProfileOverhead$' -test.benchmem \
       -test.benchtime="${BENCHTIME:-30x}" -test.count=1) >>"$work/$build"
   done
   echo "profile-selfcheck: round $i/$rounds"
@@ -192,7 +211,7 @@ LC_ALL=C awk -v max_pct="$max_overhead_pct" '
 
 # The recording alone, per frame, with no frame work around it.
 rec_out="$work/recording.txt"
-(cd ui && "$work/metrics.test" -test.run '^$' -test.bench '^BenchmarkProfileRecording$' -test.benchmem -test.count=5) >"$rec_out"
+(cd core && "$work/metrics.test" -test.run '^$' -test.bench '^BenchmarkProfileRecording$' -test.benchmem -test.count=5) >"$rec_out"
 cat "$rec_out" | grep '^Benchmark' || true
 awk '
   /^BenchmarkProfileRecording([\/-]|[[:space:]])/ {

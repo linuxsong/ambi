@@ -571,12 +571,29 @@ build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
+	local require_e2e=0 pkg_arg
+	for pkg_arg in "$@"; do
+		case "$pkg_arg" in
+		./... | ... | ./e2e | ./e2e/ | ./e2e/... | e2e | e2e/ | e2e/...)
+			require_e2e=1
+			;;
+		esac
+	done
+	if ((require_e2e)); then
+		[[ -d e2e && -f e2e/hello_window_test.go && -f e2e/idle_window_test.go ]] ||
+			die "missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)"
+	fi
 	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
 	module=$(go list -m)
 	local has_e2e=0
 	if grep -q "^$module/e2e	" <<<"$list"; then
 		has_e2e=1
+	fi
+	if ((require_e2e)); then
+		((has_e2e == 1)) || die "e2e package missing from target list $*"
+	fi
+	if ((has_e2e)); then
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		if [[ -d e2e/testdata/packaged ]]; then
 			[[ $vm_accesskit == 1 ]] || die "AMBI_VM_ACCESSKIT=0 does not support e2e (packaged fixture currently requires accesskit.dll)"
@@ -699,12 +716,16 @@ build_job() {
 					variant_tag=ambi_dev
 					;;
 				metrics)
+					[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go for metrics scan"
 					variant_pattern='(^|[^A-Za-z0-9_])buildMetrics\(t, "[^"]+"'
 					variant_tag=ambi_metrics
 					;;
 				esac
 				# shellcheck disable=SC2086 # file names without spaces
 				e2e_apps=$(cd e2e && { grep -ho -E "$variant_pattern" $files || true; } | sed -E 's/.*"(.*)"/\1/' | sort -u)
+				if [[ $variant_name == metrics ]] && ! grep -qx 'e2e/testdata/idleprobe' <<<"$e2e_apps"; then
+					die "e2e metrics helper scan missing required e2e/testdata/idleprobe"
+				fi
 				merged_tags=$(merge_go_tags "${AMBI_VM_GO_TAGS:-}" "$variant_tag")
 				for app in $e2e_apps; do
 					if ((${#e2e_pids[@]} >= max_build_jobs)); then
@@ -982,15 +1003,16 @@ run_job() {
 			grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
 				die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
 		done
-		if [[ -f e2e/idle_window_test.go ]]; then
-			if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
-				die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
-			fi
-			for req_sub in inline inline-redraw-control inline-alloc-control; do
-				grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
-					die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
-			done
+		[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go (log: $run_log)"
+		if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
+			die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
 		fi
+		grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$result" ||
+			die "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM (log: $run_log)"
+		for req_sub in inline inline-redraw-control inline-alloc-control; do
+			grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
+				die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
+		done
 		if [[ -f e2e/on_next_frame_test.go ]]; then
 			if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
 				die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"

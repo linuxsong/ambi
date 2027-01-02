@@ -108,9 +108,49 @@ fi
 [[ $# -gt 0 ]] || set -- -v
 if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
+  pkgs_include_e2e=0
+  if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+    for pkg_tok in $AMBI_X11_PKGS; do
+      case "$pkg_tok" in
+        ./e2e|./e2e/|./e2e/...|e2e|e2e/|e2e/...)
+          pkgs_include_e2e=1
+          ;;
+      esac
+    done
+  fi
+  if ((pkgs_include_e2e)); then
+    if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+      echo "x11-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+      exit 1
+    fi
+  fi
+  has_run_filter=0
+  has_verbose=0
+  check_test_flag() {
+    case "$1" in
+      -run|--run|-run=*|--run=*|-test.run|--test.run|-test.run=*|--test.run=*)
+        has_run_filter=1
+        ;;
+      -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
+        has_verbose=1
+        ;;
+    esac
+  }
+  for arg_tok in "$@"; do
+    check_test_flag "$arg_tok"
+  done
+  if [[ -n ${GOFLAGS:-} ]]; then
+    for gf_tok in $GOFLAGS; do
+      check_test_flag "$gf_tok"
+    done
+  fi
+  extra_pass1_args=()
+  if ((pkgs_include_e2e && !has_run_filter && !has_verbose)); then
+    extra_pass1_args=(-v)
+  fi
   pass1_log="$work/x11-pass1.log"
   # shellcheck disable=SC2086
-  if ! go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
+  if ! go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} ${extra_pass1_args[@]+"${extra_pass1_args[@]}"} "$@" ${AMBI_X11_PKGS:-./internal/platform/x11/} 2>&1 | tee "$pass1_log"; then
     exit 1
   fi
   if [[ -n ${AMBI_X11_PKGS:-} ]]; then
@@ -118,25 +158,63 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
       echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
       exit 1
     fi
-    exit 0
-  fi
-  if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
-    if [[ -f e2e/hello_window_test.go ]]; then
-      hello_log="$work/x11-hello.log"
-      if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/ 2>&1 | tee "$hello_log"; then
-        exit 1
-      fi
-      if grep -qE '^[[:space:]]*--- SKIP:|warning: no tests to run|\[no tests to run\]' "$hello_log"; then
-        echo "x11-test: TestHelloInWindow reported SKIP or no tests" >&2
-        exit 1
-      fi
+    if ((pkgs_include_e2e && !has_run_filter)); then
       for req_sub in agent default-cold-start; do
-        if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$hello_log"; then
+        if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$pass1_log"; then
           echo "x11-test: TestHelloInWindow/$req_sub did not report PASS" >&2
           exit 1
         fi
       done
+      if ! grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$pass1_log"; then
+        echo "x11-test: TestIdleWindowZeroFrameAndZeroAlloc did not report PASS" >&2
+        exit 1
+      fi
+      for req_sub in inline inline-redraw-control inline-alloc-control; do
+        if ! grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$pass1_log"; then
+          echo "x11-test: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS" >&2
+          exit 1
+        fi
+      done
     fi
+    exit 0
+  fi
+  if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
+    if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+      echo "x11-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+      exit 1
+    fi
+    hello_log="$work/x11-hello.log"
+    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/ 2>&1 | tee "$hello_log"; then
+      exit 1
+    fi
+    if grep -qE '^[[:space:]]*--- SKIP:|warning: no tests to run|\[no tests to run\]' "$hello_log"; then
+      echo "x11-test: TestHelloInWindow reported SKIP or no tests" >&2
+      exit 1
+    fi
+    for req_sub in agent default-cold-start; do
+      if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$hello_log"; then
+        echo "x11-test: TestHelloInWindow/$req_sub did not report PASS" >&2
+        exit 1
+      fi
+    done
+    idle_log="$work/x11-idle.log"
+    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestIdleWindowZeroFrameAndZeroAlloc$' ./e2e/ 2>&1 | tee "$idle_log"; then
+      exit 1
+    fi
+    if grep -qE '^[[:space:]]*--- SKIP:|warning: no tests to run|\[no tests to run\]' "$idle_log"; then
+      echo "x11-test: TestIdleWindowZeroFrameAndZeroAlloc reported SKIP or no tests" >&2
+      exit 1
+    fi
+    if ! grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$idle_log"; then
+      echo "x11-test: TestIdleWindowZeroFrameAndZeroAlloc did not report PASS" >&2
+      exit 1
+    fi
+    for req_sub in inline inline-redraw-control inline-alloc-control; do
+      if ! grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$idle_log"; then
+        echo "x11-test: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS" >&2
+        exit 1
+      fi
+    done
     if [[ -f e2e/on_next_frame_test.go ]]; then
       onf_log="$work/x11-on-next-frame.log"
       if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then

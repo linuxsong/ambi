@@ -5140,7 +5140,7 @@ esac
 		}
 		vmDir := st.TempDir()
 		vmEnv := append([]string{"AMBI_VM_ACCEL=hvf", "AMBI_VM_DIR=" + vmDir}, unattended...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 2 || !strings.Contains(out, "run scripts/windows/vm-test.sh once by hand") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmEnv); rc != 2 || !strings.Contains(out, "run scripts/windows/vm-test.sh once by hand") {
 			st.Fatalf("unattended missing base image rc=%d, want 2\n%s", rc, out)
 		}
 		// The verdict comes from the run's own copy of the result, not from the
@@ -5155,7 +5155,7 @@ esac
 			"MOCK_RUN_CMD_OUT=" + runCmdOut,
 			"MOCK_VM_FOREGROUND=12:00:00 TestWin\r\n",
 		}, vmEnv...)
-		rcPass, outPass := run("scripts/windows/vm-test.sh", nil, vmPassEnv)
+		rcPass, outPass := run("scripts/windows/vm-test.sh", []string{"."}, vmPassEnv)
 		if rcPass != 0 || !strings.Contains(outPass, "passed (log: ") {
 			st.Fatalf("vm-test rc=%d, want 0 with per-run log path\n%s", rcPass, outPass)
 		}
@@ -5200,14 +5200,22 @@ esac
 
 		// Verify missing result.log with exit-code.txt fails explicitly.
 		vmNoResultEnv := append([]string{"MOCK_VM_NO_RESULT_LOG=1"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoResultEnv); rc != 1 || !strings.Contains(out, "the agent recorded no result.log; the guest screen is in "+vmDir+"/screen.png") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmNoResultEnv); rc != 1 || !strings.Contains(out, "the agent recorded no result.log; the guest screen is in "+vmDir+"/screen.png") {
 			st.Fatalf("vm-test missing result.log rc=%d, want 1 with explicit message\n%s", rc, out)
 		}
 
 		// Verify incomplete VM run with a captured result.log reports the per-run log path.
 		vmCrashEnv := append([]string{"MOCK_QEMU_EXIT=1"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmCrashEnv); rc != 1 || !strings.Contains(out, "the VM did not finish the run (log: "+vmDir+"/result-") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmCrashEnv); rc != 1 || !strings.Contains(out, "the VM did not finish the run (log: "+vmDir+"/result-") {
 			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
+		}
+
+		// Verify full-repo default (./...) fails explicitly when the e2e directory is absent.
+		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
+			st.Fatalf("vm-test default ./... without e2e dir rc=%d, want 1\n%s", rc, out)
+		}
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"./..."}, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
+			st.Fatalf("vm-test explicit ./... without e2e dir rc=%d, want 1\n%s", rc, out)
 		}
 
 		// Verify relative AMBI_VM_DIR and AMBI_WINDOWS_ISO resolve against caller cwd,
@@ -5216,7 +5224,7 @@ esac
 		runFromCaller := func(extraEnv []string) (int, string) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, "bash", filepath.Join(wtDir, "scripts", "windows", "vm-test.sh"))
+			cmd := exec.CommandContext(ctx, "bash", filepath.Join(wtDir, "scripts", "windows", "vm-test.sh"), ".")
 			cmd.WaitDelay = 5 * time.Second
 			cmd.Dir = callerDir
 			cmd.Env = append([]string{
@@ -5265,7 +5273,7 @@ esac
 
 		// Verify AMBI_VM_ARCH rejects unsupported architectures.
 		vmBadArchEnv := append([]string{"AMBI_VM_ARCH=riscv64"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadArchEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ARCH must be amd64 or arm64") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmBadArchEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ARCH must be amd64 or arm64") {
 			st.Fatalf("vm-test invalid arch rc=%d, want 1\n%s", rc, out)
 		}
 
@@ -5287,7 +5295,7 @@ esac
 			"AMBI_VM_GO_TAGS=ambi_metrics",
 			"MOCK_RUN_CMD_OUT=" + arm64RunCmdOut,
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmArm64Env); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test arm64 rc=%d, want 0\n%s", rc, out)
 		}
 		arm64RunCmd, err := os.ReadFile(arm64RunCmdOut)
@@ -5331,7 +5339,7 @@ esac
 		if err := os.MkdirAll(e2eDir, 0o755); err != nil {
 			st.Fatal(err)
 		}
-		const e2eStubSrc = `package e2e
+		const e2eHelloSrc = `package e2e
 
 import "testing"
 
@@ -5339,16 +5347,28 @@ func build(_ *testing.T, _ string) string        { return "" }
 func buildDev(_ *testing.T, _ string) string     { return "" }
 func buildMetrics(_ *testing.T, _ string) string { return "" }
 
-func TestE2EPlaceholder(t *testing.T) {
+func TestHelloInWindow(t *testing.T) {
 	_ = build(t, "examples/hello")
 	_ = buildDev(t, "examples/hello")
 	_ = buildMetrics(t, "examples/hello")
 }
 `
-		if err := os.WriteFile(filepath.Join(e2eDir, "arm64_reject_test.go"), []byte(e2eStubSrc), 0o644); err != nil {
+		const e2eIdleSrc = `package e2e
+
+import "testing"
+
+func TestIdleWindowZeroFrameAndZeroAlloc(t *testing.T) {
+	_ = buildMetrics(t, "e2e/testdata/idleprobe")
+}
+`
+		if err := os.WriteFile(filepath.Join(e2eDir, "hello_window_test.go"), []byte(e2eHelloSrc), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(e2eDir, "idle_window_test.go"), []byte(e2eIdleSrc), 0o644); err != nil {
 			st.Fatal(err)
 		}
 		for rel, content := range map[string]string{
+			"e2e/testdata/idleprobe/main.go":                        "//go:build ambi_metrics\n\npackage main\nfunc main() {}\n",
 			"third_party/wgpu/windows-amd64/wgpu_native.dll":        "wgpu",
 			"third_party/webview2/windows-amd64/WebView2Loader.dll": "wv2",
 		} {
@@ -5368,28 +5388,28 @@ func TestE2EPlaceholder(t *testing.T) {
 		// per-package warnings when another package matches a run filter, and
 		// rejects filtered runs with zero PASS lines.
 		vmNoTestsEnv := append([]string{"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmNoTestsEnv); rc != 1 || !strings.Contains(out, "required tests did not run") {
 			st.Fatalf("vm-test no tests to run rc=%d, want 1\n%s", rc, out)
 		}
 		vmMultiPkgFilterEnv := append([]string{
 			"AMBI_VM_TEST_ARGS=-test.run \"^TestMatch\"",
 			"MOCK_VM_RESULT=### pkgA\n=== RUN   TestMatch\n--- PASS: TestMatch (0.00s)\nPASS\n### pkgB\ntesting: warning: no tests to run\nPASS\n",
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmMultiPkgFilterEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmMultiPkgFilterEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test multi-package filtered run rc=%d, want 0\n%s", rc, out)
 		}
 		vmFilterAllWarnEnv := append([]string{
 			"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
 			"MOCK_VM_RESULT=### pkg\ntesting: warning: no tests to run\nPASS\n",
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmFilterAllWarnEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmFilterAllWarnEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
 			st.Fatalf("vm-test filtered run with only no-tests warnings rc=%d, want 1\n%s", rc, out)
 		}
 		vmEmptyFilterEnv := append([]string{
 			"AMBI_VM_TEST_ARGS=-test.run \"^TestMissing\"",
 			"MOCK_VM_RESULT=### pkg\nPASS\n",
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmEmptyFilterEnv); rc != 1 || !strings.Contains(out, "no PASS lines") {
 			st.Fatalf("vm-test filtered run with zero PASS lines rc=%d, want 1\n%s", rc, out)
 		}
 
@@ -5397,7 +5417,7 @@ func TestE2EPlaceholder(t *testing.T) {
 		// no-DLL native UIA mode (AMBI_VM_ACCESSKIT=0), and explicit fallback
 		// mode (AMBI_VM_ACCESSKIT=1).
 		vmBadAKEnv := append([]string{"AMBI_VM_ACCESSKIT=2"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadAKEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ACCESSKIT must be 0 or 1") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmBadAKEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_ACCESSKIT must be 0 or 1") {
 			st.Fatalf("vm-test invalid AMBI_VM_ACCESSKIT rc=%d, want 1\n%s", rc, out)
 		}
 		emptyAKRunCmdOut := filepath.Join(st.TempDir(), "run-empty-ak.cmd")
@@ -5405,7 +5425,7 @@ func TestE2EPlaceholder(t *testing.T) {
 			"AMBI_VM_ACCESSKIT=",
 			"MOCK_RUN_CMD_OUT=" + emptyAKRunCmdOut,
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmEmptyAKEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test empty AMBI_VM_ACCESSKIT rc=%d, want 0\n%s", rc, out)
 		}
 		emptyAKRunCmd, err := os.ReadFile(emptyAKRunCmdOut)
@@ -5434,7 +5454,7 @@ func TestE2EPlaceholder(t *testing.T) {
 			"MOCK_RUN_CMD_OUT=" + noAKRunCmdOut,
 			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: expected unit test log\nPASS\n",
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmNoAKEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 rc=%d, want 0\n%s", rc, out)
 		}
 		noAKRunCmd, err := os.ReadFile(noAKRunCmdOut)
@@ -5473,13 +5493,11 @@ func TestE2EPlaceholder(t *testing.T) {
 		e2eNoAKGoLog := filepath.Join(st.TempDir(), "e2e-no-ak-go.log")
 		e2eNoAKMockBin := filepath.Join(mockRoot, "e2e-no-ak-go-bin")
 		h.writeDir(e2eNoAKMockBin, "go", `if [[ ${1:-} == build ]]; then
-  {
-    printf 'GOOS=%s GOARCH=%s ARGS=' "${GOOS:-}" "${GOARCH:-}"
-    for a in "$@"; do
-      printf '[%s] ' "$a"
-    done
-    printf '\n'
-  } >>"$MOCK_GO_LOG"
+  line="GOOS=${GOOS:-} GOARCH=${GOARCH:-} ARGS="
+  for a in "$@"; do
+    line+="[$a] "
+  done
+  printf '%s\n' "$line" >>"$MOCK_GO_LOG"
   out=""
   prev=""
   for a in "$@"; do
@@ -5495,7 +5513,8 @@ fi
 printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
 exec "$MOCK_REAL_GO" "$@"
 `)
-		const e2eHelloPass = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
+		const e2eIdlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+		const e2eHelloPass = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n" + e2eIdlePass + "PASS\n"
 		e2eNoAKBaseEnv := append([]string{
 			"PATH=" + e2eNoAKMockBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),
 			"MOCK_REAL_GO=" + goExe,
@@ -5509,6 +5528,15 @@ exec "$MOCK_REAL_GO" "$@"
 			"MOCK_VM_RESULT=" + e2eHelloPass,
 		}, e2eNoAKBaseEnv...)); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=0 ./e2e without packaged fixture rc=%d, want 0\n%s", rc, out)
+		}
+		// Full-repo default (nil args -> ./...) and explicit ./... succeed when e2e suite is intact.
+		for _, fullArgs := range [][]string{nil, {"./..."}} {
+			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", fullArgs, append([]string{
+				"AMBI_VM_GO_TAGS=",
+				"MOCK_VM_RESULT=" + e2eHelloPass,
+			}, e2eNoAKBaseEnv...)); rc != 0 || !strings.Contains(out, "passed") {
+				st.Fatalf("vm-test full repo %v rc=%d, want 0\n%s", fullArgs, rc, out)
+			}
 		}
 		e2eNoAKGoData, err := os.ReadFile(e2eNoAKGoLog)
 		if err != nil {
@@ -5531,6 +5559,7 @@ exec "$MOCK_REAL_GO" "$@"
 			"examples_hello.default.exe",
 			"examples_hello.dev.exe",
 			"examples_hello.metrics.exe",
+			"e2e_testdata_idleprobe.metrics.exe",
 		} {
 			if _, err := os.Stat(filepath.Join(e2eNoAKJobDir, "bin", "e2e", wantExe)); err != nil {
 				st.Fatalf("missing staged e2e binary %s: %v", wantExe, err)
@@ -5567,6 +5596,7 @@ exec "$MOCK_REAL_GO" "$@"
 			{tags: "ambi_d3d11_native", exe: "examples_hello.default.exe"},
 			{tags: "ambi_d3d11_native,ambi_dev", exe: "examples_hello.dev.exe"},
 			{tags: "ambi_d3d11_native,ambi_metrics", exe: "examples_hello.metrics.exe"},
+			{tags: "ambi_d3d11_native,ambi_metrics", exe: "e2e_testdata_idleprobe.metrics.exe"},
 		} {
 			matched := false
 			for line := range strings.SplitSeq(e2eTaggedGoText, "\n") {
@@ -5583,25 +5613,46 @@ exec "$MOCK_REAL_GO" "$@"
 			}
 		}
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
-			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
+			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n" + e2eIdlePass + "PASS\n",
 		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "TestHelloInWindow/default-cold-start did not report PASS") {
 			st.Fatalf("vm-test ./e2e missing Hello subtest rc=%d, want 1\n%s", rc, out)
 		}
 		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
-			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			"MOCK_VM_RESULT=### example.com/fixture/e2e\n    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + e2eIdlePass + "PASS\n",
 		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "TestHelloInWindow skipped") {
 			st.Fatalf("vm-test ./e2e Hello SKIP rc=%d, want 1\n%s", rc, out)
 		}
-		// Verify layered idle_window_test.go and on_next_frame_test.go result guards, then clean up.
-		idleStub := filepath.Join(e2eDir, "idle_window_test.go")
-		onfStub := filepath.Join(e2eDir, "on_next_frame_test.go")
-		if err := os.WriteFile(idleStub, []byte("package e2e\n"), 0o644); err != nil {
+		// Verify missing e2e/idle_window_test.go fails for both ./e2e and ./...;
+		// verify missing idleprobe reference in e2e/idle_window_test.go fails scan.
+		idlePath := filepath.Join(e2eDir, "idle_window_test.go")
+		if err := os.Remove(idlePath); err != nil {
 			st.Fatal(err)
 		}
+		for _, targetArgs := range [][]string{{"./e2e"}, {"./..."}} {
+			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", targetArgs, append([]string{
+				"MOCK_VM_RESULT=" + e2eHelloPass,
+			}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
+				_ = os.WriteFile(idlePath, []byte(e2eIdleSrc), 0o644)
+				st.Fatalf("vm-test missing idle_window_test.go %v rc=%d, want 1\n%s", targetArgs, rc, out)
+			}
+		}
+		if err := os.WriteFile(idlePath, []byte("package e2e\n"), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			"MOCK_VM_RESULT=" + e2eHelloPass,
+		}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "e2e metrics helper scan missing required e2e/testdata/idleprobe") {
+			_ = os.WriteFile(idlePath, []byte(e2eIdleSrc), 0o644)
+			st.Fatalf("vm-test missing idleprobe scan hit rc=%d, want 1\n%s", rc, out)
+		}
+		if err := os.WriteFile(idlePath, []byte(e2eIdleSrc), 0o644); err != nil {
+			st.Fatal(err)
+		}
+		// Verify idle and optional on_next_frame_test.go result guards, then clean up onfStub.
+		onfStub := filepath.Join(e2eDir, "on_next_frame_test.go")
 		if err := os.WriteFile(onfStub, []byte("package e2e\n"), 0o644); err != nil {
 			st.Fatal(err)
 		}
-		const e2eIdlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
 		const e2eONFPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.01s)\n"
 		layeredCases := []struct {
 			name    string
@@ -5616,8 +5667,14 @@ exec "$MOCK_REAL_GO" "$@"
 				wantSub: "passed",
 			},
 			{
+				name:    "idle_missing_parent_pass_fails",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n" + e2eONFPass + "PASS\n",
+				wantRC:  1,
+				wantSub: "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS",
+			},
+			{
 				name:    "idle_missing_subtest_fails",
-				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n" + e2eONFPass + "PASS\n",
+				result:  "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.02s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n" + e2eONFPass + "PASS\n",
 				wantRC:  1,
 				wantSub: "TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control did not report PASS",
 			},
@@ -5644,13 +5701,9 @@ exec "$MOCK_REAL_GO" "$@"
 			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
 				"MOCK_VM_RESULT=" + lc.result,
 			}, e2eNoAKBaseEnv...)); rc != lc.wantRC || !strings.Contains(out, lc.wantSub) {
-				_ = os.Remove(idleStub)
 				_ = os.Remove(onfStub)
 				st.Fatalf("vm-test layered %s rc=%d want %d (want %q)\n%s", lc.name, rc, lc.wantRC, lc.wantSub, out)
 			}
-		}
-		if err := os.Remove(idleStub); err != nil {
-			st.Fatal(err)
 		}
 		if err := os.Remove(onfStub); err != nil {
 			st.Fatal(err)
@@ -5662,7 +5715,7 @@ exec "$MOCK_REAL_GO" "$@"
 		rcPkg, outPkg := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
 			"MOCK_VM_RESULT=" + e2eHelloPass,
 		}, e2eNoAKBaseEnv...))
-		if err := os.RemoveAll(filepath.Join(e2eRepo, "e2e", "testdata")); err != nil {
+		if err := os.RemoveAll(packagedFixtureDir); err != nil {
 			st.Fatal(err)
 		}
 		if rcPkg != 1 || !strings.Contains(outPkg, "does not support e2e") {
@@ -5739,7 +5792,7 @@ exec "$MOCK_REAL_GO" "$@"
 			"AMBI_VM_ACCESSKIT=1",
 			"MOCK_RUN_CMD_OUT=" + akRunCmdOut,
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmAKEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 rc=%d, want 0\n%s", rc, out)
 		}
 		akRunCmd, err := os.ReadFile(akRunCmdOut)
@@ -5762,12 +5815,12 @@ exec "$MOCK_REAL_GO" "$@"
 			"AMBI_VM_ACCESSKIT=1",
 			"MOCK_VM_RESULT=### pkg\nwin32: AccessKit unavailable: missing dll\nPASS\n",
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmAKDegradeEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without AccessKit") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmAKDegradeEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without AccessKit") {
 			st.Fatalf("vm-test AMBI_VM_ACCESSKIT=1 degrade rc=%d, want 1\n%s", rc, out)
 		}
 
 		vmSkipEnv := append([]string{"MOCK_VM_RESULT=### pkg\n    render_test.go:45: gpu unavailable: no GPU adapter\nPASS\n"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmSkipEnv); rc != 1 || !strings.Contains(out, "skipped or degraded without GPU") {
 			st.Fatalf("vm-test gpu unavailable skip rc=%d, want 1\n%s", rc, out)
 		}
 		if _, err := os.Stat(filepath.Join(wtDir, "third_party")); !errors.Is(err, os.ErrNotExist) {
@@ -5779,7 +5832,7 @@ exec "$MOCK_REAL_GO" "$@"
 		// merges auto-skip filters with AMBI_VM_ACCESSKIT=0 without duplicate
 		// flags, and preserves explicit AMBI_VM_WGPU=1 behavior.
 		vmBadWGPUEnv := append([]string{"AMBI_VM_WGPU=2"}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmBadWGPUEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_WGPU must be 0 or 1") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmBadWGPUEnv); rc != 1 || !strings.Contains(out, "AMBI_VM_WGPU must be 0 or 1") {
 			st.Fatalf("vm-test invalid AMBI_VM_WGPU rc=%d, want 1\n%s", rc, out)
 		}
 		emptyWGPURunCmdOut := filepath.Join(st.TempDir(), "run-empty-wgpu.cmd")
@@ -5787,7 +5840,7 @@ exec "$MOCK_REAL_GO" "$@"
 			"AMBI_VM_WGPU=",
 			"MOCK_RUN_CMD_OUT=" + emptyWGPURunCmdOut,
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEmptyWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmEmptyWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test empty AMBI_VM_WGPU rc=%d, want 0\n%s", rc, out)
 		}
 		emptyWGPURunCmd, err := os.ReadFile(emptyWGPURunCmdOut)
@@ -5815,7 +5868,7 @@ exec "$MOCK_REAL_GO" "$@"
 			"MOCK_JOB_DIR_OUT=" + noWGPUJobDir,
 			"MOCK_RUN_CMD_OUT=" + noWGPURunCmdOut,
 		}, vmEnv...)
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmNoWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, vmNoWGPUEnv); rc != 0 || !strings.Contains(out, "passed") {
 			st.Fatalf("vm-test AMBI_VM_WGPU=0 rc=%d, want 0\n%s", rc, out)
 		}
 		noWGPURunCmd, err := os.ReadFile(noWGPURunCmdOut)
@@ -5981,7 +6034,7 @@ exec "$MOCK_REAL_GO" "$@"
 			}
 		}
 		wgpuOneRunCmdOut := filepath.Join(st.TempDir(), "run-wgpu-one.cmd")
-		if rc, out := run("scripts/windows/vm-test.sh", nil, append([]string{
+		if rc, out := run("scripts/windows/vm-test.sh", []string{"."}, append([]string{
 			"AMBI_VM_WGPU=1",
 			"MOCK_RUN_CMD_OUT=" + wgpuOneRunCmdOut,
 		}, vmEnv...)); rc != 0 || !strings.Contains(out, "passed") {

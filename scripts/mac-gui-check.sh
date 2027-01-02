@@ -118,58 +118,53 @@ fi
 # On a desktop, outside events can disturb the idle-window check; its subtests
 # then skip, and this script reports attention (exit 2) instead of a pass.
 # Run e2e (including idlecheck) under the default unset accessibility backend.
-if [[ -d e2e || -n ${AMBI_MAC_GUI_FORCE_E2E:-} ]]; then
-  e2e_log="$tmp_bin_dir/e2e.log"
-  go test ${e2e_tags[@]+"${e2e_tags[@]}"} -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
-  scripts/check-no-gpu-skip.sh "$e2e_log" || exit 1
-  echo "screenshots: $AMBI_E2E_SHOTS"
-  allowed_skip_parts=('TestLoad[A-Za-z0-9_]*' 'TestInjectPointer/[^[:space:]()]+')
-  if [[ -f e2e/idle_window_test.go ]]; then
-    allowed_skip_parts+=('TestIdleWindowZeroFrameAndZeroAlloc/[^[:space:]()]+')
-  fi
-  if [[ -f e2e/on_next_frame_test.go ]]; then
-    allowed_skip_parts+=('TestOnNextFrameInWindow/[^[:space:]()]+')
-  fi
-  allowed_skip_re="^[[:space:]]*--- SKIP: ($(IFS='|'; echo "${allowed_skip_parts[*]}"))([[:space:]]|\\(|$)"
-  # Check unknown SKIPs before idle attention so they cannot be downgraded to exit 2.
-  # TestHelloInWindow skips are never allowed and always fail here with exit 1.
-  if grep -E '^[[:space:]]*--- SKIP: ' "$e2e_log" | grep -vE "$allowed_skip_re"; then
-    echo "mac-gui-check: unexpected skip in ./e2e/" >&2
+if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+  echo "mac-gui-check: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+  exit 1
+fi
+e2e_log="$tmp_bin_dir/e2e.log"
+go test ${e2e_tags[@]+"${e2e_tags[@]}"} -count=1 -v ./e2e/ 2>&1 | tee "$e2e_log" || exit 1
+scripts/check-no-gpu-skip.sh "$e2e_log" || exit 1
+echo "screenshots: $AMBI_E2E_SHOTS"
+allowed_skip_parts=('TestLoad[A-Za-z0-9_]*' 'TestInjectPointer/[^[:space:]()]+' 'TestIdleWindowZeroFrameAndZeroAlloc/[^[:space:]()]+')
+if [[ -f e2e/on_next_frame_test.go ]]; then
+  allowed_skip_parts+=('TestOnNextFrameInWindow/[^[:space:]()]+')
+fi
+allowed_skip_re="^[[:space:]]*--- SKIP: ($(IFS='|'; echo "${allowed_skip_parts[*]}"))([[:space:]]|\\(|$)"
+# Check unknown SKIPs before idle attention so they cannot be downgraded to exit 2.
+# TestHelloInWindow skips are never allowed and always fail here with exit 1.
+if grep -E '^[[:space:]]*--- SKIP: ' "$e2e_log" | grep -vE "$allowed_skip_re"; then
+  echo "mac-gui-check: unexpected skip in ./e2e/" >&2
+  exit 1
+fi
+for req_sub in agent default-cold-start; do
+  if ! grep -qE -- "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
+    echo "mac-gui-check: missing TestHelloInWindow/$req_sub PASS result" >&2
     exit 1
   fi
-  for req_sub in agent default-cold-start; do
-    if ! grep -qE -- "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
-      echo "mac-gui-check: missing TestHelloInWindow/$req_sub PASS result" >&2
+done
+idle_attention=0
+for req_sub in inline inline-redraw-control inline-alloc-control; do
+  if ! grep -qE -- "^[[:space:]]*--- (PASS|SKIP): TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
+    echo "mac-gui-check: missing TestIdleWindowZeroFrameAndZeroAlloc/$req_sub subtest result" >&2
+    exit 1
+  fi
+done
+if grep -qE -- '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/' "$e2e_log"; then
+  idle_attention=1
+fi
+if [[ -f e2e/on_next_frame_test.go ]]; then
+  for req_sub in inline threaded; do
+    if ! grep -qE -- "^[[:space:]]*--- (PASS|SKIP): TestOnNextFrameInWindow/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
+      echo "mac-gui-check: missing TestOnNextFrameInWindow/$req_sub subtest result" >&2
       exit 1
     fi
   done
-  idle_attention=0
-  if [[ -f e2e/idle_window_test.go ]]; then
-    for req_sub in inline inline-redraw-control inline-alloc-control; do
-      if ! grep -qE -- "^[[:space:]]*--- (PASS|SKIP): TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
-        echo "mac-gui-check: missing TestIdleWindowZeroFrameAndZeroAlloc/$req_sub subtest result" >&2
-        exit 1
-      fi
-    done
-    if grep -qE -- '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/' "$e2e_log"; then
-      idle_attention=1
-    fi
+  if grep -qE -- '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow/' "$e2e_log"; then
+    idle_attention=1
   fi
-  if [[ -f e2e/on_next_frame_test.go ]]; then
-    for req_sub in inline threaded; do
-      if ! grep -qE -- "^[[:space:]]*--- (PASS|SKIP): TestOnNextFrameInWindow/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
-        echo "mac-gui-check: missing TestOnNextFrameInWindow/$req_sub subtest result" >&2
-        exit 1
-      fi
-    done
-    if grep -qE -- '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow/' "$e2e_log"; then
-      idle_attention=1
-    fi
-  fi
-  if [[ $idle_attention -ne 0 ]]; then
-    echo "mac-gui-check: the idle-window check needs attention (see its SKIP lines)" >&2
-    exit 2
-  fi
-else
-  echo "mac-gui-check: skipping ./e2e/ (e2e/ not present during next transition)"
+fi
+if [[ $idle_attention -ne 0 ]]; then
+  echo "mac-gui-check: the idle-window check needs attention (see its SKIP lines)" >&2
+  exit 2
 fi

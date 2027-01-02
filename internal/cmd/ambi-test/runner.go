@@ -2024,14 +2024,19 @@ func (r *Runner) applyDeferredArm64Fallback(o *guiOutcome, arm64Outcome *guiOutc
 }
 
 // runGUITarget runs one host's real-window command with its output in
-// <logDir>/<step>-<os>.log (or o.log without a log directory). After a Linux
-// container run, timed out or interrupted too, the containers labelled with
-// the run's session are removed.
+// <logDir>/<step>-<os>.log (or <step>-target-<os>.log when <step>-<os> matches
+// a top-level manifest step name, or o.log without a log directory). After a
+// Linux container run, timed out or interrupted too, the containers labelled
+// with the run's session are removed.
 func (r *Runner) runGUITarget(ctx *stepContext, stepName string, t guiTarget, o *guiOutcome) int {
 	var w io.Writer = &o.log
 	var f *os.File
 	if ctx.logDir != "" {
-		o.logPath = filepath.Join(ctx.logDir, fmt.Sprintf("%s-%s.log", stepName, t.osName))
+		logBase := fmt.Sprintf("%s-%s", stepName, t.osName)
+		if _, collides := findStep(r.Manifest, logBase); collides {
+			logBase = fmt.Sprintf("%s-target-%s", stepName, t.osName)
+		}
+		o.logPath = filepath.Join(ctx.logDir, logBase+".log")
 		var err error
 		if f, err = os.Create(o.logPath); err != nil {
 			fmt.Fprintf(&o.log, "gui: create %s: %v\n", o.logPath, err)

@@ -2398,7 +2398,7 @@ func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
 			t.Fatalf("unexpected split gui join order:\n%s", s)
 		}
 		logDir := latestLogDir(t, stateDir)
-		for _, f := range []string{"gui-darwin-hidden.log", "gui-darwin-visible.log"} {
+		for _, f := range []string{"gui-target-darwin-hidden.log", "gui-target-darwin-visible.log"} {
 			if _, err := os.Stat(filepath.Join(logDir, f)); err != nil {
 				t.Fatalf("missing per-target log %s: %v", f, err)
 			}
@@ -2612,6 +2612,163 @@ func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
 		}
 	})
 
+	t.Run("split_gui_target_logs_do_not_collide_with_darwin_step_logs", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name      string
+			steps     string
+			stepFirst bool
+		}{
+			{"step_before_gui", "gui-darwin-hidden gui", true},
+			{"gui_before_step", "gui gui-darwin-hidden", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r, out, _, stateDir := newDAGTestRunner(
+					t,
+					"AMBI_TEST_STEPS="+tc.steps,
+					"AMBI_TEST_MAX_PARALLEL=3",
+					"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+					"AMBI_TEST_GUI_LINUX=",
+					"AMBI_TEST_GUI_WINDOWS=",
+				)
+				var hiddenCalls atomic.Int32
+				r.ExecStep = func(_ string, extraEnv []string, w io.Writer, _ []string) int {
+					if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") {
+						n := hiddenCalls.Add(1)
+						isStandalone := (tc.stepFirst && n == 1) || (!tc.stepFirst && n == 2)
+						if isStandalone {
+							fmt.Fprintln(w, "STANDALONE_HIDDEN_LOG_MARKER")
+						} else {
+							fmt.Fprintln(w, "MULTI_HOST_HIDDEN_TARGET_MARKER")
+						}
+						return 0
+					}
+					if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible") {
+						fmt.Fprintln(w, "MULTI_HOST_VISIBLE_TARGET_MARKER")
+						return 0
+					}
+					t.Errorf("unexpected extraEnv: %v", extraEnv)
+					return 1
+				}
+				if rc := r.RunTier("stage"); rc != 2 {
+					t.Fatalf("%s rc=%d, want 2 (manual linux/windows)\n%s", tc.name, rc, out.String())
+				}
+				logDir := latestLogDir(t, stateDir)
+				stepBytes, err := os.ReadFile(filepath.Join(logDir, "gui-darwin-hidden.log"))
+				if err != nil || !strings.Contains(string(stepBytes), "STANDALONE_HIDDEN_LOG_MARKER") || strings.Contains(string(stepBytes), "MULTI_HOST_HIDDEN_TARGET_MARKER") {
+					t.Fatalf("%s gui-darwin-hidden.log = %q, err=%v", tc.name, string(stepBytes), err)
+				}
+				targetBytes, err := os.ReadFile(filepath.Join(logDir, "gui-target-darwin-hidden.log"))
+				if err != nil || !strings.Contains(string(targetBytes), "MULTI_HOST_HIDDEN_TARGET_MARKER") || strings.Contains(string(targetBytes), "STANDALONE_HIDDEN_LOG_MARKER") {
+					t.Fatalf("%s gui-target-darwin-hidden.log = %q, err=%v", tc.name, string(targetBytes), err)
+				}
+				visibleBytes, err := os.ReadFile(filepath.Join(logDir, "gui-target-darwin-visible.log"))
+				if err != nil || !strings.Contains(string(visibleBytes), "MULTI_HOST_VISIBLE_TARGET_MARKER") {
+					t.Fatalf("%s gui-target-darwin-visible.log = %q, err=%v", tc.name, string(visibleBytes), err)
+				}
+			})
+		}
+	})
+
+	t.Run("standalone_darwin_step_preserves_order_with_timing_sensitive_steps", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name  string
+			steps string
+			want  []string
+		}{
+			{"darwin_before_metrics", "gui-darwin-hidden metrics", []string{"+darwin-hidden", "-darwin-hidden", "+metrics:ui", "-metrics:ui", "+metrics:gpu", "-metrics:gpu"}},
+			{"metrics_before_darwin", "metrics gui-darwin-hidden", []string{"+metrics:ui", "-metrics:ui", "+metrics:gpu", "-metrics:gpu", "+darwin-hidden", "-darwin-hidden"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				r, out, repo, _ := newDAGTestRunner(
+					t,
+					"AMBI_TEST_STEPS="+tc.steps,
+					"AMBI_TEST_MAX_PARALLEL=3",
+					"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+				)
+				for rel, content := range map[string]string{
+					"ui/m_test.go":           "//go:build ambi_metrics\npackage ui\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+					"internal/gpu/m_test.go": "//go:build ambi_metrics\npackage gpu\nimport \"testing\"\nfunc TestM(t *testing.T){}\n",
+				} {
+					full := filepath.Join(repo, filepath.FromSlash(rel))
+					if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var mu sync.Mutex
+				var events []string
+				r.ExecStep = func(_ string, extraEnv []string, _ io.Writer, argv []string) int {
+					var tag string
+					switch {
+					case slices.Contains(argv, "ambi_metrics") && slices.Contains(argv, "./ui"):
+						tag = "metrics:ui"
+					case slices.Contains(argv, "ambi_metrics") && slices.Contains(argv, "./internal/gpu"):
+						tag = "metrics:gpu"
+					case filepath.Base(argv[0]) == "mac-gui-check.sh" && slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden"):
+						tag = "darwin-hidden"
+					default:
+						t.Errorf("unexpected argv=%v env=%v", argv, extraEnv)
+						return 1
+					}
+					mu.Lock()
+					events = append(events, "+"+tag)
+					mu.Unlock()
+					mu.Lock()
+					events = append(events, "-"+tag)
+					mu.Unlock()
+					return 0
+				}
+				if rc := r.RunTier("stage"); rc != 0 {
+					t.Fatalf("%s rc=%d, want 0\n%s", tc.name, rc, out.String())
+				}
+				if !slices.Equal(events, tc.want) {
+					t.Fatalf("%s events = %v, want %v", tc.name, events, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("remote_prestart_suppressed_immediately_after_darwin_gui_step", func(t *testing.T) {
+		t.Parallel()
+		r, _, repo, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_REMOTE_LINUX=ambi-vps",
+			"AMBI_TEST_REMOTE_LINUX_ROOT=/var/lib/ambi-ci",
+			"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+			"AMBI_TEST_GUI_LINUX=scripts/linux/container-test.sh all",
+			"AMBI_TEST_GUI_WINDOWS=",
+		)
+		env := stepRunEnv{
+			tier:     TierStage,
+			workDir:  repo,
+			logDir:   t.TempDir(),
+			cleanups: &cleanupStack{},
+			hostMem:  32 << 30,
+		}
+		for _, prevStep := range []string{"gui-darwin-hidden", "gui-darwin-visible"} {
+			g, err := r.buildDAGGraph([]string{prevStep, "gui"}, env, 3)
+			if err != nil {
+				t.Fatalf("buildDAGGraph(%s, gui): %v", prevStep, err)
+			}
+			if st := g.guiStates[1]; st == nil || st.prestartNodeID != -1 {
+				t.Fatalf("gui immediately after %s got prestartNodeID=%d, want -1", prevStep, st.prestartNodeID)
+			}
+		}
+		gGap, err := r.buildDAGGraph([]string{"gui-darwin-hidden", "notify", "gui"}, env, 3)
+		if err != nil {
+			t.Fatalf("buildDAGGraph(gui-darwin-hidden, notify, gui): %v", err)
+		}
+		if st := gGap.guiStates[2]; st == nil || st.prestartNodeID < 0 {
+			t.Fatalf("gui separated from gui-darwin-hidden by notify got prestartNodeID=%d, want >= 0", st.prestartNodeID)
+		}
+	})
+
 	t.Run("legacy_workdir_and_non_repo_mac_gui_cmds_fail_closed_or_stay_unsplit", func(t *testing.T) {
 		t.Parallel()
 		// 1. Legacy workDir whose scripts/mac-gui-check.sh lacks AMBI_MAC_GUI_SCOPE:
@@ -2734,7 +2891,7 @@ func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
 		r.ExecStep = func(_ string, extraEnv []string, _ io.Writer, _ []string) int {
 			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") {
 				cancelWave()
-				return 1
+				return 0
 			}
 			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible") {
 				visibleCalled.Store(true)

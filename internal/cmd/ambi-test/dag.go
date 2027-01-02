@@ -611,7 +611,7 @@ func applyDAGRules(
 		if i < len(steps) && stepRes[i] != ResExclusive {
 			continue
 		}
-		applyIntervalRules(steps, stepRes, stepEntries, stepGateOrSingle, stepEnds, guiStates, segStart, i, addEdge)
+		applyIntervalRules(steps, stepRes, stepEntries, stepGateOrSingle, stepEnds, segStart, i, addEdge)
 		segStart = i + 1
 	}
 
@@ -633,7 +633,6 @@ func applyIntervalRules(
 	steps []string,
 	stepRes []ResourceMask,
 	stepEntries, stepGateOrSingle, stepEnds []int,
-	guiStates map[int]*guiRunState,
 	start, end int,
 	addEdge func(int, int),
 ) {
@@ -652,11 +651,10 @@ func applyIntervalRules(
 		}
 	}
 
-	// Rule 3: timing-sensitive steps stay ordered against guiGate / guiJoin
-	// without delaying guiRemotePrestart.
+	// Rule 3: timing-sensitive steps stay ordered against GUI steps
+	// (guiGate/guiJoin for multi-host steps, without delaying guiRemotePrestart).
 	for g := start; g < end; g++ {
-		st, ok := guiStates[g]
-		if !ok {
+		if !isAnyGUIStep(steps[g]) {
 			continue
 		}
 		for t := start; t < end; t++ {
@@ -664,9 +662,9 @@ func applyIntervalRules(
 				continue
 			}
 			if t < g {
-				addEdge(stepEnds[t], st.gateNodeID)
+				addEdge(stepEnds[t], stepGateOrSingle[g])
 			} else if t > g {
-				addEdge(st.joinNodeID, stepGateOrSingle[t])
+				addEdge(stepEnds[g], stepGateOrSingle[t])
 			}
 		}
 	}

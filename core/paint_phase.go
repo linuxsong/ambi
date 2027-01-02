@@ -93,6 +93,7 @@ type framePipeline struct {
 	verifyIncremental         bool
 	oracle                    *frameOracleRun
 	lastVerifyErr             error
+	firstVerifyErr            error
 	layoutScale               float32
 	lastWidth                 float32
 	lastHeight                float32
@@ -392,10 +393,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
-		if p.lastVerifyErr == nil {
-			p.lastVerifyErr = p.verifyCommittedAlias()
+		err := p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
+		if err == nil {
+			err = p.verifyCommittedAlias()
 		}
+		p.recordVerifyErr(err)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

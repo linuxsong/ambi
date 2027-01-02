@@ -2411,7 +2411,7 @@ func TestVirtualScrollR5FinalClosureP1AndP2(t *testing.T) {
 			),
 			Width:  140,
 			Height: 100,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		tr := hc.liveTree()
@@ -2434,9 +2434,7 @@ func TestVirtualScrollR5FinalClosureP1AndP2(t *testing.T) {
 		if !errors.Is(catchErr, errDuplicateRef) {
 			t.Fatalf("expected BN_catch to catch errDuplicateRef escape, got %v", catchErr)
 		}
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("escape-frame VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		// Outer overlay O MUST remain live and M2 MUST NOT be hijacked into BN_catch's faultModal.
 		if ovNode := tr.arena.resolve(outerOvID); ovNode == nil || ovNode.flags&flagDead != 0 {
 			t.Fatal("surviving outer overlay O must remain live")
@@ -2500,7 +2498,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 			Width:  140,
 			Height: 80,
 			Scale:  1,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 		if observedScale != 1 {
 			t.Fatalf("initial WindowScale = %v, want 1", observedScale)
@@ -2513,9 +2511,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 		if observedScale != 2 {
 			t.Fatalf("resized WindowScale = %v, want 2", observedScale)
 		}
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("resize-frame VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if _, err := hc.Inspect("r6-scale-row-0-2"); err != nil {
 			t.Fatalf("expected row rebuilt for scale 2: %v", err)
 		}
@@ -2562,7 +2558,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 			}),
 			Width:  200,
 			Height: 120,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 		if !hc.ModalActive() {
 			t.Fatal("expected initial Topology A fault modal active")
@@ -2583,9 +2579,7 @@ func TestVirtualScrollR6FinalClosure(t *testing.T) {
 			t.Fatalf("expected Topology A modal force-dismissed after VS in-row refail: active=%v phase=%d",
 				hc.ModalActive(), ovNode.overlayCold().faultDismiss)
 		}
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("force-dismiss VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("post-dismiss VerifyIncremental failed: %v", err)
 		}
@@ -3506,7 +3500,7 @@ func TestVirtualScrollR7FinalClosure(t *testing.T) {
 			}),
 			Width:  140,
 			Height: 120,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		oldRow4ID, err := hc.liveTree().lookupByID("r7-p14-row-4")
@@ -3530,9 +3524,7 @@ func TestVirtualScrollR7FinalClosure(t *testing.T) {
 		// Now change index 4's ItemKey from "dup-key" -> "new4":
 		// isPinnedFocusIdentityValid must reject the stale vRowTempIdx entry and unmount oldRow4ID!
 		hc.Run(func(any) { row4Key.Set("new4") })
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("P1-4 key-change frame VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if vsNode.virtualCold().pinnedFocusIdx != -1 {
 			t.Fatalf("after key change dup-key->new4, pinnedFocusIdx = %d, want -1", vsNode.virtualCold().pinnedFocusIdx)
 		}

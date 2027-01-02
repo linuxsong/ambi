@@ -730,7 +730,7 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 					return Div(Text("r-" + strconv.Itoa(idx))).ID("p11-row-" + strconv.Itoa(idx))
 				},
 			}).ID("p11-vs").Style(st)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -841,7 +841,7 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 				}
 				return Div().ID("p12-row-" + strconv.Itoa(idx))
 			},
-		}).ID("p12-vs").Style(vsBoxStyle(120, 60)), true)
+		}).ID("p12-vs").Style(vsBoxStyle(120, 60)), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -849,9 +849,7 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 			anim.AnimateTo(cx, 50, Timing{}.Duration(100*time.Millisecond).Ease(Linear))
 		})
 		hc.win.pipeline.executeFramePipeline(hc.app, true)
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("skipPaint VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if len(hc.liveTree().anim.virtualRowSubs) != 1 {
 			t.Fatalf("skipPaint must commit live virtualRowSub under ManualClock, got %d", len(hc.liveTree().anim.virtualRowSubs))
 		}
@@ -893,7 +891,7 @@ func TestVirtualScrollR8CapClosureP1AndP2(t *testing.T) {
 					},
 				}).ID("p13-vs").Style(vsBoxStyle(120, 60)),
 			).ID("p13-wrap").Style(sb.Build())
-		}), true)
+		}), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 

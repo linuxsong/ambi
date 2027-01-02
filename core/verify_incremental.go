@@ -3859,6 +3859,10 @@ func collectPerTreeRowDeps(t *treeStore, host *RenderNode, idMap map[NodeID]Node
 	return out
 }
 
+type canonicalVerifyDepNode interface {
+	canonicalVerifyDep() depNode
+}
+
 func buildNormalizedRowDeps(sub *nodeSubscriber, host *RenderNode, idMap map[NodeID]NodeID) map[normalizedRowDepKey]normalizedRowDepVal {
 	perTree := collectPerTreeRowDeps(sub.tree, host, idMap)
 	out := make(map[normalizedRowDepKey]normalizedRowDepVal, len(sub.deps))
@@ -3867,7 +3871,11 @@ func buildNormalizedRowDeps(sub *nodeSubscriber, host *RenderNode, idMap map[Nod
 			out[pt.key] = normalizedRowDepVal{fresh: rec.version == pt.curVer, perTree: true}
 			continue
 		}
-		out[normalizedRowDepKey{kind: normDepShared, dep: rec.dep}] = normalizedRowDepVal{version: rec.version}
+		dep := rec.dep
+		if canon, ok := dep.(canonicalVerifyDepNode); ok {
+			dep = canon.canonicalVerifyDep()
+		}
+		out[normalizedRowDepKey{kind: normDepShared, dep: dep}] = normalizedRowDepVal{version: rec.version}
 	}
 	return out
 }

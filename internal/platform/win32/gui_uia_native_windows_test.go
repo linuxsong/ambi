@@ -336,8 +336,8 @@ func buildStage1TestTree(phase int) *platform.AXNode {
 
 // TestWin32UIANativeStage1E2E spawns itself with an MTA CUIAutomation8 client
 // to verify the native UIA stage 1 tree, 27 properties, HostRawElementProvider,
-// Overlay RefuseNonClientSupport, trayPanel, AMBI_ACCESSKIT=0 precedence, and
-// real OS delivery of all four StructureChanged event kinds.
+// Overlay RefuseNonClientSupport, trayPanel, and real OS delivery of all four
+// StructureChanged event kinds.
 func TestWin32UIANativeStage1E2E(t *testing.T) {
 	if raw := os.Getenv(win32UIANativeStage1ClientEnv); raw != "" {
 		runWin32UIANativeStage1Client(t, raw)

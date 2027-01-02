@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -10,7 +11,6 @@ type testCoreSpec struct {
 	cfg          corebridge.HeadlessConfig
 	wakeCount    *int
 	onError      func(error)
-	noCleanup    bool
 	noAutoVerify bool
 }
 
@@ -84,8 +84,9 @@ func withVerifyIncremental(enabled bool) testCoreOption {
 	}
 }
 
-// withNoAutoVerifyAssert disables the automatic cleanup check on lastVerifyErr.
-// Use only for negative tests that intentionally provoke an oracle mismatch.
+// withNoAutoVerifyAssert disables the automatic cleanup check on incremental
+// verification errors. Use only for negative tests that intentionally provoke
+// an oracle mismatch.
 func withNoAutoVerifyAssert() testCoreOption {
 	return func(s *testCoreSpec) {
 		s.noAutoVerify = true
@@ -96,7 +97,7 @@ func withNoAutoVerifyAssert() testCoreOption {
 //   - 400x300 @ 1x, ManualClock enabled.
 //   - VerifyIncremental inherits AMBI_VERIFY_INCREMENTAL unless overridden,
 //     preserving scripts/check.sh 3-pass stratification.
-//   - Registers t.Cleanup to assert lastVerifyErr == nil before closing.
+//   - Registers t.Cleanup to assert no verified frame failed before closing.
 func newTestCore(tb testing.TB, root Element, opts ...testCoreOption) *headlessCore {
 	tb.Helper()
 	spec := testCoreSpec{
@@ -117,19 +118,14 @@ func newTestCore(tb testing.TB, root Element, opts ...testCoreOption) *headlessC
 }
 
 // newTestCoreWithConfig wraps an explicit HeadlessConfig with the shared test
-// harness defaults (dimension/scale fallbacks, AMBI_VERIFY_INCREMENTAL
-// inheritance unless explicitly disabled, and automatic cleanup verification).
+// harness defaults (positive finite dimension/scale fallbacks to 400x300 @ 1x,
+// AMBI_VERIFY_INCREMENTAL inheritance unless explicitly overridden, and
+// automatic cleanup verification).
 func newTestCoreWithConfig(tb testing.TB, cfg corebridge.HeadlessConfig, opts ...testCoreOption) *headlessCore {
 	tb.Helper()
-	if cfg.Width == 0 {
-		cfg.Width = 400
-	}
-	if cfg.Height == 0 {
-		cfg.Height = 300
-	}
-	if cfg.Scale == 0 {
-		cfg.Scale = 1
-	}
+	cfg.Width = normPositiveOrDefault(cfg.Width, 400)
+	cfg.Height = normPositiveOrDefault(cfg.Height, 300)
+	cfg.Scale = normalizeScale(cfg.Scale)
 	spec := testCoreSpec{cfg: cfg}
 	for _, opt := range opts {
 		if opt != nil {
@@ -141,29 +137,45 @@ func newTestCoreWithConfig(tb testing.TB, cfg corebridge.HeadlessConfig, opts ..
 
 func buildTestCore(tb testing.TB, spec testCoreSpec) *headlessCore {
 	tb.Helper()
+	var ownedApp *App
 	if spec.onError != nil {
 		app, _ := spec.cfg.App.(*App)
 		if app == nil {
-			app = NewApp()
+			ownedApp = newInitializedApp()
+			if spec.cfg.Identity != (corebridge.AppIdentityDTO{}) {
+				ownedApp.ensureSysOps().identity = AppIdentity{
+					ID:      spec.cfg.Identity.ID,
+					Name:    spec.cfg.Identity.Name,
+					Version: spec.cfg.Identity.Version,
+				}
+			}
+			app = ownedApp
 			spec.cfg.App = app
 		}
 		app.OnError(spec.onError)
 	}
+	defer func() {
+		if ownedApp != nil {
+			ownedApp.closeApp()
+		}
+	}()
 	hc := newHeadlessCore(spec.cfg)
+	if ownedApp != nil {
+		hc.ownsApp = true
+		ownedApp = nil
+	}
 	if spec.wakeCount != nil {
 		counter := spec.wakeCount
 		hc.win.setOnNeedsFrame(func() { *counter++ })
 	}
-	if !spec.noCleanup {
-		tb.Cleanup(func() {
-			if !spec.noAutoVerify && !tb.Failed() {
-				if err := lastVerifyErrOf(hc); err != nil {
-					tb.Errorf("incremental verification failed: %v", err)
-				}
+	tb.Cleanup(func() {
+		if !spec.noAutoVerify && !tb.Failed() {
+			if err := lastVerifyErrOf(hc); err != nil {
+				tb.Errorf("incremental verification failed: %v", err)
 			}
-			hc.Close()
-		})
-	}
+		}
+		hc.Close()
+	})
 	return hc
 }
 
@@ -171,17 +183,35 @@ func lastVerifyErrOf(hc *headlessCore) error {
 	if hc == nil || hc.win == nil || hc.win.pipeline == nil {
 		return nil
 	}
+	if hc.win.pipeline.firstVerifyErr != nil {
+		return hc.win.pipeline.firstVerifyErr
+	}
 	return hc.win.pipeline.lastVerifyErr
 }
 
-// assertLastVerifyClean fails immediately if the most recent verified frame
-// recorded an incremental verification mismatch (O(1), does not force an oracle
-// run when AMBI_VERIFY_INCREMENTAL is off).
+// assertLastVerifyClean fails immediately if any verified frame recorded an
+// incremental verification mismatch (O(1), does not force an oracle run when
+// AMBI_VERIFY_INCREMENTAL is off).
 func assertLastVerifyClean(tb testing.TB, hc *headlessCore) {
 	tb.Helper()
 	if err := lastVerifyErrOf(hc); err != nil {
 		tb.Fatalf("incremental verification failed: %v", err)
 	}
+}
+
+// assertInFrameVerifyClean requires incremental oracle verification to be
+// actively enabled on hc and fails immediately if any verified frame recorded
+// an error. Use together with withVerifyIncremental(true) in tests that
+// directly validate oracle behavior.
+func assertInFrameVerifyClean(tb testing.TB, hc *headlessCore) {
+	tb.Helper()
+	if hc == nil || hc.win == nil || hc.win.pipeline == nil {
+		tb.Fatal("assertInFrameVerifyClean: nil headlessCore/pipeline")
+	}
+	if !hc.win.pipeline.verifyIncremental {
+		tb.Fatal("assertInFrameVerifyClean: verifyIncremental is disabled; pass withVerifyIncremental(true)")
+	}
+	assertLastVerifyClean(tb, hc)
 }
 
 // assertVerifyClean runs an immediate on-demand incremental oracle verification
@@ -249,6 +279,7 @@ func TestTestCoreHarnessStratificationAndOptions(t *testing.T) {
 		if !hcExplicitOn.win.pipeline.verifyIncremental || !hcExplicitOn.win.pipeline.manualClock {
 			t.Fatal("explicit withVerifyIncremental(true) / withManualClock(true) must take effect")
 		}
+		assertInFrameVerifyClean(t, hcExplicitOn)
 
 		hcFromCfg := newTestCoreWithConfig(t, corebridge.HeadlessConfig{Root: Div()}, withVerifyIncremental(false))
 		if hcFromCfg.win.pipeline.verifyIncremental {
@@ -288,6 +319,81 @@ func TestTestCoreHarnessStratificationAndOptions(t *testing.T) {
 		hcLTR := newTestCore(t, Div(), withDirection(LayoutDirectionLeftToRight))
 		if hcLTR.liveTree().windowDir != LayoutDirectionLeftToRight {
 			t.Fatalf("windowDir = %v, want LeftToRight", hcLTR.liveTree().windowDir)
+		}
+	})
+
+	t.Run("withOnError_owns_app_preserves_identity_and_closes_on_cleanup", func(t *testing.T) {
+		var ownedApp *App
+		t.Run("inner", func(t *testing.T) {
+			hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+				Root:     Div(),
+				Identity: corebridge.AppIdentityDTO{ID: "harness.test.app", Name: "Harness", Version: "1.0"},
+			}, withOnError(func(error) {}))
+			if !hc.ownsApp {
+				t.Fatal("expected hc.ownsApp == true when buildTestCore creates app for withOnError")
+			}
+			ownedApp = hc.app
+			if got := ownedApp.ensureSysOps().identity; got.ID != "harness.test.app" || got.Name != "Harness" || got.Version != "1.0" {
+				t.Fatalf("identity not preserved: %+v", got)
+			}
+		})
+		if ownedApp == nil || ownedApp.canAcceptWindow() {
+			t.Fatalf("owned app was not closed on subtest cleanup: app=%v canAcceptWindow=%v", ownedApp, ownedApp != nil && ownedApp.canAcceptWindow())
+		}
+	})
+
+	t.Run("config_dimension_normalization_handles_zero_negative_and_nan", func(t *testing.T) {
+		nan := float32(math.NaN())
+		for _, tc := range []struct {
+			name  string
+			w, h  float32
+			wantW float32
+			wantH float32
+		}{
+			{name: "zero", w: 0, h: 0, wantW: 400, wantH: 300},
+			{name: "negative", w: -10, h: -20, wantW: 400, wantH: 300},
+			{name: "nan", w: nan, h: nan, wantW: 400, wantH: 300},
+			{name: "positive", w: 250, h: 180, wantW: 250, wantH: 180},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+					Root:   Div(),
+					Width:  tc.w,
+					Height: tc.h,
+				})
+				if hc.win.pipeline.viewWidth != tc.wantW || hc.win.pipeline.viewHeight != tc.wantH {
+					t.Fatalf("view=(%v,%v), want (%v,%v)",
+						hc.win.pipeline.viewWidth, hc.win.pipeline.viewHeight, tc.wantW, tc.wantH)
+				}
+			})
+		}
+	})
+
+	t.Run("sticky_firstVerifyErr_survives_subsequent_clean_frame", func(t *testing.T) {
+		t.Setenv("AMBI_VERIFY_INCREMENTAL", "")
+		extWidth := float32(20)
+		hc := newTestCore(t, Func(func(*Cx) Element {
+			return Div().Style(NewStyle().Width(extWidth).Height(10).Build())
+		}), withVerifyIncremental(true), withNoAutoVerifyAssert())
+		assertInFrameVerifyClean(t, hc)
+
+		// Drift external non-State variable so Frame 2 fails oracle verification.
+		extWidth = 40
+		hc.Frame()
+		if hc.win.pipeline.lastVerifyErr == nil || hc.win.pipeline.firstVerifyErr == nil {
+			t.Fatalf("expected oracle mismatch on drifted frame: last=%v first=%v",
+				hc.win.pipeline.lastVerifyErr, hc.win.pipeline.firstVerifyErr)
+		}
+
+		// Restore external variable so Frame 3's single-frame lastVerifyErr clears,
+		// while sticky firstVerifyErr / lastVerifyErrOf still reports the earlier failure.
+		extWidth = 20
+		hc.Frame()
+		if hc.win.pipeline.lastVerifyErr != nil {
+			t.Fatalf("expected clean frame to clear single-frame lastVerifyErr, got %v", hc.win.pipeline.lastVerifyErr)
+		}
+		if lastVerifyErrOf(hc) == nil {
+			t.Fatal("sticky firstVerifyErr was lost after subsequent clean frame")
 		}
 	})
 }

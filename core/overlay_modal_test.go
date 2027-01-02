@@ -2946,8 +2946,10 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 		m1DismissCalls := 0
 
 		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
+			Width:                400,
+			Height:               300,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				_ = tick.Get(cx)
 				showM1 := openM1.Get(cx)
@@ -3019,9 +3021,7 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 		// Crash M1 -> ErrorBoundary inside M0 unmounts M1; activeModalID rolls back to M0 and focus returns to m0-trigger.
 		crashM1.Set(true)
 		hc.Frame()
-		if err := hc.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("crash frame VerifyIncremental failed: %v", err)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if !hc.ModalActive() || tree.activeModalID != m0Host.id {
 			t.Fatalf("activeModalID must roll back to M0 (%d), got active=%v id=%d", m0Host.id, hc.ModalActive(), tree.activeModalID)
 		}

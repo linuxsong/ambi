@@ -1071,10 +1071,8 @@ func TestPinnedRowErrorBoundaryFallbackAndNestedSameSource(t *testing.T) {
 				),
 			),
 		}).Ref(scrollRef).Style(NewStyle().Width(300).Height(60).Build())
-		hcNonRoot := newPinnedHeadless(t, nonRoot, 300, 60, 1)
-		if err := hcNonRoot.win.pipeline.lastVerifyErr; err != nil {
-			t.Fatalf("non-root-empty-fb initial fault frame verify failed: %v", err)
-		}
+		hcNonRoot := newTestCore(t, nonRoot, withSize(300, 60), withVerifyIncremental(true))
+		assertInFrameVerifyClean(t, hcNonRoot)
 		hcNonRoot.Settle()
 		assertPinnedVerifyOK(t, hcNonRoot, "non-root-empty-fb")
 		if isPinnedRowActive(mustFindPinnedNode(t, hcNonRoot.win.pipeline.tree, "zero-fb-row")) {

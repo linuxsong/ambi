@@ -1641,11 +1641,11 @@ func newScrollTreeWithOverlays(rowCount int) (Element, *ScrollController) {
 	return root, mainCtrl
 }
 
-func TestScroll30kZeroRenderLayoutAllocAndHoverIsolation(t *testing.T) {
-	// 200 rows exceed the 200px viewport (4000px content) and exercise the same
-	// O(1) summary cache and hover isolation invariants under -race and 3-pass
-	// checks without repeating 90k node constructions; 30k zero-alloc scale is
-	// locked in scroll_alloc_test.go (TestScroll30kZeroAllocs).
+func TestScrollZeroRenderLayoutAndHoverIsolation(t *testing.T) {
+	// 200 rows exceed the 200px viewport (4000px content) and exercise the O(1)
+	// summary cache and hover isolation invariants across all builds (including
+	// -race and ambi_dev); 30k zero-alloc scale is locked in scroll_alloc_test.go
+	// (TestScroll30kZeroAllocs, guarded by !ambi_dev && !race).
 	const rowCount = 200
 	root, mainCtrl := newScrollTreeWithOverlays(rowCount)
 

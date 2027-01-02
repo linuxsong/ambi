@@ -1817,15 +1817,14 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 		}),
 		Width:  120,
 		Height: 80,
-	})
+	}, withVerifyIncremental(true))
 	defer hc.Close()
+	assertInFrameVerifyClean(t, hc)
 
 	hc.Run(func(any) { st.Set(2) })
 	hc.Run(func(any) { envVal.Set("scoped-b") })
 	hc.Run(func(any) { themeVal.Set(DarkTheme()) })
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		t.Fatalf("live incremental Oracle failed: %v", err)
-	}
+	assertInFrameVerifyClean(t, hc)
 
 	mainTree := hc.liveTree()
 	refTree := clonePreFrameTree(mainTree)

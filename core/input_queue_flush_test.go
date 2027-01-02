@@ -1213,6 +1213,10 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 			},
 		), 120, 100, nil)
 		innerEB := findFirstKind(hc2.win.pipeline.tree.rootNode().children[0], kindErrorBoundary)
+		assertLastVerifyClean(t, hc2)
+		// White-box attaches an external Computed dependency not read by the
+		// declared Element tree; disable incremental oracle before mutating.
+		hc2.win.pipeline.verifyIncremental = false
 		rec := innerEB.cold.buildSub.beginRecord()
 		rec.record(&comp2.core)
 		_ = comp2.Get(&computedContext{app: hc2.app})

@@ -50,6 +50,19 @@ type selectorKeyNode[K comparable] struct {
 
 func (n *selectorKeyNode[K]) depOwner() *App { return n.parent.sel.core.ownerApp }
 
+// canonicalVerifyDep maps chained uncommitted same-key buckets back to the
+// attached head bucket so incremental oracle verification compares logical
+// selector keys rather than transient bucket pointers.
+func (n *selectorKeyNode[K]) canonicalVerifyDep() depNode {
+	if n == nil || n.parent == nil {
+		return n
+	}
+	if head := n.parent.lookupBucketNormalized(n.key, n.special); head != nil {
+		return head
+	}
+	return n
+}
+
 func (n *selectorKeyNode[K]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
 	n.parent.sel.core.depValidateOwner(app, op, seen)
 }

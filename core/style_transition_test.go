@@ -2265,6 +2265,7 @@ func TestStyleTransitionSameFramePhase2RestartPreservesScaleTransition(t *testin
 					Hover(NewStyle().ScaleEffect(2.0).Build()).Build(),
 			),
 			true,
+			withVerifyIncremental(true),
 		)
 		hc.Settle()
 		assertVerifyClean(t, hc)
@@ -2823,7 +2824,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 				},
 			}).Style(NewStyle().Height(30).Build()),
 		)
-	}), true)
+	}), true, withVerifyIncremental(true))
 	hc.Resize(320, 120, 1)
 	hc.Settle()
 	assertVerifyClean(t, hc)
@@ -2933,7 +2934,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 					},
 				}).Style(NewStyle().Height(30).Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		subHC.Resize(320, 120, 1)
 		subHC.Settle()
 		assertVerifyClean(t, subHC)
@@ -3014,7 +3015,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 					},
 				}).Style(NewStyle().Height(30).Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		subHC.Resize(320, 120, 1)
 		subHC.Settle()
 		assertVerifyClean(t, subHC)
@@ -3364,7 +3365,7 @@ func TestSkipPaintCleanDynamicNodesDiscreteInputOracleClean(t *testing.T) {
 		Div().Ref(cleanTransRef).Style(
 			NewStyle().Width(60).Height(30).Background(blue).Transition(150*time.Millisecond).Ease(Linear).Build(),
 		),
-	), true)
+	), true, withVerifyIncremental(true))
 	hc.Settle()
 	assertVerifyClean(t, hc)
 
@@ -3646,7 +3647,7 @@ func TestCrossWithThemeMigrationAfterSkipPaintRollbackAndOverlay(t *testing.T) {
 					return Column(btn, WithTheme(&themeA, Div()), WithTheme(&themeB, Div(container)))
 				}
 				return Column(btn, WithTheme(&themeA, Div(container)), WithTheme(&themeB, Div()))
-			}), true)
+			}), true, withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -3807,7 +3808,7 @@ func TestSkipPaintDueDelayWakeMatchesOracle(t *testing.T) {
 					Delay(50*time.Millisecond).Transition(200*time.Millisecond).Ease(Linear).Build(),
 			),
 		)
-	}), true)
+	}), true, withVerifyIncremental(true))
 	hc.Settle()
 	assertVerifyClean(t, hc)
 
@@ -3875,7 +3876,7 @@ func TestSkipPaintExactDelayStartDoesNotFreezeTransition(t *testing.T) {
 					Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
 					Div().Ref(boxRef).Style(sb.Build()),
 				)
-			}), true)
+			}), true, withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -4436,7 +4437,7 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
 				Div().Ref(boxRef).Style(sb.Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 

@@ -1121,6 +1121,7 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 	}
 
 	modalOpen := NewState(true)
+	faultState := NewTextFieldState("")
 	dismissed := 0
 	hcFault := newIMEHeadless(t, Func(func(cx *Cx) Element {
 		if !modalOpen.Get(cx) {
@@ -1137,7 +1138,7 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 					func(*Cx) Element { panic("modal boom") },
 					func(error, func()) Element {
 						return EditableText(EditableTextSpec{
-							State:      NewTextFieldState(""),
+							State:      faultState,
 							LineLimits: SingleLine(),
 						}).ID("fault_ed").Style(NewStyle().Width(180).Height(32).Build())
 					},

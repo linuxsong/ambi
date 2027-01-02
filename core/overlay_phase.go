@@ -781,7 +781,7 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 			return p.tree.rootNode()
 		}
 		st.resolvedFocusRing = p.resolveFrameFocusRing(root)
-		if !p.verifyOnly && st.resolvedFocusRing.target != p.lastPaintedFocusRing {
+		if !p.verifyOnly && (st.resolvedFocusRing.target != p.lastPaintedFocusRing || (st.resolvedFocusRing.handoff && p.focusVisible())) {
 			p.render.visualStale = true
 		}
 		p.layoutResetInPaint = false

@@ -75,7 +75,9 @@ func TestEditableTextSingleLineControlAndNavigation(t *testing.T) {
 	}
 }
 
-func newEditableTestHC(root Element, app *App, w, h, scale float32, dir LayoutDirection, verify bool) *headlessCore {
+// newEditableTestHC constructs an editable-text headless core. allowVerify=true
+// inherits AMBI_VERIFY_INCREMENTAL; allowVerify=false disables oracle checks.
+func newEditableTestHC(root Element, app *App, w, h, scale float32, dir LayoutDirection, allowVerify bool) *headlessCore {
 	cfg := corebridge.HeadlessConfig{
 		Root:      root,
 		Width:     w,
@@ -83,7 +85,7 @@ func newEditableTestHC(root Element, app *App, w, h, scale float32, dir LayoutDi
 		Scale:     scale,
 		Direction: uint8(dir),
 	}
-	if !verify {
+	if !allowVerify {
 		cfg.VerifyIncremental = false
 		cfg.VerifyIncrementalSet = true
 	}

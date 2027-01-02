@@ -402,7 +402,7 @@ func TestUIAAll27PropertiesAndEdgeRules(t *testing.T) {
 		{"form", "", uiaEmptyProp(), uiaEmptyProp()},
 		{"banner", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("banner")},
 		{"complementary", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("complementary")},
-		{"contentinfo", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("contentinfo")},
+		{"contentinfo", "", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("content information")},
 		{"region", "Sidebar", uiaI4Prop(uiaLandmarkCustom), uiaBSTRProp("region")},
 		{"region", "", uiaEmptyProp(), uiaEmptyProp()},
 	} {

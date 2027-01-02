@@ -660,6 +660,7 @@ func helperProc(hwnd, m, wParam, lParam uintptr) uintptr {
 				p.appearanceChanged()
 				p.leaveUI()
 			case "intl":
+				p.refreshAccessibilityLandmarks()
 				if p.watchLocale != nil {
 					p.enterUI()
 					p.watchLocale()

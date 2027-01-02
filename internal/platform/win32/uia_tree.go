@@ -710,7 +710,7 @@ func uiaResolveLiveSetting(n *platform.AXNode) (int32, bool) {
 	}
 }
 
-func uiaResolveLandmark(n *platform.AXNode) (landmark int32, localized string, ok bool) {
+func uiaResolveLandmark(n *platform.AXNode, landmarks uiaLandmarkStrings) (landmark int32, localized string, ok bool) {
 	switch n.Role {
 	case "main":
 		return uiaLandmarkMain, "", true
@@ -722,11 +722,15 @@ func uiaResolveLandmark(n *platform.AXNode) (landmark int32, localized string, o
 		if n.Label != "" {
 			return uiaLandmarkForm, "", true
 		}
-	case "banner", "complementary", "contentinfo":
-		return uiaLandmarkCustom, n.Role, true
+	case "banner":
+		return uiaLandmarkCustom, landmarks.orDefault().banner, true
+	case "complementary":
+		return uiaLandmarkCustom, landmarks.orDefault().complementary, true
+	case "contentinfo":
+		return uiaLandmarkCustom, landmarks.orDefault().contentInfo, true
 	case "region":
 		if n.Label != "" {
-			return uiaLandmarkCustom, "region", true
+			return uiaLandmarkCustom, landmarks.orDefault().region, true
 		}
 	}
 	return 0, "", false
@@ -743,6 +747,10 @@ func uiaResolveName(n *platform.AXNode) string {
 }
 
 func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectionContext, offscreen bool) uiaNodeProps {
+	return uiaBuildNodePropsWithLandmarks(src, isRoot, parentCtx, offscreen, uiaDefaultLandmarks)
+}
+
+func uiaBuildNodePropsWithLandmarks(src *platform.AXNode, isRoot bool, parentCtx uiaCollectionContext, offscreen bool, landmarks uiaLandmarkStrings) uiaNodeProps {
 	ct, known := uiaResolveControlType(src, isRoot, parentCtx)
 	isFocusable := axplan.HasAction(src, "focus") || (!src.Disabled && src.Focused)
 	isControl, isContent := uiaIsControlAndContent(src, isRoot, known, parentCtx, isFocusable)
@@ -795,7 +803,7 @@ func uiaBuildNodeProps(src *platform.AXNode, isRoot bool, parentCtx uiaCollectio
 	} else if src.Level > 0 && src.Level <= math.MaxInt32 {
 		props.hasLevel, props.level = true, int32(src.Level)
 	}
-	if lm, loc, ok := uiaResolveLandmark(src); ok {
+	if lm, loc, ok := uiaResolveLandmark(src, landmarks); ok {
 		props.hasLandmark, props.landmarkType, props.localizedLandmarkType = true, lm, loc
 	}
 	return props
@@ -918,6 +926,7 @@ type uiaTree struct {
 	nextRuntimeID   int32
 	treeGen         uint64
 	hasContent      bool
+	landmarks       uiaLandmarkStrings
 }
 
 func defaultUIARootProps() uiaNodeProps {
@@ -944,7 +953,26 @@ func newUIATree() uiaTree {
 		rootPatternMask: uiaNodeRootMask,
 		focusKey:        uiaRootKey,
 		nextRuntimeID:   1,
+		landmarks:       uiaDefaultLandmarks,
 	}
+}
+
+func (t *uiaTree) setLandmarks(landmarks uiaLandmarkStrings) bool {
+	landmarks = landmarks.orDefault()
+	if t.landmarks == landmarks {
+		return false
+	}
+	t.landmarks = landmarks
+	return true
+}
+
+func (t *uiaTree) hasCustomLandmark() bool {
+	for _, rec := range t.nodes {
+		if rec != nil && !rec.retired && rec.props.hasLandmark && rec.props.landmarkType == uiaLandmarkCustom {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *uiaTree) hitTest(cx, cy float64) *uiaNodeRecord {
@@ -1309,7 +1337,7 @@ func (s *uiaBuildState) visitChildren(srcChildren []*platform.AXNode, parent *ui
 			clientBounds: clientBounds,
 		}
 		rec.isScroller = childSrc.Scroller
-		rec.props = uiaBuildNodeProps(childSrc, false, parentCtx, offscreen)
+		rec.props = uiaBuildNodePropsWithLandmarks(childSrc, false, parentCtx, offscreen, s.tree.landmarks)
 		rec.patternMask = newMask
 		rec.pat = uiaBuildPatternState(childSrc)
 		rec.source = childSrc
@@ -1701,6 +1729,11 @@ func appendNodePropEvents(events []uiaQueuedEvent, rec *uiaNodeRecord, prevProps
 	if prevProps.isEnabled != newProps.isEnabled {
 		events = appendPropChangedEvent(events, rec, uiaPropIsEnabled, uiaBoolProp(prevProps.isEnabled), uiaBoolProp(newProps.isEnabled))
 	}
+	if prevProps.localizedLandmarkType != newProps.localizedLandmarkType {
+		events = appendPropChangedEvent(events, rec, uiaPropLocalizedLandmarkType,
+			uiaOptionalBSTRProp(prevProps.localizedLandmarkType),
+			uiaOptionalBSTRProp(newProps.localizedLandmarkType))
+	}
 	if mask&(1<<uiaSlotValue) != 0 {
 		if !prevPat.secure && !newPat.secure {
 			prevVal, newVal := prevPat.effectiveValue(), newPat.effectiveValue()
@@ -1956,7 +1989,7 @@ func (t *uiaTree) applyWithWebHosts(root *platform.AXNode, clientW, clientH floa
 	clientBounds, offscreen, nextClip, nextDX, nextDY := s.computeGeom(root, true, uiaClip{}, 0, 0)
 	t.root.clientBounds = clientBounds
 	t.root.isScroller = root.Scroller
-	t.root.props = uiaBuildNodeProps(root, true, uiaCollectionContext{}, offscreen)
+	t.root.props = uiaBuildNodePropsWithLandmarks(root, true, uiaCollectionContext{}, offscreen, t.landmarks)
 	t.root.patternMask = t.rootPatternMask
 	t.root.pat = uiaBuildPatternState(root)
 	t.root.source = root

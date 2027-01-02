@@ -213,6 +213,28 @@ func (p *plat) syncAccessibilityWindowStates() {
 	}
 }
 
+func (p *plat) refreshAccessibilityLandmarks() {
+	if p == nil {
+		return
+	}
+	var resolved bool
+	var landmarks uiaLandmarkStrings
+	for _, w := range p.order {
+		if w == nil || w.closed || w.ax == nil {
+			continue
+		}
+		b, ok := w.ax.adapter.(*uiaBridge)
+		if !ok {
+			continue
+		}
+		if !resolved {
+			landmarks = resolveCurrentUIALandmarks()
+			resolved = true
+		}
+		b.refreshLandmarks(landmarks)
+	}
+}
+
 func (p *plat) atUISafePoint() bool {
 	return p != nil && p.uiBusy == 0 && !p.shuttingDown && !p.dead
 }

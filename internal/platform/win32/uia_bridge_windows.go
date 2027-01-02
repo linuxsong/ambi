@@ -324,6 +324,7 @@ var _ accessKitBridge = (*uiaBridge)(nil)
 
 func newUIABridge(w *window) *uiaBridge {
 	tree := newUIATree()
+	tree.landmarks = resolveCurrentUIALandmarks()
 	if w != nil && w.panel == nil {
 		tree.rootPatternMask = uiaNodeRootMask | (1 << uiaSlotWindow)
 		tree.root.patternMask = tree.rootPatternMask
@@ -418,6 +419,31 @@ func (b *uiaBridge) SetScale(scale float64) {
 		return
 	}
 	b.scale = normalizeUIAScale(scale)
+}
+
+func (b *uiaBridge) refreshLandmarks(landmarks uiaLandmarkStrings) bool {
+	if b.state == uiaBridgeClosed || !b.tree.setLandmarks(landmarks) || !b.Publishes() {
+		return false
+	}
+	rootChanged := b.w != nil && b.w.ax != nil && b.w.ax.rootChanged
+	if rootChanged || b.rootDirty {
+		if b.w != nil && !b.w.closed {
+			b.w.scheduleAccessibilityFlush()
+		}
+		return true
+	}
+	if b.state != uiaBridgeActive || !b.tree.hasCustomLandmark() {
+		return false
+	}
+	rootSrc := b.activeRootSource()
+	if rootSrc == nil {
+		return false
+	}
+	b.setRootWithSeq(rootSrc, b.stagedSeq)
+	if b.w != nil && !b.w.closed {
+		b.w.scheduleAccessibilityFlush()
+	}
+	return true
 }
 
 func (b *uiaBridge) SetFocused(focused bool) {

@@ -676,8 +676,9 @@ func runWin32UIANativeStage1Client(t *testing.T, raw string) {
 	if lm, ok := getElemPropI4(byID["nav"].Elem, uiaPropLandmarkType); !ok || lm != uiaLandmarkNavigation {
 		t.Fatalf("nav LandmarkType = (%d, %v), want (80003, true)", lm, ok)
 	}
-	if loc := getElemPropString(byID["ban"].Elem, uiaPropLocalizedLandmarkType); loc != "banner" {
-		t.Fatalf("ban LocalizedLandmarkType = %q, want banner", loc)
+	wantBannerLoc := resolveCurrentUIALandmarks().banner
+	if loc := getElemPropString(byID["ban"].Elem, uiaPropLocalizedLandmarkType); loc == "" || loc != wantBannerLoc {
+		t.Fatalf("ban LocalizedLandmarkType = %q, want %q (non-empty)", loc, wantBannerLoc)
 	}
 	if pos, ok := getElemPropI4(byID["o1"].Elem, uiaPropPositionInSet); !ok || pos != 1 {
 		t.Fatalf("o1 PositionInSet = (%d, %v), want (1, true)", pos, ok)

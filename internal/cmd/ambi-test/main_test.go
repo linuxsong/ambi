@@ -5210,12 +5210,18 @@ esac
 			st.Fatalf("vm-test non-zero VM status rc=%d, want 1 with per-run log\n%s", rc, out)
 		}
 
-		// Verify full-repo default (./...) fails explicitly when the e2e directory is absent.
-		if rc, out := run("scripts/windows/vm-test.sh", nil, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
-			st.Fatalf("vm-test default ./... without e2e dir rc=%d, want 1\n%s", rc, out)
-		}
-		if rc, out := run("scripts/windows/vm-test.sh", []string{"./..."}, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
-			st.Fatalf("vm-test explicit ./... without e2e dir rc=%d, want 1\n%s", rc, out)
+		// Verify full-repo defaults and full-module e2e forms fail explicitly when the e2e directory is absent.
+		for _, targetArgs := range [][]string{
+			nil,
+			{"./..."},
+			{"..."},
+			{"example.com/fixture/..."},
+			{"example.com/fixture/e2e"},
+			{"github.com/linuxsong/ambi/e2e"},
+		} {
+			if rc, out := run("scripts/windows/vm-test.sh", targetArgs, vmEnv); rc != 1 || !strings.Contains(out, "missing required e2e suite") {
+				st.Fatalf("vm-test %v without e2e dir rc=%d, want 1\n%s", targetArgs, rc, out)
+			}
 		}
 
 		// Verify relative AMBI_VM_DIR and AMBI_WINDOWS_ISO resolve against caller cwd,
@@ -5628,7 +5634,14 @@ exec "$MOCK_REAL_GO" "$@"
 		if err := os.Remove(idlePath); err != nil {
 			st.Fatal(err)
 		}
-		for _, targetArgs := range [][]string{{"./e2e"}, {"./..."}} {
+		for _, targetArgs := range [][]string{
+			{"./e2e"},
+			{"./..."},
+			{"..."},
+			{"example.com/fixture/e2e"},
+			{"example.com/fixture/..."},
+			{"./scripts/../e2e"},
+		} {
 			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", targetArgs, append([]string{
 				"MOCK_VM_RESULT=" + e2eHelloPass,
 			}, e2eNoAKBaseEnv...)); rc != 1 || !strings.Contains(out, "missing required e2e suite") {

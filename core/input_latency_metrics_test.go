@@ -314,6 +314,140 @@ func TestInputLatencyAttribution(t *testing.T) {
 		w.metricFinishPreflushInput(wrapTok, true)
 		w.metricInputEnd(sKey, true)
 	})
+
+	t.Run("sync_close_inside_input_callback_preserves_counts", func(t *testing.T) {
+		// 1. Real window pointer callback mutates state and synchronously calls w.Close().
+		plat := newFakeRealPlatform()
+		var fw *fakeRealWindow
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw = &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1}
+			return fw, nil
+		}
+		gpuBE := &fakeGPUBackend{}
+
+		var rec *metricsRecorder
+		var closedWin *Window
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			clicks := NewState(0)
+			var w *Window
+			var openErr error
+			w, openErr = a.OpenWindow(WindowOptions{Width: 200, Height: 120}, Func(func(cx *Cx) Element {
+				_ = clicks.Get(cx)
+				return Div().Style(NewStyle().Width(200).Height(120).Build()).OnPointer(func(_ *Cx, e PointerEvent) bool {
+					if e.Phase == PointerDown {
+						clicks.Set(1)
+						w.Close()
+					}
+					return true
+				})
+			}))
+			if openErr != nil {
+				return openErr
+			}
+			closedWin = w
+			fw.h.Frame(platform.FrameInfo{Signal: time.Now()})
+			rec = w.enableMetrics()
+			fw.h.Pointer(platform.PointerEvent{
+				Phase:   platform.PointerDown,
+				Type:    platform.PointerMouse,
+				Button:  platform.PointerButtonPrimary,
+				Buttons: platform.PointerButtonsPrimary,
+				Primary: true,
+				X:       50,
+				Y:       50,
+				Time:    time.Now().Add(-3 * time.Millisecond),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if closedWin.metrics.recorder != nil {
+			t.Fatal("recorder not finalized after pointer callback exited following sync close")
+		}
+		if closedWin.metrics.input.activeDepth != 0 {
+			t.Fatalf("input.activeDepth = %d, want 0", closedWin.metrics.input.activeDepth)
+		}
+		frames := rec.Drain()
+		if len(frames) != 1 || frames[0].Input.Events != 1 || frames[0].Input.HasDiscrete || frames[0].Input.HasDiscreteGlass || !frames[0].Input.HasWait {
+			t.Fatalf("sync close in pointer callback frames = %+v, want 1 count-only row with Events=1", frames)
+		}
+
+		// 2. Nested input dispatches closing synchronously inside inner input preserve both outer and inner counts.
+		hc := corebridge.NewHeadless(corebridge.HeadlessConfig{
+			App:         NewApp(),
+			Root:        Div().Style(NewStyle().Width(100).Height(100).Build()),
+			Width:       100,
+			Height:      100,
+			Scale:       1,
+			ManualClock: true,
+		}).(*headlessCore)
+		w2 := hc.win
+		rec2 := w2.enableMetrics()
+
+		sOuter := w2.metricPointerInputBegin(platform.PointerEvent{Phase: platform.PointerDown, Time: time.Now().Add(-6 * time.Millisecond)})
+		w2.metricInvalidated()
+		sInner := w2.metricResumeQueuedInput(inputKindKey, pendingInputMetric{
+			valid:    true,
+			discrete: true,
+			events:   1,
+			at:       time.Now().Add(-2 * time.Millisecond),
+			wait:     time.Millisecond,
+			hasWait:  true,
+		})
+		w2.metricInvalidated()
+		w2.closed = true
+		w2.metricFlushPending()
+		if w2.metrics.recorder == nil {
+			t.Fatal("metricFlushPending finalized recorder while nested input dispatches were still active")
+		}
+		w2.metricInputEnd(sInner, true)
+		if w2.metrics.recorder == nil {
+			t.Fatal("inner metricInputEnd finalized recorder while outer input dispatch was still active")
+		}
+		w2.metricInputEnd(sOuter, true)
+		if w2.metrics.recorder != nil || w2.metrics.input.activeDepth != 0 {
+			t.Fatalf("outer metricInputEnd failed to finalize closed window: rec=%v depth=%d",
+				w2.metrics.recorder != nil, w2.metrics.input.activeDepth)
+		}
+		frames2 := rec2.Drain()
+		if len(frames2) != 1 || frames2[0].Input.Events != 2 || frames2[0].Input.HasDiscrete {
+			t.Fatalf("nested sync-close frames = %+v, want 1 count-only row with Events=2", frames2)
+		}
+		hc.Close()
+
+		// 3. Nested DiscreteFlush frame closing synchronously inside an active input defers finalize until outer input ends.
+		hc3 := corebridge.NewHeadless(corebridge.HeadlessConfig{
+			App:         NewApp(),
+			Root:        Div().Style(NewStyle().Width(100).Height(100).Build()),
+			Width:       100,
+			Height:      100,
+			Scale:       1,
+			ManualClock: true,
+		}).(*headlessCore)
+		w3 := hc3.win
+		rec3 := w3.enableMetrics()
+
+		sIn := w3.metricPointerInputBegin(platform.PointerEvent{Phase: platform.PointerDown, Time: time.Now().Add(-4 * time.Millisecond)})
+		sDF := w3.metricFrameBegin(true)
+		w3.closed = true
+		w3.metricFlushPending()
+		w3.metricFrameEndRestore(true, sDF)
+		if w3.metrics.recorder == nil {
+			t.Fatal("DiscreteFlush finishActiveFrame finalized recorder while outer input was still active")
+		}
+		w3.metricInvalidated()
+		w3.metricInputEnd(sIn, true)
+		if w3.metrics.recorder != nil {
+			t.Fatal("outer metricInputEnd did not finalize after nested DiscreteFlush sync close")
+		}
+		frames3 := rec3.Drain()
+		if len(frames3) != 2 || !frames3[0].DiscreteFlush || frames3[1].Input.Events != 1 {
+			t.Fatalf("input + nested DiscreteFlush sync-close frames = %+v, want [DiscreteFlush, count-only Events=1]", frames3)
+		}
+		hc3.Close()
+	})
 }
 
 func TestKeyReclassifyAfterPreflush(t *testing.T) {

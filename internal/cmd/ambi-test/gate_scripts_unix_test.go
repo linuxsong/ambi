@@ -1167,6 +1167,12 @@ func TestX11ScriptLayeredE2E(t *testing.T) {
 	writeScript(t, stubDir, "xauth", `exit 0`)
 	writeScript(t, stubDir, "xdpyinfo", `exit 0`)
 	writeScript(t, stubDir, "go", `printf '%s\n' "$*" >>"$GO_LOG"
+if [[ $1 == list ]]; then
+  if [[ -n ${MOCK_GO_LIST_OUT:-} ]]; then
+    printf '%s\n' "$MOCK_GO_LIST_OUT"
+  fi
+  exit 0
+fi
 case "$*" in
   *"^TestHelloInWindow$"*)
     printf '%s' "${MOCK_HELLO_OUT:-}"
@@ -1330,6 +1336,8 @@ esac
 
 	pkgsCases := []struct {
 		name        string
+		pkgs        string
+		goMod       string
 		e2eFiles    []string
 		args        []string
 		extraEnv    []string
@@ -1390,19 +1398,73 @@ esac
 			wantRC:      1,
 			forbidGoRun: true,
 		},
+		{
+			name:        "pkgs_full_module_e2e_missing_idle_fails",
+			pkgs:        "github.com/linuxsong/ambi/e2e",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_full_module_wildcard_missing_e2e_dir_fails",
+			pkgs:        "github.com/linuxsong/ambi/...",
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_ellipsis_missing_e2e_dir_fails",
+			pkgs:        "...",
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:     "pkgs_full_module_e2e_unfiltered_missing_idle_pass_fails",
+			pkgs:     "github.com/linuxsong/ambi/e2e",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-timeout", "5m"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:        "pkgs_go_list_expanded_e2e_missing_idle_fails",
+			pkgs:        "./core/../e2e",
+			goMod:       "module example.com/custom\n\ngo 1.24\n",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			extraEnv:    []string{"MOCK_GO_LIST_OUT=example.com/custom/e2e"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
 	}
 
 	for _, tc := range pkgsCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			scriptPath := makeX11Repo(t, tc.e2eFiles...)
+			if tc.goMod != "" {
+				repoDir := filepath.Dir(filepath.Dir(filepath.Dir(scriptPath)))
+				if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte(tc.goMod), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pkgs := tc.pkgs
+			if pkgs == "" {
+				pkgs = "./e2e"
+			}
 			goLog := filepath.Join(t.TempDir(), "go.log")
 			cmdArgs := append([]string{scriptPath}, tc.args...)
 			cmd := exec.CommandContext(t.Context(), "bash", cmdArgs...)
 			env := []string{
 				"PATH=" + stubDir + ":" + os.Getenv("PATH"),
 				"TMPDIR=" + stubDir,
-				"AMBI_X11_PKGS=./e2e",
+				"AMBI_X11_PKGS=" + pkgs,
 				"AMBI_X11_OPENBOX=0",
 				"GO_LOG=" + goLog,
 				"MOCK_PASS1_OUT=" + tc.pass1Out,
@@ -1415,7 +1477,7 @@ esac
 			}
 			raw, _ := os.ReadFile(goLog)
 			calls := string(raw)
-			if tc.forbidGoRun && strings.Contains(calls, "./e2e") {
+			if tc.forbidGoRun && strings.Contains(calls, "test -p 1") {
 				t.Fatalf("unexpected go test invocation for missing e2e suite:\n%s", calls)
 			}
 			if tc.wantGoSub != "" && !strings.Contains(calls, tc.wantGoSub) {

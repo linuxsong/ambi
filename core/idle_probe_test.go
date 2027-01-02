@@ -136,6 +136,8 @@ func TestIdleProbeQueryAppStateGatesAndTriggerRedraw(t *testing.T) {
 			return err
 		}
 		fw.h.Frame(platform.FrameInfo{})
+		// Drain the first-present post queued by idleProbeNotePresent when this test runs first.
+		a.drainExternalPosts()
 
 		st1, err := idleprobe.QueryAppState()
 		if err != nil {
@@ -240,6 +242,40 @@ func TestIdleProbeQueryAppStateGatesAndTriggerRedraw(t *testing.T) {
 	}
 }
 
+func TestIdleProbeActiveAppStackAndHeapCopy(t *testing.T) {
+	// Exercise both the inline [8]*App stack buffer (cap=8) and the slices.Clone
+	// heap fallback (cap+1=9), verifying newest live non-stopping app selection
+	// after idleProbeAppsMu is released.
+	for _, n := range []int{8, 9} {
+		apps := make([]*App, n)
+		hosts := make([]*realAppHost, n)
+		for i := range n {
+			a := NewApp()
+			h := &realAppHost{app: a, pumpOpen: true}
+			a.host.Store(h)
+			apps[i] = a
+			hosts[i] = h
+			idleProbeRegisterApp(a)
+		}
+		t.Cleanup(func() {
+			for _, a := range apps {
+				idleProbeUnregisterApp(a)
+			}
+		})
+
+		if got := idleProbeActiveApp(); got != apps[n-1] {
+			t.Fatalf("n=%d: idleProbeActiveApp() = %p, want newest %p", n, got, apps[n-1])
+		}
+		hosts[n-1].setStopPhase(hostStopping)
+		if got := idleProbeActiveApp(); got != apps[n-2] {
+			t.Fatalf("n=%d: after newest stopping, idleProbeActiveApp() = %p, want %p", n, got, apps[n-2])
+		}
+		for _, a := range apps {
+			idleProbeUnregisterApp(a)
+		}
+	}
+}
+
 func TestIdleProbeWallTimerInFlightThreeExitPaths(t *testing.T) {
 	idleprobe.SetActive(true)
 	defer idleprobe.SetActive(false)
@@ -259,6 +295,7 @@ func TestIdleProbeWallTimerInFlightThreeExitPaths(t *testing.T) {
 			return err
 		}
 		fw.h.Frame(platform.FrameInfo{})
+		a.drainExternalPosts()
 
 		// Path 1: normal UI execution (including claim hook observation before post).
 		var sawInFlight bool

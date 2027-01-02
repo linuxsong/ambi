@@ -643,18 +643,36 @@ func TestProfileFeedbackTimerLifecycle(t *testing.T) {
 		t.Fatal("timer remained armed after timeout drain")
 	}
 
-	// 5. Feedback with PresentedAt before signal & presentReturned yields NoFeedback=true.
+	// 5. Feedback with PresentedAt before signal & presentReturned yields NoFeedback=true
+	// and must not forge Input.ContinuousGlass or Input.DiscreteGlass.
 	idEarlyTs := nextPresentationSubmitID()
 	w.metricManagedFrameBegin(baseNow.Add(10*time.Millisecond), 0)
 	_ = w.metricFrameBegin(false)
+	w.metrics.cur.frame.Input.add(&inputSample{
+		active:   true,
+		discrete: true,
+		events:   1,
+		at:       baseNow.Add(-5 * time.Millisecond),
+		wait:     time.Millisecond,
+		hasWait:  true,
+	})
+	w.metrics.cur.frame.Input.add(&inputSample{
+		active:   true,
+		discrete: false,
+		events:   1,
+		at:       baseNow.Add(-4 * time.Millisecond),
+		wait:     time.Millisecond,
+		hasWait:  true,
+	})
 	w.metricFrameCommit(true)
 	w.metricFrameHandoff()
 	w.metricSurfaceSucceeded(idEarlyTs, baseNow.Add(12*time.Millisecond))
 	w.metricManagedFrameEnd()
 	w.metricPresentationFeedback(platform.PresentationFeedback{FrameID: idEarlyTs, PresentedAt: baseNow})
 	earlyTsFrames := rec.Drain()
-	if len(earlyTsFrames) != 1 || !earlyTsFrames[0].NoFeedback {
-		t.Fatalf("non-monotonic feedback timestamp should set NoFeedback=true, got %+v", earlyTsFrames)
+	if len(earlyTsFrames) != 1 || !earlyTsFrames[0].NoFeedback ||
+		earlyTsFrames[0].Input.HasContinuousGlass || earlyTsFrames[0].Input.HasDiscreteGlass {
+		t.Fatalf("non-monotonic feedback timestamp should set NoFeedback=true and clear input glass latencies, got %+v", earlyTsFrames)
 	}
 
 	// 6. Frame without submission on binder-enabled window never arms timer or sets NoFeedback.
@@ -692,6 +710,77 @@ func TestProfileFeedbackTimerLifecycle(t *testing.T) {
 	ooFrames := rec.Drain()
 	if len(ooFrames) != 4 || !ooFrames[0].NoFeedback || ooFrames[1].NoFeedback || ooFrames[2].NoFeedback || !ooFrames[3].NoFeedback {
 		t.Fatalf("non-monotonic out-of-order feedback expiry mismatch: %+v", ooFrames)
+	}
+
+	// 8. Early feedback consumed in emitOrStageActiveFrame carries hasFeedback/feedbackDiscarded
+	// so two newer synchronous feedbacks unblock a stalled head immediately while discarded ones do not.
+	earlyHeadID := nextPresentationSubmitID()
+	w.metricManagedFrameBegin(baseNow, 0)
+	_ = w.metricFrameBegin(false)
+	w.metricFrameCommit(true)
+	w.metricFrameHandoff()
+	w.metricSurfaceSucceeded(earlyHeadID, baseNow.Add(time.Millisecond))
+	w.metricManagedFrameEnd()
+
+	for _, delta := range []time.Duration{4 * time.Millisecond, 6 * time.Millisecond} {
+		sid := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(baseNow, 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(sid, baseNow.Add(time.Millisecond))
+		// Synchronous feedback arrives during Render before emitOrStageActiveFrame runs.
+		w.metricPresentationFeedback(platform.PresentationFeedback{
+			FrameID:     sid,
+			PresentedAt: baseNow.Add(delta),
+		})
+		w.metricManagedFrameEnd()
+	}
+	if w.metrics.stagedCount != 0 {
+		t.Fatalf("stagedCount after two valid early feedbacks = %d, want 0", w.metrics.stagedCount)
+	}
+	if w.timers.hasInternalTimer(internalTimerMetricsFeedback, metricsFeedbackTimerKey) {
+		t.Fatal("feedback timer remained armed after early-feedback out-of-order unblock")
+	}
+	earlyOOO := rec.Drain()
+	if len(earlyOOO) != 3 || !earlyOOO[0].NoFeedback || earlyOOO[1].NoFeedback || earlyOOO[2].NoFeedback {
+		t.Fatalf("early-feedback out-of-order unblock mismatch: %+v", earlyOOO)
+	}
+
+	// Discarded early feedbacks must NOT unblock a stalled head.
+	discHeadID := nextPresentationSubmitID()
+	w.metricManagedFrameBegin(baseNow, 0)
+	_ = w.metricFrameBegin(false)
+	w.metricFrameCommit(true)
+	w.metricFrameHandoff()
+	w.metricSurfaceSucceeded(discHeadID, baseNow.Add(time.Millisecond))
+	w.metricManagedFrameEnd()
+	for range feedbackOutOfOrderFrames {
+		sid := nextPresentationSubmitID()
+		w.metricManagedFrameBegin(baseNow, 0)
+		_ = w.metricFrameBegin(false)
+		w.metricFrameCommit(true)
+		w.metricFrameHandoff()
+		w.metricSurfaceSucceeded(sid, baseNow.Add(time.Millisecond))
+		w.metricPresentationFeedback(platform.PresentationFeedback{
+			FrameID:   sid,
+			Discarded: true,
+		})
+		w.metricManagedFrameEnd()
+	}
+	if w.metrics.stagedCount != 3 {
+		t.Fatalf("discarded early feedbacks wrongly unblocked head: stagedCount=%d, want 3", w.metrics.stagedCount)
+	}
+	if !w.timers.hasInternalTimer(internalTimerMetricsFeedback, metricsFeedbackTimerKey) {
+		t.Fatal("feedback timer should remain armed when newer early feedbacks are discarded")
+	}
+	w.metricPresentationFeedback(platform.PresentationFeedback{
+		FrameID:     discHeadID,
+		PresentedAt: baseNow.Add(8 * time.Millisecond),
+	})
+	discDrain := rec.Drain()
+	if len(discDrain) != 3 || discDrain[0].NoFeedback || !discDrain[1].NoFeedback || !discDrain[2].NoFeedback {
+		t.Fatalf("drain after head feedback mismatch: %+v", discDrain)
 	}
 
 	// Ensure context.Background() trace task handoff path is covered when task != nil.

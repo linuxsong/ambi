@@ -88,8 +88,16 @@ func idleProbeUnregisterApp(a *App) {
 
 func idleProbeActiveApp() *App {
 	idleProbeAppsMu.Lock()
-	defer idleProbeAppsMu.Unlock()
-	for _, a := range slices.Backward(idleProbeApps) {
+	var stackBuf [8]*App
+	var candidates []*App
+	if len(idleProbeApps) <= len(stackBuf) {
+		candidates = stackBuf[:len(idleProbeApps)]
+		copy(candidates, idleProbeApps)
+	} else {
+		candidates = slices.Clone(idleProbeApps)
+	}
+	idleProbeAppsMu.Unlock()
+	for _, a := range slices.Backward(candidates) {
 		if a == nil || !a.isAlive() {
 			continue
 		}

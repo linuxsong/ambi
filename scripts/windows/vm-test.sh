@@ -571,10 +571,18 @@ build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
-	local require_e2e=0 pkg_arg
+	local require_e2e=0 pkg_arg norm_arg
+	module=$(go list -m 2>/dev/null || awk '/^module[[:space:]]+/ {print $2; exit}' go.mod 2>/dev/null || echo "github.com/linuxsong/ambi")
 	for pkg_arg in "$@"; do
-		case "$pkg_arg" in
-		./... | ... | ./e2e | ./e2e/ | ./e2e/... | e2e | e2e/ | e2e/...)
+		norm_arg=$pkg_arg
+		while [[ $norm_arg == ./* ]]; do
+			norm_arg=${norm_arg#./}
+		done
+		while [[ $norm_arg == */ ]]; do
+			norm_arg=${norm_arg%/}
+		done
+		case "$norm_arg" in
+		... | all | e2e | e2e/... | "$module/..." | "$module/e2e" | "$module/e2e/..." | github.com/linuxsong/ambi/... | github.com/linuxsong/ambi/e2e | github.com/linuxsong/ambi/e2e/...)
 			require_e2e=1
 			;;
 		esac
@@ -585,10 +593,13 @@ build_job() {
 	fi
 	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
-	module=$(go list -m)
 	local has_e2e=0
 	if grep -q "^$module/e2e	" <<<"$list"; then
 		has_e2e=1
+	fi
+	if ((has_e2e)); then
+		[[ -d e2e && -f e2e/hello_window_test.go && -f e2e/idle_window_test.go ]] ||
+			die "missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)"
 	fi
 	if ((require_e2e)); then
 		((has_e2e == 1)) || die "e2e package missing from target list $*"

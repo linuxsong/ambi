@@ -666,6 +666,7 @@ func (p *profileSession) stop() error {
 		// Step 3: under mu, flush CSV writers, mark closed, and close handles.
 		p.mu.Lock()
 		frames := p.frameCount
+		traces, tracesSkipped := p.traces, p.tracesSkipped
 		p.flushLocked()
 		p.closed = true
 		p.frames, p.views, p.images = nil, nil, nil
@@ -682,7 +683,7 @@ func (p *profileSession) stop() error {
 		}
 		end := time.Now()
 		info := fmt.Sprintf("end=%s\nduration=%s\nframes=%d\nslow_traces=%d\nslow_skipped=%d\n",
-			end.Format(time.RFC3339Nano), end.Sub(p.start), frames, p.traces, p.tracesSkipped)
+			end.Format(time.RFC3339Nano), end.Sub(p.start), frames, traces, tracesSkipped)
 		if p.refreshMin > 0 {
 			info += fmt.Sprintf("refresh_interval_ms=%.3f\nrefresh_interval_max_ms=%.3f\n",
 				float64(p.refreshMin)/1e6, float64(p.refreshMax)/1e6)

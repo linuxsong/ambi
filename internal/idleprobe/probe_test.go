@@ -58,6 +58,7 @@ func TestProbeCountersSnapshotAndDiff(t *testing.T) {
 	RecordExternal(ExtEventAccessibility)
 	RecordExternal(ExtEventAccessibility)
 	RecordExternal(ExternalEventMask(1 << 40)) // out-of-range mask ignored
+	RecordExternal(ExtEventPointer | ExtEventKey | ExtEventAccessibility | ExternalEventMask(1<<60))
 	RecordError(nil)
 	RecordError(errors.New("boom"))
 
@@ -65,14 +66,20 @@ func TestProbeCountersSnapshotAndDiff(t *testing.T) {
 	d := Diff(start, end)
 	if d.PlatformFrameCallbacks != 1 || d.FrameRequests != 1 || d.TimerWakeups != 1 ||
 		d.PostWakeups != 1 || d.ProduceFrames != 1 || d.WSIPresents != 1 ||
-		d.ExternalEvents != 3 || d.RuntimeErrors != 1 {
+		d.ExternalEvents != 6 || d.RuntimeErrors != 1 {
 		t.Fatalf("unexpected delta: %+v", d)
 	}
-	if d.ExternalEventMask != uint64(ExtEventPointer|ExtEventAccessibility) {
-		t.Fatalf("ExternalEventMask = %#x, want %#x", d.ExternalEventMask, uint64(ExtEventPointer|ExtEventAccessibility))
+	wantExtMask := uint64(ExtEventPointer | ExtEventKey | ExtEventAccessibility)
+	if d.ExternalEventMask != wantExtMask {
+		t.Fatalf("ExternalEventMask = %#x, want %#x", d.ExternalEventMask, wantExtMask)
 	}
-	if d.ExternalEventNames != "pointer,accessibility" {
-		t.Fatalf("ExternalEventNames = %q, want %q", d.ExternalEventNames, "pointer,accessibility")
+	if d.ExternalEventNames != "pointer,key,accessibility" {
+		t.Fatalf("ExternalEventNames = %q, want %q", d.ExternalEventNames, "pointer,key,accessibility")
+	}
+	if end.ExternalEventKinds[0]-start.ExternalEventKinds[0] != 2 ||
+		end.ExternalEventKinds[1]-start.ExternalEventKinds[1] != 1 ||
+		end.ExternalEventKinds[7]-start.ExternalEventKinds[7] != 3 {
+		t.Fatalf("ExternalEventKinds counts = %v, want pointer=2 key=1 accessibility=3", end.ExternalEventKinds)
 	}
 	if d.NoActivity() {
 		t.Fatal("expected NoActivity() == false when counters incremented")

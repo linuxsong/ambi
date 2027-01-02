@@ -166,7 +166,6 @@ type stagedFrameMetric struct {
 	hasFeedback       bool
 	feedbackDiscarded bool
 	submitID          uint64
-	feedbackAt        time.Time
 	presentReturned   time.Time
 	feedbackQueuedAt  time.Time
 	frame             frameMetrics
@@ -607,7 +606,7 @@ func (w *Window) finishActiveFrame(saved savedActiveFrame, managed bool) {
 			}
 			return
 		}
-		if w.closed && s.recorder != nil {
+		if w.canFinalizeClosedMetrics() && s.recorder != nil {
 			w.finalizeClosedMetrics()
 		}
 		return
@@ -661,7 +660,7 @@ func (w *Window) finishActiveFrame(saved savedActiveFrame, managed bool) {
 		}
 		return
 	}
-	if w.closed {
+	if w.canFinalizeClosedMetrics() {
 		w.finalizeClosedMetrics()
 	}
 }
@@ -670,8 +669,11 @@ func (w *Window) emitOrStageActiveFrame(m *frameMetrics) {
 	s := &w.metrics
 	wid := w.metricWindowID()
 	awaitingFeedback := !m.DiscreteFlush && w.expectsPresentationFeedback() && s.cur.inlinePresented && s.cur.inlineSubmit.submitID != 0
+	var hasFeedback, feedbackDiscarded bool
 	if awaitingFeedback {
 		if fb, ok := s.takeEarlyFeedback(s.cur.inlineReceipt.submitID); ok {
+			hasFeedback = true
+			feedbackDiscarded = fb.Discarded || fb.PresentedAt.IsZero()
 			applyFeedbackToFrame(m, s.cur.inlineSignal, s.cur.inlineReceipt.presentReturned, fb)
 			awaitingFeedback = false
 		}
@@ -689,15 +691,17 @@ func (w *Window) emitOrStageActiveFrame(m *frameMetrics) {
 	}
 	now := w.nowForMetrics()
 	entry := stagedFrameMetric{
-		used:             true,
-		ready:            true,
-		awaitingFeedback: awaitingFeedback,
-		submitID:         s.cur.inlineReceipt.submitID,
-		presentReturned:  s.cur.inlineReceipt.presentReturned,
-		frame:            *m,
-		started:          s.cur.rawStarted,
-		signal:           s.cur.inlineSignal,
-		task:             s.cur.task,
+		used:              true,
+		ready:             true,
+		awaitingFeedback:  awaitingFeedback,
+		hasFeedback:       hasFeedback,
+		feedbackDiscarded: feedbackDiscarded,
+		submitID:          s.cur.inlineReceipt.submitID,
+		presentReturned:   s.cur.inlineReceipt.presentReturned,
+		frame:             *m,
+		started:           s.cur.rawStarted,
+		signal:            s.cur.inlineSignal,
+		task:              s.cur.task,
 	}
 	if awaitingFeedback {
 		entry.feedbackQueuedAt = now
@@ -789,7 +793,6 @@ func applyFeedbackToFrame(m *frameMetrics, signal, presentReturned time.Time, fb
 		m.Input.present(time.Time{})
 		return
 	}
-	m.Input.present(fb.PresentedAt)
 	if !signal.IsZero() {
 		if g := fb.PresentedAt.Sub(signal); g >= 0 {
 			m.GlassLatency = g
@@ -804,7 +807,10 @@ func applyFeedbackToFrame(m *frameMetrics, signal, presentReturned time.Time, fb
 	}
 	if !m.HasQueueLatency && !m.HasGlassLatency {
 		m.NoFeedback = true
+		m.Input.present(time.Time{})
+		return
 	}
+	m.Input.present(fb.PresentedAt)
 }
 
 func (s *metricsState) pushEarlyFeedback(fb platform.PresentationFeedback) {
@@ -948,7 +954,6 @@ func (w *Window) metricPresentationFeedback(fb platform.PresentationFeedback) {
 	}
 	if e := s.findStagedByFeedbackID(fb.FrameID); e != nil {
 		e.hasFeedback = true
-		e.feedbackAt = fb.PresentedAt
 		e.feedbackDiscarded = fb.Discarded || fb.PresentedAt.IsZero()
 		applyFeedbackToFrame(&e.frame, e.signal, e.presentReturned, fb)
 		e.awaitingFeedback = false
@@ -1035,6 +1040,11 @@ func (w *Window) flushProfileRecorder() {
 	}
 }
 
+func (w *Window) canFinalizeClosedMetrics() bool {
+	s := &w.metrics
+	return w.closed && s.cur.active == nil && s.input.activeDepth == 0
+}
+
 func (w *Window) finalizeClosedMetrics() {
 	s := &w.metrics
 	s.clearEarlyFeedback()
@@ -1077,7 +1087,7 @@ func (w *Window) metricFlushPending() {
 		return
 	}
 	w.flushStagedForCloseOrDetach()
-	if s.cur.active == nil {
+	if w.canFinalizeClosedMetrics() {
 		w.finalizeClosedMetrics()
 	}
 }

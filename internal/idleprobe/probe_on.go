@@ -105,13 +105,15 @@ func RecordPostWakeup()            { recordCounter(&state.postWakeups) }
 func RecordProduceFrame()          { recordCounter(&state.produceFrames) }
 func RecordWSIPresent()            { recordCounter(&state.wsiPresents) }
 
-// RecordExternal counts an OS/platform-delivered external event identified by mask.
+// RecordExternal counts OS/platform-delivered external events for every set bit in mask.
 func RecordExternal(mask ExternalEventMask) {
 	if !state.active.Load() || mask == 0 {
 		return
 	}
-	if i := bits.TrailingZeros64(uint64(mask)); i < len(state.externalEvents) {
-		state.externalEvents[i].Add(1)
+	for m := uint64(mask); m != 0; m &= m - 1 {
+		if i := bits.TrailingZeros64(m); i < len(state.externalEvents) {
+			state.externalEvents[i].Add(1)
+		}
 	}
 }
 

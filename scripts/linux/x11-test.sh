@@ -110,13 +110,31 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
   pkgs_include_e2e=0
   if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+    x11_module=""
+    if [[ -f go.mod ]]; then
+      x11_module=$(awk '/^module[[:space:]]+/ {print $2; exit}' go.mod)
+    fi
+    x11_module=${x11_module:-github.com/linuxsong/ambi}
     for pkg_tok in $AMBI_X11_PKGS; do
-      case "$pkg_tok" in
-        ./e2e|./e2e/|./e2e/...|e2e|e2e/|e2e/...)
+      norm_tok=$pkg_tok
+      while [[ $norm_tok == ./* ]]; do
+        norm_tok=${norm_tok#./}
+      done
+      while [[ $norm_tok == */ ]]; do
+        norm_tok=${norm_tok%/}
+      done
+      case "$norm_tok" in
+        ...|all|e2e|e2e/...|"$x11_module/..."|"$x11_module/e2e"|"$x11_module/e2e/..."|github.com/linuxsong/ambi/...|github.com/linuxsong/ambi/e2e|github.com/linuxsong/ambi/e2e/...)
           pkgs_include_e2e=1
           ;;
       esac
     done
+    if ((!pkgs_include_e2e)) && [[ -f go.mod ]]; then
+      # shellcheck disable=SC2086
+      if go list ${tags[@]+"${tags[@]}"} -- $AMBI_X11_PKGS 2>/dev/null | grep -qx "$x11_module/e2e"; then
+        pkgs_include_e2e=1
+      fi
+    fi
   fi
   if ((pkgs_include_e2e)); then
     if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then

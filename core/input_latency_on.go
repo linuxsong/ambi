@@ -143,6 +143,7 @@ func (in inputSample) toPendingMetric() pendingInputMetric {
 type savedInputState struct {
 	prev              inputSample
 	prevInvalidations uint64
+	entered           bool
 }
 
 const maxSuspendedPreflushSlots = 4
@@ -165,6 +166,7 @@ type inputMetricsState struct {
 	suspended     [maxSuspendedPreflushSlots]suspendedInputSlot
 	suspendedLen  uint8
 	suspendEpoch  uint32
+	activeDepth   uint16
 }
 
 func (h *realWindowHandler) NoteInputTime(t time.Time) {
@@ -223,9 +225,11 @@ func (w *Window) beginInput(kind pendingInputKind, discrete bool, at time.Time) 
 		return savedInputState{}
 	}
 	s := &w.metrics
+	s.input.activeDepth++
 	saved := savedInputState{
 		prev:              s.input.cur,
 		prevInvalidations: s.input.invalidations,
+		entered:           true,
 	}
 	if s.recorder == nil {
 		s.input.cur = inputSample{}
@@ -262,6 +266,9 @@ func (w *Window) metricInputEnd(saved savedInputState, completed bool) {
 	if !completed && !saved.prev.active {
 		s.input.noted = time.Time{}
 	}
+	if saved.entered && s.input.activeDepth > 0 {
+		s.input.activeDepth--
+	}
 	in := s.input.cur
 	s.input.cur = saved.prev
 	if s.input.cur.active {
@@ -269,6 +276,9 @@ func (w *Window) metricInputEnd(saved savedInputState, completed bool) {
 	}
 	if s.recorder != nil && in.active && !in.folded && !in.queued && s.input.invalidations != in.mark {
 		s.pending.Input.add(&in)
+	}
+	if w.canFinalizeClosedMetrics() {
+		w.finalizeClosedMetrics()
 	}
 }
 
@@ -308,9 +318,11 @@ func (w *Window) metricResumeQueuedInput(kind pendingInputKind, m pendingInputMe
 		return savedInputState{}
 	}
 	s := &w.metrics
+	s.input.activeDepth++
 	saved := savedInputState{
 		prev:              s.input.cur,
 		prevInvalidations: s.input.invalidations,
+		entered:           true,
 	}
 	if !m.valid || s.recorder == nil {
 		s.input.cur = inputSample{}

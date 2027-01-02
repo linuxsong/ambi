@@ -16,8 +16,10 @@ func TestPopoverDismissOnDisabled(t *testing.T) {
 		ancDisabled := core.NewState(false)
 		optInOpen := core.NewState(true)
 		defaultOpen := core.NewState(true)
+		explicitFalseOpen := core.NewState(true)
 		optInDismissed := 0
 		defaultDismissed := 0
+		explicitFalseDismissed := 0
 
 		h := dev.NewHeadless(
 			core.Func(func(cx *core.Cx) core.Element {
@@ -33,16 +35,28 @@ func TestPopoverDismissOnDisabled(t *testing.T) {
 						}).
 						Content(core.Text("Opt-in")).
 						Element(),
+					// Omit DismissOnDisabled to lock the default constructor value (false).
 					widgets.Popover().
 						Open(defaultOpen.Get(cx)).
 						ID("pop-default").
 						Position(core.Point{X: 160, Y: 40}).
-						DismissOnDisabled(false).
 						OnDismiss(func(*core.Cx) {
 							defaultDismissed++
 							defaultOpen.Set(false)
 						}).
 						Content(core.Text("Default")).
+						Element(),
+					widgets.Popover().
+						Open(explicitFalseOpen.Get(cx)).
+						ID("pop-explicit-false").
+						Position(core.Point{X: 160, Y: 120}).
+						DismissOnDisabled(true).
+						DismissOnDisabled(false).
+						OnDismiss(func(*core.Cx) {
+							explicitFalseDismissed++
+							explicitFalseOpen.Set(false)
+						}).
+						Content(core.Text("ExplicitFalse")).
 						Element(),
 					widgets.Popover().
 						ID("pop-clamped").
@@ -58,7 +72,7 @@ func TestPopoverDismissOnDisabled(t *testing.T) {
 		)
 		defer h.Close()
 
-		for _, id := range []string{"pop-optin", "pop-default", "pop-clamped"} {
+		for _, id := range []string{"pop-optin", "pop-default", "pop-explicit-false", "pop-clamped"} {
 			if _, ok := h.SemanticTree().Find(id); !ok {
 				t.Fatalf("expected %s mounted initially", id)
 			}
@@ -74,10 +88,16 @@ func TestPopoverDismissOnDisabled(t *testing.T) {
 			t.Fatalf("optInDismissed = %d, want 1", optInDismissed)
 		}
 		if _, ok := h.SemanticTree().Find("pop-default"); !ok {
-			t.Fatal("Popover with default DismissOnDisabled(false) must stay mounted")
+			t.Fatal("Popover with default DismissOnDisabled must stay mounted")
 		}
 		if defaultDismissed != 0 {
 			t.Fatalf("defaultDismissed = %d, want 0", defaultDismissed)
+		}
+		if _, ok := h.SemanticTree().Find("pop-explicit-false"); !ok {
+			t.Fatal("Popover with explicit DismissOnDisabled(false) must stay mounted")
+		}
+		if explicitFalseDismissed != 0 {
+			t.Fatalf("explicitFalseDismissed = %d, want 0", explicitFalseDismissed)
 		}
 		if _, ok := h.SemanticTree().Find("pop-clamped"); !ok {
 			t.Fatal("Popover with OnDismiss(nil) must clamp DismissOnDisabled and stay mounted")

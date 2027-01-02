@@ -780,3 +780,306 @@ func TestOverlayDismissOnDisabledFocusRestoreSkipsDisabledTrigger(t *testing.T) 
 		}
 	})
 }
+
+func TestOverlayNestedCollectMergesIntermediateNodeFlags(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ordinary_ancestor_hidden_merges_and_dismisses_nested_child", func(t *testing.T) {
+		t.Parallel()
+		// Part A: end-to-end ordinary ancestor container Hidden(true) closes nested child overlay.
+		ancHidden := NewState(false)
+		var e2eOrder []string
+		hcE2E := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					Overlay(OverlaySpec{
+						Position:        &Point{X: 10, Y: 10},
+						DismissOnHidden: true,
+						OnDismiss:       func(*Cx) { e2eOrder = append(e2eOrder, "parent") },
+						Content: func(*Cx) Element {
+							return Div(
+								Overlay(OverlaySpec{
+									Position:        &Point{X: 40, Y: 40},
+									DismissOnHidden: true,
+									OnDismiss:       func(*Cx) { e2eOrder = append(e2eOrder, "child") },
+									Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+								}),
+							).Style(NewStyle().Width(80).Height(50).Build())
+						},
+					}),
+				).Style(NewStyle().Width(90).Height(60).Build()),
+			).Style(NewStyle().Width(100).Height(70).Hidden(ancHidden.Get(cx)).Build())
+		}))
+		defer hcE2E.Close()
+
+		ancHidden.Set(true)
+		hcE2E.Settle()
+		if !slices.Equal(e2eOrder, []string{"child", "parent"}) {
+			t.Fatalf("ordinary ancestor hidden order = %v, want [child parent]", e2eOrder)
+		}
+		if err := hcE2E.VerifyIncremental(); err != nil {
+			t.Fatalf("hcE2E VerifyIncremental: %v", err)
+		}
+
+		// Part B: intermediate non-overlay node carries flagHidden while parent deactivates
+		// only due to flagDisabled (byHidden=false). Merging n.flags&flagHidden must dismiss
+		// the nested DismissOnHidden-only child before parent.
+		parentDisabled := NewState(false)
+		midRef := NewRef()
+		var order []string
+		hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Div(
+				Overlay(OverlaySpec{
+					Position:          &Point{X: 10, Y: 10},
+					DismissOnDisabled: true,
+					OnDismiss:         func(*Cx) { order = append(order, "parent") },
+					Content: func(*Cx) Element {
+						return Div(
+							Overlay(OverlaySpec{
+								Position:        &Point{X: 40, Y: 40},
+								DismissOnHidden: true,
+								OnDismiss:       func(*Cx) { order = append(order, "child") },
+								Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+							}),
+						).Ref(midRef).Style(NewStyle().Width(80).Height(50).Build())
+					},
+				}),
+			).Disabled(parentDisabled.Get(cx)).Style(NewStyle().Width(100).Height(60).Build())
+		}))
+		defer hc.Close()
+
+		midNode := hc.win.pipeline.tree.arena.resolve(midRef.NodeID())
+		if midNode == nil {
+			t.Fatal("intermediate container node not found")
+		}
+		midNode.flags |= flagHidden
+		parentDisabled.Set(true)
+		hc.Settle()
+
+		if !slices.Equal(order, []string{"child", "parent"}) {
+			t.Fatalf("intermediate flagHidden merge order = %v, want [child parent]", order)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("ordinary_ancestor_disabled_merges_and_respects_opt_in", func(t *testing.T) {
+		t.Parallel()
+		// Part A: end-to-end ordinary ancestor container Disabled(true) closes opt-in child
+		// overlay while keeping DismissOnDisabled=false sibling open.
+		ancDisabled := NewState(false)
+		optInHits, optOutHits := 0, 0
+		hcE2E := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Div(
+				Div(
+					Overlay(OverlaySpec{
+						Position:          &Point{X: 10, Y: 10},
+						DismissOnDisabled: true,
+						OnDismiss:         func(*Cx) { optInHits++ },
+						Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+					Overlay(OverlaySpec{
+						Position:          &Point{X: 60, Y: 10},
+						DismissOnDisabled: false,
+						OnDismiss:         func(*Cx) { optOutHits++ },
+						Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+					}),
+				).Style(NewStyle().Width(100).Height(50).Build()),
+			).Disabled(ancDisabled.Get(cx)).Style(NewStyle().Width(120).Height(60).Build())
+		}))
+		defer hcE2E.Close()
+
+		ancDisabled.Set(true)
+		hcE2E.Settle()
+		if optInHits != 1 || optOutHits != 0 || len(hcE2E.win.pipeline.tree.overlays) != 1 {
+			t.Fatalf("ordinary ancestor disabled mismatch: optIn=%d optOut=%d active=%d, want 1/0/1",
+				optInHits, optOutHits, len(hcE2E.win.pipeline.tree.overlays))
+		}
+		if err := hcE2E.VerifyIncremental(); err != nil {
+			t.Fatalf("hcE2E VerifyIncremental: %v", err)
+		}
+
+		// Part B: intermediate non-overlay node carries flagDisabled while parent deactivates
+		// only due to flagHidden (byDisabled=false). Merging n.flags&flagDisabled must dismiss
+		// the opt-in child while leaving the DismissOnDisabled=false sibling untouched.
+		parentHidden := NewState(false)
+		midRef := NewRef()
+		var order []string
+		optOutNestedHits := 0
+		hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Div(
+				Overlay(OverlaySpec{
+					Position:        &Point{X: 10, Y: 10},
+					DismissOnHidden: true,
+					OnDismiss:       func(*Cx) { order = append(order, "parent") },
+					Content: func(*Cx) Element {
+						return Div(
+							Overlay(OverlaySpec{
+								Position:          &Point{X: 40, Y: 40},
+								DismissOnDisabled: true,
+								OnDismiss:         func(*Cx) { order = append(order, "child-optin") },
+								Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+							}),
+							Overlay(OverlaySpec{
+								Position:          &Point{X: 80, Y: 40},
+								DismissOnDisabled: false,
+								OnDismiss:         func(*Cx) { optOutNestedHits++ },
+								Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+							}),
+						).Ref(midRef).Style(NewStyle().Width(120).Height(60).Build())
+					},
+				}),
+			).Style(NewStyle().Width(140).Height(80).Hidden(parentHidden.Get(cx)).Build())
+		}))
+		defer hc.Close()
+
+		midNode := hc.win.pipeline.tree.arena.resolve(midRef.NodeID())
+		if midNode == nil {
+			t.Fatal("intermediate container node not found")
+		}
+		midNode.flags |= flagDisabled
+		parentHidden.Set(true)
+		hc.Settle()
+
+		if !slices.Equal(order, []string{"child-optin", "parent"}) || optOutNestedHits != 0 {
+			t.Fatalf("intermediate flagDisabled merge mismatch: order=%v optOut=%d, want [child-optin parent] / 0",
+				order, optOutNestedHits)
+		}
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental: %v", err)
+		}
+	})
+
+	t.Run("modal_subtree_intermediate_container_disabled_and_hidden_dismiss_nested_children", func(t *testing.T) {
+		t.Parallel()
+		// Part A: end-to-end intermediate container inside an active Modal sets Disabled(true)
+		// or Hidden(true), dismissing nested child overlays according to their opt-in flags.
+		midDisabled := NewState(false)
+		midHidden := NewState(false)
+		disHits, hidHits, optOutHits := 0, 0, 0
+		hcE2E := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+			return Overlay(OverlaySpec{
+				Position: &Point{X: 10, Y: 10},
+				Modal:    true,
+				Content: func(ocx *Cx) Element {
+					return Div(
+						Overlay(OverlaySpec{
+							Position:          &Point{X: 30, Y: 30},
+							DismissOnDisabled: true,
+							OnDismiss:         func(*Cx) { disHits++ },
+							Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+						Overlay(OverlaySpec{
+							Position:        &Point{X: 70, Y: 30},
+							DismissOnHidden: true,
+							OnDismiss:       func(*Cx) { hidHits++ },
+							Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+						Overlay(OverlaySpec{
+							Position:          &Point{X: 110, Y: 30},
+							DismissOnDisabled: false,
+							OnDismiss:         func(*Cx) { optOutHits++ },
+							Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(30).Height(20).Build()) },
+						}),
+					).Disabled(midDisabled.Get(ocx)).Style(NewStyle().Width(160).Height(80).Hidden(midHidden.Get(ocx)).Build())
+				},
+			})
+		}))
+		defer hcE2E.Close()
+
+		midDisabled.Set(true)
+		hcE2E.Settle()
+		if disHits != 1 || hidHits != 0 || optOutHits != 0 {
+			t.Fatalf("modal inner disabled hits: dis=%d hid=%d optOut=%d, want 1/0/0", disHits, hidHits, optOutHits)
+		}
+		if err := hcE2E.VerifyIncremental(); err != nil {
+			t.Fatalf("hcE2E VerifyIncremental after midDisabled: %v", err)
+		}
+
+		midDisabled.Set(false)
+		hcE2E.Settle()
+		midHidden.Set(true)
+		hcE2E.Settle()
+		if disHits != 1 || hidHits != 1 || optOutHits != 0 {
+			t.Fatalf("modal inner hidden hits: dis=%d hid=%d optOut=%d, want 1/1/0", disHits, hidHits, optOutHits)
+		}
+		if err := hcE2E.VerifyIncremental(); err != nil {
+			t.Fatalf("hcE2E VerifyIncremental after midHidden: %v", err)
+		}
+
+		// Part B: nested Modal barrier clears outer byDisabled=true to false, then an
+		// intermediate container inside the Modal carries its own flagDisabled or flagHidden
+		// during parent deactivation. collectNestedHiddenDismissals must re-enable
+		// nextDisabled / nextHidden from the modal-interior node flags.
+		for _, tc := range []struct {
+			name      string
+			flag      nodeFlags
+			wantOrder []string
+		}{
+			{name: "modal_inner_flagDisabled", flag: flagDisabled, wantOrder: []string{"gc-disabled", "parent"}},
+			{name: "modal_inner_flagHidden", flag: flagHidden, wantOrder: []string{"gc-hidden", "parent"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				parentDisabled := NewState(false)
+				modalMidRef := NewRef()
+				var order []string
+				hc := newCorePre2BHeadless(t, nil, Func(func(cx *Cx) Element {
+					return Div(
+						Overlay(OverlaySpec{
+							Position:          &Point{X: 10, Y: 10},
+							DismissOnDisabled: true,
+							OnDismiss:         func(*Cx) { order = append(order, "parent") },
+							Content: func(*Cx) Element {
+								return Div(
+									Overlay(OverlaySpec{
+										Position:        &Point{X: 30, Y: 30},
+										Modal:           true,
+										DismissOnHidden: true,
+										OnDismiss:       func(*Cx) { order = append(order, "modal") },
+										Content: func(*Cx) Element {
+											return Div(
+												Overlay(OverlaySpec{
+													Position:          &Point{X: 50, Y: 50},
+													DismissOnDisabled: true,
+													OnDismiss:         func(*Cx) { order = append(order, "gc-disabled") },
+													Content:           func(*Cx) Element { return Div().Style(NewStyle().Width(24).Height(18).Build()) },
+												}),
+												Overlay(OverlaySpec{
+													Position:        &Point{X: 90, Y: 50},
+													DismissOnHidden: true,
+													OnDismiss:       func(*Cx) { order = append(order, "gc-hidden") },
+													Content:         func(*Cx) Element { return Div().Style(NewStyle().Width(24).Height(18).Build()) },
+												}),
+											).Ref(modalMidRef).Style(NewStyle().Width(140).Height(70).Build())
+										},
+									}),
+								).Style(NewStyle().Width(160).Height(90).Build())
+							},
+						}),
+					).Disabled(parentDisabled.Get(cx)).Style(NewStyle().Width(180).Height(100).Build())
+				}))
+				defer hc.Close()
+
+				if len(hc.win.pipeline.tree.overlays) != 4 {
+					t.Fatalf("initial active overlays = %d, want 4", len(hc.win.pipeline.tree.overlays))
+				}
+				modalMidNode := hc.win.pipeline.tree.arena.resolve(modalMidRef.NodeID())
+				if modalMidNode == nil {
+					t.Fatal("modal intermediate container node not found")
+				}
+				modalMidNode.flags |= tc.flag
+				parentDisabled.Set(true)
+				hc.Settle()
+
+				if !slices.Equal(order, tc.wantOrder) {
+					t.Fatalf("%s order = %v, want %v", tc.name, order, tc.wantOrder)
+				}
+				if err := hc.VerifyIncremental(); err != nil {
+					t.Fatalf("%s VerifyIncremental: %v", tc.name, err)
+				}
+			})
+		}
+	})
+}

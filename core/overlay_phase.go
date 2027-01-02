@@ -3313,7 +3313,9 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 			continue
 		}
 		if !n.isOverlayHost() {
-			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, byDisabled)
+			nextHidden := byHidden || n.flags&flagHidden != 0
+			nextDisabled := byDisabled || n.flags&flagDisabled != 0
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, nextHidden, nextDisabled)
 			continue
 		}
 		childOv := n.overlayCold()
@@ -3323,14 +3325,15 @@ func (p *framePipeline) collectNestedHiddenDismissals(ownerOv *overlayCold, node
 		if childOv.spec.content == nil {
 			continue
 		}
-		childByDisabled := byDisabled && !childOv.spec.modal
+		childHidden := byHidden || n.flags&flagHidden != 0
+		childByDisabled := (byDisabled && !childOv.spec.modal) || n.flags&flagDisabled != 0
 		if childOv.state != overlayActive {
 			p.transferInactiveChildHiddenDismissals(ownerOv, childOv, tx)
-			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, childByDisabled)
+			p.collectNestedHiddenDismissals(ownerOv, n.children, tx, childHidden, childByDisabled)
 			continue
 		}
-		p.collectNestedHiddenDismissals(ownerOv, n.children, tx, byHidden, childByDisabled)
-		shouldDismiss := (byHidden && childOv.spec.dismissOnHidden) ||
+		p.collectNestedHiddenDismissals(ownerOv, n.children, tx, childHidden, childByDisabled)
+		shouldDismiss := (childHidden && childOv.spec.dismissOnHidden) ||
 			(childByDisabled && childOv.spec.dismissOnDisabled)
 		if childOv.hiddenDismiss == hiddenDismissIdle &&
 			shouldDismiss &&

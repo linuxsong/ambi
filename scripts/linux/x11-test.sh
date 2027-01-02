@@ -218,7 +218,7 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
     fi
   fi
   extra_pass1_args=()
-  if ((pkgs_include_e2e)) && [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
+  if ((pkgs_include_e2e)); then
     extra_pass1_args=(-v)
   fi
   pass1_log="$work/x11-pass1.log"

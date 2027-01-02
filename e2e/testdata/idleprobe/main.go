@@ -240,13 +240,14 @@ func measure(
 		return exitedEarlyReport(cfg, *runErrPtr, getStartupErr())
 	case <-time.After(time.Until(settleDeadline)):
 		doneHook := startupCleanupDone
+		quitFn := quitAppFn
 		go func() {
 			if doneHook != nil {
 				defer doneHook()
 			}
 			select {
 			case lateApp := <-appReady:
-				quitAppFn(lateApp, runDone)
+				quitFn(lateApp, runDone)
 			case <-runDone:
 			}
 		}()

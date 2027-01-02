@@ -1176,7 +1176,22 @@ if [[ $1 == list ]]; then
   exit 0
 fi
 if [[ -n ${MOCK_PASS1_OUT:-} ]]; then
-  printf '%s' "$MOCK_PASS1_OUT"
+  verbose=0
+  for a in "$@"; do
+    case "$a" in
+      -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
+        verbose=1
+        ;;
+      -v=false|--v=false|-test.v=false|--test.v=false)
+        verbose=0
+        ;;
+    esac
+  done
+  if ((verbose)); then
+    printf '%s' "$MOCK_PASS1_OUT"
+  else
+    grep -Ev '^[[:space:]]*(=== RUN|--- (PASS|SKIP):)' <<<"$MOCK_PASS1_OUT" || true
+  fi
   exit 0
 fi
 case "$*" in
@@ -1392,19 +1407,28 @@ esac
 			wantRC:   1,
 		},
 		{
-			name:     "pkgs_e2e_allow_filtered_opt_in_allows_hello_only",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-run=^TestHelloInWindow$"},
-			extraEnv: []string{"AMBI_ALLOW_FILTERED_E2E=1"},
-			pass1Out: helloPass,
-			wantRC:   0,
+			name:      "pkgs_e2e_allow_filtered_opt_in_allows_hello_only",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestHelloInWindow$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  helloPass,
+			wantRC:    0,
+			wantGoSub: "-v -run=^TestHelloInWindow$ ./e2e",
 		},
 		{
-			name:     "pkgs_e2e_allow_filtered_opt_in_still_rejects_skip",
+			name:      "pkgs_e2e_allow_filtered_opt_in_still_rejects_skip",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestHelloInWindow$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\nPASS\n",
+			wantRC:    1,
+			wantGoSub: "-v -run=^TestHelloInWindow$ ./e2e",
+		},
+		{
+			name:     "pkgs_e2e_allow_filtered_opt_in_verbose_false_suppresses_pass_but_fails_when_unfiltered",
 			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-run=^TestHelloInWindow$"},
-			extraEnv: []string{"AMBI_ALLOW_FILTERED_E2E=1"},
-			pass1Out: "    --- SKIP: TestHelloInWindow/agent (0.00s)\nPASS\n",
+			args:     []string{"-v=false"},
+			pass1Out: helloPass + idlePass,
 			wantRC:   1,
 		},
 		{

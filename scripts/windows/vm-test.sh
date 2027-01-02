@@ -1083,38 +1083,40 @@ run_job() {
 	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
 		die "forbidden SKIP detected in required suite (log: $run_log)"
 	fi
-	if [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
-		local req_sub
-		if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
-			die "required tests did not run (log: $run_log)"
-		fi
+	if grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
 		if grep -qE '^[[:space:]]*--- SKIP: TestHelloInWindow(/|[[:space:]]|\(|$)' "$result"; then
 			die "TestHelloInWindow skipped in Windows VM (log: $run_log)"
 		fi
-		for req_sub in agent default-cold-start; do
-			grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
-				die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
-		done
-		[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go (log: $run_log)"
 		if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
 			die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
 		fi
-		grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$result" ||
-			die "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM (log: $run_log)"
-		for req_sub in inline inline-redraw-control inline-alloc-control; do
-			grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
-				die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
-		done
-		if [[ -f e2e/on_next_frame_test.go ]]; then
-			if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
-				die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
+		if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
+			die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
+		fi
+		if [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
+			local req_sub
+			if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+				die "required tests did not run (log: $run_log)"
 			fi
-			grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
-				die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
+			for req_sub in agent default-cold-start; do
+				grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
+					die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
+			done
+			[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go (log: $run_log)"
+			grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$result" ||
+				die "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM (log: $run_log)"
+			for req_sub in inline inline-redraw-control inline-alloc-control; do
+				grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
+					die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
+			done
+			if [[ -f e2e/on_next_frame_test.go ]]; then
+				grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
+					die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
+			fi
 		fi
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $run_log)"
-	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
 		die "required tests did not run (log: $run_log)"
 	fi
 	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then

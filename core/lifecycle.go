@@ -208,6 +208,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	if runErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); runErr != nil {
 		return runErr
 	}
+	st.flushPendingBoundaryErrors()
 	if trackPhase {
 		for _, n := range st.pendingMount {
 			if n != nil && n.flags&flagDead == 0 && n.id != 0 {

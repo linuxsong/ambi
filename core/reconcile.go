@@ -17,11 +17,18 @@ var (
 	errDuplicateOverflowState    = errors.New("core: duplicate OverflowState within active UI trees")
 )
 
+type stagedBoundaryError struct {
+	nodeID NodeID
+	fn     func(error)
+	err    error
+}
+
 type phase1State struct {
 	tree                  *treeStore
 	baseCx                *Cx
 	oracle                *frameOracleRun
 	onBoundaryError       func(fn func(error), err error)
+	pendingBoundaryErrors []stagedBoundaryError
 	claimedOrder          []*RenderNode
 	activeNodes           map[NodeID]struct{}
 	seenGlobalKeys        map[GlobalKey]NodeID
@@ -378,7 +385,7 @@ func (t *treeStore) runRootPhase1Internal(p *framePipeline, rootEl Element, base
 	phase1Completed := false
 	defer func() {
 		if !phase1Completed {
-			t.unwindPhase1Failure(p, st)
+			t.unwindPhase1Failure(p, st, commitRefsNow)
 		}
 	}()
 	runBody := func() {
@@ -410,6 +417,7 @@ func (t *treeStore) runRootPhase1Internal(p *framePipeline, rootEl Element, base
 		runBody()
 	}
 	t.finalizeDetached(st)
+	st.flushPendingBoundaryErrors()
 	if commitRefsNow {
 		t.commitPhase1Refs(st)
 		t.commitPhase1TextFieldHosts(st)
@@ -419,6 +427,42 @@ func (t *treeStore) runRootPhase1Internal(p *framePipeline, rootEl Element, base
 	return st
 }
 
+func (st *phase1State) flushPendingBoundaryErrors() {
+	if st == nil || len(st.pendingBoundaryErrors) == 0 {
+		return
+	}
+	if st.onBoundaryError != nil {
+		for _, entry := range st.pendingBoundaryErrors {
+			if entry.fn != nil {
+				st.onBoundaryError(entry.fn, entry.err)
+			}
+		}
+	}
+	clear(st.pendingBoundaryErrors)
+	st.pendingBoundaryErrors = st.pendingBoundaryErrors[:0]
+}
+
+func (st *phase1State) flushReachableBoundaryErrors(t *treeStore, reachable map[NodeID]struct{}) {
+	if st == nil || len(st.pendingBoundaryErrors) == 0 {
+		return
+	}
+	if st.onBoundaryError != nil && t != nil {
+		for _, entry := range st.pendingBoundaryErrors {
+			if entry.fn == nil || !entry.nodeID.Valid() {
+				continue
+			}
+			if _, live := reachable[entry.nodeID]; !live {
+				continue
+			}
+			if n := t.arena.resolve(entry.nodeID); n != nil && n.flags&flagDead == 0 {
+				st.onBoundaryError(entry.fn, entry.err)
+			}
+		}
+	}
+	clear(st.pendingBoundaryErrors)
+	st.pendingBoundaryErrors = st.pendingBoundaryErrors[:0]
+}
+
 type parentChildMismatch struct {
 	parent *RenderNode
 	child  *RenderNode
@@ -426,7 +470,7 @@ type parentChildMismatch struct {
 
 // unwindPhase1Failure settles live-tree reachability when Phase 1 unwinds via
 // an uncaught panic without swallowing or masking the original panic.
-func (t *treeStore) unwindPhase1Failure(p *framePipeline, st *phase1State) {
+func (t *treeStore) unwindPhase1Failure(p *framePipeline, st *phase1State, commitRefsNow bool) {
 	if t == nil || st == nil {
 		return
 	}
@@ -451,7 +495,18 @@ func (t *treeStore) unwindPhase1Failure(p *framePipeline, st *phase1State) {
 			}
 		}
 	}
-	t.repairGlobalKeysAfterUnwind(reachable, order)
+	t.repairGlobalKeysAfterUnwind(st, reachable, order)
+	if (p == nil || !p.verifyOnly) && !t.arena.isVerifyArena && (t.app == nil || !t.app.isVerifyReadOnly()) {
+		st.flushReachableBoundaryErrors(t, reachable)
+	} else {
+		clear(st.pendingBoundaryErrors)
+		st.pendingBoundaryErrors = st.pendingBoundaryErrors[:0]
+	}
+	if p == nil && commitRefsNow {
+		t.pruneDeadRefs()
+		t.pruneDeadNodeTextFieldHosts()
+		t.pruneDeadScrollControllers()
+	}
 	clear(st.detachedRoots)
 	st.detachedRoots = st.detachedRoots[:0]
 	clear(st.pendingUnmount)
@@ -465,9 +520,11 @@ func (t *treeStore) collectLiveReachableAndRepairTopology() (map[NodeID]struct{}
 	if root == nil {
 		return nil, nil
 	}
+	rootRestored := false
 	if root.parentPtr != nil {
 		root.parentPtr = nil
 		delete(t.migratedPrevOps, root.id)
+		rootRestored = true
 	}
 	reachable := make(map[NodeID]struct{})
 	var order []*RenderNode
@@ -496,29 +553,54 @@ func (t *treeStore) collectLiveReachableAndRepairTopology() (map[NodeID]struct{}
 	if len(mismatches) > 0 {
 		t.repairParentChildMismatches(reachable, mismatches)
 	}
+	if rootRestored {
+		if t.rootSub != nil {
+			t.rootSub.state = computedDirty
+		}
+		root.addInhDirtyMask(inhAll)
+		t.markDirty(root, root.dirty|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	}
 	return reachable, order
 }
 
 func (t *treeStore) repairParentChildMismatches(reachable map[NodeID]struct{}, mismatches []parentChildMismatch) {
+	var strippedParents []*RenderNode
+	var restored []parentChildMismatch
+
+	// Pass 1: converge single-parent topology before bubbling any dirty flags so
+	// nested migrations never propagate dirty bits through a stale parentPtr.
 	for _, m := range mismatches {
 		ch := m.child
 		curParent := ch.parentPtr
 		if curParent != nil && curParent != m.parent {
 			if _, curLive := reachable[curParent.id]; curLive && slices.Contains(curParent.children, ch) {
-				// ch is already attached to another live parent; strip the stale slot from
-				// this unvisited old parent to preserve single-parent tree topology and mark
-				// its rebuild owner dirty so genuine duplicate GlobalKeys still fail next frame.
-				t.stripStaleMigratedChild(m.parent, ch)
+				if removeChildPtr(m.parent, ch) {
+					strippedParents = append(strippedParents, m.parent)
+				}
 				continue
 			}
 		}
-		// ch.parentPtr pointed to an unattached orphan or uncommitted parent; restore it.
 		ch.parentPtr = m.parent
 		delete(t.migratedPrevOps, ch.id)
+		restored = append(restored, m)
+	}
+
+	// Pass 2: now that every live parentPtr is settled, mark dirty and re-propagate
+	// existing subDirty bits upward to restore the tree-wide subDirty invariant.
+	const restoreDirtyFlags = dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+	for _, p := range strippedParents {
+		t.markDirty(p, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		t.markRebuildOwnerDirty(p)
+	}
+	for _, m := range restored {
+		ch := m.child
+		ch.addInhDirtyMask(inhAll)
+		t.markDirty(ch, ch.dirty|restoreDirtyFlags)
+		t.markRebuildOwnerDirty(m.parent)
 	}
 }
 
-func (t *treeStore) stripStaleMigratedChild(parent, child *RenderNode) {
+func removeChildPtr(parent, child *RenderNode) bool {
 	kept := parent.children[:0]
 	removed := false
 	for _, ch := range parent.children {
@@ -529,12 +611,11 @@ func (t *treeStore) stripStaleMigratedChild(parent, child *RenderNode) {
 		kept = append(kept, ch)
 	}
 	if !removed {
-		return
+		return false
 	}
 	clear(parent.children[len(kept):])
 	parent.children = kept
-	t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
-	t.markRebuildOwnerDirty(parent)
+	return true
 }
 
 func (t *treeStore) markRebuildOwnerDirty(n *RenderNode) {
@@ -605,7 +686,18 @@ func collectUnreachablePhase1Nodes(st *phase1State, reachable map[NodeID]struct{
 	return unreachable
 }
 
-func (t *treeStore) repairGlobalKeysAfterUnwind(reachable map[NodeID]struct{}, order []*RenderNode) {
+func chooseGlobalKeyUnwindWinner(st *phase1State, group []*RenderNode) *RenderNode {
+	// Prefer a pre-existing live node not claimed/created during the failing frame
+	// so reverting a conflicting newcomer preserves the original owner and state.
+	for _, n := range group {
+		if _, active := st.activeNodes[n.id]; !active {
+			return n
+		}
+	}
+	return group[0]
+}
+
+func (t *treeStore) repairGlobalKeysAfterUnwind(st *phase1State, reachable map[NodeID]struct{}, order []*RenderNode) {
 	for sgk, id := range t.globalKeys {
 		_, live := reachable[id]
 		n := t.arena.resolve(id)
@@ -613,14 +705,41 @@ func (t *treeStore) repairGlobalKeysAfterUnwind(reachable map[NodeID]struct{}, o
 			delete(t.globalKeys, sgk)
 		}
 	}
+	var ownerByKey map[scopedGlobalKey]*RenderNode
+	var conflicted map[scopedGlobalKey][]*RenderNode
 	for _, n := range order {
 		gk := n.globalKey()
 		if !gk.Valid() {
 			continue
 		}
 		sgk := scopedGlobalKey{hostID: nodeDeferredHostID(n), key: gk}
+		if ownerByKey == nil {
+			ownerByKey = make(map[scopedGlobalKey]*RenderNode)
+		}
+		prev, dup := ownerByKey[sgk]
+		if !dup {
+			ownerByKey[sgk] = n
+			continue
+		}
+		if conflicted == nil {
+			conflicted = make(map[scopedGlobalKey][]*RenderNode)
+		}
+		if len(conflicted[sgk]) == 0 {
+			conflicted[sgk] = append(conflicted[sgk], prev)
+		}
+		conflicted[sgk] = append(conflicted[sgk], n)
+	}
+	for sgk, owner := range ownerByKey {
+		if group := conflicted[sgk]; len(group) > 0 {
+			winner := chooseGlobalKeyUnwindWinner(st, group)
+			t.globalKeys[sgk] = winner.id
+			for _, node := range group {
+				t.markRebuildOwnerDirty(node)
+			}
+			continue
+		}
 		if existingID, ok := t.globalKeys[sgk]; !ok || existingID == 0 {
-			t.globalKeys[sgk] = n.id
+			t.globalKeys[sgk] = owner.id
 		}
 	}
 }
@@ -1072,6 +1191,64 @@ func (t *treeStore) applyIdentityWrapper(v *identityElement, rc reconcileContext
 	return rc
 }
 
+type pendingEachCommit struct {
+	slotKey  eachSlotKey
+	nextRows map[string]NodeID
+}
+
+type eachCommitList struct {
+	inline [4]pendingEachCommit
+	count  int
+	extra  []pendingEachCommit
+}
+
+func (l *eachCommitList) add(item pendingEachCommit) {
+	if l.count < len(l.inline) {
+		l.inline[l.count] = item
+		l.count++
+		return
+	}
+	l.extra = append(l.extra, item)
+}
+
+func (l *eachCommitList) total() int {
+	return l.count + len(l.extra)
+}
+
+func applyEachCommit(eachMap map[eachSlotKey]*eachState, item pendingEachCommit) {
+	es := eachMap[item.slotKey]
+	if es == nil {
+		es = &eachState{}
+		eachMap[item.slotKey] = es
+	}
+	es.rows = item.nextRows
+}
+
+func commitPendingEach(parent *RenderNode, seenEach map[eachSlotKey]struct{}, pending *eachCommitList) {
+	if n := pending.total(); n > 0 {
+		pc := parent.ensureCold()
+		if pc.eachMap == nil {
+			pc.eachMap = make(map[eachSlotKey]*eachState, n)
+		}
+		for i := range pending.count {
+			applyEachCommit(pc.eachMap, pending.inline[i])
+		}
+		for _, item := range pending.extra {
+			applyEachCommit(pc.eachMap, item)
+		}
+	}
+	if seenEach != nil && parent.cold != nil {
+		for k := range parent.cold.eachMap {
+			if _, ok := seenEach[k]; !ok {
+				delete(parent.cold.eachMap, k)
+			}
+		}
+		if len(parent.cold.eachMap) == 0 {
+			parent.cold.eachMap = nil
+		}
+	}
+}
+
 func (t *treeStore) reconcileContainerChildren(
 	st *phase1State,
 	parent *RenderNode,
@@ -1095,6 +1272,7 @@ func (t *treeStore) reconcileContainerChildren(
 	if st.oracle != nil && len(children) > 0 {
 		sibCounts = make(map[string]int, len(children))
 	}
+	var pendingEach eachCommitList
 	var out []*RenderNode
 	for i, child := range children {
 		if isEmptyElement(child) {
@@ -1114,18 +1292,9 @@ func (t *treeStore) reconcileContainerChildren(
 			prevInheritedTextColor: prevText,
 			prevPresentedTheme:     prevTheme,
 		}
-		t.reconcileContainerChild(st, child, childRC, &out)
+		t.reconcileContainerChild(st, child, childRC, &out, &pendingEach)
 	}
-	if seenEach != nil && parent.cold != nil {
-		for k := range parent.cold.eachMap {
-			if _, ok := seenEach[k]; !ok {
-				delete(parent.cold.eachMap, k)
-			}
-		}
-		if len(parent.cold.eachMap) == 0 {
-			parent.cold.eachMap = nil
-		}
-	}
+	commitPendingEach(parent, seenEach, &pendingEach)
 	for ci, cand := range oldChildren {
 		if cand == nil || used[ci] {
 			continue
@@ -1138,7 +1307,7 @@ func (t *treeStore) reconcileContainerChildren(
 	return out
 }
 
-func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reconcileContext, out *[]*RenderNode) {
+func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reconcileContext, out *[]*RenderNode, pendingEach *eachCommitList) {
 	if isEmptyElement(el) {
 		return
 	}
@@ -1151,10 +1320,10 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 	case *branchSlot:
 		rc = rc.withFlowDepth()
 		rc.flowPath = mixFlowBranch(rc.flowPath, v.thenBranch)
-		t.reconcileContainerChild(st, v.child, rc, out)
+		t.reconcileContainerChild(st, v.child, rc, out, pendingEach)
 	case *identityElement:
 		rc = t.applyIdentityWrapper(v, rc, false)
-		t.reconcileContainerChild(st, v.child, rc, out)
+		t.reconcileContainerChild(st, v.child, rc, out, pendingEach)
 	case *fragmentElement:
 		rc = rc.withFlowDepth()
 		baseFlow := rc.flowPath
@@ -1162,10 +1331,10 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 			subRC := rc
 			subRC.flowPath = mixFlowFragment(baseFlow, k)
 			subRC.childIndex = len(*out)
-			t.reconcileContainerChild(st, sub, subRC, out)
+			t.reconcileContainerChild(st, sub, subRC, out, pendingEach)
 		}
 	case eachReconcileTarget:
-		t.reconcileEach(st, v, rc, out)
+		t.reconcileEach(st, v, rc, out, pendingEach)
 	default:
 		rc.childIndex = len(*out)
 		if node := t.reconcileConcreteNode(st, el, rc); node != nil {
@@ -1174,41 +1343,35 @@ func (t *treeStore) reconcileContainerChild(st *phase1State, el Element, rc reco
 	}
 }
 
-func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, rc reconcileContext, out *[]*RenderNode) {
+func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, rc reconcileContext, out *[]*RenderNode, pendingEach *eachCommitList) {
 	rc = rc.withFlowDepth()
 	slotKey := eachSlotKey{flowPath: rc.flowPath, slotIndex: rc.slotIndex}
 	count := target.eachLen(rc.cx)
 	if count == 0 {
-		if rc.parent.cold != nil {
-			if es := rc.parent.cold.eachMap[slotKey]; es != nil {
-				clear(es.rows)
-			}
-		}
+		// Defer pruning this slot to commitPendingEach so a sibling panic keeps
+		// parent.cold.eachMap consistent with the unchanged parent.children slice.
 		return
 	}
 
-	// Mix the fixed container slot index before row keys so adjacent Each blocks never collide.
-	eachFlow := mixFlowFragment(rc.flowPath, int(rc.slotIndex))
-	pc := rc.parent.ensureCold()
-	if pc.eachMap == nil {
-		pc.eachMap = make(map[eachSlotKey]*eachState)
-	}
-	es := pc.eachMap[slotKey]
-	if es == nil {
-		es = &eachState{}
-		pc.eachMap[slotKey] = es
+	var oldRows map[string]NodeID
+	if rc.parent.cold != nil {
+		if es := rc.parent.cold.eachMap[slotKey]; es != nil {
+			oldRows = es.rows
+		}
 	}
 	if rc.seenEach != nil {
 		rc.seenEach[slotKey] = struct{}{}
 	}
 
+	// Mix the fixed container slot index before row keys so adjacent Each blocks never collide.
+	eachFlow := mixFlowFragment(rc.flowPath, int(rc.slotIndex))
 	effectiveKeys := buildEffectiveEachKeys(target, rc.cx, count)
 	nextRows := make(map[string]NodeID, count)
 	for i := range count {
 		ek := effectiveKeys[i]
 		rowFlow := mixFlowKey(eachFlow, ek)
 		rowEl := target.eachBuildAt(rc.cx, i)
-		rowCands, rowUsed := lookupEachRowCandidate(t, rc.parent, es.rows, ek)
+		rowCands, rowUsed := lookupEachRowCandidate(t, rc.parent, oldRows, ek)
 		rowRC := reconcileContext{
 			cx:                     rc.cx,
 			parent:                 rc.parent,
@@ -1233,7 +1396,7 @@ func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, r
 			*out = append(*out, node)
 		}
 	}
-	es.rows = nextRows
+	pendingEach.add(pendingEachCommit{slotKey: slotKey, nextRows: nextRows})
 }
 
 func buildEffectiveEachKeys(target eachReconcileTarget, rc ReadContext, count int) []string {
@@ -2949,7 +3112,11 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 		recordPurgedHostEntries(meta.refs, meta.nodeIDs, survivingHostOvID, &st.purgedRefHosts, &st.purgedNodeHosts)
 	}
 	if st.onBoundaryError != nil && b.onError != nil {
-		st.onBoundaryError(b.onError, err)
+		st.pendingBoundaryErrors = append(st.pendingBoundaryErrors, stagedBoundaryError{
+			nodeID: bn.id,
+			fn:     b.onError,
+			err:    err,
+		})
 	}
 	t.markDirty(bn, dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
 	bn.addInhDirtyMask(inhAll)

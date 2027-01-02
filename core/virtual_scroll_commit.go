@@ -82,6 +82,7 @@ func (p *framePipeline) runVirtualScrollStep1(
 		return virtualStep2Context{}, false, false
 	}
 
+	localSt.flushPendingBoundaryErrors()
 	progressed = p.commitVirtualScrollStep1(st, pass.domainOverlayID, plan, localSt, nextRows, pendingOnError, contentChanged)
 	// localSt goes out of scope immediately upon return, releasing it before Step 2.
 	return step2, progressed, true

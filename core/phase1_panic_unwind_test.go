@@ -1196,3 +1196,912 @@ func TestPhase1PanicUnwind_InnerBoundaryAndVerifyOnlyIsolation(t *testing.T) {
 		}
 	})
 }
+
+type unwindSentinelPanic struct {
+	tag string
+}
+
+// Covers two-pass topology convergence, nested orphan steal + live strip subDirty
+// re-propagation, and root GlobalKey restoration followed by verified recovery.
+func TestPhase1PanicUnwind_NestedTopologySubDirtyAndRootRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("nested_orphan_steal_and_live_strip_repropagates_subdirty", func(t *testing.T) {
+		t.Parallel()
+		gkOuter := NewGlobalKey()
+		gkInner := NewGlobalKey()
+		mutate := NewState(false)
+		panicSibling := NewState(false)
+		var innerInits, innerUnmounts int
+
+		makeInner := func() Element {
+			return Mount(func(*InitContext) *probeComp {
+				innerInits++
+				return &probeComp{
+					name:      "nested-inner",
+					unmountFn: func() { innerUnmounts++ },
+					buildFn:   func(*Cx) Element { return Text("nested-inner").ID("nested-inner") },
+				}
+			}).GlobalKey(gkInner).ID("nested-inner-comp")
+		}
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !mutate.Get(cx) {
+					return Text("live-dest-empty")
+				}
+				// Live destination steals gkInner directly into an already-attached Func slot.
+				return makeInner()
+			}),
+			Func(func(cx *Cx) Element {
+				if !mutate.Get(cx) {
+					return Div(
+						Div(
+							Text("outer-label").ID("outer-label"),
+							makeInner(),
+						).GlobalKey(gkOuter).ID("outer-box"),
+					).ID("old-outer-host")
+				}
+				// Uncommitted orphan Column steals gkOuter and updates its style/child,
+				// then the trailing sibling panics before this Func commits.
+				return Column(
+					Div(
+						Div(
+							Text("outer-label-updated").ID("outer-label"),
+						).GlobalKey(gkOuter).ID("outer-box").Style(NewStyle().Padding(8).Build()),
+					).ID("orphan-stealer"),
+					Func(func(cx *Cx) Element {
+						if panicSibling.Get(cx) {
+							panic("nested-topo-boom")
+						}
+						return Text("recovered-tail").ID("recovered-tail")
+					}),
+				)
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               140,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		oldHost := findNodeByID(pipe.tree.rootNode(), "old-outer-host")
+		outerBox := findNodeByID(pipe.tree.rootNode(), "outer-box")
+		if oldHost == nil || outerBox == nil {
+			t.Fatalf("missing old-outer-host or outer-box after frame 1")
+		}
+
+		// Frame 2: live Func0 steals gkInner (M2), orphan steals gkOuter (M3), then sibling panics.
+		mutate.Set(true)
+		panicSibling.Set(true)
+		expectPanicString(t, "nested-topo-boom", hc.Frame)
+
+		assertTreeSingleParentInvariant(t, pipe.tree)
+		if outerBox.parentPtr != oldHost {
+			t.Fatalf("outerBox.parentPtr = %v, want restored oldHost %v", outerBox.parentPtr, oldHost)
+		}
+		if oldHost.dirty&subDirtyLayout == 0 || pipe.tree.rootNode().dirty&subDirtyLayout == 0 {
+			t.Fatalf("subDirtyLayout not re-propagated after restore: oldHost=%v root=%v",
+				oldHost.dirty, pipe.tree.rootNode().dirty)
+		}
+		if outerBox.inhDirtyMask() != inhAll {
+			t.Fatalf("outerBox inhDirtyMask = %v, want inhAll", outerBox.inhDirtyMask())
+		}
+
+		// Frame 3: recover and confirm Oracle verification and intact component state.
+		panicSibling.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after nested topology recovery: %v", err)
+		}
+		if innerInits != 1 || innerUnmounts != 0 {
+			t.Fatalf("inner lifecycle after recovery: inits=%d unmounts=%d, want 1/0", innerInits, innerUnmounts)
+		}
+		hc.Close()
+		if innerUnmounts != 1 || pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("after Close: innerUnmounts=%d liveCount=%d, want 1/0", innerUnmounts, pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("root_global_key_orphan_wrap_recovery_verifies_and_renders", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		frame1 := Div(Text("root-v1").ID("root-txt")).GlobalKey(gk).ID("gk-root")
+		frame2Panic := Column(
+			Div(Text("root-v2").ID("root-txt")).GlobalKey(gk).ID("gk-root").Style(NewStyle().Padding(4).Build()),
+			Func(func(*Cx) Element { panic("root-wrap-verify-boom") }),
+		)
+		frame3Recover := Column(
+			Div(Text("root-v3").ID("root-txt")).GlobalKey(gk).ID("gk-root").Style(NewStyle().Padding(6).Build()),
+			Text("sibling-ok").ID("sibling-ok"),
+		)
+
+		tree := newTreeStore(NewApp())
+		pipe := newFramePipeline(tree, nil)
+		pipe.verifyIncremental = true
+		pipe.runSyncFrame(frame1, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 1 VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		origRoot := tree.rootNode()
+		if origRoot == nil {
+			t.Fatalf("origRoot missing after frame 1")
+		}
+
+		tree.rootSub.state = computedDirty
+		expectPanicString(t, "root-wrap-verify-boom", func() {
+			pipe.runSyncFrame(frame2Panic, 240, 120, 1)
+		})
+
+		assertTreeSingleParentInvariant(t, tree)
+		if origRoot.parentPtr != nil || tree.rootSub.state != computedDirty {
+			t.Fatalf("root restore invariant failed: parentPtr=%v rootSub=%v", origRoot.parentPtr, tree.rootSub.state)
+		}
+		const wantDirty = dirtyStyle | dirtyLayout | dirtyPaint | dirtySemantics | dirtySummary
+		if origRoot.dirty&wantDirty != wantDirty {
+			t.Fatalf("restored root dirty = %v, missing bits from %v", origRoot.dirty, wantDirty)
+		}
+
+		pipe.runSyncFrame(frame3Recover, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 3 recovery VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		if got := findNodeByID(tree.rootNode(), "gk-root"); got != origRoot {
+			t.Fatalf("gk-root was not preserved across root wrap recovery: got=%v want=%v", got, origRoot)
+		}
+		if findNodeByID(tree.rootNode(), "sibling-ok") == nil {
+			t.Fatalf("sibling-ok missing after root wrap recovery")
+		}
+	})
+
+	t.Run("static_parent_container_recovers_after_stale_child_strip", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		tree := newTreeStore(NewApp())
+		pipe := newFramePipeline(tree, nil)
+		pipe.verifyIncremental = true
+
+		frame1 := Row(
+			Div().ID("left-box"),
+			Text("mid"),
+			Div(Text("right-kept").ID("right-kept"), Div().GlobalKey(gk).ID("static-gk")).ID("right-box"),
+		)
+		pipe.runSyncFrame(frame1, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 1 VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		origGKNode := findNodeByID(tree.rootNode(), "static-gk")
+
+		frame2Panic := Row(
+			Div(Div().GlobalKey(gk).ID("static-gk")).ID("left-box"),
+			Func(func(*Cx) Element { panic("static-strip-boom") }),
+			Div(Text("right-kept").ID("right-kept")).ID("right-box"),
+		)
+		tree.rootSub.state = computedDirty
+		expectPanicString(t, "static-strip-boom", func() {
+			pipe.runSyncFrame(frame2Panic, 240, 120, 1)
+		})
+		assertTreeSingleParentInvariant(t, tree)
+
+		frame3Recover := Row(
+			Div(Div().GlobalKey(gk).ID("static-gk")).ID("left-box"),
+			Text("mid-recovered").ID("mid-recovered"),
+			Div(Text("right-kept").ID("right-kept")).ID("right-box"),
+		)
+		pipe.runSyncFrame(frame3Recover, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 3 recovery VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		if got := findNodeByID(tree.rootNode(), "static-gk"); got != origGKNode {
+			t.Fatalf("static-gk node not preserved on recovery: got=%v want=%v", got, origGKNode)
+		}
+	})
+}
+
+// Covers cross-kind live GlobalKey conflict unwind: pre-existing owner keeps
+// t.globalKeys and component state when the newcomer conflict is reverted, while
+// unresolved conflicts still fail on retry.
+func TestPhase1PanicUnwind_CrossKindGlobalKeyConflictPreservesOwner(t *testing.T) {
+	t.Parallel()
+
+	gk := NewGlobalKey()
+	injectConflict := NewState(false)
+	var oldInits, oldMounts, oldUnmounts int
+
+	root := Row(
+		Func(func(cx *Cx) Element {
+			if !injectConflict.Get(cx) {
+				return Text("left-idle")
+			}
+			// Concrete kind Div conflicts with the pre-existing Component holding gk.
+			return Div().GlobalKey(gk).ID("conflict-div")
+		}),
+		Func(func(*Cx) Element {
+			return Mount(func(*InitContext) *probeComp {
+				oldInits++
+				return &probeComp{
+					name:      "preexisting-gk-comp",
+					mountFn:   func(*Cx) { oldMounts++ },
+					unmountFn: func() { oldUnmounts++ },
+					buildFn:   func(*Cx) Element { return Text("preexisting-body").ID("preexisting-body") },
+				}
+			}).GlobalKey(gk).ID("old-gk-comp")
+		}),
+	)
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                240,
+		Height:               120,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root:                 root,
+	})
+	pipe := hc.win.pipeline
+	oldComp := findNodeByID(pipe.tree.rootNode(), "old-gk-comp")
+	if oldComp == nil {
+		t.Fatalf("old-gk-comp missing after frame 1")
+	}
+
+	// Frame 2: Func0 attaches conflict-div with gk and overwrites t.globalKeys,
+	// then clean Func1 triggers errDuplicateGlobalKey.
+	injectConflict.Set(true)
+	expectPanicIs(t, errDuplicateGlobalKey, hc.Frame)
+
+	// Pre-existing owner must reclaim t.globalKeys[gk], and retrying without fixing still fails.
+	if gotID := pipe.tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != oldComp.id {
+		t.Fatalf("globalKeys[gk] = %d, want pre-existing oldComp.id %d", gotID, oldComp.id)
+	}
+	expectPanicIs(t, errDuplicateGlobalKey, hc.Frame)
+	if gotID := pipe.tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != oldComp.id {
+		t.Fatalf("after retry globalKeys[gk] = %d, want oldComp.id %d", gotID, oldComp.id)
+	}
+
+	// Frame 3: revert the conflicting newcomer; old component and globalKey remain intact.
+	injectConflict.Set(false)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after reverting cross-kind GlobalKey conflict: %v", err)
+	}
+	if oldInits != 1 || oldMounts != 1 || oldUnmounts != 0 {
+		t.Fatalf("old component recreated or unmounted: inits=%d mounts=%d unmounts=%d, want 1/1/0",
+			oldInits, oldMounts, oldUnmounts)
+	}
+	if gotID := pipe.tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != oldComp.id {
+		t.Fatalf("after revert globalKeys[gk] = %d, want oldComp.id %d", gotID, oldComp.id)
+	}
+	hc.Close()
+	if oldUnmounts != 1 || pipe.tree.arena.liveCount != 0 {
+		t.Fatalf("after Close: oldUnmounts=%d liveCount=%d, want 1/0", oldUnmounts, pipe.tree.arena.liveCount)
+	}
+}
+
+// Covers unreachable orphan ErrorBoundary panic recovery followed by outer sibling
+// panic: zero ghost OnError callbacks leak into pipeline.lifecycle.pendingOnError.
+func TestPhase1PanicUnwind_OrphanErrorBoundarySuppressesGhostOnError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("first_frame_unattached_boundary", func(t *testing.T) {
+		t.Parallel()
+		panicOuter := NewState(true)
+		var ghostErrs int
+
+		root := Row(
+			ErrorBoundary(
+				func(*Cx) Element { panic(errors.New("orphan-inner-err")) },
+				func(error, func()) Element { return Text("orphan-fb") },
+			).OnError(func(error) { ghostErrs++ }),
+			Func(func(cx *Cx) Element {
+				if panicOuter.Get(cx) {
+					panic("first-frame-outer-boom")
+				}
+				return Text("outer-ok")
+			}),
+		)
+
+		tree := newTreeStore(NewApp())
+		pipe := newFramePipeline(tree, nil)
+		pipe.rootEl = root
+		pipe.viewWidth = 240
+		pipe.viewHeight = 120
+		pipe.viewScale = 1
+		pipe.verifyIncremental = true
+
+		expectPanicString(t, "first-frame-outer-boom", pipe.runFrame)
+		if ghostErrs != 0 || len(pipe.lifecycle.pendingOnError) != 0 {
+			t.Fatalf("orphan first-frame boundary leaked OnError: calls=%d queued=%d",
+				ghostErrs, len(pipe.lifecycle.pendingOnError))
+		}
+		if live := countLiveArenaNodes(tree); live != 0 {
+			t.Fatalf("orphan first-frame boundary left %d live arena nodes", live)
+		}
+
+		// Recovery frame commits the live ErrorBoundary and invokes OnError exactly once.
+		panicOuter.Set(false)
+		pipe.runFrame()
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("recovery VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		if ghostErrs != 1 {
+			t.Fatalf("after recovery live boundary OnError calls = %d, want 1", ghostErrs)
+		}
+	})
+
+	t.Run("update_frame_uncommitted_container_boundary", func(t *testing.T) {
+		t.Parallel()
+		showOrphan := NewState(false)
+		var ghostErrs int
+
+		root := Func(func(cx *Cx) Element {
+			if !showOrphan.Get(cx) {
+				return Row(Text("base").ID("base"))
+			}
+			// Row itself is committed on Frame 1, but its new child list is never committed
+			// because the second sibling panics before Row.children is updated.
+			return Row(
+				ErrorBoundary(
+					func(*Cx) Element { panic(errors.New("uncommitted-inner-err")) },
+					func(error, func()) Element { return Text("uncommitted-fb") },
+				).OnError(func(error) { ghostErrs++ }),
+				Func(func(*Cx) Element { panic("uncommitted-outer-boom") }),
+			)
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+
+		showOrphan.Set(true)
+		expectPanicString(t, "uncommitted-outer-boom", hc.Frame)
+		if ghostErrs != 0 || len(pipe.lifecycle.pendingOnError) != 0 {
+			t.Fatalf("uncommitted orphan boundary leaked OnError: calls=%d queued=%d",
+				ghostErrs, len(pipe.lifecycle.pendingOnError))
+		}
+
+		// Revert to base state; ghost OnError must never fire on the recovery frame.
+		showOrphan.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("recovery VerifyIncremental: %v", err)
+		}
+		if ghostErrs != 0 {
+			t.Fatalf("ghost OnError fired on recovery frame: %d", ghostErrs)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+}
+
+// Covers staging Each nextRows per container so sibling panics never tear
+// parent.cold.eachMap from parent.children, including inline-cap=4 and cap+1=5 slow path.
+func TestPhase1PanicUnwind_EachStagingAndOverflowSlowPath(t *testing.T) {
+	t.Parallel()
+
+	t.Run("each_sibling_panic_preserves_each_map_and_row_component_state", func(t *testing.T) {
+		t.Parallel()
+		listMode := NewState(0) // 0=["a","b"], 1=["b","c"], 2=empty
+		panicSibling := NewState(false)
+		inits := make(map[string]int)
+		unmounts := make(map[string]int)
+
+		root := Func(func(cx *Cx) Element {
+			var list []string
+			switch listMode.Get(cx) {
+			case 0:
+				list = []string{"a", "b"}
+			case 1:
+				list = []string{"b", "c"}
+			default:
+				list = nil
+			}
+			return Column(
+				Each(list, func(k string) string { return k }, func(_ *Cx, _ int, k string) Element {
+					return Mount(func(*InitContext) *probeComp {
+						inits[k]++
+						return &probeComp{
+							name:      "row-" + k,
+							unmountFn: func() { unmounts[k]++ },
+							buildFn:   func(*Cx) Element { return Text("item-" + k).ID("item-" + k) },
+						}
+					}).ID("row-comp-" + k)
+				}),
+				Func(func(cx *Cx) Element {
+					if panicSibling.Get(cx) {
+						panic("each-sibling-boom")
+					}
+					return Text("tail-ok")
+				}),
+			).ID("each-col")
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		col := findNodeByID(pipe.tree.rootNode(), "each-col")
+		rowA := findNodeByID(pipe.tree.rootNode(), "row-comp-a")
+		rowB := findNodeByID(pipe.tree.rootNode(), "row-comp-b")
+		if col == nil || rowA == nil || rowB == nil {
+			t.Fatalf("missing each-col or initial rows after frame 1")
+		}
+
+		// Frame 2a: replace list with ["b", "c"] then panic on trailing sibling.
+		listMode.Set(1)
+		panicSibling.Set(true)
+		expectPanicString(t, "each-sibling-boom", hc.Frame)
+
+		// eachMap must still map "a" and "b" to the surviving committed row nodes.
+		if col.cold == nil || len(col.cold.eachMap) != 1 {
+			t.Fatalf("eachMap corrupted after partial-list panic: %v", col.cold)
+		}
+		for _, es := range col.cold.eachMap {
+			if es.rows["a"] != rowA.id || es.rows["b"] != rowB.id || len(es.rows) != 2 {
+				t.Fatalf("eachMap rows torn by sibling panic: got=%v want a=%d b=%d", es.rows, rowA.id, rowB.id)
+			}
+		}
+
+		// Frame 2b: empty list (count==0) then panic on trailing sibling must also keep eachMap intact.
+		listMode.Set(2)
+		expectPanicString(t, "each-sibling-boom", hc.Frame)
+		for _, es := range col.cold.eachMap {
+			if es.rows["a"] != rowA.id || es.rows["b"] != rowB.id || len(es.rows) != 2 {
+				t.Fatalf("empty Each tore eachMap on sibling panic: got=%v want a=%d b=%d", es.rows, rowA.id, rowB.id)
+			}
+		}
+
+		// Frame 3: restore ["a", "b"] and recover; both rows keep identity and state without remount.
+		listMode.Set(0)
+		panicSibling.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after Each recovery: %v", err)
+		}
+		if findNodeByID(pipe.tree.rootNode(), "row-comp-a") != rowA ||
+			findNodeByID(pipe.tree.rootNode(), "row-comp-b") != rowB {
+			t.Fatalf("Each rows were recreated instead of preserved across sibling panic")
+		}
+		if inits["a"] != 1 || inits["b"] != 1 || unmounts["a"] != 0 || unmounts["b"] != 0 {
+			t.Fatalf("unexpected row lifecycle: inits=%v unmounts=%v", inits, unmounts)
+		}
+		hc.Close()
+		if unmounts["a"] != 1 || unmounts["b"] != 1 || pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("after Close: unmounts=%v liveCount=%d", unmounts, pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("first_each_sibling_panic_does_not_pollute_empty_each_map", func(t *testing.T) {
+		t.Parallel()
+		addEach := NewState(false)
+		root := Func(func(cx *Cx) Element {
+			if !addEach.Get(cx) {
+				return Column(Text("plain")).ID("plain-col")
+			}
+			return Column(
+				Each([]string{"x"}, func(k string) string { return k }, func(_ *Cx, _ int, k string) Element {
+					return Text(k)
+				}),
+				Func(func(*Cx) Element { panic("first-each-boom") }),
+			).ID("plain-col")
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                200,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		col := findNodeByID(pipe.tree.rootNode(), "plain-col")
+
+		addEach.Set(true)
+		expectPanicString(t, "first-each-boom", hc.Frame)
+		if col.cold != nil && len(col.cold.eachMap) != 0 {
+			t.Fatalf("uncommitted Each polluted empty eachMap: %v", col.cold.eachMap)
+		}
+		hc.Close()
+	})
+
+	// Boundary test for eachCommitList inline cap (4) and cap+1 (5) spill slow path.
+	t.Run("five_each_blocks_inline_cap_and_spill_slow_path", func(t *testing.T) {
+		t.Parallel()
+		blockCount := NewState(4)
+		panicTail := NewState(false)
+		var inits int
+
+		makeBlock := func(prefix string) Element {
+			return Each([]string{prefix + "1"}, func(k string) string { return k }, func(_ *Cx, _ int, k string) Element {
+				return Mount(func(*InitContext) *probeComp {
+					inits++
+					return &probeComp{name: k, buildFn: func(*Cx) Element { return Text(k).ID("txt-" + k) }}
+				}).ID("comp-" + k)
+			})
+		}
+
+		root := Func(func(cx *Cx) Element {
+			n := blockCount.Get(cx)
+			children := make([]Element, 0, n+1)
+			prefixes := []string{"b0-", "b1-", "b2-", "b3-", "b4-"}
+			for i := range n {
+				children = append(children, makeBlock(prefixes[i]))
+			}
+			children = append(children, Func(func(cx *Cx) Element {
+				if panicTail.Get(cx) {
+					panic("five-each-tail-boom")
+				}
+				return Text("tail")
+			}))
+			return Column(children...).ID("multi-each-col")
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               200,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		col := findNodeByID(pipe.tree.rootNode(), "multi-each-col")
+		if col == nil || col.cold == nil || len(col.cold.eachMap) != 4 {
+			t.Fatalf("cap=4 eachMap len = %d, want 4", len(col.cold.eachMap))
+		}
+
+		// Grow to cap+1 (5) while trailing sibling panics: eachMap stays at 4 committed slots.
+		blockCount.Set(5)
+		panicTail.Set(true)
+		expectPanicString(t, "five-each-tail-boom", hc.Frame)
+		if len(col.cold.eachMap) != 4 {
+			t.Fatalf("cap+1 panic polluted eachMap len = %d, want 4", len(col.cold.eachMap))
+		}
+
+		// Recover: commits all 5 blocks through inline[0..3] + extra[0] slow path.
+		panicTail.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after cap+1=5 commit: %v", err)
+		}
+		if len(col.cold.eachMap) != 5 {
+			t.Fatalf("cap+1=5 committed eachMap len = %d, want 5", len(col.cold.eachMap))
+		}
+		if findNodeByID(pipe.tree.rootNode(), "comp-b4-1") == nil {
+			t.Fatalf("5th Each block component missing after slow-path commit")
+		}
+		// Reuse across an additional frame without remounting any of the 5 rows.
+		initsAfterCommit := inits
+		pipe.tree.rootSub.state = computedDirty
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental on reuse frame: %v", err)
+		}
+		if inits != initsAfterCommit {
+			t.Fatalf("rows remounted on cap+1 reuse frame: before=%d after=%d", initsAfterCommit, inits)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+}
+
+// Covers pruning dead TextFieldState hosts and dep subscriptions on both pipeline
+// unwindPresentFailure and bare treeStore.runRoot panic unwind.
+func TestPhase1PanicUnwind_PrunesDeadEditableHostsAndBareTreeBindings(t *testing.T) {
+	t.Parallel()
+
+	t.Run("pipeline_unwind_prunes_detached_editable_subscriptions", func(t *testing.T) {
+		t.Parallel()
+		editState := NewTextFieldState("hello")
+		keepEditable := NewState(true)
+		panicB := NewState(false)
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !keepEditable.Get(cx) {
+					return Text("replaced-editable").ID("replaced-editable")
+				}
+				return EditableText(EditableTextSpec{State: editState}).ID("ed-node")
+			}),
+			Func(func(cx *Cx) Element {
+				if panicB.Get(cx) {
+					panic("editable-detach-boom")
+				}
+				return Text("ok-b")
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+
+		if _, hosted := pipe.tree.textFieldHosts[editState]; !hosted {
+			t.Fatalf("editState not registered in textFieldHosts after frame 1")
+		}
+		if editState.textDep.src.subs.len() == 0 || editState.selDep.src.subs.len() == 0 {
+			t.Fatalf("expected active textDep/selDep subscriptions after frame 1")
+		}
+
+		// Frame 2: replace EditableText with Text, then panic on sibling B.
+		keepEditable.Set(false)
+		panicB.Set(true)
+		expectPanicString(t, "editable-detach-boom", hc.Frame)
+
+		// Dead host entry and dep subscriptions must be cleared immediately on unwind.
+		if _, hosted := pipe.tree.textFieldHosts[editState]; hosted {
+			t.Fatalf("stale editState still present in tree.textFieldHosts after unwind")
+		}
+		if got := editState.textDep.src.subs.len(); got != 0 {
+			t.Fatalf("stale textDep subscribers = %d after unwind, want 0", got)
+		}
+		if got := editState.selDep.src.subs.len(); got != 0 {
+			t.Fatalf("stale selDep subscribers = %d after unwind, want 0", got)
+		}
+
+		// Mutating editState after unwind must remain safe and recovery must verify cleanly.
+		editState.SetText("mutated-after-detach")
+		panicB.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after editable detach recovery: %v", err)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("bare_tree_runRoot_prunes_dead_refs_editable_and_scroll_controllers", func(t *testing.T) {
+		t.Parallel()
+		ref := NewRef()
+		editState := NewTextFieldState("bare")
+		scrollCtrl := NewScrollController()
+		keep := NewState(true)
+		panicB := NewState(false)
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !keep.Get(cx) {
+					return Text("detached")
+				}
+				return Column(
+					Div().Ref(ref),
+					EditableText(EditableTextSpec{State: editState}),
+					ScrollView(ScrollViewSpec{Controller: scrollCtrl, Child: Text("s")}),
+				)
+			}),
+			Func(func(cx *Cx) Element {
+				if panicB.Get(cx) {
+					panic("bare-bindings-boom")
+				}
+				return Text("ok")
+			}),
+		)
+
+		tree := newTreeStore(NewApp())
+		tree.runRoot(root, true)
+		if len(tree.refs) != 1 || len(tree.textFieldHosts) != 1 || len(tree.scrollControllers) != 1 {
+			t.Fatalf("initial bare bindings unexpected: refs=%d text=%d scroll=%d",
+				len(tree.refs), len(tree.textFieldHosts), len(tree.scrollControllers))
+		}
+
+		keep.Set(false)
+		panicB.Set(true)
+		expectPanicString(t, "bare-bindings-boom", func() {
+			tree.runRoot(root, false)
+		})
+
+		if len(tree.refs) != 0 || len(tree.textFieldHosts) != 0 || len(tree.scrollControllers) != 0 {
+			t.Fatalf("bare runRoot unwind leaked bindings: refs=%d text=%d scroll=%d",
+				len(tree.refs), len(tree.textFieldHosts), len(tree.scrollControllers))
+		}
+		if editState.textDep.src.subs.len() != 0 || editState.selDep.src.subs.len() != 0 {
+			t.Fatalf("bare runRoot unwind leaked editState subs: text=%d sel=%d",
+				editState.textDep.src.subs.len(), editState.selDep.src.subs.len())
+		}
+	})
+}
+
+// Covers pointer sentinel panic identity, App phase/activeBuildTree restoration,
+// Oracle reference-tree isolation, and committed Overlay/VirtualScroll detachment.
+func TestPhase1PanicUnwind_SentinelIdentityOracleAndDeferredHosts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("sentinel_pointer_panic_identity_and_app_phase_restored", func(t *testing.T) {
+		t.Parallel()
+		sentinel := &unwindSentinelPanic{tag: "exact-pointer-identity"}
+		fail := NewState(false)
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if fail.Get(cx) {
+					return Text("updated-left")
+				}
+				return Text("init-left")
+			}),
+			Func(func(cx *Cx) Element {
+				if fail.Get(cx) {
+					panic(sentinel)
+				}
+				return Text("ok-right")
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 100,
+			Root:   root,
+		})
+		t.Cleanup(hc.Close)
+
+		fail.Set(true)
+		got := expectErrorBoundaryPanic(t, hc.Frame)
+		if got != sentinel {
+			t.Fatalf("panic identity changed: got %#v (%p), want exact sentinel %p", got, got, sentinel)
+		}
+		if ph := hc.app.effectivePhase(); ph != phaseIdle {
+			t.Fatalf("app.effectivePhase() = %v after unwind, want phaseIdle", ph)
+		}
+		if hc.app.motion.activeBuildTree != nil {
+			t.Fatalf("app.motion.activeBuildTree = %v after unwind, want nil", hc.app.motion.activeBuildTree)
+		}
+	})
+
+	t.Run("oracle_reference_tree_sibling_panic_leaves_main_tree_untouched", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		root := Row(
+			Div().GlobalKey(gk).ID("main-gk"),
+			Text("main-ok").ID("main-ok"),
+		)
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 100,
+			Root:   root,
+		})
+		t.Cleanup(hc.Close)
+
+		mainPipe := hc.win.pipeline
+		mainTree := mainPipe.tree
+		mainGKBefore := mainTree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]
+		mainLiveBefore := countLiveArenaNodes(mainTree)
+
+		refTree := clonePreFrameTree(mainTree)
+		refPipe := newVerifyFramePipeline(refTree, nil)
+		refBaseCx := refTree.baseCx()
+		refRoot := Row(
+			ErrorBoundary(
+				func(*Cx) Element { panic(errors.New("oracle-eb-err")) },
+				func(error, func()) Element { return Text("oracle-fb") },
+			).OnError(func(error) {
+				t.Errorf("verifyOnly oracle reference tree must never invoke OnError")
+			}),
+			Func(func(*Cx) Element { panic("oracle-ref-sibling-boom") }),
+		)
+
+		expectPanicString(t, "oracle-ref-sibling-boom", func() {
+			refTree.runRootPhase1WithOracle(refRoot, refBaseCx, true, refPipe.enqueueBoundaryError, nil, false)
+		})
+
+		if mainTree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}] != mainGKBefore {
+			t.Fatalf("mainTree.globalKeys mutated by reference-tree panic unwind")
+		}
+		if countLiveArenaNodes(mainTree) != mainLiveBefore {
+			t.Fatalf("mainTree live node count changed: got=%d want=%d", countLiveArenaNodes(mainTree), mainLiveBefore)
+		}
+		if len(mainPipe.lifecycle.pendingMount) != 0 ||
+			len(mainPipe.lifecycle.unmountSlots) != 0 ||
+			len(mainPipe.lifecycle.discardSlots) != 0 ||
+			len(mainPipe.lifecycle.pendingOnError) != 0 {
+			t.Fatalf("mainPipe.lifecycle polluted by reference-tree unwind: %+v", mainPipe.lifecycle)
+		}
+		if len(refPipe.lifecycle.pendingOnError) != 0 {
+			t.Fatalf("refPipe.lifecycle.pendingOnError = %d, want 0", len(refPipe.lifecycle.pendingOnError))
+		}
+	})
+
+	t.Run("committed_overlay_and_virtual_scroll_detach_recover_and_verify", func(t *testing.T) {
+		t.Parallel()
+		keepHosts := NewState(true)
+		panicB := NewState(false)
+		var ovUnmounts, vsRowUnmounts int
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !keepHosts.Get(cx) {
+					return Text("hosts-removed").ID("hosts-removed")
+				}
+				return Column(
+					Overlay(OverlaySpec{
+						Content: func(*Cx) Element {
+							return Mount(func(*InitContext) *probeComp {
+								return &probeComp{
+									name:      "ov-child",
+									unmountFn: func() { ovUnmounts++ },
+									buildFn:   func(*Cx) Element { return Text("ov-body").ID("ov-body") },
+								}
+							})
+						},
+					}),
+					VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 24,
+						BuildItem: func(_ *VirtualScrollContext, idx int) Element {
+							return Mount(func(*InitContext) *probeComp {
+								return &probeComp{
+									name:      "vs-row",
+									unmountFn: func() { vsRowUnmounts++ },
+									buildFn:   func(*Cx) Element { return Text("vs-row") },
+								}
+							})
+						},
+					}).Style(NewStyle().Width(120).Height(60).Build()),
+				)
+			}),
+			Func(func(cx *Cx) Element {
+				if panicB.Get(cx) {
+					panic("deferred-host-detach-boom")
+				}
+				return Text("ok-b")
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               140,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+
+		if pipe.tree.overlayHostCount != 1 || len(pipe.tree.overlays) != 1 || pipe.tree.virtualScrollCount != 1 {
+			t.Fatalf("frame 1 hosts unexpected: ovCount=%d overlays=%d vsCount=%d",
+				pipe.tree.overlayHostCount, len(pipe.tree.overlays), pipe.tree.virtualScrollCount)
+		}
+
+		// Frame 2: detach both committed Overlay and VirtualScroll, then panic on sibling B.
+		keepHosts.Set(false)
+		panicB.Set(true)
+		expectPanicString(t, "deferred-host-detach-boom", hc.Frame)
+
+		if ovUnmounts != 0 || vsRowUnmounts != 0 {
+			t.Fatalf("deferred host unmount callbacks ran during unwind: ov=%d vs=%d", ovUnmounts, vsRowUnmounts)
+		}
+		if pipe.tree.overlayHostCount != 0 || len(pipe.tree.overlays) != 0 || pipe.tree.virtualScrollCount != 0 {
+			t.Fatalf("deferred host counters leaked on unwind: ovCount=%d overlays=%d vsCount=%d",
+				pipe.tree.overlayHostCount, len(pipe.tree.overlays), pipe.tree.virtualScrollCount)
+		}
+
+		// Frame 3: recover; all detached overlay/virtual-scroll components unmount once and Oracle passes.
+		panicB.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after Overlay/VirtualScroll detach recovery: %v", err)
+		}
+		if ovUnmounts != 1 || vsRowUnmounts < 1 {
+			t.Fatalf("after recovery unmounts: ov=%d vsRows=%d, want ov=1 and vsRows>=1", ovUnmounts, vsRowUnmounts)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+}

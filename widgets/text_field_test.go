@@ -356,27 +356,210 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 
 func TestTextFieldClearFocusesPreviouslyUnfocusedInput(t *testing.T) {
 	t.Parallel()
-	value := core.NewState("abc")
-	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
-		return widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
-			OnChange(func(_ *core.Cx, next string) { value.Set(next) }).Element()
-	}))
-	clearButton := mustInspectTextInput(t, h, "field/clear")
-	h.SendPointer(core.PointerEvent{
-		Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
-		Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
-		Position: clearButton.Bounds.Center(),
+	t.Run("default_focuses_input", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("abc")
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
+				OnChange(func(_ *core.Cx, next string) { value.Set(next) }).Element()
+		}))
+		clearButton := mustInspectTextInput(t, h, "field/clear")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: clearButton.Bounds.Center(),
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+		})
+		h.Settle()
+		input := mustInspectTextInput(t, h, "field/input")
+		if h.FocusedNode() != input.NodeID || !h.FocusVisible() {
+			t.Fatalf("unfocused clear focus=%d visible=%v, want %d/true", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+		requireTextInputHealthy(t, h)
 	})
-	h.SendPointer(core.PointerEvent{
-		Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
-		Primary: true, Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+
+	t.Run("on_change_focus_other_wins", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("abc")
+		otherRef := core.NewRef()
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return core.Column(
+				widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
+					OnChange(func(ecx *core.Cx, next string) {
+						value.Set(next)
+						otherRef.Focus(ecx)
+					}).Element(),
+				widgets.Button("Other").ID("other").Ref(otherRef).Element(),
+			)
+		}))
+		clearButton := mustInspectTextInput(t, h, "field/clear")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: clearButton.Bounds.Center(),
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+		})
+		h.Settle()
+		if h.FocusedNode() != otherRef.NodeID() {
+			t.Fatalf("OnChange Focus(other) overridden by default clear focus: got %d, want %d",
+				h.FocusedNode(), otherRef.NodeID())
+		}
+		requireTextInputHealthy(t, h)
 	})
+
+	t.Run("on_change_blur_wins", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("abc")
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
+				OnChange(func(ecx *core.Cx, next string) {
+					value.Set(next)
+					ecx.Blur()
+				}).Element()
+		}))
+		clearButton := mustInspectTextInput(t, h, "field/clear")
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+			Position: clearButton.Bounds.Center(),
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+		})
+		h.Settle()
+		if h.FocusedNode() != 0 {
+			t.Fatalf("OnChange Blur overridden by default clear focus: got %d, want 0", h.FocusedNode())
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestTextFieldExternalClearNotifiesSelectionChange(t *testing.T) {
+	t.Parallel()
+	external := core.NewTextFieldState("")
+	var selections []core.TextSelection
+	h := newTextInputHeadless(t, widgets.TextField("hello").ID("ext-clear").State(external).Clearable(true).
+		OnSelectionChange(func(_ *core.Cx, sel core.TextSelection) {
+			selections = append(selections, sel)
+		}).Element())
+	external.SetSelection(core.TextSelection{Anchor: 1, Focus: 4})
 	h.Settle()
-	input := mustInspectTextInput(t, h, "field/input")
-	if h.FocusedNode() != input.NodeID || !h.FocusVisible() {
-		t.Fatalf("unfocused clear focus=%d visible=%v, want %d/true", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+	selections = nil
+	if !h.PerformAction("ext-clear/clear", "activate", "") {
+		t.Fatal("external semantic clear rejected")
+	}
+	h.Settle()
+	if external.PeekText() != "" {
+		t.Fatalf("external text after clear = %q, want empty", external.PeekText())
+	}
+	want := []core.TextSelection{core.CollapsedSelection(0)}
+	if !slices.Equal(selections, want) {
+		t.Fatalf("external clear selections = %+v, want %+v", selections, want)
 	}
 	requireTextInputHealthy(t, h)
+}
+
+type accessoryCounterComp struct {
+	id     string
+	mounts *int
+	count  *core.State[int]
+}
+
+func newAccessoryCounterComp(id string, mounts *int) func(*core.InitContext) *accessoryCounterComp {
+	return func(*core.InitContext) *accessoryCounterComp {
+		return &accessoryCounterComp{
+			id:     id,
+			mounts: mounts,
+			count:  core.NewState(0),
+		}
+	}
+}
+
+func (c *accessoryCounterComp) OnMount(*core.Cx) { *c.mounts++ }
+
+func (c *accessoryCounterComp) Build(cx *core.Cx) core.Element {
+	n := c.count.Get(cx)
+	return widgets.Button(string(rune('0' + n))).ID(c.id).OnClick(func(*core.Cx) {
+		c.count.Set(n + 1)
+	}).Element()
+}
+
+func TestTextFieldAccessoryKeyPreservationAndSlotIsolation(t *testing.T) {
+	t.Parallel()
+	t.Run("user_key_change_remounts_accessory_and_resets_state", func(t *testing.T) {
+		t.Parallel()
+		keyName := core.NewState("a")
+		mounts := 0
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			k := keyName.Get(cx)
+			return widgets.TextField("abc").ID("field").Clearable(true).
+				Leading(core.Keyed(k, core.Mount(newAccessoryCounterComp("lead-cnt", &mounts)))).
+				Element()
+		}))
+		if mounts != 1 {
+			t.Fatalf("initial leading mounts = %d, want 1", mounts)
+		}
+		if err := h.ClickPath("field/lead-cnt"); err != nil {
+			t.Fatalf("ClickPath(field/lead-cnt): %v", err)
+		}
+		if sem, ok := h.Find("field/lead-cnt"); !ok || sem.Label() != "1" {
+			t.Fatalf("leading counter after click = ok=%v label=%q, want 1", ok, sem.Label())
+		}
+
+		keyName.Set("b")
+		h.Settle()
+		if mounts != 2 {
+			t.Fatalf("key change did not remount leading accessory: mounts=%d, want 2", mounts)
+		}
+		if sem, ok := h.Find("field/lead-cnt"); !ok || sem.Label() != "0" {
+			t.Fatalf("remounted leading counter did not reset: ok=%v label=%q, want 0", ok, sem.Label())
+		}
+		requireTextInputHealthy(t, h)
+	})
+
+	t.Run("same_key_in_leading_and_trailing_stays_isolated", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("abc")
+		leadMounts, trailMounts := 0, 0
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
+				Leading(core.Keyed("same", core.Mount(newAccessoryCounterComp("lead-same", &leadMounts)))).
+				Trailing(core.Keyed("same", core.Mount(newAccessoryCounterComp("trail-same", &trailMounts)))).
+				OnChange(func(_ *core.Cx, next string) { value.Set(next) }).
+				Element()
+		}))
+		leadNode := mustInspectTextInput(t, h, "field/lead-same").NodeID
+		trailNode := mustInspectTextInput(t, h, "field/trail-same").NodeID
+		if leadNode == trailNode || leadMounts != 1 || trailMounts != 1 {
+			t.Fatalf("same-key slots collided: lead=%d(%d) trail=%d(%d)", leadNode, leadMounts, trailNode, trailMounts)
+		}
+		if err := h.ClickPath("field/lead-same"); err != nil {
+			t.Fatal(err)
+		}
+		// Toggle Clear button visibility and confirm both slots preserve identity and independent state.
+		value.Set("")
+		h.Settle()
+		value.Set("xyz")
+		h.Settle()
+		if mustInspectTextInput(t, h, "field/lead-same").NodeID != leadNode ||
+			mustInspectTextInput(t, h, "field/trail-same").NodeID != trailNode ||
+			leadMounts != 1 || trailMounts != 1 {
+			t.Fatalf("same-key slots remounted across clear toggle: mounts=%d/%d", leadMounts, trailMounts)
+		}
+		leadSem, okL := h.Find("field/lead-same")
+		trailSem, okT := h.Find("field/trail-same")
+		if !okL || !okT || leadSem.Label() != "1" || trailSem.Label() != "0" {
+			t.Fatalf("same-key slot states leaked: lead=%q(%v) trail=%q(%v)", leadSem.Label(), okL, trailSem.Label(), okT)
+		}
+		requireTextInputHealthy(t, h)
+	})
 }
 
 func TestTextFieldClearRejectsSecondaryTouch(t *testing.T) {
@@ -616,9 +799,12 @@ func TestTextFieldRTLLayoutAndHiDPIScale(t *testing.T) {
 	t.Run("hidpi_scale_layout_and_surface_default_background", func(t *testing.T) {
 		t.Parallel()
 		customBg := core.RGB(0x223344)
-		h := newTextInputHeadless(t, core.WithTheme(core.DarkTheme(), core.Column(
+		dark := core.DarkTheme()
+		h := newTextInputHeadless(t, core.WithTheme(dark, core.Column(
+			core.Div().ID("ref-raised").Style(core.NewStyle().Width(80).Height(30).Elevation(core.ElevationRaised).Build()),
 			core.WithControlSize(core.ControlSizeCompact, widgets.SearchField("q").ID("hi-c").Element()),
 			core.WithControlSize(core.ControlSizeRegular, widgets.TextField("plain").ID("hi-r").Clearable(true).Element()),
+			widgets.TextField("raised").ID("hi-raised").Style(core.NewStyle().Elevation(core.ElevationRaised).Build()).Element(),
 			core.WithControlSize(core.ControlSizeLarge, widgets.TextField("large").ID("hi-l").
 				Style(core.NewStyle().Background(customBg).Build()).Element()),
 			widgets.TextArea("one\ntwo").ID("hi-area").Rows(2).MaxRows(2).Element(),
@@ -638,8 +824,15 @@ func TestTextFieldRTLLayoutAndHiDPIScale(t *testing.T) {
 				t.Fatalf("scale=2 %s height = %v, want %v", tc.id, info.Bounds.Height, tc.wantH)
 			}
 		}
+		refRaised := mustInspectTextInputRoot(t, h, "ref-raised")
+		raisedRoot := mustInspectTextInputRoot(t, h, "hi-raised")
+		flatSurface := dark.Surface.Resolve(dark)
+		if raisedRoot.Style.Background != refRaised.Style.Background || raisedRoot.Style.Background == flatSurface {
+			t.Fatalf("DefaultBackground did not yield to ElevationRaised tonal lift: got=%+v ref=%+v flat=%+v",
+				raisedRoot.Style.Background, refRaised.Style.Background, flatSurface)
+		}
 		overrideRoot := mustInspectTextInputRoot(t, h, "hi-l")
-		if overrideRoot.Style.Background != customBg.Resolve(core.DarkTheme()) {
+		if overrideRoot.Style.Background != customBg.Resolve(dark) {
 			t.Fatalf("custom background override failed: got=%+v", overrideRoot.Style.Background)
 		}
 		img, err := h.Screenshot()

@@ -107,6 +107,14 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	if len(events) != 0 {
 		t.Fatalf("repeat Enter submitted: %v", events)
 	}
+	// Modified Escape (Shift+Escape, Ctrl+Escape) must neither clear nor swallow bubbling.
+	h.Press(core.KeyEscape, core.ModifierShift)
+	h.Press(core.KeyEscape, core.ModifierControl)
+	requireTextInputValue(t, h, "search/input", "abc")
+	if len(changes) != 0 || outerEscapes != 2 {
+		t.Fatalf("modified Escape altered query or blocked bubble: changes=%v outer=%d", changes, outerEscapes)
+	}
+	outerEscapes = 0
 	h.Press(core.KeyEscape)
 	requireTextInputValue(t, h, "search/input", "")
 	assertNoClearButton(t, h, "search/clear")

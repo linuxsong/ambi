@@ -130,11 +130,19 @@ func (c *textInputComponent) executeClear(cx *core.Cx) {
 	if text == "" {
 		return
 	}
+	var oldSel core.TextSelection
 	if p.externalState != nil {
+		oldSel = state.PeekSelection()
 		state.Replace(core.TextRange{Start: 0, End: len(text)}, "")
 	}
 	if p.onChange != nil {
 		p.onChange(cx, "")
+	}
+	if p.externalState != nil {
+		nextP := c.props.Peek()
+		if newSel := state.PeekSelection(); newSel != oldSel && nextP.onSelectionChange != nil {
+			nextP.onSelectionChange(cx, newSel)
+		}
 	}
 }
 
@@ -148,10 +156,10 @@ func (c *textInputComponent) handleClearPointer(cx *core.Cx, event core.PointerE
 	}
 	inputID := c.inputRef.NodeID()
 	wasFocused := inputID.Valid() && cx.FocusedNode() == inputID
-	c.executeClear(cx)
 	if !wasFocused {
 		c.inputRef.Focus(cx)
 	}
+	c.executeClear(cx)
 	return true
 }
 
@@ -295,8 +303,7 @@ func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, fc Fi
 	semantics := core.NewSemantics().
 		Role(role).
 		ReadOnly(effectiveReadOnly).
-		Invalid(effectiveInvalid).
-		Disabled(p.disabled)
+		Invalid(effectiveInvalid)
 	if p.hasLabel {
 		semantics.Label(p.label)
 	} else if fc.LabelRef == nil && p.placeholder != "" {
@@ -340,6 +347,14 @@ func wrapTextInputSlot(scopeID, key string, child core.Element) core.Element {
 	return core.Keyed(key, child)
 }
 
+func wrapUserAccessorySlot(scopeID, slotName string, child core.Element) core.Element {
+	child = ClearFieldContext(child)
+	if scopeID != "" {
+		child = core.WithScopeID(scopeID, child)
+	}
+	return core.Keyed(slotName, core.Fragment(child))
+}
+
 func (c *textInputComponent) shouldShowClear(cx *core.Cx, p *textInputProps, effectiveReadOnly bool) bool {
 	if !p.clearable || p.disabled || effectiveReadOnly {
 		return false
@@ -358,30 +373,27 @@ func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 	state, controlled := c.activeState(&p)
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
-	leading := p.leading
-	hasLeading := p.hasLeading
-	if p.kind == textInputKindSearch {
-		leading = searchIconCanvas(metrics.fontSize)
-		hasLeading = true
-	}
+	hasLeading := p.hasLeading || p.kind == textInputKindSearch
 	hasClear := c.shouldShowClear(cx, &p, effectiveReadOnly)
 	hasTrailingSlot := hasClear || p.hasTrailing
 	scopeID := p.common.ident.id
 
-	children := make([]core.Element, 0, 4)
-	if hasLeading {
-		children = append(children, wrapTextInputSlot(scopeID, "leading", leading))
+	var children [4]core.Element
+	if p.kind == textInputKindSearch {
+		children[0] = wrapTextInputSlot(scopeID, "leading", searchIconCanvas(metrics.fontSize))
+	} else if p.hasLeading {
+		children[0] = wrapUserAccessorySlot(scopeID, "leading", p.leading)
 	}
-	children = append(children, wrapTextInputSlot(scopeID, "input",
-		c.buildEditable(cx, &p, fc, effectiveReadOnly, effectiveInvalid, state, controlled, hasLeading, hasTrailingSlot)))
+	children[1] = wrapTextInputSlot(scopeID, "input",
+		c.buildEditable(cx, &p, fc, effectiveReadOnly, effectiveInvalid, state, controlled, hasLeading, hasTrailingSlot))
 	if hasClear {
-		children = append(children, wrapTextInputSlot(scopeID, "clear", c.buildClearButton(cx, &p, metrics)))
+		children[2] = wrapTextInputSlot(scopeID, "clear", c.buildClearButton(cx, &p, metrics))
 	}
 	if p.hasTrailing {
-		children = append(children, wrapTextInputSlot(scopeID, "trailing", p.trailing))
+		children[3] = wrapUserAccessorySlot(scopeID, "trailing", p.trailing)
 	}
 
-	root := core.Div(children...).Disabled(p.disabled)
+	root := core.Div(children[:]...).Disabled(p.disabled)
 	if !p.disabled {
 		root.FocusDelegate(c.inputRef)
 	}
@@ -389,7 +401,7 @@ func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 		root.DeclareAction(p.action)
 	}
 	applyRootVisual(root, textInputRootStyle(cx, &p, effectiveInvalid, hasLeading, hasTrailingSlot), p.common)
-	return ClearFieldContext(root)
+	return root
 }
 
 func mountTextInput(p textInputProps) core.Element {

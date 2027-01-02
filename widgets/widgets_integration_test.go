@@ -894,71 +894,88 @@ func TestWidgetsIntegrationTextInputFieldIntegration(t *testing.T) {
 			requireTextInputHealthy(t, h)
 		})
 
-		t.Run(kind+"_readonly_before_settle", func(t *testing.T) {
-			t.Parallel()
-			ro := core.NewState(false)
-			value := core.NewState("abc")
-			var changes []string
-			outerEscapes := 0
-			h := newTextInputHeadless(t, core.Div(core.Func(func(cx *core.Cx) core.Element {
-				ctl := buildKindInField(kind, "bs", value.Get(cx), "Hint", nil, func(_ *core.Cx, next string) {
-					changes = append(changes, next)
-					value.Set(next)
-				})
-				return widgets.Field("Name", ctl).ReadOnly(ro.Get(cx)).Element()
-			})).OnKeyDown(func(_ *core.Cx, event core.KeyEvent) bool {
-				if event.Key == core.KeyEscape {
-					outerEscapes++
+		channels := []string{"send_text", "input_semantic_set_value"}
+		if kind == "search" {
+			channels = append(channels, "search_escape")
+		}
+		if kind != "area" {
+			channels = append(channels, "clear_pointer_down", "clear_semantic_activate")
+		}
+		for _, channel := range channels {
+			t.Run(kind+"_readonly_before_settle_"+channel, func(t *testing.T) {
+				t.Parallel()
+				ro := core.NewState(false)
+				value := core.NewState("abc")
+				var changes []string
+				outerEscapes := 0
+				h := newTextInputHeadless(t, core.Div(core.Func(func(cx *core.Cx) core.Element {
+					ctl := buildKindInField(kind, "bs", value.Get(cx), "Hint", nil, func(_ *core.Cx, next string) {
+						changes = append(changes, next)
+						value.Set(next)
+					})
+					return widgets.Field("Name", ctl).ReadOnly(ro.Get(cx)).Element()
+				})).OnKeyDown(func(_ *core.Cx, event core.KeyEvent) bool {
+					if event.Key == core.KeyEscape {
+						outerEscapes++
+					}
+					return false
+				}))
+				focusTextInput(t, h, "bs/input")
+				var clearCenter core.Point
+				if kind != "area" {
+					clearCenter = mustInspectTextInput(t, h, "bs/clear").Bounds.Center()
 				}
-				return false
-			}))
-			focusTextInput(t, h, "bs/input")
-			var clearCenter core.Point
-			hasClear := kind != "area"
-			if hasClear {
-				clearCenter = mustInspectTextInput(t, h, "bs/clear").Bounds.Center()
-			}
 
-			// Flip inherited ReadOnly without settling first; every channel must block immediately.
-			ro.Set(true)
-			h.SendText("x")
-			if kind == "search" {
-				h.SendKey(core.KeyEvent{Key: core.KeyEscape})
-			}
-			if hasClear {
-				h.SendPointer(core.PointerEvent{
-					Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
-					Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
-					Position: clearCenter,
-				})
-				if h.PerformAction("bs/clear", "activate", "") {
-					t.Fatalf("%s same-frame read-only accepted clear activate", kind)
+				// Flip inherited ReadOnly without settling; dispatch exactly this channel as the first input.
+				ro.Set(true)
+				switch channel {
+				case "send_text":
+					h.SendText("x")
+				case "search_escape":
+					h.SendKey(core.KeyEvent{Key: core.KeyEscape})
+				case "clear_pointer_down":
+					h.SendPointer(core.PointerEvent{
+						Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+						Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
+						Position: clearCenter,
+					})
+				case "clear_semantic_activate":
+					if h.PerformAction("bs/clear", "activate", "") {
+						t.Fatalf("%s same-frame read-only accepted clear activate", kind)
+					}
+				case "input_semantic_set_value":
+					if h.PerformAction("bs/input", "set_value", "leak") {
+						t.Fatalf("%s same-frame read-only accepted set_value", kind)
+					}
 				}
-			}
-			if h.PerformAction("bs/input", "set_value", "leak") {
-				t.Fatalf("%s same-frame read-only accepted set_value", kind)
-			}
-			h.Settle()
-			requireTextInputValue(t, h, "bs/input", "abc")
-			if len(changes) != 0 {
-				t.Fatalf("%s same-frame read-only leaked OnChange: %v", kind, changes)
-			}
-			if kind == "search" && outerEscapes != 1 {
-				t.Fatalf("search same-frame read-only Escape did not bubble: %d", outerEscapes)
-			}
-			requireTextInputHealthy(t, h)
-		})
+				h.Settle()
+				requireTextInputValue(t, h, "bs/input", "abc")
+				if len(changes) != 0 {
+					t.Fatalf("%s/%s same-frame read-only leaked OnChange: %v", kind, channel, changes)
+				}
+				if channel == "search_escape" && outerEscapes != 1 {
+					t.Fatalf("search same-frame read-only Escape did not bubble: %d", outerEscapes)
+				}
+				requireTextInputHealthy(t, h)
+			})
+		}
 	}
 
 	t.Run("clear_field_context_isolates_leading_and_trailing_checkboxes", func(t *testing.T) {
 		t.Parallel()
 		ro := core.NewState(false)
+		value := core.NewState("abc")
+		var seenInChange widgets.FieldContext
 		leadToggles, trailToggles := 0, 0
 		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
 			return widgets.Field("Host",
-				widgets.TextField("abc").ID("tf").
+				widgets.TextField(value.Get(cx)).ID("tf").
 					Leading(widgets.Checkbox(false).ID("lead-cb").Text("L").OnToggle(func(*core.Cx, bool) { leadToggles++ }).Element()).
 					Trailing(widgets.Checkbox(false).ID("trail-cb").Text("T").OnToggle(func(*core.Cx, bool) { trailToggles++ }).Element()).
+					OnChange(func(ecx *core.Cx, next string) {
+						seenInChange = widgets.ReadFieldContext(ecx)
+						value.Set(next)
+					}).
 					Element(),
 			).Note("note").Error("bad").Required(true).ReadOnly(ro.Get(cx)).Element()
 		}))
@@ -967,6 +984,12 @@ func TestWidgetsIntegrationTextInputFieldIntegration(t *testing.T) {
 		fieldAssertRelations(t, inputAX, 1, 1, "tf/input")
 		if !inputAX.Invalid || !inputAX.Required {
 			t.Fatalf("tf/input missing field invalid/required: %+v", inputAX)
+		}
+		// Input event callbacks must still see the enclosing FieldContext.
+		focusTextInput(t, h, "tf/input")
+		h.Type("!")
+		if !seenInChange.Invalid || !seenInChange.Required || seenInChange.LabelRef == nil || seenInChange.NoteRef == nil {
+			t.Fatalf("input OnChange did not observe enclosing FieldContext: %+v", seenInChange)
 		}
 		for _, path := range []string{"tf/lead-cb", "tf/trail-cb"} {
 			cbAX := fieldAX(t, h, path)
@@ -1076,21 +1099,52 @@ func TestWidgetsIntegrationTextInputIncrementalOracle(t *testing.T) {
 	}), dev.WithVerifyIncremental(true))
 
 	steps := []func(){
-		func() { _ = h.PerformAction("ora-field", "focus", "") },
-		func() { h.Type("!") },
-		func() { showAccessory.Set(false) },
+		func() {
+			if !h.PerformAction("ora-field", "focus", "") {
+				t.Fatal("oracle PerformAction(ora-field, focus) returned false")
+			}
+		},
+		func() {
+			input := mustInspectTextInput(t, h, "ora-field/input")
+			if h.FocusedNode() != input.NodeID {
+				t.Fatalf("oracle focus landed on %d, want %d", h.FocusedNode(), input.NodeID)
+			}
+			h.Type("!")
+		},
+		func() {
+			requireTextInputValue(t, h, "ora-field/input", "alpha!")
+			showAccessory.Set(false)
+		},
 		func() { st.errText.Set("bad"); st.required.Set(true) },
 		func() { st.readOnly.Set(true) },
 		func() { inLeft.Set(false) },
 		func() { st.readOnly.Set(false); st.errText.Set(""); showAccessory.Set(true) },
-		func() { _ = h.PerformAction("ora-search/clear", "activate", "") },
-		func() { focusTextInput(t, h, "ora-area/input"); h.SendPreedit("ni", 2) },
 		func() {
-			if ime, ok := h.IMEState(); ok {
-				h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
+			if !h.PerformAction("ora-search/clear", "activate", "") {
+				t.Fatal("oracle PerformAction(ora-search/clear, activate) returned false")
 			}
 		},
-		func() { st.disabled.Set(true) },
+		func() {
+			requireTextInputValue(t, h, "ora-search/input", "")
+			focusTextInput(t, h, "ora-area/input")
+			h.SendPreedit("ni", 2)
+		},
+		func() {
+			ime, ok := h.IMEState()
+			if !ok || !ime.Active || ime.Session == 0 || ime.Preedit != "ni" {
+				t.Fatalf("oracle preedit IME state = %+v ok=%v, want active preedit", ime, ok)
+			}
+			h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
+		},
+		func() {
+			want := "one\ntwo好"
+			text, caret, anchor, ok := h.FieldTextPath("ora-area/input")
+			if !ok || text != want || caret != len(want) || anchor != len(want) {
+				t.Fatalf("oracle area after IME commit = %q (%d,%d) ok=%v, want %q (%d,%d)",
+					text, anchor, caret, ok, want, len(want), len(want))
+			}
+			st.disabled.Set(true)
+		},
 		func() { st.disabled.Set(false) },
 	}
 	for i, step := range steps {

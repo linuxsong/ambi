@@ -260,17 +260,6 @@ func toMetalSurfaceFormat(f webgpu.TextureFormat) (mtlFmt, bpp uint64, ok bool) 
 	}
 }
 
-func isValidMetalSurfaceColorPair(format webgpu.TextureFormat, colorSpace webgpu.SurfaceColorSpace) bool {
-	switch format {
-	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm:
-		return colorSpace == webgpu.SurfaceColorSpaceSRGB || colorSpace == webgpu.SurfaceColorSpaceDisplayP3
-	case webgpu.TextureFormatRGBA16Float:
-		return colorSpace == webgpu.SurfaceColorSpaceExtendedLinearSRGB
-	default:
-		return false
-	}
-}
-
 // ConfigureSurface applies cfg without poisoning the shared Device on
 // recoverable color-space rejection. Callers that need the rejection error
 // should use ConfigureSurfaceColor.
@@ -290,7 +279,7 @@ func (d *Device) ConfigureSurfaceColor(surface webgpu.Surface, cfg webgpu.Surfac
 	}
 	d.mu.Unlock()
 
-	if !isValidMetalSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
+	if !webgpu.IsValidSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
 		return fmt.Errorf("%w: metalnative: invalid surface format/color space pair %v/%v", webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
 	}
 	csRef, csErr := d.createLayerColorSpace(cfg.ColorSpace)

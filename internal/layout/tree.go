@@ -133,6 +133,31 @@ type PhysRect struct {
 	X0, Y0, X1, Y1 int32
 }
 
+type physNodeGeom struct {
+	borderBox PhysRect
+	content   PhysRect
+	overflow  Rect[int32]
+	scrollbar Size[int32]
+	scrollMax Size[float32]
+}
+
+// PhysicalGeometry is a node's committed geometry in integer physical pixels.
+// All boxes are viewport-relative; overflow and scroll offsets are measured
+// from the node's direction-aware scroll origin.
+type PhysicalGeometry struct {
+	Scale         float32
+	BorderBox     PhysRect
+	PaddingBox    PhysRect
+	ScrollportBox PhysRect
+	ContentBox    PhysRect
+	Border        Rect[int32]
+	Scrollbar     Size[int32]
+	ContentSize   Size[int32]
+	OverflowStart Point[int32]
+	ScrollMin     Point[int32]
+	ScrollMax     Point[int32]
+}
+
 // Layout is the computed layout of a node.
 type Layout struct {
 	// Order is the node's index among its parent's children.
@@ -156,11 +181,16 @@ type Layout struct {
 	// resolved; margins are never rounded).
 	Border, Padding, Margin Rect[float32]
 	// Scrollbar is the space reserved for scrollbars in each dimension.
-	Scrollbar Size[float32]
+	Scrollbar     Size[float32]
+	physScrollMax Size[float32]
+	hasPhysScroll bool
 }
 
 // ScrollWidth returns the maximum horizontal scroll offset of the node.
 func (l Layout) ScrollWidth() float32 {
+	if l.hasPhysScroll {
+		return l.physScrollMax.Width
+	}
 	return f32Max(0, l.ContentSize.Width+f32Min(l.Scrollbar.Width, l.Size.Width)-l.Size.Width+l.Border.Left+l.Border.Right)
 }
 
@@ -179,6 +209,9 @@ type ObservedConstraints struct {
 
 // ScrollHeight returns the maximum vertical scroll offset of the node.
 func (l Layout) ScrollHeight() float32 {
+	if l.hasPhysScroll {
+		return l.physScrollMax.Height
+	}
 	return f32Max(0, l.ContentSize.Height+f32Min(l.Scrollbar.Height, l.Size.Height)-l.Size.Height+l.Border.Top+l.Border.Bottom)
 }
 
@@ -349,11 +382,13 @@ type node struct {
 	changed uint64
 	// Incremental rounding: layoutChanged marks a changed unrounded layout,
 	// subtreeChanged a changed descendant, unroundedCollapsed / collapsed hold
-	// toolbar overflow hiding before and after rounding, and roundOrigin is
-	// the parent's cumulative physical position used when final was last
-	// computed.
+	// toolbar overflow hiding before and after rounding, roundRTL is the
+	// direction the physical geometry was last committed with (so readers never
+	// see a live, uncommitted Style.Direction), and roundOrigin is the parent's
+	// cumulative physical position used when final was last computed.
 	layoutChanged, subtreeChanged bool
 	unroundedCollapsed, collapsed bool
+	roundRTL                      bool
 	roundOrigin                   Point[float64]
 }
 
@@ -404,10 +439,10 @@ type Tree struct {
 	// activeRoundingScale is transient for a single Compute (cleared on exit):
 	// when > 0, resolveBorder quantizes borders before layout (ADR-137 Q5=A).
 	activeRoundingScale float32
-	// physRects holds each node's snapped viewport-relative border-box edges
-	// in integer physical pixels for the latest rounded Compute, indexed by
-	// NodeID. Stored out-of-line to keep unsafe.Sizeof(node{}) at 1472 B (D4681).
-	physRects []PhysRect
+	// physGeoms holds each node's committed integer physical geometry for the
+	// latest rounded Compute, indexed by NodeID. Stored out-of-line to keep
+	// unsafe.Sizeof(node{}) at 1472 B (D4681).
+	physGeoms []physNodeGeom
 	// physBorders holds each node's quantized integer physical border widths
 	// indexed by NodeID, avoiding float32 round-trip truncation at
 	// non-power-of-two scales (ADR-137 Q5=A).
@@ -517,7 +552,7 @@ func (t *Tree) Reset() {
 	t.roots = t.roots[:0]
 	t.roundAll = false
 	t.activeRoundingScale = 0
-	t.physRects = t.physRects[:0]
+	t.physGeoms = t.physGeoms[:0]
 	t.physBorders = t.physBorders[:0]
 	t.physEnds = t.physEnds[:0]
 	t.physBorderUndo = t.physBorderUndo[:0]
@@ -588,9 +623,15 @@ func (t *Tree) setStyle(id NodeID, style Style, clearToolbar bool) {
 		return
 	}
 	t.clearNodeErr(id, true, clearToolbar, false)
+	directionChanged := style.Direction != n.style.Direction
 	n.style = style
 	n.parentSizeDeps = computeParentSizeDeps(&style)
 	t.clearCache(id)
+	if directionChanged {
+		// Direction mirrors the physical boxes even when the unrounded layout
+		// stays bit for bit the same, so the next rounding pass must commit it.
+		t.markLayoutChanged(id)
+	}
 	if n.hasParent {
 		t.markPending(n.parent)
 	} else {
@@ -814,8 +855,8 @@ func (t *Tree) Remove(id NodeID) {
 	}
 	children := n.children[:0]
 	*n = node{children: children}
-	if int(id) < len(t.physRects) {
-		t.physRects[id] = PhysRect{}
+	if int(id) < len(t.physGeoms) {
+		t.physGeoms[id] = physNodeGeom{}
 	}
 	if int(id) < len(t.physBorders) {
 		t.physBorders[id] = Rect[int32]{}
@@ -1282,7 +1323,7 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.unroundedUndoGen = ensureSliceLen(t.unroundedUndoGen, len(t.nodes))
 	}
 	if opts.RoundingScale > 0 {
-		t.physRects = ensureSliceLen(t.physRects, len(t.nodes))
+		t.physGeoms = ensureSliceLen(t.physGeoms, len(t.nodes))
 		t.physBorders = ensureSliceLen(t.physBorders, len(t.nodes))
 		t.physEnds = ensureSliceLen(t.physEnds, len(t.nodes))
 	}
@@ -1387,15 +1428,15 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 // Generation reports how many Computes have completed.
 func (t *Tree) Generation() uint64 { return t.generation }
 
-// ChangedSince reports whether the Layout, PhysicalRect, or PhysicalBorder of
-// id or of a node in its subtree, or the subtree's structure, may differ from
-// right after the Compute that completed generation gen. It may report a
-// change that did not happen, never the reverse. Unknown nodes report true.
+// ChangedSince reports whether the Layout or physical geometry of id or of a
+// node in its subtree, or the subtree's structure, may differ from right
+// after the Compute that completed generation gen. It may report a change
+// that did not happen, never the reverse. Unknown nodes report true.
 //
-// Rounding compares each layout, PhysicalRect, and PhysicalBorder it
-// recomputes with the previous one, so the report is exact for rounded
-// Computes. Unrounded layouts are not tracked: any node whose latest layout is
-// unrounded reports true until a rounded Compute completes for it.
+// Rounding compares each layout and physical geometry it recomputes with the
+// previous one, so the report is exact for rounded Computes. Unrounded layouts
+// are not tracked: any node whose latest layout is unrounded reports true
+// until a rounded Compute completes for it.
 func (t *Tree) ChangedSince(id NodeID, gen uint64) bool {
 	if !t.valid(id) || gen > t.generation {
 		return true
@@ -1488,10 +1529,105 @@ func (t *Tree) UnroundedPhysicalBox(id NodeID) (origin Point[float64], size Size
 // integer physical pixels. It is available only when id's latest layout was
 // rounded.
 func (t *Tree) PhysicalRect(id NodeID) (PhysRect, bool) {
-	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physRects) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physGeoms) {
 		return PhysRect{}, false
 	}
-	return t.physRects[id], true
+	return t.physGeoms[id].borderBox, true
+}
+
+// PhysicalGeometry returns id's committed integer physical geometry. It is
+// available only when id's latest layout was rounded.
+func (t *Tree) PhysicalGeometry(id NodeID) (PhysicalGeometry, bool) {
+	if !t.valid(id) || t.nodes[id].roundScale <= 0 || int(id) >= len(t.physGeoms) || int(id) >= len(t.physBorders) {
+		return PhysicalGeometry{}, false
+	}
+	n := &t.nodes[id]
+	geom := &t.physGeoms[id]
+	border := t.physBorders[id]
+	// The committed direction, not the live style: a SetStyle before the next
+	// Compute must not change what was committed.
+	rtl := n.roundRTL
+	padding, scrollport := physicalInnerBoxes(geom.borderBox, border, geom.scrollbar, rtl)
+	scrollportSpan := Size[int64]{
+		Width:  int64(physicalAxisSpan(scrollport.X0, scrollport.X1)),
+		Height: int64(physicalAxisSpan(scrollport.Y0, scrollport.Y1)),
+	}
+	return PhysicalGeometry{
+		Scale:         n.roundScale,
+		BorderBox:     geom.borderBox,
+		PaddingBox:    padding,
+		ScrollportBox: scrollport,
+		ContentBox:    geom.content,
+		Border:        border,
+		Scrollbar:     geom.scrollbar,
+		ContentSize:   Size[int32]{Width: geom.overflow.Right, Height: geom.overflow.Bottom},
+		OverflowStart: Point[int32]{X: geom.overflow.Left, Y: geom.overflow.Top},
+		ScrollMin:     Point[int32]{X: min(geom.overflow.Left, 0), Y: min(geom.overflow.Top, 0)},
+		ScrollMax: Point[int32]{
+			X: physicalScrollMax(geom.overflow.Right, scrollportSpan.Width),
+			Y: physicalScrollMax(geom.overflow.Bottom, scrollportSpan.Height),
+		},
+	}, true
+}
+
+// physicalInnerBoxes derives a node's quantized padding and scrollport boxes
+// from its committed border box, border widths, and scrollbar gutters.
+func physicalInnerBoxes(borderBox PhysRect, border Rect[int32], scrollbar Size[int32], rtl bool) (padding, scrollport PhysRect) {
+	padding = clampPhysicalBox(insetPhysicalBox(borderBox, border), rtl)
+	scrollport = insetPhysicalScrollport(padding, scrollbar, rtl)
+	return padding, scrollport
+}
+
+func insetPhysicalBox(box PhysRect, inset Rect[int32]) PhysRect {
+	return PhysRect{
+		X0: min(max(addPhysicalCoord(box.X0, inset.Left), box.X0), box.X1),
+		Y0: min(max(addPhysicalCoord(box.Y0, inset.Top), box.Y0), box.Y1),
+		X1: min(max(subPhysicalCoord(box.X1, inset.Right), box.X0), box.X1),
+		Y1: min(max(subPhysicalCoord(box.Y1, inset.Bottom), box.Y0), box.Y1),
+	}
+}
+
+func insetPhysicalScrollport(box PhysRect, scrollbar Size[int32], rtl bool) PhysRect {
+	box.Y1 = min(max(subPhysicalCoord(box.Y1, scrollbar.Height), box.Y0), box.Y1)
+	if rtl {
+		box.X0 = min(max(addPhysicalCoord(box.X0, scrollbar.Width), box.X0), box.X1)
+	} else {
+		box.X1 = min(max(subPhysicalCoord(box.X1, scrollbar.Width), box.X0), box.X1)
+	}
+	return box
+}
+
+func clampPhysicalBox(box PhysRect, rtl bool) PhysRect {
+	if box.Y1 < box.Y0 {
+		box.Y1 = box.Y0
+	}
+	if rtl && box.X0 > box.X1 {
+		box.X0 = box.X1
+	} else if !rtl && box.X1 < box.X0 {
+		box.X1 = box.X0
+	}
+	return box
+}
+
+func addPhysicalCoord(a, b int32) int32 { return clampPhysicalInt64(int64(a) + int64(b)) }
+func subPhysicalCoord(a, b int32) int32 { return clampPhysicalInt64(int64(a) - int64(b)) }
+
+func clampPhysicalInt64(v int64) int32 {
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	return int32(v)
+}
+
+func physicalScrollMax(contentEnd int32, scrollportSpan int64) int32 {
+	distance := int64(contentEnd) - scrollportSpan
+	if distance <= 0 {
+		return 0
+	}
+	return clampPhysicalInt64(distance)
 }
 
 // PhysicalBorder returns id's quantized border widths in integer physical
@@ -1539,7 +1675,7 @@ func (t *Tree) Layout(id NodeID) Layout {
 	n := &t.nodes[id]
 	if n.roundScale > 0 {
 		l := &n.final
-		return Layout{
+		result := Layout{
 			Order:               l.order,
 			Location:            l.location,
 			Size:                l.size,
@@ -1551,6 +1687,11 @@ func (t *Tree) Layout(id NodeID) Layout {
 			Margin:              l.margin,
 			Scrollbar:           l.scrollbarSize,
 		}
+		if *l != (nodeLayout{}) && int(id) < len(t.physGeoms) {
+			result.hasPhysScroll = true
+			result.physScrollMax = t.physGeoms[id].scrollMax
+		}
+		return result
 	}
 	u := &n.unrounded
 	return Layout{

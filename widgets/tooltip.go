@@ -318,6 +318,8 @@ func (c *tooltipComp) Build(cx *core.Cx) core.Element {
 			PassThrough:           true,
 			DismissOnOutsideClick: true,
 			ConsumeOutsideClick:   false,
+			DismissOnHidden:       true,
+			DismissOnDisabled:     true,
 			OnDismiss: func(*core.Cx) {
 				c.hovered = false
 				c.cancelAndHide()

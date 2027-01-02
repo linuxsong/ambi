@@ -29,6 +29,26 @@ const (
 	OverlayNativeIfAvailable
 )
 
+// OverlayLayer selects the in-window stacking band of an overlay.
+type OverlayLayer uint8
+
+const (
+	// OverlayLayerDefault participates in modal ownership and ordinary overlay
+	// ordering. It is the zero value.
+	OverlayLayerDefault OverlayLayer = iota
+
+	// OverlayLayerTop places the overlay above every default-layer overlay,
+	// including modals. A top-layer overlay is never owned by a modal: it stays
+	// interactive while a modal is active, is not dismissed together with that
+	// modal, and does not absorb the modal's outside-click dismissal.
+	//
+	// The band applies only to the overlay that declares it; nested overlays
+	// must declare it themselves. Use OverlayLayerDefault for submenus that
+	// should follow a modal's lifecycle. The close button of a failed modal
+	// remains above this layer.
+	OverlayLayerTop
+)
+
 // OverlayViewportAlign selects how an overlay is aligned inside the viewport
 // safe area instead of anchoring to a trigger element.
 type OverlayViewportAlign uint8
@@ -82,16 +102,36 @@ type OverlaySpec struct {
 	ConsumeOutsideClick   bool
 	DismissOnEscape       bool
 	DismissOnHidden       bool
-	FocusOnOpen           bool
-	RestoreFocus          bool
-	TriggerRef            *Ref
-	TriggerNode           NodeID
-	OnDismiss             func(*Cx)
+	// DismissOnDisabled deactivates the overlay in the same frame when its host
+	// acquires effective flagDisabled and invokes OnDismiss once during
+	// phaseDraining in overlayPriorityKey LIFO order. Requires a non-nil
+	// OnDismiss and cannot be combined with Modal.
+	DismissOnDisabled bool
+	FocusOnOpen       bool
+	RestoreFocus      bool
+	// PreserveFocus keeps the window's current focus unchanged while the user
+	// interacts with this overlay. The overlay and its descendants cannot
+	// receive focus and are skipped by Tab navigation (stopping at any nested
+	// Modal overlay barrier, which restores focus eligibility for its own
+	// subtree); pointer clicks, read-only selection, and Ref.Activate remain
+	// available. Editable text inside the overlay cannot enter an editing session.
+	//
+	// Enabling it while focus is inside the overlay moves focus out on the next
+	// committed frame. An in-progress IME composition is still settled by the
+	// window's normal pointer-down policy. PreserveFocus cannot be combined
+	// with Modal, FocusOnOpen, or RestoreFocus.
+	PreserveFocus bool
+	TriggerRef    *Ref
+	TriggerNode   NodeID
+	OnDismiss     func(*Cx)
 
 	// Modal and surface fields. SurfacePolicy != OverlayInWindow remains rejected fail-closed.
 	Modal         bool
 	Scrim         bool
 	SurfacePolicy OverlaySurfacePolicy
+	// Layer selects the stacking band. OverlayLayerTop cannot be combined with
+	// Modal.
+	Layer         OverlayLayer
 	ViewportAlign OverlayViewportAlign
 	ViewportInset EdgeInsets
 }
@@ -180,6 +220,10 @@ const (
 	ovRejectInvalidViewportInset
 	ovRejectViewportAnchorConflict
 	ovRejectViewportPlacementConflict
+	ovRejectInvalidLayer
+	ovRejectLayerModalConflict
+	ovRejectPreserveFocusConflict
+	ovRejectDismissOnDisabledModalConflict
 )
 
 type overlayDiagSig struct {
@@ -208,14 +252,17 @@ type overlaySnapshot struct {
 	consumeOutsideClick   bool
 	dismissOnEscape       bool
 	dismissOnHidden       bool
+	dismissOnDisabled     bool
 	focusOnOpen           bool
 	restoreFocus          bool
+	preserveFocus         bool
 	triggerRef            *Ref
 	triggerNode           NodeID
 	onDismiss             func(*Cx)
 	modal                 bool
 	scrim                 bool
 	surfacePolicy         OverlaySurfacePolicy
+	layer                 OverlayLayer
 	viewportAlign         OverlayViewportAlign
 	viewportInset         EdgeInsets
 }
@@ -234,14 +281,17 @@ func snapshotOverlaySpec(spec OverlaySpec) overlaySnapshot {
 		consumeOutsideClick:   spec.ConsumeOutsideClick,
 		dismissOnEscape:       spec.DismissOnEscape,
 		dismissOnHidden:       spec.DismissOnHidden,
+		dismissOnDisabled:     spec.DismissOnDisabled,
 		focusOnOpen:           spec.FocusOnOpen,
 		restoreFocus:          spec.RestoreFocus,
+		preserveFocus:         spec.PreserveFocus,
 		triggerRef:            spec.TriggerRef,
 		triggerNode:           spec.TriggerNode,
 		onDismiss:             spec.OnDismiss,
 		modal:                 spec.Modal,
 		scrim:                 spec.Scrim,
 		surfacePolicy:         spec.SurfacePolicy,
+		layer:                 spec.Layer,
 		viewportAlign:         spec.ViewportAlign,
 		viewportInset:         spec.ViewportInset,
 	}
@@ -281,14 +331,17 @@ func overlaySpecEqual(a, b overlaySnapshot) bool {
 		a.consumeOutsideClick == b.consumeOutsideClick &&
 		a.dismissOnEscape == b.dismissOnEscape &&
 		a.dismissOnHidden == b.dismissOnHidden &&
+		a.dismissOnDisabled == b.dismissOnDisabled &&
 		a.focusOnOpen == b.focusOnOpen &&
 		a.restoreFocus == b.restoreFocus &&
+		a.preserveFocus == b.preserveFocus &&
 		a.triggerRef == b.triggerRef &&
 		a.triggerNode == b.triggerNode &&
 		(a.onDismiss != nil) == (b.onDismiss != nil) &&
 		a.modal == b.modal &&
 		a.scrim == b.scrim &&
 		a.surfacePolicy == b.surfacePolicy &&
+		a.layer == b.layer &&
 		a.viewportAlign == b.viewportAlign &&
 		edgeInsetsBitsEqual(a.viewportInset, b.viewportInset)
 }
@@ -312,25 +365,29 @@ func rectBitsEqual(a, b Rect) bool {
 }
 
 var (
-	errOverlayDeferredField              = errors.New("core: overlay field is not supported in this phase")
-	errOverlayInvalidPlacement           = errors.New("core: overlay placement is out of range")
-	errOverlayInvalidSurfacePolicy       = errors.New("core: overlay surface policy is out of range")
-	errOverlayInvalidPosition            = errors.New("core: overlay position must be finite")
-	errOverlayInvalidAnchorRect          = errors.New("core: overlay anchor rect must be finite")
-	errOverlaySelfAnchor                 = errors.New("core: overlay cannot anchor to itself or a descendant")
-	errOverlayMaxRoundsExceeded          = errors.New("core: overlay anchor resolution exceeded maximum rounds")
-	errOverlayAnchorCycle                = errors.New("core: overlay anchor dependency cycle detected")
-	errOverlayMaxLayersExceeded          = errors.New("core: active overlay count exceeded maximum limit")
-	errOverlayConflictingTrigger         = errors.New("core: overlay cannot set both TriggerRef and TriggerNode")
-	errOverlayMissingOnDismiss           = errors.New("core: overlay dismiss options require OnDismiss")
-	errOverlayPassThroughConflict        = errors.New("core: pass-through overlay cannot enable Modal, FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
-	errOverlayInvalidConsumeOutsideClick = errors.New("core: ConsumeOutsideClick requires DismissOnOutsideClick or Modal")
-	errOverlayScrimRequiresModal         = errors.New("core: overlay Scrim requires Modal")
-	errOverlayInvalidViewportAlign       = errors.New("core: overlay viewport align is out of range")
-	errOverlayInvalidViewportInset       = errors.New("core: overlay viewport inset edges must be finite and non-negative")
-	errOverlayViewportAnchorConflict     = errors.New("core: overlay ViewportAlign cannot be combined with explicit anchor or position")
-	errOverlayViewportPlacementConflict  = errors.New("core: overlay ViewportAlign cannot be combined with MatchWidth, Placement, or Gap")
-	errOverlayTopologyRestart            = errors.New("core: overlay topology restart")
+	errOverlayDeferredField                  = errors.New("core: overlay field is not supported in this phase")
+	errOverlayInvalidPlacement               = errors.New("core: overlay placement is out of range")
+	errOverlayInvalidSurfacePolicy           = errors.New("core: overlay surface policy is out of range")
+	errOverlayInvalidPosition                = errors.New("core: overlay position must be finite")
+	errOverlayInvalidAnchorRect              = errors.New("core: overlay anchor rect must be finite")
+	errOverlaySelfAnchor                     = errors.New("core: overlay cannot anchor to itself or a descendant")
+	errOverlayMaxRoundsExceeded              = errors.New("core: overlay anchor resolution exceeded maximum rounds")
+	errOverlayAnchorCycle                    = errors.New("core: overlay anchor dependency cycle detected")
+	errOverlayMaxLayersExceeded              = errors.New("core: active overlay count exceeded maximum limit")
+	errOverlayConflictingTrigger             = errors.New("core: overlay cannot set both TriggerRef and TriggerNode")
+	errOverlayMissingOnDismiss               = errors.New("core: overlay dismiss options require OnDismiss")
+	errOverlayPassThroughConflict            = errors.New("core: pass-through overlay cannot enable Modal, FocusOnOpen, RestoreFocus, or ConsumeOutsideClick")
+	errOverlayInvalidConsumeOutsideClick     = errors.New("core: ConsumeOutsideClick requires DismissOnOutsideClick or Modal")
+	errOverlayScrimRequiresModal             = errors.New("core: overlay Scrim requires Modal")
+	errOverlayInvalidViewportAlign           = errors.New("core: overlay viewport align is out of range")
+	errOverlayInvalidViewportInset           = errors.New("core: overlay viewport inset edges must be finite and non-negative")
+	errOverlayViewportAnchorConflict         = errors.New("core: overlay ViewportAlign cannot be combined with explicit anchor or position")
+	errOverlayViewportPlacementConflict      = errors.New("core: overlay ViewportAlign cannot be combined with MatchWidth, Placement, or Gap")
+	errOverlayInvalidLayer                   = errors.New("core: overlay layer is out of range")
+	errOverlayLayerModalConflict             = errors.New("core: OverlayLayerTop cannot be combined with Modal")
+	errOverlayPreserveFocusConflict          = errors.New("core: PreserveFocus cannot be combined with Modal, FocusOnOpen, or RestoreFocus")
+	errOverlayDismissOnDisabledModalConflict = errors.New("core: DismissOnDisabled cannot be combined with Modal")
+	errOverlayTopologyRestart                = errors.New("core: overlay topology restart")
 )
 
 func isOverlayTopologyRestart(v any) bool {
@@ -355,6 +412,9 @@ func (s overlaySnapshot) missingOnDismissMask() uint64 {
 	if s.dismissOnHidden {
 		mask |= 1 << 3
 	}
+	if s.dismissOnDisabled {
+		mask |= 1 << 4
+	}
 	return mask
 }
 
@@ -371,6 +431,20 @@ func (s overlaySnapshot) passThroughConflictMask() uint64 {
 	}
 	if s.modal {
 		mask |= 1 << 3
+	}
+	return mask
+}
+
+func (s overlaySnapshot) preserveFocusConflictMask() uint64 {
+	var mask uint64
+	if s.focusOnOpen {
+		mask |= 1 << 0
+	}
+	if s.restoreFocus {
+		mask |= 1 << 1
+	}
+	if s.modal {
+		mask |= 1 << 2
 	}
 	return mask
 }
@@ -422,6 +496,10 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 		return overlayDiagSig{code: ovRejectInvalidSurfacePolicy, detail: uint64(s.surfacePolicy)},
 			fmt.Errorf("%w: %d", errOverlayInvalidSurfacePolicy, s.surfacePolicy)
 	}
+	if s.layer > OverlayLayerTop {
+		return overlayDiagSig{code: ovRejectInvalidLayer, detail: uint64(s.layer)},
+			fmt.Errorf("%w: %d", errOverlayInvalidLayer, s.layer)
+	}
 	if s.viewportAlign > OverlayViewportBottomEnd {
 		return overlayDiagSig{code: ovRejectInvalidViewportAlign, detail: uint64(s.viewportAlign)},
 			fmt.Errorf("%w: %d", errOverlayInvalidViewportAlign, s.viewportAlign)
@@ -433,8 +511,14 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 		return overlayDiagSig{code: ovRejectDeferredField, detail: mask},
 			fmt.Errorf("%w: mask=0x%x", errOverlayDeferredField, mask)
 	}
+	if s.layer == OverlayLayerTop && s.modal {
+		return overlayDiagSig{code: ovRejectLayerModalConflict}, errOverlayLayerModalConflict
+	}
 	if s.scrim && !s.modal {
 		return overlayDiagSig{code: ovRejectScrimRequiresModal}, errOverlayScrimRequiresModal
+	}
+	if s.modal && s.dismissOnDisabled {
+		return overlayDiagSig{code: ovRejectDismissOnDisabledModalConflict}, errOverlayDismissOnDisabledModalConflict
 	}
 	if s.hasPosition && (!isFinite(s.position.X) || !isFinite(s.position.Y)) {
 		return overlayDiagSig{code: ovRejectInvalidPosition}, errOverlayInvalidPosition
@@ -465,6 +549,12 @@ func validateOverlaySpec(s overlaySnapshot) (overlayDiagSig, error) {
 		if mask := s.passThroughConflictMask(); mask != 0 {
 			return overlayDiagSig{code: ovRejectPassThroughConflict, detail: mask},
 				fmt.Errorf("%w: mask=0x%x", errOverlayPassThroughConflict, mask)
+		}
+	}
+	if s.preserveFocus {
+		if mask := s.preserveFocusConflictMask(); mask != 0 {
+			return overlayDiagSig{code: ovRejectPreserveFocusConflict, detail: mask},
+				fmt.Errorf("%w: mask=0x%x", errOverlayPreserveFocusConflict, mask)
 		}
 	}
 	if s.consumeOutsideClick && !s.dismissOnOutsideClick && !s.modal {
@@ -944,6 +1034,13 @@ func (t *treeStore) reconcileOverlay(st *phase1State, elem *overlayElement, rc r
 	}
 	if prevSpec.modal != ov.spec.modal {
 		t.markDirty(node, dirtyStyle)
+	}
+	if prevSpec.preserveFocus != ov.spec.preserveFocus {
+		t.markDirty(node, dirtyStyle|dirtySemantics)
+		t.actionsDirty = true
+	}
+	if prevSpec.layer != ov.spec.layer {
+		t.sem.dirty = true
 	}
 	// Re-evaluating the parent declaration always refreshes overlay content,
 	// matching Func semantics so closures capturing updated locals stay current.

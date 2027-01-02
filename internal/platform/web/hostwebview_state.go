@@ -53,6 +53,7 @@ type webHostSyncPatch struct {
 	syncSeq       uint64
 	clearAll      bool
 	windowVisible bool
+	recoveryEpoch uint32
 	upserts       []webHostWireSpec
 	removes       []string
 }
@@ -109,6 +110,7 @@ type webHostState struct {
 	syncSeq       uint64
 	windowVisible bool
 	hasWinVis     bool
+	recoveryEpoch uint32
 }
 
 func (s *webHostState) allocGen() (uint64, bool) {
@@ -551,10 +553,11 @@ func (s *webHostState) hasLiveWire() bool {
 	return false
 }
 
-func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (webHostSyncPatch, bool, []rejectedHostEvent) {
-	winVisChanged := !s.hasWinVis || s.windowVisible != windowVisible
+func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool, recoveryEpoch uint32) (webHostSyncPatch, bool, []rejectedHostEvent) {
+	winVisChanged := !s.hasWinVis || s.windowVisible != windowVisible || s.recoveryEpoch != recoveryEpoch
 	s.windowVisible = windowVisible
 	s.hasWinVis = true
+	s.recoveryEpoch = recoveryEpoch
 	if s.entries == nil && len(specs) == 0 {
 		return webHostSyncPatch{}, false, nil
 	}
@@ -579,7 +582,10 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 		}
 	}
 
-	patch := webHostSyncPatch{windowVisible: windowVisible}
+	patch := webHostSyncPatch{
+		windowVisible: windowVisible,
+		recoveryEpoch: recoveryEpoch,
+	}
 	var rejectedEvents []rejectedHostEvent
 
 	// Remove retired hosts before adding new ones so full-capacity replacements succeed.
@@ -624,12 +630,13 @@ func (s *webHostState) planSync(specs []platform.HostSpec, windowVisible bool) (
 	return patch, true, rejectedEvents
 }
 
-func (s *webHostState) setWindowVisible(windowVisible bool) (webHostSyncPatch, bool) {
-	if s.hasWinVis && s.windowVisible == windowVisible {
+func (s *webHostState) setWindowVisible(windowVisible bool, recoveryEpoch uint32) (webHostSyncPatch, bool) {
+	if s.hasWinVis && s.windowVisible == windowVisible && s.recoveryEpoch == recoveryEpoch {
 		return webHostSyncPatch{}, false
 	}
 	s.windowVisible = windowVisible
 	s.hasWinVis = true
+	s.recoveryEpoch = recoveryEpoch
 	if !s.hasLiveWire() {
 		return webHostSyncPatch{}, false
 	}
@@ -640,10 +647,12 @@ func (s *webHostState) setWindowVisible(windowVisible bool) (webHostSyncPatch, b
 	return webHostSyncPatch{
 		syncSeq:       seq,
 		windowVisible: windowVisible,
+		recoveryEpoch: recoveryEpoch,
 	}, true
 }
 
-func (s *webHostState) takeClearAll() (webHostSyncPatch, bool) {
+func (s *webHostState) takeClearAll(recoveryEpoch uint32) (webHostSyncPatch, bool) {
+	s.recoveryEpoch = recoveryEpoch
 	if len(s.entries) == 0 {
 		return webHostSyncPatch{}, false
 	}
@@ -666,6 +675,7 @@ func (s *webHostState) takeClearAll() (webHostSyncPatch, bool) {
 		syncSeq:       seq,
 		clearAll:      true,
 		windowVisible: s.windowVisible,
+		recoveryEpoch: recoveryEpoch,
 	}, true
 }
 

@@ -312,6 +312,7 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 	ev PointerEvent,
 	ro readOnlyDownProbe,
 	seqBefore uint64,
+	preserveFocus bool,
 ) {
 	// Only one pointer owns window-level read-only selection drag at a time.
 	// A rejected second primary pointer cancels its own downNotified obligations,
@@ -325,7 +326,9 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 	parts := collectScopeParticipants(r.tree(), ro.scopeNode, partBuf[:0])
 	hit := r.win.pipeline.hitTestScopeParticipantsWithParts(ro.scopeNode, parts, ev.Position)
 	if !hit.found {
-		r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+		if !preserveFocus {
+			r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+		}
 		r.cancelRejectedReadOnlyPointerGesture(sess, btnIdx, ev.Button, ev.Position)
 		if sess.drag.state == dragPending {
 			sess.drag = pointerDrag{}
@@ -333,7 +336,9 @@ func (r *inputRouter) beginReadOnlySelectionCapture(
 		r.win.clearTextSelection()
 		return
 	}
-	r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+	if !preserveFocus {
+		r.redirectDefaultPointerFocusToScope(ro.scopeID, seqBefore)
+	}
 	r.cancelDownNotifiedForReadOnlyCapture(sess, btnIdx, ev.Button, ev.Position)
 	gen := r.installReadOnlySelectionCapture(sess, ro.scopeID, ev.Button)
 
@@ -423,7 +428,7 @@ func (r *inputRouter) promotePendingReadOnlyLink(sess *pointerSession, ev Pointe
 		r.cancelRejectedReadOnlyPointerGesture(sess, btnIdx, pl.owningBtn, ev.Position)
 		return true
 	}
-	if canReceiveFocus(t, scopeNode) {
+	if !pl.preserveFocus && canReceiveFocus(t, scopeNode) {
 		r.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourcePointer, nodeID: scopeNode.id, visible: false})
 	}
 	gen := r.installReadOnlySelectionCapture(sess, pl.scopeID, pl.owningBtn)

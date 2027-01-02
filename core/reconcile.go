@@ -1291,6 +1291,9 @@ func interactSemanticCapBits(ic *interactCold) uint8 {
 	if ic.onContextMenu != nil || len(ic.wrapContextMenus) > 0 {
 		bits |= 1 << 1
 	}
+	if ic.focusDelegate != nil {
+		bits |= 1 << 4
+	}
 	return bits
 }
 
@@ -1373,6 +1376,7 @@ func syncNodeInteract(
 		ic.onWheel = elemInteract.onWheel
 		ic.onFocus = elemInteract.onFocus
 		ic.onBlur = elemInteract.onBlur
+		ic.focusDelegate = elemInteract.focusDelegate
 		ic.onTextInput = elemInteract.onTextInput
 		ic.onPaste = elemInteract.onPaste
 		ic.actionCall = elemInteract.actionCall
@@ -1392,6 +1396,7 @@ func syncNodeInteract(
 		ic.onWheel = nil
 		ic.onFocus = nil
 		ic.onBlur = nil
+		ic.focusDelegate = nil
 		ic.onTextInput = nil
 		ic.onPaste = nil
 		ic.actionCall = nil

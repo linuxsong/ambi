@@ -18,7 +18,7 @@ const ambiModule = "github.com/linuxsong/ambi"
 
 // collectNotices uses build metadata for the linked modules and Go's
 // target-specific package list for their module, replacement, or vendor roots.
-func collectNotices(s *spec, bin, pkg string, env []string) error {
+func collectNotices(s *spec, bin, pkg string, env []string, buildTagsArg string) error {
 	metadata, err := exec.Command("go", "version", "-m", "-json", bin).Output()
 	if err != nil {
 		return fmt.Errorf("go version -m %s: %w", bin, err)
@@ -27,7 +27,7 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	if err := json.Unmarshal(metadata, &build); err != nil {
 		return fmt.Errorf("read Go build metadata for %s: %w", bin, err)
 	}
-	roots, err := moduleRoots(pkg, env, s.buildTags)
+	roots, err := moduleRoots(pkg, env, buildTagsArg)
 	if err != nil {
 		return err
 	}
@@ -57,6 +57,8 @@ func collectNotices(s *spec, bin, pkg string, env []string) error {
 	}
 	if !includeAccessKit {
 		base = omitNoticeSection(base, "AccessKit")
+	} else if !strings.HasPrefix(s.Target, "windows/") {
+		base = omitNoticeSubsection(base, "AccessKit", "Windows MinGW Runtime Toolchain")
 	}
 	var notices bytes.Buffer
 	if trimmed := bytes.TrimSpace(base); len(trimmed) > 0 {
@@ -220,33 +222,71 @@ func productionNotices(source []byte) []byte {
 	return bytes.Join(kept, []byte("\n## "))
 }
 
-func omitNoticeSection(source []byte, heading string) []byte {
+func filterNoticeBlocks(source, marker []byte, fn func(block []byte) ([]byte, bool)) []byte {
 	source = bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n"))
-	leading := bytes.HasPrefix(source, []byte("## "))
+	leading := bytes.HasPrefix(source, marker)
 	if leading {
 		source = append([]byte("\n"), source...)
 	}
-	sections := bytes.Split(source, []byte("\n## "))
-	kept := make([][]byte, 0, len(sections))
-	kept = append(kept, sections[0])
-	want := []byte(heading)
-	for _, section := range sections[1:] {
-		title, _, _ := bytes.Cut(section, []byte("\n"))
-		if bytes.Equal(bytes.TrimSpace(title), want) {
-			continue
+	sep := make([]byte, 1+len(marker))
+	sep[0] = '\n'
+	copy(sep[1:], marker)
+	blocks := bytes.Split(source, sep)
+	kept := make([][]byte, 0, len(blocks))
+	kept = append(kept, blocks[0])
+	for _, block := range blocks[1:] {
+		if updated, keep := fn(block); keep {
+			kept = append(kept, updated)
 		}
-		kept = append(kept, section)
 	}
-	out := bytes.Join(kept, []byte("\n## "))
+	out := bytes.Join(kept, sep)
 	if leading {
 		out = bytes.TrimPrefix(out, []byte("\n"))
 	}
 	return out
 }
 
-func moduleRoots(pkg string, env, buildTags []string) (map[string]string, error) {
+func matchNoticeHeadingOrAnnotated(title, want []byte) bool {
+	rest, ok := bytes.CutPrefix(title, want)
+	if !ok {
+		return false
+	}
+	return len(rest) == 0 || bytes.HasPrefix(rest, []byte(" ("))
+}
+
+func omitNoticeSection(source []byte, heading string) []byte {
+	want := []byte(heading)
+	return filterNoticeBlocks(source, []byte("## "), func(section []byte) ([]byte, bool) {
+		title, _, _ := bytes.Cut(section, []byte("\n"))
+		if bytes.Equal(bytes.TrimSpace(title), want) {
+			return nil, false
+		}
+		return section, true
+	})
+}
+
+func omitNoticeSubsection(source []byte, sectionHeading, subsectionPrefix string) []byte {
+	wantSection := []byte(sectionHeading)
+	wantSub := []byte(subsectionPrefix)
+	return filterNoticeBlocks(source, []byte("## "), func(section []byte) ([]byte, bool) {
+		title, _, _ := bytes.Cut(section, []byte("\n"))
+		if !bytes.Equal(bytes.TrimSpace(title), wantSection) {
+			return section, true
+		}
+		filtered := filterNoticeBlocks(section, []byte("### "), func(sub []byte) ([]byte, bool) {
+			subTitle, _, _ := bytes.Cut(sub, []byte("\n"))
+			if matchNoticeHeadingOrAnnotated(bytes.TrimSpace(subTitle), wantSub) {
+				return nil, false
+			}
+			return sub, true
+		})
+		return filtered, true
+	})
+}
+
+func moduleRoots(pkg string, env []string, buildTagsArg string) (map[string]string, error) {
 	args := []string{"list", "-deps"}
-	args = appendBuildTagsArg(args, buildTags)
+	args = appendBuildTagsArg(args, buildTagsArg)
 	args = append(args, "-json=ImportPath,Dir,Module", pkg)
 	cmd := exec.CommandContext(context.Background(), "go", args...)
 	cmd.Env, cmd.Stderr = env, os.Stderr

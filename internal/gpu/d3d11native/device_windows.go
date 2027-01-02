@@ -40,6 +40,7 @@ const (
 	d3d11FmtSupShaderSample uint32 = 0x200
 	d3d11FmtSupRenderTarget uint32 = 0x4000
 	d3d11FmtSupBlendable    uint32 = 0x8000
+	d3d11FmtSupDisplay      uint32 = 0x00080000
 
 	eventModifyStateAndSync uint32 = windows.EVENT_MODIFY_STATE | windows.SYNCHRONIZE
 	waitObject0             uint32 = 0
@@ -100,6 +101,10 @@ type testRuntimeHooks struct {
 	queryQPC              func(out *int64) bool
 	releaseCOM            func(ptr uintptr)
 	closeHandle           func(h windows.Handle) error
+
+	qiSwapChain3           func(sc1 uintptr, iid *windows.GUID, out *uintptr) uint32
+	checkColorSpaceSupport func(sc3 uintptr, cs uint32, flags *uint32) uint32
+	setColorSpace1         func(sc3 uintptr, cs uint32) uint32
 }
 
 // Device implements webgpu.Device (RenderDevice + SurfaceDevice),
@@ -108,11 +113,13 @@ type testRuntimeHooks struct {
 // goroutine, and CreateSwapChainForHwnd Flip+Waitable window surfaces.
 type Device struct {
 	// Immutable device metadata and capability bits.
-	epoch               uint64
-	adapterInfo         webgpu.AdapterInfo
-	report              *OpenReport
-	cbOffsetting        bool
-	supportsRGBA16Float bool
+	epoch        uint64
+	adapterInfo  webgpu.AdapterInfo
+	report       *OpenReport
+	cbOffsetting bool
+
+	supportsRGBA16Float        bool
+	supportsRGBA16FloatDisplay bool
 
 	// Lifecycle & health atomics (lock order: mu -> waiter.waitMu -> faultMu).
 	closeState    atomic.Uint32
@@ -570,28 +577,32 @@ func tryOpenCandidate(cand *d3d11AdapterCandidate, rep *OpenReport, maxInFlight 
 	rep.ConstantBufferOffsetting = optsData.ConstantBufferOffsetting != 0
 	rep.ConstantBufferPartial = optsData.ConstantBufferPartialUpdate != 0
 
+	f16 := formatProbe(probes, dxgiFormatR16G16B16A16Float)
 	dev := &Device{
-		epoch:               nextDeviceEpoch.Add(1),
-		adapterInfo:         info,
-		report:              rep,
-		cbOffsetting:        optsData.ConstantBufferOffsetting != 0,
-		supportsRGBA16Float: formatProbeSupported(probes, dxgiFormatR16G16B16A16Float),
-		d3dDev:              d3dDev,
-		d3dDev4:             dev4,
-		d3dCtx:              d3dCtx,
-		d3dCtx4:             ctx4,
-		dxgiFactory2:        dxgiFactory2,
-		fence:               fence,
-		removedCookie:       removedCookie,
-		removedRegistered:   removedRegistered,
-		rasterizerState:     rast,
-		depthStencilState:   dss,
-		linearSampler:       linSamp,
-		nearestSampler:      nearSamp,
-		blendStates:         make(map[blendKey]uintptr, 4),
-		inFlight:            inFlightRing{cap: maxInFlight},
-		handles:             make(map[uint64]any, 64),
-		hooks:               hooks,
+		epoch:        nextDeviceEpoch.Add(1),
+		adapterInfo:  info,
+		report:       rep,
+		cbOffsetting: optsData.ConstantBufferOffsetting != 0,
+
+		supportsRGBA16Float:        f16.OK,
+		supportsRGBA16FloatDisplay: f16.OK && f16.Support&d3d11FmtSupDisplay != 0,
+
+		d3dDev:            d3dDev,
+		d3dDev4:           dev4,
+		d3dCtx:            d3dCtx,
+		d3dCtx4:           ctx4,
+		dxgiFactory2:      dxgiFactory2,
+		fence:             fence,
+		removedCookie:     removedCookie,
+		removedRegistered: removedRegistered,
+		rasterizerState:   rast,
+		depthStencilState: dss,
+		linearSampler:     linSamp,
+		nearestSampler:    nearSamp,
+		blendStates:       make(map[blendKey]uintptr, 4),
+		inFlight:          inFlightRing{cap: maxInFlight},
+		handles:           make(map[uint64]any, 64),
+		hooks:             hooks,
 	}
 	dev.waiter.fenceEvent = fenceEvent
 	dev.waiter.submitEvent = submitEvent
@@ -644,13 +655,13 @@ func probeRequiredFormats(d3dDev uintptr, hooks *testRuntimeHooks) ([]FormatSupp
 	return out, nil
 }
 
-func formatProbeSupported(probes []FormatSupportDiagnostic, format uint32) bool {
+func formatProbe(probes []FormatSupportDiagnostic, format uint32) FormatSupportDiagnostic {
 	for _, probe := range probes {
 		if probe.Format == format {
-			return probe.OK
+			return probe
 		}
 	}
-	return false
+	return FormatSupportDiagnostic{}
 }
 
 func queryDeviceAdapterInfo(d3dDev uintptr) (webgpu.AdapterInfo, uint32, int32, error) {

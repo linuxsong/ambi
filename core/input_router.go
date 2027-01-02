@@ -1599,6 +1599,16 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	// Step 3: sample focus sequence before IME finish and dismiss callbacks so
 	// programmatic Focus/Blur inside OnChange/OnDismiss suppresses default pointer focus below.
 	seqBefore := r.win.focus.pendingSeq
+	initialInPreserve := false
+	if t := r.tree(); t != nil && len(t.overlays) > 0 {
+		var target *RenderNode
+		if capActive {
+			target = t.arena.resolve(capTargetID)
+		} else {
+			target = hitTestTree(t, ev.Position)
+		}
+		initialInPreserve = nodeInPreserveFocus(target)
+	}
 	var pendingCommitSel deferredIMECommitSel
 	defer r.flushDeferredIMECommitSel(&pendingCommitSel)
 	var committedState *TextFieldState
@@ -1703,13 +1713,30 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 	if isPrimaryROCandidate {
 		editTarget = r.findEditablePointerTarget(chain)
 	}
+	finalInPreserve := false
+	if t := r.tree(); t != nil && len(t.overlays) > 0 {
+		var target *RenderNode
+		if len(chain) > 0 {
+			target = t.arena.resolve(chain[len(chain)-1])
+		}
+		if target == nil {
+			target = hitTestTree(t, ev.Position)
+		}
+		finalInPreserve = nodeInPreserveFocus(target)
+	}
+	preserveFocusDown := initialInPreserve || finalInPreserve
 	if !(isPrimaryROCandidate && editTarget != nil && pendingCommitSel.matchesTarget(editTarget)) {
 		r.flushDeferredIMECommitSel(&pendingCommitSel)
 		if r.dispatchRevoked() {
 			return
 		}
 	}
-	if !(isPrimaryROCandidate && r.win.textSel.drag.active && r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget)) {
+	if preserveFocusDown && editTarget != nil {
+		r.clearEditableClickRecord()
+		return
+	}
+	if !preserveFocusDown &&
+		!(isPrimaryROCandidate && r.win.textSel.drag.active && r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget)) {
 		r.applyDefaultPointerFocus(ev, prevVisibleButtons, seqBefore, chain)
 	}
 	if r.isContextMenuTrigger(ev) && len(chain) > 0 {
@@ -1736,19 +1763,20 @@ func (r *inputRouter) handleDown(ev PointerEvent, epoch uint64) {
 		}
 		if r.willEnterReadOnlySelectionCapture(ev, ro, clickTarget, editTarget) {
 			r.clearEditableClickRecord()
-			r.beginReadOnlySelectionCapture(&r.pointers[sessIdx], btnIdx, ev, ro, seqBefore)
+			r.beginReadOnlySelectionCapture(&r.pointers[sessIdx], btnIdx, ev, ro, seqBefore, preserveFocusDown)
 			return
 		}
 		if ro.won {
 			r.clearEditableClickRecord()
 			sess = &r.pointers[sessIdx]
 			sess.pendingReadOnlyLink = pendingReadOnlyLink{
-				active:    true,
-				owningBtn: ev.Button,
-				scopeID:   ro.scopeID,
-				linkID:    ro.linkID,
-				startPos:  ev.Position,
-				clicks:    ev.Clicks,
+				active:        true,
+				owningBtn:     ev.Button,
+				scopeID:       ro.scopeID,
+				linkID:        ro.linkID,
+				startPos:      ev.Position,
+				clicks:        ev.Clicks,
+				preserveFocus: preserveFocusDown,
 			}
 			sess.presses[btnIdx].active = true
 			sess.presses[btnIdx].targetID = ro.linkID
@@ -1810,8 +1838,37 @@ func (r *inputRouter) findFocusableTarget(chain []NodeID) NodeID {
 	}
 	// chain is ordered root-to-leaf; scan from innermost hit node outward.
 	for _, id := range slices.Backward(chain) {
-		if canReceiveFocus(t, t.arena.resolve(id)) {
-			return id
+		if target := resolveFocusTarget(t, t.arena.resolve(id), nil); target != nil {
+			return target.id
+		}
+	}
+	return 0
+}
+
+// findDisabledHitDelegate resolves the focus target for a press that landed on a
+// disabled node (so the dispatch chain is empty) inside a container whose
+// focusDelegate points at an enabled descendant.
+func (r *inputRouter) findDisabledHitDelegate(pt Point) NodeID {
+	t := r.tree()
+	if t == nil {
+		return 0
+	}
+	hit := hitTestTree(t, pt)
+	if hit == nil || hit.flags&flagDisabled == 0 {
+		return 0
+	}
+	for cur := hit.parentPtr; cur != nil && !cur.isOverlayHost(); cur = cur.parentPtr {
+		// Never skip over an intermediate focusable ancestor (clicking a disabled
+		// child inside a focusable container must keep Blur semantics), and never
+		// let a focusable host with a dead delegate self-focus here.
+		if canReceiveFocus(t, cur) {
+			return 0
+		}
+		if nodeFocusDelegate(cur) == nil {
+			continue
+		}
+		if target := resolveFocusTarget(t, cur, nil); target != nil {
+			return target.id
 		}
 	}
 	return 0
@@ -1823,6 +1880,9 @@ func (r *inputRouter) applyDefaultPointerFocus(ev PointerEvent, prevButtons Poin
 	}
 	f := &r.win.focus
 	target := r.findFocusableTarget(chain)
+	if !target.Valid() && len(chain) == 0 {
+		target = r.findDisabledHitDelegate(ev.Position)
+	}
 	if target.Valid() {
 		if f.nodeID == target && !f.focusVisible && f.pending.kind == focusIntentNone {
 			return

@@ -15,6 +15,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Wavy Text Underline (`UnderlineWavy`)**:
+  - Added `UnderlineWavy` to `UnderlineStyle`, supported by `Text`, `Rich`, `TextSpan`, state styles, and `PaintBindings` via a shared strip-tiled coverage mask pipeline with zero hot-frame allocations and zero hot-struct growth.
+
 ### Breaking Changes
 
 - **Breaking:** Removed `(*StyleBuilder).ControlSize` in favor of tree-scoped environment propagation via `(*App).SetControlSize`, `WithControlSize`, and `(*Cx).ControlSize`. Migrate callers setting density on styles to wrap subtrees with `WithControlSize` or configure the application default via `(*App).SetControlSize`.

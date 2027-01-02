@@ -296,9 +296,9 @@ type nodeCold struct {
 	// Identity and logical slot coordinates.
 	slotIndex       int32
 	hasSlotIndex    bool
+	hasKey          bool
 	flowPath        uint64
 	key             string
-	hasKey          bool
 	globalKey       GlobalKey
 	explicitID      string
 	scopeIDs        []string

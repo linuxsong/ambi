@@ -877,3 +877,61 @@ func TestNegativeMarginLogicalBorderAndSummarize(t *testing.T) {
 func boxStyleDiv(dir LayoutDirection, st Style) Element {
 	return Div().Style(NewStyle().LayoutDirection(dir).Build(), st)
 }
+
+// T20: Plain Text bidirectional Solid <-> Wavy toggle expands and retracts inkBounds
+// on the same frame without relayout or reshaping; Solid <-> Dashed keeps inkBounds unchanged.
+func TestPlainTextWavyUnderlineSummaryDirtyToggle(t *testing.T) {
+	t.Parallel()
+	_, tree, pipe := newTestPipeline()
+	ul := NewState(UnderlineSolid)
+	rootEl := Text("hello wavy toggle").ID("plain-wavy").
+		Style(NewStyle().Width(200).FontSize(14).Build()).
+		Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+			ps.Underline(ul.Get(fc))
+		}})
+
+	pipe.runSyncFrame(rootEl, 300, 120, 1)
+	n := tree.rootNode()
+	solidInk := n.inkBounds
+	paraBefore := n.cold.text.para
+	layoutsBefore := pipe.counters.Layouts
+	if len(pipe.render.presentedScene().Masks) != 0 {
+		t.Fatal("initial Solid frame unexpectedly emitted masks")
+	}
+
+	// Solid -> Wavy: same-frame inkBounds expansion, 0 relayout, 0 reshape.
+	ul.Set(UnderlineWavy)
+	pipe.runSyncFrame(rootEl, 300, 120, 1)
+	wavyInk := n.inkBounds
+	if wavyInk.Height <= solidInk.Height || wavyInk.Width <= solidInk.Width ||
+		wavyInk.Y >= solidInk.Y || wavyInk.X >= solidInk.X {
+		t.Fatalf("Solid->Wavy did not expand inkBounds on all sides: solid=%+v wavy=%+v", solidInk, wavyInk)
+	}
+	if pipe.counters.Layouts != layoutsBefore || n.cold.text.para != paraBefore {
+		t.Fatalf("Solid->Wavy triggered relayout/reshape: layouts %d->%d paraChanged=%v",
+			layoutsBefore, pipe.counters.Layouts, n.cold.text.para != paraBefore)
+	}
+	if len(pipe.render.presentedScene().Masks) == 0 {
+		t.Fatal("Wavy frame emitted 0 masks")
+	}
+
+	// Wavy -> Solid: same-frame inkBounds retraction, 0 relayout, 0 reshape.
+	ul.Set(UnderlineSolid)
+	pipe.runSyncFrame(rootEl, 300, 120, 1)
+	if n.inkBounds != solidInk {
+		t.Fatalf("Wavy->Solid did not retract inkBounds: got %+v, want %+v", n.inkBounds, solidInk)
+	}
+	if pipe.counters.Layouts != layoutsBefore || n.cold.text.para != paraBefore {
+		t.Fatalf("Wavy->Solid triggered relayout/reshape")
+	}
+
+	// Control: Solid -> Dashed does not dirty summary and keeps inkBounds identical.
+	ul.Set(UnderlineDashed)
+	pipe.runSyncFrame(rootEl, 300, 120, 1)
+	if n.inkBounds != solidInk {
+		t.Fatalf("Solid->Dashed altered inkBounds: got %+v, want %+v", n.inkBounds, solidInk)
+	}
+	if pipe.counters.Layouts != layoutsBefore || n.cold.text.para != paraBefore {
+		t.Fatalf("Solid->Dashed triggered relayout/reshape")
+	}
+}

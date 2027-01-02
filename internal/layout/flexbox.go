@@ -2124,14 +2124,10 @@ func (t *Tree) calculateFlexItem(mode runMode, l *flexLine, item *flexItem, curs
 	t.setUnroundedLayout(item.node, &itemLayout, end)
 	t.setPhysBorder(item.node, item.physBorder)
 
-	border := constants.border
-	contributionLocation := Point[float64]{X: location.X - border.Left, Y: location.Y - border.Top}
-	if layoutDirection.isRTL() {
-		contributionLocation.X = containerSize.Width - (location.X + size.Width) - border.Right
-	}
 	*totalOverflowRect = rectUnion(*totalOverflowRect, computeScrollableOverflowContribution(
-		contributionLocation, size, output.scrollableOverflowRect, item.overflow, constants.isScrollContainer,
-		t.nodes[item.node].style.Direction != layoutDirection))
+		line[float64]{start: location.X, end: end.X}, line[float64]{start: location.Y, end: end.Y}, size,
+		output.scrollableOverflowRect, item.overflow, constants.isScrollContainer, layoutDirection,
+		t.nodes[item.node].style.Direction != layoutDirection, &constants.frame))
 }
 
 // flexLineArea advances cursorCross over the next of lineCount lines and
@@ -2213,12 +2209,11 @@ func (t *Tree) finalLayoutPass(flexLines []flexLine, constants *algoConstants, f
 	// A scroll container's own end padding is part of its scrollable
 	// overflow region; other boxes do not extend it by their own padding.
 	if constants.isScrollContainer {
+		endPadding := constants.padding.Right
 		if constants.layoutDirection.isRTL() {
-			overflowRect.Right += constants.contentBoxInset.Left - constants.border.Left - constants.scrollbarGutter.X
-		} else {
-			overflowRect.Right += constants.contentBoxInset.Right - constants.border.Right - constants.scrollbarGutter.X
+			endPadding = constants.padding.Left
 		}
-		overflowRect.Bottom += constants.contentBoxInset.Bottom - constants.border.Bottom - constants.scrollbarGutter.Y
+		addScrollContainerEndPadding(&overflowRect, &constants.frame, constants.layoutDirection.isRTL(), endPadding, constants.padding.Bottom)
 	}
 	return overflowRect
 }

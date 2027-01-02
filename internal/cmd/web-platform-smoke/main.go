@@ -384,7 +384,11 @@ func (a *smokeApp) finishSessionD() {
 
 func (a *smokeApp) finishSessionE() {
 	a.win.Close()
-	fmt.Printf("SMOKE_E_CLOSED live_js_funcs=%d\n", a.plat.LiveJSFuncs())
+	winDispAfter := ""
+	if wd, ok := a.win.(platform.WindowDisplay); ok {
+		winDispAfter = wd.DisplayID()
+	}
+	fmt.Printf("SMOKE_E_CLOSED live_js_funcs=%d winDispAfterClose=%q\n", a.plat.LiveJSFuncs(), winDispAfter)
 	a.plat.Quit()
 }
 
@@ -1405,6 +1409,18 @@ func main() {
 			loc := p.SystemLocale()
 			dp := p.DatePreferences()
 			np := p.NumberPreferences()
+			disps := p.Displays()
+			dispID, dispScale, dispHeadroom, dispNits := "", float32(0), float32(0), float32(-1)
+			if len(disps) > 0 {
+				dispID = disps[0].ID
+				dispScale = disps[0].Scale
+				dispHeadroom = disps[0].HDRHeadroom
+				dispNits = disps[0].SDRWhiteNits
+			}
+			winDispID := ""
+			if wd, ok := w.(platform.WindowDisplay); ok {
+				winDispID = wd.DisplayID()
+			}
 			p.WatchAppearance(func() {
 				fmt.Printf("SMOKE_E_APPEAR dark=%t motion=%d\n", p.DarkAppearance(), p.MotionMode(false))
 			})
@@ -1417,10 +1433,18 @@ func main() {
 				cur := p.SystemLocale()
 				fmt.Printf("SMOKE_E_LOCALE reg=%q langs=%d\n", cur.RegionalFormat, len(cur.Languages))
 			})
-			fmt.Printf("SMOKE_SESSION_E_READY scale=%.2f blink=%v dbl=%v drag=%.1f fka=%t hasFka=%t reg=%q langs=%d hc=%d dec=%q\n",
+			p.WatchDisplays(func() {
+				cur := p.Displays()
+				if len(cur) > 0 {
+					d := cur[0]
+					fmt.Printf("SMOKE_E_DISPLAY id=%q name=%q primary=%t hasBounds=%t hasWork=%t bw=%.0f bh=%.0f scale=%.2f gamut=%d hdr=%t headroom=%.1f nits=%.1f\n",
+						d.ID, d.Name, d.Primary, d.HasBounds, d.HasWorkArea, d.Bounds.W, d.Bounds.H, d.Scale, d.ColorGamut, d.HDR, d.HDRHeadroom, d.SDRWhiteNits)
+				}
+			})
+			fmt.Printf("SMOKE_SESSION_E_READY scale=%.2f blink=%v dbl=%v drag=%.1f fka=%t hasFka=%t reg=%q langs=%d hc=%d dec=%q dispID=%q winDispID=%q dispCount=%d dispScale=%.2f dispHeadroom=%.1f dispNits=%.1f\n",
 				sp.TextScale, sp.CaretBlinkInterval, sp.DoubleClickInterval, sp.DragThreshold,
 				sp.FullKeyboardAccess, sp.HasFullKeyboard, loc.RegionalFormat, len(loc.Languages),
-				dp.HourCycle, np.DecimalSeparator)
+				dp.HourCycle, np.DecimalSeparator, dispID, winDispID, len(disps), dispScale, dispHeadroom, dispNits)
 			return
 		}
 		if int(lw) == 651 {

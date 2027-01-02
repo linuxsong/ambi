@@ -681,7 +681,7 @@ func (w *Window) runPendingRovingActivate(groupID, targetID NodeID, expectedSeq,
 		completed = true
 		return
 	}
-	r.activateNodeCore(t, target, true)
+	r.activateNodeCore(t, target, activationFocusRequired)
 	completed = true
 }
 

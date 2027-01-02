@@ -463,7 +463,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 				t.gridPending = append(t.gridPending, box)
 			}
 		} else if inputs.runMode == runModePerformLayout {
-			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, &box, &c, containerBorderBox.Width, rows))
+			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, &box, &c, rows))
 		}
 	}
 	// The final shim moves each box once, without reducing the area used
@@ -480,7 +480,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			box.location.Y += it.baselineShim
 			it.end.Y += it.baselineShim
 			box.margin.Top += it.baselineShim
-			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, containerBorderBox.Width, rows))
+			itemOverflowRect = rectUnion(itemOverflowRect, t.placeGridItem(it, box, &c, rows))
 		}
 	}
 	gridContainerBaseline := none
@@ -551,12 +551,11 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 
 	overflowRect := itemOverflowRect
 	if c.isScrollContainer {
+		endPadding := c.padding.Right
 		if c.direction.isRTL() {
-			overflowRect.Right += c.padding.Left
-		} else {
-			overflowRect.Right += c.padding.Right
+			endPadding = c.padding.Left
 		}
-		overflowRect.Bottom += c.padding.Bottom
+		addScrollContainerEndPadding(&overflowRect, &c.frame, c.direction.isRTL(), endPadding, c.padding.Bottom)
 	}
 
 	out := outputFromSizes(containerBorderBox, overflowRect, gridContainerBaseline)

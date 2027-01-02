@@ -156,17 +156,6 @@ func supportsSurfaceColorSpace(caps webgpu.SurfaceCapabilities, cs webgpu.Surfac
 	return slices.Contains(caps.ColorSpaces, cs)
 }
 
-func isValidSurfaceColorPair(format webgpu.TextureFormat, cs webgpu.SurfaceColorSpace) bool {
-	switch format {
-	case webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm:
-		return cs == webgpu.SurfaceColorSpaceSRGB || cs == webgpu.SurfaceColorSpaceDisplayP3
-	case webgpu.TextureFormatRGBA16Float:
-		return cs == webgpu.SurfaceColorSpaceExtendedLinearSRGB
-	default:
-		return false
-	}
-}
-
 func (s *Surface) applySurfaceConfig(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
 	c := s.c
 	if cc, ok := c.surface.(webgpu.SurfaceColorConfigurator); ok {
@@ -206,7 +195,7 @@ func (s *Surface) ConfigureColor(format webgpu.TextureFormat, colorSpace webgpu.
 	if caps.Formats == nil {
 		return c.stageSurfaceErr(c.faultOr("gpu: surface capabilities unavailable"))
 	}
-	if !isValidSurfaceColorPair(format, colorSpace) ||
+	if !webgpu.IsValidSurfaceColorPair(format, colorSpace) ||
 		!slices.Contains(caps.Formats, format) ||
 		!supportsSurfaceColorSpace(caps, colorSpace) {
 		return webgpu.WrapStage(webgpu.StageSurface, fmt.Errorf("%w: format=%v colorSpace=%v", ErrUnsupportedSurfaceColor, format, colorSpace))

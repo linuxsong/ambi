@@ -1028,8 +1028,8 @@ func TestLayerIndexLiveConflictIsReported(t *testing.T) {
 	if err := p.commitLiveHandles(); !errors.Is(err, errDuplicateRef) {
 		t.Fatalf("conflicting rebuild = %v, want %v", err, errDuplicateRef)
 	}
-	if p.handleIndex.open || len(tree.overlays) != 1 || !slices.Equal(p.handleIndex.layers, tree.overlays) {
-		t.Fatalf("failed rebuild left open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlays)
+	if p.handleIndex.open || len(tree.overlays) != 1 || !slices.Equal(p.handleIndex.layers, tree.overlayPlacedOrder) {
+		t.Fatalf("failed rebuild left open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlayPlacedOrder)
 	}
 	if len(tree.refs) != 1 || tree.refs[ref] != owner.id {
 		t.Fatalf("committed refs = %v, want only the owner %d", tree.refs, owner.id)
@@ -1290,8 +1290,8 @@ func TestLayerIndexAbortedFrameClosesIndex(t *testing.T) {
 			if !openAtPanic {
 				t.Fatal("the aborted frame never opened the index")
 			}
-			if p.handleIndex.open || len(tree.overlays) != 2 || !slices.Equal(p.handleIndex.layers, tree.overlays) {
-				t.Fatalf("index open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlays)
+			if p.handleIndex.open || len(tree.overlays) != 2 || !slices.Equal(p.handleIndex.layers, tree.overlayPlacedOrder) {
+				t.Fatalf("index open=%v layers=%v, want closed with %v", p.handleIndex.open, p.handleIndex.layers, tree.overlayPlacedOrder)
 			}
 			hc.Frame()
 			assertLayerFrameOK(t, hc, "next frame")

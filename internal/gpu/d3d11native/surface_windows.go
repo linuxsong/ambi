@@ -25,6 +25,10 @@ const (
 	dxgiSwapChainBufferCount         uint32 = 3
 	dxgiMaxFrameLatency              uint32 = 1
 
+	dxgiColorSpaceRGBFullG22NoneP709          uint32 = 0
+	dxgiColorSpaceRGBFullG10NoneP709          uint32 = 1
+	dxgiSwapChainColorSpaceSupportFlagPresent uint32 = 1
+
 	allowedSurfaceUsage = webgpu.TextureUsageCopySource |
 		webgpu.TextureUsageCopyDestination |
 		webgpu.TextureUsageTextureBinding |
@@ -33,6 +37,7 @@ const (
 
 type surfaceRes struct {
 	hwnd             uintptr
+	scRGBUnsupported bool
 	configured       bool
 	lost             bool
 	outdated         bool
@@ -50,6 +55,8 @@ type surfaceRes struct {
 type swapchainBundle struct {
 	swapChain1         uintptr
 	swapChain2         uintptr
+	swapChain3         uintptr
+	colorSpace         webgpu.SurfaceColorSpace
 	waitableObj        windows.Handle
 	refs               uint32
 	retiring           bool
@@ -69,6 +76,7 @@ type swapchainBundle struct {
 
 type bundleReleasePayload struct {
 	waitableObj windows.Handle
+	swapChain3  uintptr
 	swapChain2  uintptr
 	swapChain1  uintptr
 }
@@ -76,10 +84,12 @@ type bundleReleasePayload struct {
 func (b *swapchainBundle) takeReleasePayload() bundleReleasePayload {
 	p := bundleReleasePayload{
 		waitableObj: b.waitableObj,
+		swapChain3:  b.swapChain3,
 		swapChain2:  b.swapChain2,
 		swapChain1:  b.swapChain1,
 	}
 	b.waitableObj = 0
+	b.swapChain3 = 0
 	b.swapChain2 = 0
 	b.swapChain1 = 0
 	return p
@@ -136,6 +146,7 @@ func (d *Device) closeWinHandle(h windows.Handle) {
 
 func (d *Device) releaseBundlePayload(p bundleReleasePayload) {
 	d.closeWinHandle(p.waitableObj)
+	d.releaseCOMObj(p.swapChain3)
 	d.releaseCOMObj(p.swapChain2)
 	d.releaseCOMObj(p.swapChain1)
 }
@@ -183,6 +194,53 @@ func (d *Device) callQISwapChain2(sc1 uintptr, out *uintptr) uint32 {
 		return d.hooks.qiSwapChain2(sc1, &iidIDXGISwapChain2, out)
 	}
 	return comQueryInterface(sc1, &iidIDXGISwapChain2, out)
+}
+
+// setSwapchainColorUnlocked runs after creating or resizing the buffers. The
+// caller owns the returned interface even when checking or setting the color
+// space fails, so rollback can reuse it and retirement releases it exactly once.
+// The failing operation and HRESULT let callers prioritize device loss over rollback.
+func (d *Device) setSwapchainColorUnlocked(sc1, sc3 uintptr, cs webgpu.SurfaceColorSpace) (uintptr, string, uint32, error) {
+	if sc3 == 0 {
+		qi := comQueryInterface
+		if d.hooks != nil && d.hooks.qiSwapChain3 != nil {
+			qi = d.hooks.qiSwapChain3
+		}
+		out := new(uintptr)
+		hr := qi(sc1, &iidIDXGISwapChain3, out)
+		if int32(hr) < 0 || *out == 0 {
+			// Older DXGI versions present 8-bit buffers in sRGB by default.
+			if cs == webgpu.SurfaceColorSpaceSRGB && !isDeviceLostHRESULT(hr) {
+				return 0, "", 0, nil
+			}
+			return 0, "QI(IDXGISwapChain3)", hr, hrErr("QI(IDXGISwapChain3)", hr)
+		}
+		sc3 = *out
+	}
+	target := dxgiColorSpaceRGBFullG22NoneP709
+	if cs == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		target = dxgiColorSpaceRGBFullG10NoneP709
+	}
+	check, set := swapChain3CheckColorSpaceSupport, swapChain3SetColorSpace1
+	if d.hooks != nil && d.hooks.checkColorSpaceSupport != nil {
+		check = d.hooks.checkColorSpaceSupport
+	}
+	if d.hooks != nil && d.hooks.setColorSpace1 != nil {
+		set = d.hooks.setColorSpace1
+	}
+	flags := new(uint32)
+	if hr := check(sc3, target, flags); int32(hr) < 0 {
+		const op = "IDXGISwapChain3.CheckColorSpaceSupport"
+		return sc3, op, hr, hrErr(op, hr)
+	}
+	if *flags&dxgiSwapChainColorSpaceSupportFlagPresent == 0 {
+		return sc3, "", 0, fmt.Errorf("d3d11native: cannot present color space %v", cs)
+	}
+	if hr := set(sc3, target); int32(hr) < 0 {
+		const op = "IDXGISwapChain3.SetColorSpace1"
+		return sc3, op, hr, hrErr(op, hr)
+	}
+	return sc3, "", 0, nil
 }
 
 func (d *Device) callSetMaxFrameLatency(sc2 uintptr, maxLatency uint32) uint32 {
@@ -430,11 +488,10 @@ func (d *Device) detachForRetireLocked(s *surfaceRes) {
 	}
 }
 
-// beginDrainLocked closes new submissions against b, optionally signals pending
+// drainBundleLocked closes new submissions against b, optionally signals pending
 // immediate writes while deviceOpen (even on healthFaulted devices when the
-// waiter is healthy), and returns the clamped fence sequence that must complete
-// before releasing b's buffers.
-func (d *Device) beginDrainLocked(s *surfaceRes, b *swapchainBundle) uint64 {
+// waiter is healthy), and waits outside d.mu before releasing b's buffers.
+func (d *Device) drainBundleLocked(s *surfaceRes, b *swapchainBundle) {
 	b.retiring = true
 	d.detachCurrentTexLocked(s)
 	drainSeq := b.lastSubmitSeq
@@ -446,7 +503,12 @@ func (d *Device) beginDrainLocked(s *surfaceRes, b *swapchainBundle) uint64 {
 	}
 	// Clamp to the actually published sequence so a failed Signal on a faulted
 	// device never stalls waitForDrain on an unpublished target.
-	return min(drainSeq, d.waiter.lastSubmittedSeq.Load())
+	drainSeq = min(drainSeq, d.waiter.lastSubmittedSeq.Load())
+	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
+		d.mu.Unlock()
+		d.waitForDrain(drainSeq)
+		d.mu.Lock()
+	}
 }
 
 // dropBundleRefLocked decrements the caller's borrow on b. When b reaches zero
@@ -464,12 +526,7 @@ func (d *Device) dropBundleRefLocked(s *surfaceRes, b *swapchainBundle) {
 	if b.refs != 0 {
 		return
 	}
-	drainSeq := d.beginDrainLocked(s, b)
-	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
-		d.mu.Unlock()
-		d.waitForDrain(drainSeq)
-		d.mu.Lock()
-	}
+	d.drainBundleLocked(s, b)
 	d.unbindOMAndSRVLocked()
 	d.reapCompletedLocked()
 	var backbufCOMs []uintptr
@@ -481,32 +538,34 @@ func (d *Device) dropBundleRefLocked(s *surfaceRes, b *swapchainBundle) {
 	}
 }
 
-func validateSurfaceConfig(cfg webgpu.SurfaceConfiguration) (dxgiFmt, dxgiUsage uint32, err error) {
+func validateSurfaceConfig(cfg webgpu.SurfaceConfiguration) (dxgiFmt uint32, err error) {
 	if cfg.Width == 0 || cfg.Height == 0 || cfg.Width > d3d11MaxTextureDim2D || cfg.Height > d3d11MaxTextureDim2D {
-		return 0, 0, fmt.Errorf("d3d11native: invalid surface size %dx%d", cfg.Width, cfg.Height)
+		return 0, fmt.Errorf("d3d11native: invalid surface size %dx%d", cfg.Width, cfg.Height)
 	}
 	switch cfg.Format {
 	case webgpu.TextureFormatBGRA8Unorm:
 		dxgiFmt = dxgiFormatB8G8R8A8Unorm
 	case webgpu.TextureFormatRGBA8Unorm:
 		dxgiFmt = dxgiFormatR8G8B8A8Unorm
+	case webgpu.TextureFormatRGBA16Float:
+		dxgiFmt = dxgiFormatR16G16B16A16Float
 	default:
-		return 0, 0, fmt.Errorf("d3d11native: unsupported surface format %d", cfg.Format)
+		return 0, fmt.Errorf("d3d11native: unsupported surface format %d", cfg.Format)
 	}
 	if cfg.AlphaMode != webgpu.AlphaModeAuto && cfg.AlphaMode != webgpu.AlphaModeOpaque {
-		return 0, 0, fmt.Errorf("d3d11native: unsupported surface alpha mode %d", cfg.AlphaMode)
-	}
-	if cfg.ColorSpace != webgpu.SurfaceColorSpaceSRGB {
-		return 0, 0, fmt.Errorf("d3d11native: unsupported surface color space %v", cfg.ColorSpace)
+		return 0, fmt.Errorf("d3d11native: unsupported surface alpha mode %d", cfg.AlphaMode)
 	}
 	if cfg.Usage&webgpu.TextureUsageRenderAttachment == 0 || (cfg.Usage&^allowedSurfaceUsage) != 0 {
-		return 0, 0, fmt.Errorf("d3d11native: invalid surface usage %#x", cfg.Usage)
+		return 0, fmt.Errorf("d3d11native: invalid surface usage %#x", cfg.Usage)
 	}
-	dxgiUsage = dxgiUsageRenderTargetOutput
-	if cfg.Usage&webgpu.TextureUsageTextureBinding != 0 {
-		dxgiUsage |= dxgiUsageShaderInput
+	return dxgiFmt, nil
+}
+
+func swapchainUsage(usage webgpu.TextureUsage) uint32 {
+	if usage&webgpu.TextureUsageTextureBinding != 0 {
+		return dxgiUsageRenderTargetOutput | dxgiUsageShaderInput
 	}
-	return dxgiFmt, dxgiUsage, nil
+	return dxgiUsageRenderTargetOutput
 }
 
 // CreateSurface registers a Win32 HWND target for lazy swapchain creation on ConfigureSurface.
@@ -546,93 +605,164 @@ func (d *Device) SurfaceCapabilities(h webgpu.Surface) webgpu.SurfaceCapabilitie
 	if !ok || s.released || s.lost {
 		return webgpu.SurfaceCapabilities{}
 	}
-	return webgpu.SurfaceCapabilities{
+	caps := webgpu.SurfaceCapabilities{
 		Formats:     []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm, webgpu.TextureFormatRGBA8Unorm},
 		AlphaModes:  []webgpu.AlphaMode{webgpu.AlphaModeOpaque},
 		ColorSpaces: []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB},
 	}
+	// DXGI uses linear FP16 for both wide gamut and HDR. There is no
+	// corresponding 8-bit Display P3 color space.
+	if d.supportsScRGBLocked(s) {
+		caps.Formats = append(caps.Formats, webgpu.TextureFormatRGBA16Float)
+		caps.ColorSpaces = append(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+	}
+	return caps
 }
 
-// ConfigureSurface creates, resizes, or rebuilds the HWND flip+waitable swapchain.
-// Invalid arguments poison the device fault slot; per-HWND DXGI failures on a
-// healthy device isolate failure to s.lost without poisoning the shared Device.
+func (d *Device) supportsScRGBLocked(s *surfaceRes) bool {
+	return d.supportsRGBA16FloatDisplay && !s.scRGBUnsupported
+}
+
+var _ webgpu.SurfaceColorConfigurator = (*Device)(nil)
+
+// ConfigureSurface forwards cfg to ConfigureSurfaceColor, discarding any error.
 func (d *Device) ConfigureSurface(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) {
+	_ = d.ConfigureSurfaceColor(h, cfg)
+}
+
+// ConfigureSurfaceColor validates the pair before detaching any live buffers.
+// A rejected transition preserves the old configuration unless recovery fails.
+func (d *Device) ConfigureSurfaceColor(h webgpu.Surface, cfg webgpu.SurfaceConfiguration) (retErr error) {
 	if d == nil {
-		return
+		return errors.New("d3d11native: nil device")
 	}
 	d.mu.Lock()
 	if !d.canOperateLocked("ConfigureSurface") {
 		d.mu.Unlock()
-		return
+		if err := d.Fault(); err != nil {
+			return err
+		}
+		return errors.New("d3d11native: ConfigureSurface on closed device")
 	}
 	d.surfaceOpsWG.Add(1)
 	defer d.surfaceOpsWG.Done()
+	defer d.mu.Unlock()
+	defer func() {
+		if retErr != nil && d.DeviceLost() {
+			retErr = d.Fault()
+		}
+	}()
 
 	s, ok := d.lookupSurfaceLocked(h)
 	if !ok || s.released {
 		d.recordFault(fmt.Errorf("d3d11native: ConfigureSurface invalid surface %d", h))
-		d.mu.Unlock()
-		return
+		return d.Fault()
 	}
 	if s.lost {
-		d.mu.Unlock()
-		return
+		// Let the next acquisition report Lost so gpu.Surface can replace
+		// the HWND surface instead of retrying a deferred resize forever.
+		return nil
 	}
-	dxgiFmt, dxgiUsage, err := validateSurfaceConfig(cfg)
+	dxgiFmt, err := validateSurfaceConfig(cfg)
 	if err != nil {
 		d.recordFault(err)
-		d.mu.Unlock()
-		return
+		return d.Fault()
+	}
+	if !webgpu.IsValidSurfaceColorPair(cfg.Format, cfg.ColorSpace) ||
+		cfg.ColorSpace == webgpu.SurfaceColorSpaceDisplayP3 ||
+		(cfg.Format == webgpu.TextureFormatRGBA16Float && !d.supportsScRGBLocked(s)) {
+		return webgpu.ErrSurfaceConfigRejected
 	}
 	if s.dxgiInFlight || s.retiringBundles > 0 {
 		s.outdated = true
 		s.configGen++
-		d.mu.Unlock()
-		return
+		return webgpu.ErrSurfaceConfigRejected
 	}
-	if s.bundle != nil && cfg.Usage == s.bundle.usage {
-		d.resizeSurfaceLocked(s, cfg, dxgiFmt)
-		d.mu.Unlock()
-		return
-	}
-	if s.bundle != nil {
-		b := s.bundle
-		oldGen := s.configGen
-		b.refs++
-		d.detachForRetireLocked(s)
-		d.dropBundleRefLocked(s, b)
-		if d.closeState.Load() != uint32(deviceOpen) || s.released || s.lost || !d.canOperateLocked("ConfigureSurface") {
-			d.mu.Unlock()
-			return
+	b := s.bundle
+	if b == nil {
+		scRGB := cfg.Format == webgpu.TextureFormatRGBA16Float
+		err := d.createSwapchainLocked(s, cfg, dxgiFmt, scRGB)
+		if scRGB && err != nil && !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+			d.latchScRGBUnsupportedLocked(s, cfg.Format)
 		}
-		// detachForRetireLocked increments configGen once; any extra change means reentry.
-		if s.configGen != oldGen+1 || s.dxgiInFlight || s.retiringBundles > 0 {
-			s.outdated = true
-			d.mu.Unlock()
-			return
-		}
+		return err
 	}
-	d.createSwapchainLocked(s, cfg, dxgiFmt, dxgiUsage)
-	d.mu.Unlock()
+	switching := cfg.Format != b.format || cfg.ColorSpace != b.colorSpace
+	if cfg.Usage == b.usage {
+		return d.resizeSurfaceLocked(s, cfg, dxgiFmt, switching)
+	}
+
+	// Buffer usage is immutable. DXGI permits only one flip chain per HWND,
+	// so a combined usage/color change must restore by creating a new chain.
+	old := webgpu.SurfaceConfiguration{
+		Width: b.width, Height: b.height, Format: b.format, ColorSpace: b.colorSpace, Usage: b.usage,
+	}
+	oldGen := s.configGen
+	b.refs++
+	d.detachForRetireLocked(s)
+	d.dropBundleRefLocked(s, b)
+	if !d.canConfigureLocked(s, nil, oldGen+1) {
+		s.outdated = true
+		return d.abortedConfigureErrLocked(s, b)
+	}
+	err = d.createSwapchainLocked(s, cfg, dxgiFmt, switching)
+	if err == nil || !switching {
+		return err
+	}
+	if d.DeviceLost() {
+		return d.Fault()
+	}
+	if !d.canConfigureLocked(s, nil, oldGen+1) {
+		return d.abortedConfigureErrLocked(s, b)
+	}
+	if restoreErr := d.createSwapchainLocked(s, old, b.dxgiFormat, true); restoreErr != nil {
+		if d.DeviceLost() {
+			return d.Fault()
+		}
+		d.latchScRGBUnsupportedLocked(s, cfg.Format)
+		return fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, err, restoreErr)
+	}
+	d.latchScRGBUnsupportedLocked(s, cfg.Format)
+	return err
 }
 
-func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, dxgiFmt uint32) {
+func (d *Device) latchScRGBUnsupportedLocked(s *surfaceRes, format webgpu.TextureFormat) {
+	if format == webgpu.TextureFormatRGBA16Float && !d.DeviceLost() && d.Fault() == nil {
+		s.scRGBUnsupported = true
+	}
+}
+
+func (d *Device) abortedConfigureErrLocked(s *surfaceRes, b *swapchainBundle) error {
+	if d.DeviceLost() || d.Fault() != nil {
+		return d.Fault()
+	}
+	if !d.canOperateLocked("ConfigureSurface") {
+		return errors.New("d3d11native: ConfigureSurface on closed device")
+	}
+	if b != nil && s.bundle == b && !s.released && !s.lost {
+		b.retiring = false
+	}
+	return webgpu.ErrSurfaceConfigRecoveryFailed
+}
+
+func (d *Device) canConfigureLocked(s *surfaceRes, b *swapchainBundle, gen uint64) bool {
+	return d.canOperateLocked("ConfigureSurface") && !s.released && !s.lost &&
+		s.bundle == b && s.configGen == gen && s.retiringBundles == 0
+}
+
+func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, dxgiFmt uint32, switching bool) error {
 	b := s.bundle
 	myGen := s.configGen
 	s.dxgiInFlight = true
 	s.tracker.reset()
 	b.refs++
-	drainSeq := d.beginDrainLocked(s, b)
-	if !d.DeviceLost() && !d.waiter.waiterFaulted.Load() && drainSeq > d.CompletedSeq() {
-		d.mu.Unlock()
-		d.waitForDrain(drainSeq)
-		d.mu.Lock()
-	}
-	if d.closeState.Load() != uint32(deviceOpen) ||
-		s.released || s.lost || s.bundle != b || s.configGen != myGen || !d.canOperateLocked("ConfigureSurface") {
+	d.drainBundleLocked(s, b)
+	defer func() {
 		s.dxgiInFlight = false
 		d.dropBundleRefLocked(s, b)
-		return
+	}()
+	if !d.canConfigureLocked(s, b, myGen) {
+		return d.abortedConfigureErrLocked(s, b)
 	}
 	// Strictly: unbind RTV/SRV -> release all b-owned backbuffers/views outside
 	// d.mu -> relock flush & recheck invariants -> unlock ResizeBuffers.
@@ -646,148 +776,174 @@ func (d *Device) resizeSurfaceLocked(s *surfaceRes, cfg webgpu.SurfaceConfigurat
 	if d.d3dCtx != 0 {
 		ctxFlush(d.d3dCtx)
 	}
-	if d.closeState.Load() != uint32(deviceOpen) ||
-		s.released || s.lost || s.bundle != b || s.configGen != myGen || !d.canOperateLocked("ConfigureSurface") {
-		s.dxgiInFlight = false
-		d.dropBundleRefLocked(s, b)
-		return
+	if !d.canConfigureLocked(s, b, myGen) {
+		return d.abortedConfigureErrLocked(s, b)
 	}
-	sc1 := b.swapChain1
+	sc1, sc3 := b.swapChain1, b.swapChain3
 	d.mu.Unlock()
 
 	hr := d.callResizeBuffers(sc1, dxgiSwapChainBufferCount, cfg.Width, cfg.Height, dxgiFmt, dxgiSwapChainFlagWaitableObject)
+	failOp, failHR := "", uint32(0)
+	var err error
+	if int32(hr) < 0 {
+		failOp, failHR = "IDXGISwapChain.ResizeBuffers", hr
+		err = hrErr(failOp, failHR)
+	} else if switching {
+		sc3, failOp, failHR, err = d.setSwapchainColorUnlocked(sc1, sc3, cfg.ColorSpace)
+	}
+	if switching && err != nil && !isDeviceLostHRESULT(failHR) && !d.DeviceLost() {
+		sc3, failOp, failHR, err = d.restoreSwapchainUnlocked(b, sc3, err)
+	}
 
 	d.mu.Lock()
-	s.dxgiInFlight = false
-	if int32(hr) < 0 {
-		if isDeviceLostHRESULT(hr) {
-			d.recordHRFault("IDXGISwapChain.ResizeBuffers", hr)
-		} else if s.bundle == b && !s.released {
-			s.lost = true
-		}
+	b.swapChain3 = sc3
+	if isDeviceLostHRESULT(failHR) {
+		d.recordHRFault(failOp, failHR)
 		if s.bundle == b {
 			d.detachForRetireLocked(s)
 		}
-		d.dropBundleRefLocked(s, b)
-		return
+		return d.Fault()
+	}
+	if d.DeviceLost() {
+		if s.bundle == b {
+			d.detachForRetireLocked(s)
+		}
+		return d.Fault()
+	}
+	if s.bundle != b {
+		// UnconfigureSurface or ReleaseSurface ran from a synchronous callback.
+		return webgpu.ErrSurfaceConfigRecoveryFailed
+	}
+	if err != nil {
+		switch {
+		case switching:
+			d.latchScRGBUnsupportedLocked(s, cfg.Format)
+			if !errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+				b.retiring = false
+				return err
+			}
+		default:
+			s.lost = true
+		}
+		d.detachForRetireLocked(s)
+		return err
 	}
 	b.width = cfg.Width
 	b.height = cfg.Height
 	b.format = cfg.Format
+	b.colorSpace = cfg.ColorSpace
 	b.dxgiFormat = dxgiFmt
-	if s.bundle == b && !s.released && !s.lost && d.canOperateLocked("ConfigureSurface") {
-		b.retiring = false
-		if s.configGen == myGen {
-			s.configGen++
-			s.tracker.reset()
-			s.clearAcquiredSubmitLocked()
-			s.configured = true
-			s.outdated = false
-		}
+	b.retiring = false
+	if d.canConfigureLocked(s, b, myGen) {
+		s.configGen++
+		s.tracker.reset()
+		s.clearAcquiredSubmitLocked()
+		s.configured = true
+		s.outdated = false
 	}
-	d.dropBundleRefLocked(s, b)
+	return nil
 }
 
-func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, dxgiFmt, dxgiUsage uint32) {
+// The resize borrow keeps the old bundle alive and its configuration immutable
+// through both calls. Restore the buffer format before restoring the color space.
+func (d *Device) restoreSwapchainUnlocked(b *swapchainBundle, sc3 uintptr, cause error) (uintptr, string, uint32, error) {
+	hr := d.callResizeBuffers(b.swapChain1, dxgiSwapChainBufferCount, b.width, b.height, b.dxgiFormat, dxgiSwapChainFlagWaitableObject)
+	var err error
+	var failOp string
+	var failHR uint32
+	if int32(hr) < 0 {
+		failOp, failHR = "IDXGISwapChain.ResizeBuffers", hr
+		err = hrErr(failOp, failHR)
+	} else {
+		sc3, failOp, failHR, err = d.setSwapchainColorUnlocked(b.swapChain1, sc3, b.colorSpace)
+	}
+	if err != nil {
+		return sc3, failOp, failHR, fmt.Errorf("%w: %w (restore: %w)", webgpu.ErrSurfaceConfigRecoveryFailed, cause, err)
+	}
+	return sc3, "", 0, fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, cause)
+}
+
+func (d *Device) createSwapchainLocked(s *surfaceRes, cfg webgpu.SurfaceConfiguration, dxgiFmt uint32, recoverable bool) error {
 	s.dxgiInFlight = true
 	myGen := s.configGen
-	factory := d.dxgiFactory2
-	dev := d.d3dDev
-	hwnd := s.hwnd
+	factory, dev, hwnd := d.dxgiFactory2, d.d3dDev, s.hwnd
 	d.mu.Unlock()
 
-	// Heap-allocate COM out-pointers and desc so synchronous WndProc callbacks cannot move them.
-	desc := new(dxgiSwapChainDesc1)
-	*desc = dxgiSwapChainDesc1{
-		Width:       cfg.Width,
-		Height:      cfg.Height,
-		Format:      dxgiFmt,
+	b := &swapchainBundle{
+		refs: 1, width: cfg.Width, height: cfg.Height, format: cfg.Format,
+		colorSpace: cfg.ColorSpace, dxgiFormat: dxgiFmt, usage: cfg.Usage,
+	}
+	op, hr := d.initSwapchainUnlocked(b, factory, dev, hwnd)
+	var err error
+	if op != "" {
+		err = hrErr(op, hr)
+	} else {
+		b.swapChain3, op, hr, err = d.setSwapchainColorUnlocked(b.swapChain1, 0, cfg.ColorSpace)
+	}
+
+	d.mu.Lock()
+	if err == nil && d.canConfigureLocked(s, nil, myGen) {
+		b.views = make(map[*textureViewRes]struct{}, 4)
+		s.bundle = b
+		s.configured = true
+		s.outdated = false
+		s.dxgiInFlight = false
+		return nil
+	}
+	switch {
+	case isDeviceLostHRESULT(hr):
+		d.recordHRFault(op, hr)
+		err = d.Fault()
+	case d.DeviceLost():
+		err = d.Fault()
+	case err == nil:
+		err = webgpu.ErrSurfaceConfigRecoveryFailed
+	case recoverable:
+		err = fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRejected, err)
+	case !s.released:
+		s.lost = true
+	}
+	d.mu.Unlock()
+	d.releaseBundlePayload(b.takeReleasePayload())
+	d.mu.Lock()
+	s.dxgiInFlight = false
+	if err != nil && d.DeviceLost() {
+		err = d.Fault()
+	}
+	return err
+}
+
+func (d *Device) initSwapchainUnlocked(b *swapchainBundle, factory, dev, hwnd uintptr) (string, uint32) {
+	// Keep the descriptor and COM out-pointers on the heap across WndProc reentry.
+	desc := &dxgiSwapChainDesc1{
+		Width:       b.width,
+		Height:      b.height,
+		Format:      b.dxgiFormat,
 		SampleDesc:  dxgiSampleDesc{Count: 1},
-		BufferUsage: dxgiUsage,
+		BufferUsage: swapchainUsage(b.usage),
 		BufferCount: dxgiSwapChainBufferCount,
 		Scaling:     dxgiScalingNone,
 		SwapEffect:  dxgiSwapEffectFlipDiscard,
 		AlphaMode:   dxgiAlphaModeIgnore,
 		Flags:       dxgiSwapChainFlagWaitableObject,
 	}
-	sc1Out := new(uintptr)
-	sc2Out := new(uintptr)
-	var failOp string
-	var failHR uint32
-	var waitable uintptr
-
-	hr := d.callCreateSwapChainForHwnd(factory, dev, hwnd, desc, sc1Out)
-	if int32(hr) < 0 || *sc1Out == 0 {
-		failOp, failHR = "CreateSwapChainForHwnd", hr
+	if hr := d.callCreateSwapChainForHwnd(factory, dev, hwnd, desc, &b.swapChain1); int32(hr) < 0 || b.swapChain1 == 0 {
+		return "CreateSwapChainForHwnd", hr
 	}
-	if failOp == "" {
-		if mwaHR := d.callMakeWindowAssociation(factory, hwnd, dxgiMWANoAltEnter); int32(mwaHR) < 0 {
-			failOp, failHR = "MakeWindowAssociation", mwaHR
-		}
+	if hr := d.callMakeWindowAssociation(factory, hwnd, dxgiMWANoAltEnter); int32(hr) < 0 {
+		return "MakeWindowAssociation", hr
 	}
-	if failOp == "" {
-		if qiHR := d.callQISwapChain2(*sc1Out, sc2Out); int32(qiHR) < 0 || *sc2Out == 0 {
-			failOp, failHR = "QI(IDXGISwapChain2)", qiHR
-		}
+	if hr := d.callQISwapChain2(b.swapChain1, &b.swapChain2); int32(hr) < 0 || b.swapChain2 == 0 {
+		return "QI(IDXGISwapChain2)", hr
 	}
-	if failOp == "" {
-		if latHR := d.callSetMaxFrameLatency(*sc2Out, dxgiMaxFrameLatency); int32(latHR) < 0 {
-			failOp, failHR = "SetMaximumFrameLatency", latHR
-		}
+	if hr := d.callSetMaxFrameLatency(b.swapChain2, dxgiMaxFrameLatency); int32(hr) < 0 {
+		return "SetMaximumFrameLatency", hr
 	}
-	if failOp == "" {
-		waitable = d.callGetWaitableObject(*sc2Out)
-		if waitable == 0 {
-			failOp, failHR = "GetFrameLatencyWaitableObject", 0
-		}
+	b.waitableObj = windows.Handle(d.callGetWaitableObject(b.swapChain2))
+	if b.waitableObj == 0 {
+		return "GetFrameLatencyWaitableObject", 0
 	}
-
-	payload := bundleReleasePayload{
-		waitableObj: windows.Handle(waitable),
-		swapChain2:  *sc2Out,
-		swapChain1:  *sc1Out,
-	}
-
-	d.mu.Lock()
-	if failOp != "" {
-		d.handleCreateSwapchainFailureLocked(s, failOp, failHR, payload)
-		s.dxgiInFlight = false
-		return
-	}
-	if d.closeState.Load() != uint32(deviceOpen) ||
-		s.released || s.lost || s.configGen != myGen || s.bundle != nil || !d.canOperateLocked("ConfigureSurface") {
-		d.mu.Unlock()
-		d.releaseBundlePayload(payload)
-		d.mu.Lock()
-		s.dxgiInFlight = false
-		return
-	}
-	s.bundle = &swapchainBundle{
-		swapChain1:  payload.swapChain1,
-		swapChain2:  payload.swapChain2,
-		waitableObj: payload.waitableObj,
-		refs:        1,
-		width:       cfg.Width,
-		height:      cfg.Height,
-		format:      cfg.Format,
-		dxgiFormat:  dxgiFmt,
-		usage:       cfg.Usage,
-		views:       make(map[*textureViewRes]struct{}, 4),
-	}
-	s.configured = true
-	s.outdated = false
-	s.dxgiInFlight = false
-}
-
-func (d *Device) handleCreateSwapchainFailureLocked(s *surfaceRes, op string, hr uint32, partial bundleReleasePayload) {
-	if isDeviceLostHRESULT(hr) {
-		d.recordHRFault(op, hr)
-	} else if !s.released {
-		s.lost = true
-	}
-	d.mu.Unlock()
-	d.releaseBundlePayload(partial)
-	d.mu.Lock()
+	return "", 0
 }
 
 // UnconfigureSurface detaches and retires the surface swapchain. When invoked

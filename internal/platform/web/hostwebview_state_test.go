@@ -130,14 +130,14 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	var s webHostState
 
 	// Empty steady-state emits nothing.
-	if _, send, rej := s.planSync(nil, true); send || len(rej) != 0 {
+	if _, send, rej := s.planSync(nil, true, 0); send || len(rej) != 0 {
 		t.Fatalf("empty planSync: send=%t rej=%v", send, rej)
 	}
 	// Hidden window preserves both spec visible and focus level, reporting windowVisible=false on the patch.
 	var hid webHostState
 	if p, send, _ := hid.planSync([]platform.HostSpec{
 		{ID: "h1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Focus: true},
-	}, false); !send || p.windowVisible || !p.upserts[0].visible || !p.upserts[0].focus {
+	}, false, 0); !send || p.windowVisible || !p.upserts[0].visible || !p.upserts[0].focus {
 		t.Fatalf("hidden window planSync unexpected: send=%t patch=%+v", send, p)
 	}
 
@@ -152,7 +152,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 		{ID: "v-snap", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Clip: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Mode: platform.HostSnapshot},
 		{ID: "v-bad-mode", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Clip: platform.Rect{X: 0, Y: 0, W: 100, H: 100}, Mode: 99},
 	}
-	patch, send, rej := s.planSync(specs, true)
+	patch, send, rej := s.planSync(specs, true, 0)
 	if !send || len(rej) != 0 || patch.syncSeq != 1 || len(patch.upserts) != 4 {
 		t.Fatalf("initial planSync: send=%t rej=%v patch=%+v", send, rej, patch)
 	}
@@ -171,7 +171,7 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	}
 
 	// Second identical sync emits no patch.
-	if _, send, _ := s.planSync(specs, true); send {
+	if _, send, _ := s.planSync(specs, true, 0); send {
 		t.Fatal("expected no patch on identical steady-state sync")
 	}
 
@@ -179,12 +179,12 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	specsMoved := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Clip: platform.Rect{X: 30, Y: 20, W: 200, H: 150}, Mode: platform.HostLive, Order: 3, Focus: true},
 	}
-	patch, send, _ = s.planSync(specsMoved, true)
+	patch, send, _ = s.planSync(specsMoved, true, 0)
 	if !send || len(patch.upserts) != 1 || !patch.upserts[0].focus || len(patch.removes) != 3 {
 		t.Fatalf("unexpected diff patch: send=%t patch=%+v", send, patch)
 	}
 	specsMoved[0].Focus = false
-	patch, send, _ = s.planSync(specsMoved, true)
+	patch, send, _ = s.planSync(specsMoved, true, 0)
 	if !send || len(patch.upserts) != 1 || patch.upserts[0].focus {
 		t.Fatalf("focus falling edge should emit focus=false: send=%t patch=%+v", send, patch)
 	}
@@ -193,54 +193,54 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	specsClipped := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{X: 0, Y: 0, W: 50, H: 50}, Clip: platform.Rect{X: 100, Y: 100, W: 50, H: 50}, Mode: platform.HostLive},
 	}
-	patch, send, _ = s.planSync(specsClipped, true)
+	patch, send, _ = s.planSync(specsClipped, true, 0)
 	if !send || patch.upserts[0].visible || patch.upserts[0].clipW != 0 {
 		t.Fatalf("disjoint clip should hide host: %+v", patch)
 	}
 
 	// Window visibility toggles emit lightweight windowVisible patches without resending upserts.
-	patch, send = s.setWindowVisible(true)
+	patch, send = s.setWindowVisible(true, 0)
 	if send || len(patch.upserts) != 0 {
 		t.Fatalf("same window visibility should be no-op: %+v", patch)
 	}
 	specsLive := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
 	}
-	s.planSync(specsLive, true)
-	patch, send = s.setWindowVisible(false)
+	s.planSync(specsLive, true, 0)
+	patch, send = s.setWindowVisible(false, 0)
 	if !send || patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
 		t.Fatalf("setWindowVisible(false) unexpected: send=%t patch=%+v", send, patch)
 	}
-	patch, send = s.setWindowVisible(true)
+	patch, send = s.setWindowVisible(true, 0)
 	if !send || !patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
 		t.Fatalf("setWindowVisible(true) unexpected: send=%t patch=%+v", send, patch)
 	}
 	// planSync with unchanged specs but flipped windowVisible still emits the new flag.
-	patch, send, _ = s.planSync(specsLive, false)
+	patch, send, _ = s.planSync(specsLive, false, 0)
 	if !send || patch.windowVisible || len(patch.upserts) != 0 || len(patch.removes) != 0 {
 		t.Fatalf("planSync windowVisible flip unexpected: send=%t patch=%+v", send, patch)
 	}
-	s.planSync(specsLive, true)
+	s.planSync(specsLive, true, 0)
 
 	// Rejected config emits ErrUnsupported once with gen and removes any prior live DOM entry.
 	specsReject := []platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive, Config: platform.WebViewConfig{Ephemeral: true}},
 	}
 	oldGen := s.entries["v1"].gen
-	patch, send, rej = s.planSync(specsReject, true)
+	patch, send, rej = s.planSync(specsReject, true, 0)
 	if !send || len(patch.removes) != 1 || patch.removes[0] != "v1" || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) {
 		t.Fatalf("reject transition unexpected: send=%t patch=%+v rej=%+v", send, patch, rej)
 	}
 	if s.entries["v1"].gen <= oldGen || rej[0].gen != s.entries["v1"].gen {
 		t.Fatalf("expected bumped gen on config transition: old=%d new=%d rejGen=%d", oldGen, s.entries["v1"].gen, rej[0].gen)
 	}
-	if _, send, rej := s.planSync(specsReject, true); send || len(rej) != 0 {
+	if _, send, rej := s.planSync(specsReject, true, 0); send || len(rej) != 0 {
 		t.Fatalf("repeated rejected sync should stay silent: send=%t rej=%+v", send, rej)
 	}
 
 	// Transition back to valid config allocates a newer generation.
 	rejGen := s.entries["v1"].gen
-	patch, send, rej = s.planSync(specsLive, true)
+	patch, send, rej = s.planSync(specsLive, true, 0)
 	if !send || len(rej) != 0 || len(patch.upserts) != 1 || patch.upserts[0].gen <= rejGen {
 		t.Fatalf("recover from rejected unexpected: send=%t patch=%+v rej=%+v", send, patch, rej)
 	}
@@ -249,11 +249,11 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 	var sr webHostState
 	_, send, rej = sr.planSync([]platform.HostSpec{
 		{ID: "rej", Kind: platform.HostWebView, Config: platform.WebViewConfig{Script: "alert(1)"}},
-	}, true)
+	}, true, 0)
 	if send || len(rej) != 1 || !errors.Is(rej[0].event.Err, platform.ErrUnsupported) || rej[0].gen == 0 {
 		t.Fatalf("new rejected host unexpected: send=%t rej=%+v", send, rej)
 	}
-	if _, clearSend := sr.takeClearAll(); clearSend {
+	if _, clearSend := sr.takeClearAll(0); clearSend {
 		t.Fatal("rejected-only table must not emit clearAll")
 	}
 
@@ -271,28 +271,76 @@ func TestWebHostStatePlanSyncDiffAndLimits(t *testing.T) {
 			Mode: platform.HostLive,
 		}
 	}
-	patch, send, _ = capped.planSync(many, true)
+	patch, send, _ = capped.planSync(many, true, 0)
 	if !send || len(patch.upserts) != MaxWebViewHosts || len(capped.entries) != MaxWebViewHosts {
 		t.Fatalf("cap enforcement failed: upserts=%d entries=%d want=%d", len(patch.upserts), len(capped.entries), MaxWebViewHosts)
 	}
 	// Replace h-000 with h-064 at full capacity (remove-before-add must succeed).
 	replaced := make([]platform.HostSpec, MaxWebViewHosts)
 	copy(replaced, many[2:MaxWebViewHosts+2])
-	patch, send, _ = capped.planSync(replaced, true)
+	patch, send, _ = capped.planSync(replaced, true, 0)
 	if !send || len(patch.removes) != 1 || patch.removes[0] != "h-000" || len(patch.upserts) != 1 || patch.upserts[0].id != "h-064" || len(capped.entries) != MaxWebViewHosts {
 		t.Fatalf("full-cap same-frame replace failed: send=%t removes=%v upserts=%v len=%d", send, patch.removes, patch.upserts, len(capped.entries))
 	}
-	clearPatch, clearSend := capped.takeClearAll()
+	clearPatch, clearSend := capped.takeClearAll(0)
 	if !clearSend || !clearPatch.clearAll || !clearPatch.windowVisible || len(capped.entries) != 0 {
 		t.Fatalf("takeClearAll failed: send=%t patch=%+v entries=%d", clearSend, clearPatch, len(capped.entries))
 	}
 	var hiddenClear webHostState
 	hiddenClear.planSync([]platform.HostSpec{
 		{ID: "h-hidden", Kind: platform.HostWebView, Rect: platform.Rect{W: 10, H: 10}, Clip: platform.Rect{W: 10, H: 10}, Mode: platform.HostLive},
-	}, false)
-	hiddenPatch, hiddenSend := hiddenClear.takeClearAll()
+	}, false, 0)
+	hiddenPatch, hiddenSend := hiddenClear.takeClearAll(0)
 	if !hiddenSend || !hiddenPatch.clearAll || hiddenPatch.windowVisible || len(hiddenClear.entries) != 0 {
 		t.Fatalf("hidden takeClearAll failed: send=%t patch=%+v entries=%d", hiddenSend, hiddenPatch, len(hiddenClear.entries))
+	}
+}
+
+func TestWebHostStateRecoveryEpoch(t *testing.T) {
+	var s webHostState
+	spec := []platform.HostSpec{
+		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 80, H: 60}, Clip: platform.Rect{W: 80, H: 60}, Mode: platform.HostLive},
+	}
+
+	// Empty state updates recoveryEpoch before early return so no epoch is lost without hosts.
+	if _, send, _ := s.planSync(nil, true, 2); send || s.recoveryEpoch != 2 || !s.hasWinVis {
+		t.Fatalf("empty planSync epoch update failed: send=%t epoch=%d hasWinVis=%t", send, s.recoveryEpoch, s.hasWinVis)
+	}
+	if _, send := s.setWindowVisible(false, 3); send || s.recoveryEpoch != 3 || s.windowVisible {
+		t.Fatalf("empty setWindowVisible epoch update failed: send=%t epoch=%d vis=%t", send, s.recoveryEpoch, s.windowVisible)
+	}
+	if _, send := s.takeClearAll(4); send || s.recoveryEpoch != 4 {
+		t.Fatalf("empty takeClearAll epoch update failed: send=%t epoch=%d", send, s.recoveryEpoch)
+	}
+
+	// Mounting host carries current recoveryEpoch.
+	patch, send, _ := s.planSync(spec, false, 4)
+	if !send || patch.windowVisible || patch.recoveryEpoch != 4 || len(patch.upserts) != 1 {
+		t.Fatalf("initial epoch planSync failed: send=%t patch=%+v", send, patch)
+	}
+
+	// Same (windowVisible, recoveryEpoch) deduplicates; epoch-only change emits lightweight patch.
+	if _, send := s.setWindowVisible(false, 4); send {
+		t.Fatal("same (windowVisible, recoveryEpoch) must be no-op")
+	}
+	patch, send = s.setWindowVisible(false, 5)
+	if !send || patch.windowVisible || patch.recoveryEpoch != 5 || len(patch.upserts) != 0 || len(patch.removes) != 0 {
+		t.Fatalf("epoch-only setWindowVisible failed: send=%t patch=%+v", send, patch)
+	}
+	if _, send := s.setWindowVisible(false, 5); send {
+		t.Fatal("repeated (false, 5) must be deduplicated")
+	}
+
+	// planSync with unchanged specs and windowVisible but newer recoveryEpoch emits lightweight patch.
+	patch, send, _ = s.planSync(spec, false, 6)
+	if !send || patch.windowVisible || patch.recoveryEpoch != 6 || len(patch.upserts) != 0 || len(patch.removes) != 0 {
+		t.Fatalf("epoch-only planSync failed: send=%t patch=%+v", send, patch)
+	}
+
+	// takeClearAll echoes the latest recoveryEpoch.
+	clearPatch, clearSend := s.takeClearAll(7)
+	if !clearSend || !clearPatch.clearAll || clearPatch.windowVisible || clearPatch.recoveryEpoch != 7 {
+		t.Fatalf("takeClearAll epoch echo failed: send=%t patch=%+v", clearSend, clearPatch)
 	}
 }
 
@@ -301,7 +349,7 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	s.planSync([]platform.HostSpec{
 		{ID: "v1", Kind: platform.HostWebView, Rect: platform.Rect{W: 100, H: 100}, Clip: platform.Rect{W: 100, H: 100}, Mode: platform.HostLive},
 		{ID: "rej", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}},
-	}, true)
+	}, true, 0)
 
 	// Missing and rejected targets.
 	if _, _, err := s.resolveNavigateTarget("missing"); !errors.Is(err, errWebViewNotFound) {
@@ -414,23 +462,23 @@ func TestWebHostStateCommandsAndInboundEvents(t *testing.T) {
 	if _, ok := exh.allocSyncSeq(); ok {
 		t.Fatal("expected allocSyncSeq failure at maxSafeJSInt")
 	}
-	if _, send := exh.setWindowVisible(false); send {
+	if _, send := exh.setWindowVisible(false, 0); send {
 		t.Fatal("empty setWindowVisible should not send")
 	}
 	exh.nextGen = 0
 	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, hasWire: true, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
-	if _, send := exh.setWindowVisible(true); send {
+	if _, send := exh.setWindowVisible(true, 0); send {
 		t.Fatal("syncSeq exhausted setWindowVisible should not send")
 	}
-	if _, send := exh.takeClearAll(); send {
+	if _, send := exh.takeClearAll(0); send {
 		t.Fatal("syncSeq exhausted takeClearAll should not send")
 	}
 	exh.nextGen = maxSafeJSInt
-	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "b", Kind: platform.HostWebView}}, true); send {
+	if _, send, _ := exh.planSync([]platform.HostSpec{{ID: "b", Kind: platform.HostWebView}}, true, 0); send {
 		t.Fatal("gen exhausted createEntry should not send")
 	}
 	exh.entries = map[string]*webHostEntry{"a": {id: "a", gen: 1, hasWire: true, mode: platform.HostLive, rect: platform.Rect{W: 10, H: 10}, clip: platform.Rect{W: 10, H: 10}}}
-	if patch, send, _ := exh.planSync([]platform.HostSpec{{ID: "a", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}}}, true); send || len(patch.removes) != 0 {
+	if patch, send, _ := exh.planSync([]platform.HostSpec{{ID: "a", Kind: platform.HostWebView, Config: platform.WebViewConfig{Ephemeral: true}}}, true, 0); send || len(patch.removes) != 0 {
 		t.Fatalf("gen exhausted updateExistingEntry must not emit removes: send=%t patch=%+v", send, patch)
 	}
 }

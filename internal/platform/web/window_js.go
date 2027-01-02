@@ -26,8 +26,9 @@ type webInputState struct {
 	cancelGen     uint64
 }
 
-// Window implements platform.Window, platform.BufferSizer, and
-// platform.Occlusion for the single OffscreenCanvas in a Worker session.
+// Window implements platform.Window, platform.BufferSizer,
+// platform.WindowDisplay, and platform.Occlusion for the single
+// OffscreenCanvas in a Worker session.
 type Window struct {
 	plat    *Platform
 	handler platform.Handler
@@ -62,6 +63,7 @@ type Window struct {
 var (
 	_ platform.Window          = (*Window)(nil)
 	_ platform.BufferSizer     = (*Window)(nil)
+	_ platform.WindowDisplay   = (*Window)(nil)
 	_ platform.Occlusion       = (*Window)(nil)
 	_ platform.Announcer       = (*Window)(nil)
 	_ platform.HostSupport     = (*Window)(nil)
@@ -481,6 +483,15 @@ func (w *Window) Size() (width, height, scale float32) {
 func (w *Window) BufferSize() (width, height int) {
 	g := w.plat.latestGeom
 	return g.physW, g.physH
+}
+
+// DisplayID implements platform.WindowDisplay, returning the synthetic browser
+// display ID while the window is open and "" once closed.
+func (w *Window) DisplayID() string {
+	if w == nil || w.closed {
+		return ""
+	}
+	return webDisplayID
 }
 
 // Occluded reports whether the browser document is currently hidden/suspended

@@ -11,6 +11,7 @@ import (
 
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func TestPaintBindingsSteadyFrameZeroAllocs(t *testing.T) {
@@ -1110,5 +1111,167 @@ func TestM14fSteadyZeroAllocsAndStructLocks(t *testing.T) {
 		hcTrans.Frame()
 	}); allocs != 0 {
 		t.Fatalf("steady mid-transition frame with Ref/TextField/Scroll allocs = %v, want 0", allocs)
+	}
+}
+
+// T29: Steady wavy underline frames and recoloring run at 0 allocs/op with 0 relayout/reshape;
+// hot tier-2 (geometry released) runs at 0 allocs/op; Wavy<->Solid switch stays <= Solid<->Dashed.
+func TestWavyUnderlineSteadyFrameAndRecolorZeroAllocs(t *testing.T) {
+	app := NewApp()
+	tree := newTreeStore(app)
+	pipe := newFramePipeline(tree, nil)
+
+	c0 := RGB(0xcc2222)
+	c1 := RGB(0x2266cc)
+	colState := NewState(c0)
+	rootEl := Column(
+		Text("Hello steady wavy").Style(NewStyle().Width(220).FontSize(14).Underline(UnderlineWavy).Build()).
+			Paint(PaintBindings{TextColor: colState}),
+		Rich(Span("Rich steady wavy").Underline(UnderlineWavy)).
+			Style(NewStyle().Width(220).FontSize(14).Build()).
+			Paint(PaintBindings{TextColor: colState}),
+	)
+
+	// Warm both double-buffered scenes, subscriptions, and wavy strip cache.
+	pipe.runSyncFrame(rootEl, 320, 140, 1)
+	colState.Set(c1)
+	pipe.runSyncFrame(rootEl, 320, 140, 1)
+	colState.Set(c0)
+	pipe.runSyncFrame(rootEl, 320, 140, 1)
+
+	scWarm := pipe.render.presentedScene()
+	if len(scWarm.Masks) == 0 {
+		t.Fatal("precondition failed: warmed wavy scene has 0 masks")
+	}
+	wantMaskCount := len(scWarm.Masks)
+	wantKeys := make([]uint64, wantMaskCount)
+	for i, m := range scWarm.Masks {
+		wantKeys[i] = m.Key
+	}
+	plainNode := tree.rootNode().children[0]
+	richNode := tree.rootNode().children[1]
+	plainPara := plainNode.cold.text.para
+	richPara := richNode.cold.text.para
+	layoutsBefore := pipe.counters.Layouts
+	rastersBefore := pipe.counters.PathRasterizations
+	wantC0 := toSceneColor(c0.Resolve(app.Theme()))
+	wantC1 := toSceneColor(c1.Resolve(app.Theme()))
+
+	toggle := false
+	allocs := testing.AllocsPerRun(100, func() {
+		prevPaints := pipe.counters.Paints
+		toggle = !toggle
+		wantCol := wantC0
+		if toggle {
+			colState.Set(c1)
+			wantCol = wantC1
+		} else {
+			colState.Set(c0)
+		}
+		pipe.runSyncFrame(rootEl, 320, 140, 1)
+		if pipe.counters.Paints != prevPaints+1 {
+			t.Fatalf("Paints did not advance: %d -> %d", prevPaints, pipe.counters.Paints)
+		}
+		sc := pipe.render.presentedScene()
+		if len(sc.Masks) != wantMaskCount {
+			t.Fatalf("mask count = %d, want %d", len(sc.Masks), wantMaskCount)
+		}
+		for i, m := range sc.Masks {
+			if m.Key != wantKeys[i] {
+				t.Fatalf("mask[%d].Key = %#x, want hot key %#x", i, m.Key, wantKeys[i])
+			}
+			if m.Color != wantCol {
+				t.Fatalf("mask[%d].Color = %+v, want %+v", i, m.Color, wantCol)
+			}
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("steady wavy recolor frame allocated %v allocs/op, want 0", allocs)
+	}
+	if pipe.counters.Layouts != layoutsBefore || plainNode.cold.text.para != plainPara || richNode.cold.text.para != richPara {
+		t.Fatalf("wavy recolor triggered layout/shape: layouts %d->%d", layoutsBefore, pipe.counters.Layouts)
+	}
+	if pipe.counters.PathRasterizations != rastersBefore {
+		t.Fatalf("wavy recolor rasterized cold tiles: %d -> %d", rastersBefore, pipe.counters.PathRasterizations)
+	}
+	// Post-measurement verify color actually toggled to c1 on an odd frame.
+	colState.Set(c1)
+	pipe.runSyncFrame(rootEl, 320, 140, 1)
+	if got := pipe.render.presentedScene().Masks[0].Color; got != wantC1 {
+		t.Fatalf("post-measurement color = %+v, want %+v", got, wantC1)
+	}
+
+	// Tier 2: visible tiles hot while regenerable geometry is released -> 0 allocs/op.
+	_, _, pipeT2 := newTestPipeline()
+	const bigScale = float32(40) // P=160 > 64 -> multi-tile strip
+	var scT2 scene.Scene
+	scT2.Reset(240, 240, scene.Color{})
+	scT2.PushClip(scene.Rect{X: 0, Y: 0, W: 60, H: 240})
+	scT2.SetTransform(scene.Transform{Scale: bigScale})
+	pipeT2.paintWavyUnderline(&scT2, 0, 0, 4, 2, 14, 1, 1, wantC0)
+	scT2.PopClip()
+	gBig, _ := wavyUnderlineGeometryFor(14, bigScale)
+	eBig := pipeT2.paths.entries[wavyUnderlineCacheKey(gBig)]
+	if eBig == nil || !eBig.tiles.ReleaseGeometry() {
+		t.Fatal("tier-2 setup failed to release geometry")
+	}
+	pipeT2.paths.resize(eBig)
+	scT2.Reset(240, 240, scene.Color{})
+	scT2.PushClip(scene.Rect{X: 0, Y: 0, W: 60, H: 240})
+	scT2.SetTransform(scene.Transform{Scale: bigScale})
+	pipeT2.paintWavyUnderline(&scT2, 0, 0, 4, 2, 14, 1, 1, wantC0)
+	scT2.PopClip()
+	allocsT2 := testing.AllocsPerRun(100, func() {
+		scT2.Reset(240, 240, scene.Color{})
+		scT2.PushClip(scene.Rect{X: 0, Y: 0, W: 60, H: 240})
+		scT2.SetTransform(scene.Transform{Scale: bigScale})
+		pipeT2.paintWavyUnderline(&scT2, 0, 0, 4, 2, 14, 1, 1, wantC1)
+		scT2.PopClip()
+	})
+	if allocsT2 != 0 {
+		t.Fatalf("tier-2 (geometry released, visible tiles hot) allocated %v allocs/op, want 0", allocsT2)
+	}
+	if eBig.tiles.HasGeometry() || pipeT2.paths.gridRebuilds != 0 {
+		t.Fatalf("tier-2 unexpectedly rebuilt geometry: hasGeom=%v rebuilds=%d", eBig.tiles.HasGeometry(), pipeT2.paths.gridRebuilds)
+	}
+
+	// Switch comparison: Wavy <-> Solid with warm cache must not allocate more than Solid <-> Dashed,
+	// with 0 relayout and 0 reshape.
+	measureToggle := func(a, b UnderlineStyle) float64 {
+		tApp := NewApp()
+		tTree := newTreeStore(tApp)
+		tPipe := newFramePipeline(tTree, nil)
+		st := NewState(a)
+		el := Text("switch underline").Style(NewStyle().Width(200).FontSize(14).Build()).
+			Paint(PaintBindings{Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+				ps.Underline(st.Get(fc))
+			}})
+		tPipe.runSyncFrame(el, 260, 100, 1)
+		st.Set(b)
+		tPipe.runSyncFrame(el, 260, 100, 1)
+		st.Set(a)
+		tPipe.runSyncFrame(el, 260, 100, 1)
+		node := tTree.rootNode()
+		p0 := node.cold.text.para
+		l0 := tPipe.counters.Layouts
+		flip := false
+		res := testing.AllocsPerRun(50, func() {
+			flip = !flip
+			if flip {
+				st.Set(b)
+			} else {
+				st.Set(a)
+			}
+			tPipe.runSyncFrame(el, 260, 100, 1)
+		})
+		if tPipe.counters.Layouts != l0 || node.cold.text.para != p0 {
+			t.Fatalf("toggle %d<->%d triggered layout/shape", a, b)
+		}
+		return res
+	}
+	allocsWavySolid := measureToggle(UnderlineWavy, UnderlineSolid)
+	allocsSolidDashed := measureToggle(UnderlineSolid, UnderlineDashed)
+	if allocsWavySolid > allocsSolidDashed {
+		t.Fatalf("Wavy<->Solid allocs (%v) exceeded Solid<->Dashed (%v)", allocsWavySolid, allocsSolidDashed)
 	}
 }

@@ -1015,6 +1015,7 @@ type treeStore struct {
 	rootSub                  *nodeSubscriber
 	globalKeys               map[scopedGlobalKey]NodeID
 	overlays                 []NodeID
+	overlayPlacedOrder       []NodeID
 	overlayHostCount         int
 	virtualScrollCount       int
 	layoutBuilderCount       int
@@ -1052,6 +1053,8 @@ type treeStore struct {
 	verifyPreInterruptTarget NodeID
 	verifyTextSel            frameTextSelectionInput
 	verifyFocusInput         focusSettlementInput
+	verifyMainFocusInput     focusSettlementInput
+	verifyHasFocusInput      bool
 	verifyPreSem             verifyPreSemBaseline
 	postFrameReconcileDirty  []postFrameReconcileEntry
 	postFrameRootDirty       bool
@@ -1207,24 +1210,31 @@ func (t *treeStore) clearOverlays() {
 		t.ids.dirty = true
 	}
 	t.overlays = nil
+	t.overlayPlacedOrder = nil
 	t.activeModalID = 0
 }
 
 func (t *treeStore) removeOverlayID(id NodeID) {
-	if t == nil || len(t.overlays) == 0 {
+	if t == nil {
 		return
 	}
-	idx := slices.Index(t.overlays, id)
-	if idx < 0 {
-		return
+	removed := false
+	if idx := slices.Index(t.overlays, id); idx >= 0 {
+		copy(t.overlays[idx:], t.overlays[idx+1:])
+		t.overlays = t.overlays[:len(t.overlays)-1]
+		removed = true
 	}
-	copy(t.overlays[idx:], t.overlays[idx+1:])
-	t.overlays = t.overlays[:len(t.overlays)-1]
+	if idx := slices.Index(t.overlayPlacedOrder, id); idx >= 0 {
+		copy(t.overlayPlacedOrder[idx:], t.overlayPlacedOrder[idx+1:])
+		t.overlayPlacedOrder = t.overlayPlacedOrder[:len(t.overlayPlacedOrder)-1]
+	}
 	if t.activeModalID == id {
 		t.recomputeActiveModalID()
 	}
-	t.sem.dirty = true
-	t.ids.dirty = true
+	if removed {
+		t.sem.dirty = true
+		t.ids.dirty = true
+	}
 }
 
 func (t *treeStore) recomputeActiveModalID() {

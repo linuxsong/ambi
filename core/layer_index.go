@@ -559,7 +559,7 @@ func (p *framePipeline) verifyCommittedAlias() error {
 	var live frameHandleIndex
 	w := layerWalk{p: p, idx: &live, visit: layerVisitClaim}
 	claimed := w.layer(nil, w.roots(0))
-	for _, id := range t.overlays {
+	for _, id := range t.overlayPlacedOrder {
 		claimed = claimed && w.layer(nil, w.roots(id))
 	}
 	if !claimed {

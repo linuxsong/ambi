@@ -86,6 +86,7 @@ type oofCandidate struct {
 type oofPositioningArea struct {
 	size        Size[float64]
 	offset, end Point[float64]
+	frame       boxFrame
 }
 
 func newOOFPositioningArea(size Size[float64], frame *boxFrame) oofPositioningArea {
@@ -94,6 +95,7 @@ func newOOFPositioningArea(size Size[float64], frame *boxFrame) oofPositioningAr
 		size:   size,
 		offset: Point[float64]{X: x.start, Y: y.start},
 		end:    Point[float64]{X: x.end, Y: y.end},
+		frame:  *frame,
 	}
 }
 
@@ -438,17 +440,11 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, area oofPositioningAr
 	var overflowRect Rect[float64]
 	isScrollContainer := containerOverflow.X.isScrollContainer() || containerOverflow.Y.isScrollContainer()
 	for _, candidate := range candidates {
-		l := t.layoutOOFBox(candidate, area, direction, containerOverflow, gridInfo)
-
-		// Location is measured from the scroll origin (the inline-start
-		// edge: right side in RTL).
-		relative := Point[float64]{X: l.location.X - area.offset.X, Y: l.location.Y - area.offset.Y}
-		if direction.isRTL() {
-			relative.X = area.size.Width - (l.location.X - area.offset.X) - l.size.Width
-		}
+		l, end := t.layoutOOFBox(candidate, area, direction, containerOverflow, gridInfo)
 		overflowRect = rectUnion(overflowRect, computeScrollableOverflowContribution(
-			relative, l.size, l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer,
-			t.nodes[candidate.node].style.Direction != direction))
+			line[float64]{start: l.location.X, end: end.X}, line[float64]{start: l.location.Y, end: end.Y}, l.size,
+			l.scrollableOverflowRect, t.nodes[candidate.node].style.Overflow, isScrollContainer, direction,
+			t.nodes[candidate.node].style.Direction != direction, &area.frame))
 	}
 	return overflowRect
 }
@@ -459,7 +455,7 @@ func (t *Tree) performOOFLayout(candidates []oofCandidate, area oofPositioningAr
 // area is the inset-resolution area of the containing block (border box minus
 // borders and scrollbar gutters), relative to the containing block's border
 // box.
-func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) nodeLayout64 {
+func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, direction Direction, containerOverflow Point[Overflow], gridInfo *gridOOFInfo) (nodeLayout64, Point[float64]) {
 	childStyle := &t.nodes[candidate.node].style
 	effScale := t.effScale()
 	if gridInfo != nil {
@@ -623,12 +619,14 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 			Bottom: verticalMargin.end,
 		},
 	}
-	t.setUnroundedLayout(candidate.node, &l, Point[float64]{X: x.end, Y: y.end})
+	end := Point[float64]{X: x.end, Y: y.end}
 	if childStyle.Display == DisplayNone {
-		physBorder = Rect[int32]{}
+		// A hidden box has no geometry at all.
+		l, end, physBorder = layoutWithOrder64(0), Point[float64]{}, Rect[int32]{}
 	}
+	t.setUnroundedLayout(candidate.node, &l, end)
 	t.setPhysBorder(candidate.node, physBorder)
-	return l
+	return l, end
 }
 
 func buildOOFFeedForwardAxis(known, minSz, maxSz optF64, avail availableSpace64) feedForwardAxis {

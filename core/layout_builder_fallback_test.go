@@ -14,7 +14,7 @@ func fallbackTestBody(side float32, on bool) Element {
 		if on {
 			panic("body paint")
 		}
-	}).Style(NewStyle().Width(10).Height(10).Shrink(0).Build())).Style(r10BoxStyle(side, side, false))
+	}).Style(NewStyle().Width(10).Height(10).Shrink(0).Build())).Style(fixedBoxStyle(side, side, false))
 }
 
 // failPaintAndSettle fails paint and lets the following frame settle what paint left behind.
@@ -25,7 +25,7 @@ func failPaintAndSettle(t *testing.T, hc *headlessCore, fail *State[bool]) {
 		t.Fatalf("failing frame: oracle mismatch: %v", err)
 	}
 	hc.Frame()
-	r10RequireSettled(t, hc, "frame after the failure")
+	requireSettled(t, hc, "frame after the failure")
 }
 
 func requireFailedBoundary(t *testing.T, hc *headlessCore, label, boundaryID string) {
@@ -51,9 +51,9 @@ func TestFallbackMountedAtZeroSizeIsLaidOutAfterEnlarging(t *testing.T) {
 		"main": func(content func() Element) Element { return Func(func(*Cx) Element { return content() }) },
 		"overlay": func(content func() Element) Element {
 			return Column(
-				Div().Ref(anchorRef).Style(r10BoxStyle(40, 20, false)),
+				Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
 				Overlay(OverlaySpec{AnchorRef: anchorRef, Placement: OverlayBelow, Content: func(*Cx) Element {
-					return Div(content()).Style(r10BoxStyle(120, 100, false))
+					return Div(content()).Style(fixedBoxStyle(120, 100, false))
 				}}),
 			)
 		},
@@ -61,25 +61,25 @@ func TestFallbackMountedAtZeroSizeIsLaidOutAfterEnlarging(t *testing.T) {
 			return VirtualScroll(VirtualScrollSpec{
 				Axis: ScrollAxisVertical, ItemCount: 1, ItemExtent: 100,
 				BuildItem: func(*VirtualScrollContext, int) Element { return Div(content()) },
-			}).Style(r10BoxStyle(120, 100, false))
+			}).Style(fixedBoxStyle(120, 100, false))
 		},
 	}
 	for hostName, host := range hosts {
-		for mode, verify := range r10Modes {
+		for mode, verify := range verifyModes {
 			t.Run(hostName+"/"+mode, func(t *testing.T) {
 				side, fail := NewState[float32](0), NewState(false)
 				root := host(func() Element {
 					return Func(func(cx *Cx) Element {
 						return Div(ErrorBoundary(func(cx *Cx) Element { return fallbackTestBody(side.Get(cx), fail.Get(cx)) },
-							func(error, func()) Element { return Div(r9Box("leaf", 20)) }).ID("boundary")).
-							Style(r10BoxStyle(side.Get(cx), side.Get(cx), false))
+							func(error, func()) Element { return Div(lbTestBox("leaf", 20)) }).ID("boundary")).
+							Style(fixedBoxStyle(side.Get(cx), side.Get(cx), false))
 					})
 				})
-				hc := newLBHeadless(t, Column(root).Style(r10BoxStyle(240, 200, false)), 240, 200, verify)
-				r10RequireSettled(t, hc, "mount")
+				hc := newLBHeadless(t, Column(root).Style(fixedBoxStyle(240, 200, false)), 240, 200, verify)
+				requireSettled(t, hc, "mount")
 				failPaintAndSettle(t, hc, fail)
 				requireFailedBoundary(t, hc, "fail at 0x0", "boundary")
-				r10RunSettled(t, hc, "enlarge", func() { side.Set(60) })
+				runSettled(t, hc, "enlarge", func() { side.Set(60) })
 				requireFallbackLeaf(t, hc, "enlarge")
 				if got := hc.win.pipeline.tree.layoutBuilderCount; got != 0 {
 					t.Fatalf("layoutBuilderCount = %d, want a tree without LayoutBuilder", got)
@@ -92,7 +92,7 @@ func TestFallbackMountedAtZeroSizeIsLaidOutAfterEnlarging(t *testing.T) {
 // The same holds for a boundary inside the fallback of another failed boundary.
 func TestFallbackInsideFallbackIsLaidOutAfterEnlarging(t *testing.T) {
 	for _, withBuilder := range []bool{true, false} {
-		for mode, verify := range r10Modes {
+		for mode, verify := range verifyModes {
 			name := "plain/" + mode
 			if withBuilder {
 				name = "builder/" + mode
@@ -101,23 +101,23 @@ func TestFallbackInsideFallbackIsLaidOutAfterEnlarging(t *testing.T) {
 				side, fail := NewState[float32](0), NewState(false)
 				content := func() Element {
 					if withBuilder {
-						return r10LB(func(*Cx) Element { return r9Box("leaf", 20) })
+						return plainLB(func(*Cx) Element { return lbTestBox("leaf", 20) })
 					}
-					return r9Box("leaf", 20)
+					return lbTestBox("leaf", 20)
 				}
 				root := Column(ErrorBoundary(func(*Cx) Element { panic("outer body") }, func(error, func()) Element {
 					return Func(func(cx *Cx) Element {
 						return Div(ErrorBoundary(func(cx *Cx) Element { return fallbackTestBody(side.Get(cx), fail.Get(cx)) },
 							func(error, func()) Element { return content() }).ID("inner")).
-							Style(r10BoxStyle(side.Get(cx), side.Get(cx), false))
+							Style(fixedBoxStyle(side.Get(cx), side.Get(cx), false))
 					})
-				}).ID("outer")).Style(r10BoxStyle(240, 200, false))
+				}).ID("outer")).Style(fixedBoxStyle(240, 200, false))
 				hc := newLBHeadless(t, root, 240, 200, verify)
-				r10RequireSettled(t, hc, "mount")
+				requireSettled(t, hc, "mount")
 				requireFailedBoundary(t, hc, "mount", "outer")
 				failPaintAndSettle(t, hc, fail)
 				requireFailedBoundary(t, hc, "fail at 0x0", "inner")
-				r10RunSettled(t, hc, "enlarge", func() { side.Set(60) })
+				runSettled(t, hc, "enlarge", func() { side.Set(60) })
 				requireFallbackLeaf(t, hc, "enlarge")
 			})
 		}
@@ -132,20 +132,20 @@ func TestFallbackAtLayerRootIsLaidOut(t *testing.T) {
 		"main": func(content Element) Element { return content },
 		"overlay": func(content Element) Element {
 			return Column(
-				Div().Ref(anchorRef).Style(r10BoxStyle(40, 20, false)),
+				Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
 				Overlay(OverlaySpec{AnchorRef: anchorRef, Placement: OverlayBelow, Content: func(*Cx) Element { return content }}),
-			).Style(r10BoxStyle(240, 200, false))
+			).Style(fixedBoxStyle(240, 200, false))
 		},
 	}
 	for hostName, host := range hosts {
-		for mode, verify := range r10Modes {
+		for mode, verify := range verifyModes {
 			t.Run(hostName+"/"+mode, func(t *testing.T) {
 				side, fail := NewState[float32](0), NewState(false)
 				hc := newLBHeadless(t, host(ErrorBoundary(
 					func(cx *Cx) Element { return fallbackTestBody(side.Get(cx), fail.Get(cx)) },
-					func(error, func()) Element { return r10LB(func(*Cx) Element { return r9Box("leaf", 20) }) },
+					func(error, func()) Element { return plainLB(func(*Cx) Element { return lbTestBox("leaf", 20) }) },
 				).ID("boundary")), 240, 200, verify)
-				r10RequireSettled(t, hc, "mount")
+				requireSettled(t, hc, "mount")
 				failPaintAndSettle(t, hc, fail)
 				requireFailedBoundary(t, hc, "settled fallback", "boundary")
 				requireFallbackLeaf(t, hc, "settled fallback")
@@ -206,7 +206,7 @@ func TestLayoutBuilderInFallbackMatchesRegularContent(t *testing.T) {
 					last = c
 					builds++
 				}
-				return r9Box("leaf", 20)
+				return lbTestBox("leaf", 20)
 			}).ID("lb")
 		}
 		hc := newLBHeadless(t, Func(func(cx *Cx) Element {
@@ -215,9 +215,9 @@ func TestLayoutBuilderInFallbackMatchesRegularContent(t *testing.T) {
 				content = ErrorBoundary(func(cx *Cx) Element { return fallbackTestBody(0, fail.Get(cx)) },
 					func(error, func()) Element { return lb() }).ID("boundary")
 			}
-			return Column(box(small.Get(cx), content)).Style(r10BoxStyle(240, 200, false))
+			return Column(box(small.Get(cx), content)).Style(fixedBoxStyle(240, 200, false))
 		}), 240, 200, verify)
-		r10RequireSettled(t, hc, "mount")
+		requireSettled(t, hc, "mount")
 		if inFallback {
 			failPaintAndSettle(t, hc, fail)
 			requireFailedBoundary(t, hc, "fail", "boundary")
@@ -235,13 +235,13 @@ func TestLayoutBuilderInFallbackMatchesRegularContent(t *testing.T) {
 		}
 		observe()
 		for _, next := range []bool{false, true, false} {
-			r10RunSettled(t, hc, "resize", func() { small.Set(next) })
+			runSettled(t, hc, "resize", func() { small.Set(next) })
 			observe()
 		}
 		return got
 	}
 	for name, box := range boxes {
-		for mode, verify := range r10Modes {
+		for mode, verify := range verifyModes {
 			t.Run(name+"/"+mode, func(t *testing.T) {
 				want := run(t, box, false, verify)
 				got := run(t, box, true, verify)

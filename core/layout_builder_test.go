@@ -588,7 +588,7 @@ func TestLayoutBuilderHandlesLiveCommitAndOwnershipIndex(t *testing.T) {
 		}
 	})
 
-	t.Run("D4663 #S10 dual-live conflicts in Main and Overlay + cross-domain isolation + rollback preserves live sibling", func(t *testing.T) {
+	t.Run("dual-live conflicts in Main and Overlay + cross-domain isolation + rollback preserves live sibling", func(t *testing.T) {
 		// 1) Two sibling LBs in Main holding same GK -> errDuplicateGlobalKey caught by ErrorBoundary; sibling A's GK preserved!
 		gkSibling := NewGlobalKey()
 		var caughtSiblingErr error

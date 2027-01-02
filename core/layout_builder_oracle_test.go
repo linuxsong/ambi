@@ -210,7 +210,7 @@ func TestLayoutBuilderHiddenAndCollapsedPath2Oracle(t *testing.T) {
 					shouldFail := failPaint2.Get(cx)
 					return Canvas(func(*Painter) {
 						if shouldFail {
-							panic("pause-fb-p2-paint")
+							panic("pause-fb-path2-paint")
 						}
 					}).Style(NewStyle().Width(80).Height(40).Build())
 				}, func(error, func()) Element {
@@ -1283,14 +1283,14 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
 				return Func(func(cx *Cx) Element {
 					v := path2State.Get(cx)
-					return Div().ID("p2-tail").Style(NewStyle().Width(float32(20 + v*5)).Height(16).Build())
+					return Div().ID("path2-tail").Style(NewStyle().Width(float32(20 + v*5)).Height(16).Build())
 				})
-			}).ID("p2-tail-lb").Style(NewStyle().Width(80).Height(24).Build()),
+			}).ID("path2-tail-lb").Style(NewStyle().Width(80).Height(24).Build()),
 		).Style(NewStyle().Width(420).Height(120).Build())
 		hcP2 := newLBHeadless(t, p2Root, 420, 120, false)
-		// Drive a frame where lbScopeIters reaches 16 AND p2-tail-lb has subReconcileDirty at wave 17.
+		// Drive a frame where lbScopeIters reaches 16 AND path2-tail-lb has subReconcileDirty at wave 17.
 		pipeP2 := hcP2.win.pipeline
-		p2LB := findNodeByID(pipeP2.tree.rootNode(), "p2-tail-lb")
+		p2LB := findNodeByID(pipeP2.tree.rootNode(), "path2-tail-lb")
 		tx := presentRestartState{
 			width:        420,
 			height:       120,
@@ -1622,7 +1622,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 		}
 	})
 
-	t.Run("P0-1 split commit boundary: GlobalKey migration, same-wave LB2, Overlay, atomic outer rollback, uncatchable StyleFunc", func(t *testing.T) {
+	t.Run("split commit boundary: GlobalKey migration, same-wave LB2, Overlay, atomic outer rollback, uncatchable StyleFunc", func(t *testing.T) {
 		assertNoDeadLiveNodes := func(t *testing.T, root *RenderNode) {
 			t.Helper()
 			var walk func(n *RenderNode)
@@ -1672,11 +1672,11 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 						).Style(NewStyle().Width(60).Height(20).Build())
 					}),
 				).Style(NewStyle().Width(120).Height(30).Build())
-			}).ID("p0-a-lb").Style(NewStyle().Width(120).Height(30).Build())
+			}).ID("a-lb").Style(NewStyle().Width(120).Height(30).Build())
 
 			hc := newLBHeadless(t, root, 160, 60, true)
 			tree := hc.win.pipeline.tree
-			lbNode := findNodeByID(tree.rootNode(), "p0-a-lb")
+			lbNode := findNodeByID(tree.rootNode(), "a-lb")
 			sibOld := findNodeByID(tree.rootNode(), "sib-old")
 			if sibOld == nil {
 				t.Fatal("missing Frame 1 sib-old")
@@ -1742,7 +1742,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 							}).ID("lb1-fb-scroll").Style(NewStyle().Width(20).Height(20).Build()),
 						).Style(NewStyle().Width(50).Height(20).Build())
 					})
-				}).ID("p0-b-lb1").Style(NewStyle().Width(60).Height(30).Build()),
+				}).ID("b-lb1").Style(NewStyle().Width(60).Height(30).Build()),
 				ErrorBoundary(func(cx *Cx) Element {
 					_ = mode.Get(cx)
 					return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
@@ -1762,7 +1762,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 						default:
 							return Div().ID("lb2-idle").Style(NewStyle().Width(20).Height(20).Build())
 						}
-					}).ID("p0-b-lb2").Style(NewStyle().Width(60).Height(30).Build())
+					}).ID("b-lb2").Style(NewStyle().Width(60).Height(30).Build())
 				}, func(err error, _ func()) Element {
 					lb2Err = err
 					return Div().ID("lb2-fb").Style(NewStyle().Width(20).Height(20).Build())
@@ -1778,8 +1778,8 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				t.Fatalf("LB2 should cleanly reuse kDead in same wave, got err=%v", lb2Err)
 			}
 			assertNoDeadLiveNodes(t, tree.rootNode())
-			lb1Node := findNodeByID(tree.rootNode(), "p0-b-lb1")
-			lb2Node := findNodeByID(tree.rootNode(), "p0-b-lb2")
+			lb1Node := findNodeByID(tree.rootNode(), "b-lb1")
+			lb2Node := findNodeByID(tree.rootNode(), "b-lb2")
 			reused := findNodeByID(tree.rootNode(), "lb2-reused-kdead")
 			fbNode := findNodeByID(tree.rootNode(), "lb1-fb-node")
 			fbScroll := findNodeByID(tree.rootNode(), "lb1-fb-scroll")
@@ -1891,7 +1891,7 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 
 			root := ErrorBoundary(func(*Cx) Element {
 				return Column(
-					Div().Ref(anchorRef).ID("p0-c-anchor").Style(NewStyle().Width(60).Height(20).Build()),
+					Div().Ref(anchorRef).ID("c-anchor").Style(NewStyle().Width(60).Height(20).Build()),
 					Overlay(OverlaySpec{
 						AnchorRef: anchorRef,
 						Placement: OverlayBelow,
@@ -1921,13 +1921,13 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 											}).ID("ov-fb-scroll").Style(NewStyle().Width(20).Height(20).Build()),
 										).Style(NewStyle().Width(70).Height(20).Build())
 									})
-								}).ID("p0-c-lb1").Style(NewStyle().Width(80).Height(30).Build()),
+								}).ID("c-lb1").Style(NewStyle().Width(80).Height(30).Build()),
 								LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
 									if step.Get(cx) == 0 {
 										return Div().ID("ov-lb2-idle").Style(NewStyle().Width(20).Height(20).Build())
 									}
 									return Div().GlobalKey(kDead).ID("ov-lb2-reused-kdead").Style(NewStyle().Width(20).Height(20).Build())
-								}).ID("p0-c-lb2").Style(NewStyle().Width(40).Height(30).Build()),
+								}).ID("c-lb2").Style(NewStyle().Width(40).Height(30).Build()),
 							).Style(NewStyle().Width(140).Height(40).Build())
 						},
 					}),
@@ -2108,15 +2108,15 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 						}
 					}
 					return Div().ID("e-child").Style(NewStyle().Width(30).Height(20).Build()).Paint(pb)
-				}).ID("p0-e-lb").Style(NewStyle().Width(80).Height(30).Build())
+				}).ID("e-lb").Style(NewStyle().Width(80).Height(30).Build())
 			}, func(_ error, _ func()) Element {
 				return Div().ID("e-fb").Style(NewStyle().Width(20).Height(20).Build())
 			})
 
 			hc := newLBHeadless(t, root, 120, 60, false)
-			lbNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "p0-e-lb")
+			lbNode := findNodeByID(hc.win.pipeline.tree.rootNode(), "e-lb")
 			if lbNode == nil {
-				t.Fatal("missing p0-e-lb")
+				t.Fatal("missing e-lb")
 			}
 
 			var caught any
@@ -2148,34 +2148,34 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 					return Func(func(cx *Cx) Element {
 						m := innerStep.Get(cx)
 						if m == 0 {
-							return Div().GlobalKey(kP2).ID("p2-old").Style(NewStyle().Width(30).Height(20).Build())
+							return Div().GlobalKey(kP2).ID("path2-old").Style(NewStyle().Width(30).Height(20).Build())
 						}
 						outerPB := PaintBindings{}
 						if m == 2 {
 							outerPB.Style = func(_ FrameClock, _ *PaintStyleBuilder) {
-								panic("p2-outer-style-boom")
+								panic("path2-outer-style-boom")
 							}
 						}
 						return Row(
 							ErrorBoundary(func(*Cx) Element {
 								return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
 									Style: func(_ FrameClock, _ *PaintStyleBuilder) {
-										panic("p2-inner-style-boom")
+										panic("path2-inner-style-boom")
 									},
 								})
 							}, func(_ error, _ func()) Element {
 								if !IsVerifyReadOnly(cx) {
 									innerFBCalls++
 								}
-								return Div().GlobalKey(kP2).ID("p2-inner-fb").Style(NewStyle().Width(20).Height(20).Build())
+								return Div().GlobalKey(kP2).ID("path2-inner-fb").Style(NewStyle().Width(20).Height(20).Build())
 							}),
-							Div().ID("p2-sib").Style(NewStyle().Width(20).Height(20).Build()).Paint(outerPB),
+							Div().ID("path2-sib").Style(NewStyle().Width(20).Height(20).Build()).Paint(outerPB),
 						).Style(NewStyle().Width(60).Height(20).Build())
 					})
-				}).ID("p0-f-lb").Style(NewStyle().Width(80).Height(30).Build())
+				}).ID("f-lb").Style(NewStyle().Width(80).Height(30).Build())
 			}, func(err error, _ func()) Element {
 				outerErr = err
-				return Div().ID("p2-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
+				return Div().ID("path2-outer-fb").Style(NewStyle().Width(30).Height(20).Build())
 			})
 
 			hc := newLBHeadless(t, root, 120, 60, true)
@@ -2184,8 +2184,8 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 				t.Fatalf("Path 2 inner recovery failed: outerErr=%v innerFBCalls=%d", outerErr, innerFBCalls)
 			}
 			assertNoDeadLiveNodes(t, hc.win.pipeline.tree.rootNode())
-			if _, err := hc.Inspect("p2-inner-fb"); err != nil {
-				t.Fatalf("missing p2-inner-fb: %v", err)
+			if _, err := hc.Inspect("path2-inner-fb"); err != nil {
+				t.Fatalf("missing path2-inner-fb: %v", err)
 			}
 
 			innerFBCalls = 0
@@ -2330,11 +2330,11 @@ func TestLayoutBuilderProtectionRollbackScrollFocusAndScratchCap(t *testing.T) {
 						return ErrorBoundary(func(*Cx) Element {
 							return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(PaintBindings{
 								Style: func(_ FrameClock, _ *PaintStyleBuilder) {
-									panic("i-p2-style-boom")
+									panic("i-path2-style-boom")
 								},
 							})
 						}, func(_ error, _ func()) Element {
-							panic("i-p2-fb-boom")
+							panic("i-path2-fb-boom")
 						})
 					})
 				}).Style(NewStyle().Width(60).Height(30).Build())

@@ -45,11 +45,23 @@ type guardRow struct {
 }
 
 type analysisReport struct {
-	baseSHA      string
-	scannedFiles int
-	funcRows     []funcRow
-	guardRows    []guardRow
-	failures     int
+	baseSHA          string
+	scannedFiles     int
+	scannedTestFiles int
+	funcRows         []funcRow
+	guardRows        []guardRow
+	testIssues       []testIssue
+	warnings         int
+	failures         int
+}
+
+func (r *analysisReport) addTestIssue(issue testIssue) {
+	if issue.severity == "FAIL" {
+		r.failures++
+	} else {
+		r.warnings++
+	}
+	r.testIssues = append(r.testIssues, issue)
 }
 
 func analyzeCandidates(ctx context.Context, repoRoot, baseSHA string, candidates []fileCandidate) (*analysisReport, error) {
@@ -57,6 +69,12 @@ func analyzeCandidates(ctx context.Context, repoRoot, baseSHA string, candidates
 		baseSHA: baseSHA,
 	}
 	for _, c := range candidates {
+		if c.isTest {
+			if err := analyzeTestCandidate(ctx, repoRoot, baseSHA, c, rep); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := analyzeCandidate(ctx, repoRoot, baseSHA, c, rep); err != nil {
 			return nil, err
 		}
@@ -67,7 +85,50 @@ func analyzeCandidates(ctx context.Context, repoRoot, baseSHA string, candidates
 	slices.SortFunc(rep.guardRows, func(a, b guardRow) int {
 		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.expr, b.expr))
 	})
+	slices.SortFunc(rep.testIssues, func(a, b testIssue) int {
+		return cmp.Or(
+			cmp.Compare(a.file, b.file),
+			cmp.Compare(a.line, b.line),
+			cmp.Compare(a.rule, b.rule),
+			cmp.Compare(a.symbol, b.symbol),
+		)
+	})
 	return rep, nil
+}
+
+func analyzeTestCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandidate, rep *analysisReport) error {
+	afterSrc, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(c.afterPath)))
+	if err != nil {
+		return fmt.Errorf("read %s: %w", c.afterPath, err)
+	}
+	after, err := parseTestFileSummary(c.afterPath, afterSrc)
+	if err != nil {
+		return err
+	}
+	if after.generated {
+		return nil
+	}
+
+	var before *testFileSummary
+	if c.hasBefore {
+		beforeSrc, ok, err := readFileAtCommit(ctx, repoRoot, baseSHA, c.beforePath)
+		if err != nil {
+			return err
+		}
+		if ok {
+			before, err = parseTestFileSummary(c.beforePath, beforeSrc)
+			if err != nil {
+				return err
+			}
+			if before.generated {
+				before = nil
+			}
+		}
+	}
+
+	rep.scannedTestFiles++
+	compareTestHygiene(repoRoot, c, before, after, rep)
+	return nil
 }
 
 func analyzeCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandidate, rep *analysisReport) error {
@@ -463,17 +524,35 @@ func writeReport(w io.Writer, rep *analysisReport) {
 	if len(shortSHA) > 12 {
 		shortSHA = shortSHA[:12]
 	}
-	if rep.scannedFiles == 0 {
+	if rep.scannedFiles == 0 && len(rep.testIssues) == 0 {
 		_, _ = fmt.Fprintf(w, "structcheck: base %s, no modified production Go files\n", shortSHA)
 		return
 	}
 
-	_, _ = fmt.Fprintf(w, "structcheck: base %s, scanned %d production file(s)\n\n", shortSHA, rep.scannedFiles)
-	writeFuncTable(w, rep.funcRows)
-	_, _ = fmt.Fprintln(w)
-	writeGuardTable(w, rep.guardRows)
-	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d file(s) scanned, %d function(s) touched, %d guard group(s) flagged, %d failure(s)\n",
-		rep.scannedFiles, len(rep.funcRows), len(rep.guardRows), rep.failures)
+	_, _ = fmt.Fprintf(w, "structcheck: base %s, scanned %d production file(s), %d test file(s)\n\n", shortSHA, rep.scannedFiles, rep.scannedTestFiles)
+	if rep.scannedFiles > 0 {
+		writeFuncTable(w, rep.funcRows)
+		_, _ = fmt.Fprintln(w)
+		writeGuardTable(w, rep.guardRows)
+	}
+	if len(rep.testIssues) > 0 {
+		if rep.scannedFiles > 0 {
+			_, _ = fmt.Fprintln(w)
+		}
+		writeTestHygieneTable(w, rep.testIssues)
+	}
+	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d file(s) scanned, %d function(s) touched, %d guard group(s) flagged, %d test issue(s), %d warning(s), %d failure(s)\n",
+		rep.scannedFiles, len(rep.funcRows), len(rep.guardRows), len(rep.testIssues), rep.warnings, rep.failures)
+}
+
+func writeTestHygieneTable(w io.Writer, issues []testIssue) {
+	_, _ = fmt.Fprintln(w, "=== Test Hygiene ===")
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	_, _ = fmt.Fprintln(tw, "FILE\tRULE\tSYMBOL\tVERDICT")
+	for _, it := range issues {
+		_, _ = fmt.Fprintf(tw, "%s:%d\t%s\t%s\t%s\n", it.file, it.line, it.rule, it.symbol, it.detail)
+	}
+	_ = tw.Flush()
 }
 
 func writeFuncTable(w io.Writer, rows []funcRow) {

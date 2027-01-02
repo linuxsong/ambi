@@ -1,9 +1,11 @@
-// Command structcheck enforces production code structural invariants over
-// incremental git changes:
+// Command structcheck enforces structural invariants over incremental git changes:
 //  1. Repeated compound bare guards (>= 3 occurrences of the same >= 3-atom
 //     boolean condition within one production Go file).
 //  2. Function-level control-flow nesting depth and branch density ratcheting
-//     between a git base commit and the working tree.
+//     between a git base commit and the working tree (production Go files only).
+//  3. Incremental test hygiene on non-testdata *_test.go files (T1 process
+//     filenames, T2 added process-named Test/subtest identifiers, and T3
+//     advisory warnings for duplicated test harnesses or large fakes).
 package main
 
 import (
@@ -23,6 +25,8 @@ type fileCandidate struct {
 	beforePath string
 	afterPath  string
 	hasBefore  bool
+	isTest     bool
+	newPath    bool
 }
 
 type targetFilter struct {
@@ -118,7 +122,7 @@ func listModifiedGoFiles(ctx context.Context, repoRoot, baseSHA string, filter *
 	seen := make(map[string]bool, len(candidates))
 	filtered := make([]fileCandidate, 0, len(candidates))
 	for _, c := range candidates {
-		if seen[c.afterPath] || !isCandidateProductionGo(c.afterPath, filter) {
+		if seen[c.afterPath] || !isCandidateGoFile(c.afterPath, filter) {
 			continue
 		}
 		seen[c.afterPath] = true
@@ -126,11 +130,16 @@ func listModifiedGoFiles(ctx context.Context, repoRoot, baseSHA string, filter *
 	}
 	for raw := range bytes.SplitSeq(untrackedOut, []byte{0}) {
 		relPath := filepath.ToSlash(string(raw))
-		if relPath == "" || seen[relPath] || !isCandidateProductionGo(relPath, filter) {
+		if relPath == "" || seen[relPath] || !isCandidateGoFile(relPath, filter) {
 			continue
 		}
 		seen[relPath] = true
-		filtered = append(filtered, fileCandidate{afterPath: relPath, hasBefore: false})
+		filtered = append(filtered, fileCandidate{
+			afterPath: relPath,
+			hasBefore: false,
+			isTest:    isTestGoPath(relPath),
+			newPath:   true,
+		})
 	}
 	return filtered, nil
 }
@@ -139,12 +148,16 @@ func hasPathSegment(relPath, segment string) bool {
 	return slices.Contains(strings.Split(relPath, "/"), segment)
 }
 
-func isNonProductionGoPath(relPath string) bool {
-	return strings.HasSuffix(relPath, "_test.go") || hasPathSegment(relPath, "testdata")
+func isTestGoPath(relPath string) bool {
+	return strings.HasSuffix(relPath, "_test.go")
 }
 
-func isCandidateProductionGo(relPath string, filter *targetFilter) bool {
-	if !strings.HasSuffix(relPath, ".go") || isNonProductionGoPath(relPath) {
+func isNonProductionGoPath(relPath string) bool {
+	return isTestGoPath(relPath) || hasPathSegment(relPath, "testdata")
+}
+
+func isCandidateGoFile(relPath string, filter *targetFilter) bool {
+	if !strings.HasSuffix(relPath, ".go") || hasPathSegment(relPath, "testdata") {
 		return false
 	}
 	return filter.match(relPath)
@@ -167,10 +180,14 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 			oldPath := filepath.ToSlash(string(tokens[i]))
 			newPath := filepath.ToSlash(string(tokens[i+1]))
 			i += 2
+			afterIsTest := isTestGoPath(newPath)
+			sameDomainBefore := (afterIsTest && isTestGoPath(oldPath)) || (!afterIsTest && !isNonProductionGoPath(oldPath))
 			out = append(out, fileCandidate{
 				beforePath: oldPath,
 				afterPath:  newPath,
-				hasBefore:  kind == 'R' && !isNonProductionGoPath(oldPath),
+				hasBefore:  kind == 'R' && sameDomainBefore,
+				isTest:     afterIsTest,
+				newPath:    kind == 'C' || oldPath != newPath,
 			})
 			continue
 		}
@@ -183,6 +200,8 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 			beforePath: filePath,
 			afterPath:  filePath,
 			hasBefore:  kind != 'A',
+			isTest:     isTestGoPath(filePath),
+			newPath:    kind == 'A',
 		})
 	}
 	return out

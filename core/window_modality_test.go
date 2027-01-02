@@ -1604,6 +1604,14 @@ func TestParentHideShowCascadeAndUtilityQuit(t *testing.T) {
 		if pv2 != "child_hide_reverse_boom" {
 			t.Fatalf("expected child_hide_reverse_boom panic, got %v", pv2)
 		}
+		if !p2.win.Visible() || app2.modalSyncDirty {
+			t.Fatalf("reversed parent p2 must stay visible with clean modalSyncDirty: vis=%v dirty=%v",
+				p2.win.Visible(), app2.modalSyncDirty)
+		}
+		if !c2Panic.win.Visible() || c2Panic.win.meta.modalFlags&winModalHiddenByParent != 0 {
+			t.Fatalf("reversed parent p2 must restore already-hidden child c2Panic and clear hiddenByParent: vis=%v flags=%v",
+				c2Panic.win.Visible(), c2Panic.win.meta.modalFlags)
+		}
 		if !c3Unhidden.win.Visible() || c3Unhidden.win.meta.modalFlags&winModalHiddenByParent != 0 {
 			t.Fatalf("unhidden sibling c3Unhidden kept stale hiddenByParent after reversal panic: vis=%v flags=%v",
 				c3Unhidden.win.Visible(), c3Unhidden.win.meta.modalFlags)
@@ -4845,14 +4853,18 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		// winModalDeferredClose | winModalDeferredCloseOwnedApp so a follow-up drain closes
 		// root AND shuts down its owned App.
 		root := newHeadlessCore(corebridge.HeadlessConfig{
-			Title: "OwnedRootRetry",
-			Root:  Div(),
+			Title:                "OwnedRootRetry",
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
 		})
 		appH := root.app
 		sibOvOpen := NewState(true)
 		panicSyncOnRootClose := false
 		sib := newHeadlessCore(corebridge.HeadlessConfig{
 			App: appH, Title: "Sib", Width: 200, Height: 120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				var ov Element
 				if sibOvOpen.Get(cx) {
@@ -4873,21 +4885,38 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 				return Column(Div(), ov)
 			}),
 		})
+		t.Cleanup(func() {
+			for _, hc := range []*headlessCore{root, sib} {
+				if hc != nil && hc.win != nil && hc.win.pipeline != nil && hc.win.pipeline.lastVerifyErr != nil {
+					t.Errorf("headless %q recorded sticky incremental verify error: %v", hc.win.Title(), hc.win.pipeline.lastVerifyErr)
+				}
+			}
+		})
 		sib.Frame()
+		if err := sib.VerifyIncremental(); err != nil {
+			t.Fatalf("sib VerifyIncremental before modal close: %v", err)
+		}
 		qModal := newHeadlessCore(corebridge.HeadlessConfig{
 			App: appH, Title: "QModal",
 			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityApplication),
-			Root: Div(),
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
 		})
 		qModal.win.Hide()
 		sibOvOpen.Set(true)
 		sib.Frame()
 
 		c1 := newHeadlessCore(corebridge.HeadlessConfig{
-			App: appH, Title: "C1", Parent: root.win, Root: Div(),
+			App: appH, Title: "C1", Parent: root.win,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
 		})
 		_ = newHeadlessCore(corebridge.HeadlessConfig{
 			App: appH, Title: "GC1", Parent: c1.win,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Mount(func(*InitContext) *orderUnmountComp {
 				return &orderUnmountComp{onUnmount: func() {
 					root.Close()
@@ -5127,14 +5156,14 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pv != "real_primary_on_closed_boom" {
 				t.Fatalf("real P.Close panic = %v, want real_primary_on_closed_boom", pv)
 			}
-			if !p.closed || u.closed || !a.pendingUtilityClose || !a.modalSyncScheduled {
-				t.Fatalf("real quitOnLast panic did not schedule pendingUtilityClose: pClosed=%v uClosed=%v pending=%v scheduled=%v",
-					p.closed, u.closed, a.pendingUtilityClose, a.modalSyncScheduled)
+			if !p.closed || u.closed || a.utilityClose != utilityClosePending || !a.modalSyncScheduled {
+				t.Fatalf("real quitOnLast panic did not schedule utilityClosePending: pClosed=%v uClosed=%v phase=%v scheduled=%v",
+					p.closed, u.closed, a.utilityClose, a.modalSyncScheduled)
 			}
 			plat.drainPosts()
-			if a.pendingUtilityClose || !u.closed || len(a.windows) != 0 {
-				t.Fatalf("safepoint did not close remaining utility U: pending=%v uClosed=%v wins=%d",
-					a.pendingUtilityClose, u.closed, len(a.windows))
+			if a.utilityClose != utilityCloseIdle || !u.closed || len(a.windows) != 0 {
+				t.Fatalf("safepoint did not close remaining utility U: phase=%v uClosed=%v wins=%d",
+					a.utilityClose, u.closed, len(a.windows))
 			}
 			a.Quit()
 			return nil
@@ -5144,18 +5173,30 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		}
 
 		// (b) Headless path: closing sole primary P panics in OnUnmount (skipping synchronous
-		// closeRemainingUtilityWindows); pendingUtilityClose safepoint closes U.
+		// closeRemainingUtilityWindows); utilityClosePending safepoint closes U.
 		appH := NewApp()
 		defer appH.closeApp()
 		appH.quitOnLast = true
 		pH := newHeadlessCore(corebridge.HeadlessConfig{
 			App: appH, Title: "PH",
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Mount(func(*InitContext) *orderUnmountComp {
 				return &orderUnmountComp{onUnmount: func() { panic("headless_primary_unmount_boom") }}
 			}),
 		})
 		uH := newHeadlessCore(corebridge.HeadlessConfig{
-			App: appH, Title: "UH", Kind: uint8(WindowKindUtility), Root: Div(),
+			App: appH, Title: "UH", Kind: uint8(WindowKindUtility),
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
+		})
+		t.Cleanup(func() {
+			for _, hc := range []*headlessCore{pH, uH} {
+				if hc != nil && hc.win != nil && hc.win.pipeline != nil && hc.win.pipeline.lastVerifyErr != nil {
+					t.Errorf("headless %q recorded sticky incremental verify error: %v", hc.win.Title(), hc.win.pipeline.lastVerifyErr)
+				}
+			}
 		})
 		var pvH any
 		func() {
@@ -5165,14 +5206,470 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		if pvH != "headless_primary_unmount_boom" {
 			t.Fatalf("headless P.Close panic = %v, want headless_primary_unmount_boom", pvH)
 		}
-		if !pH.closed || uH.closed || !appH.pendingUtilityClose || !appH.modalSyncScheduled {
-			t.Fatalf("headless quitOnLast panic did not schedule pendingUtilityClose: pClosed=%v uClosed=%v pending=%v scheduled=%v",
-				pH.closed, uH.closed, appH.pendingUtilityClose, appH.modalSyncScheduled)
+		if !pH.closed || uH.closed || appH.utilityClose != utilityClosePending || !appH.modalSyncScheduled {
+			t.Fatalf("headless quitOnLast panic did not schedule utilityClosePending: pClosed=%v uClosed=%v phase=%v scheduled=%v",
+				pH.closed, uH.closed, appH.utilityClose, appH.modalSyncScheduled)
 		}
 		uH.Frame()
-		if appH.pendingUtilityClose || !uH.closed || len(appH.windows) != 0 {
-			t.Fatalf("headless safepoint did not close remaining utility UH: pending=%v uClosed=%v wins=%d",
-				appH.pendingUtilityClose, uH.closed, len(appH.windows))
+		if appH.utilityClose != utilityCloseIdle || !uH.closed || len(appH.windows) != 0 {
+			t.Fatalf("headless safepoint did not close remaining utility UH: phase=%v uClosed=%v wins=%d",
+				appH.utilityClose, uH.closed, len(appH.windows))
+		}
+	})
+
+	t.Run("parent_hide_reversed_visible_before_panic_restores_child_and_flushes_native_reveal", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var p *Window
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c1OvOpen := NewState(true)
+			c1Panicked := false
+			c1, err := a.OpenWindow(WindowOptions{Title: "C1", Parent: p}, Func(func(cx *Cx) Element {
+				var ov Element
+				if c1OvOpen.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							c1OvOpen.Set(false)
+							if !c1Panicked {
+								c1Panicked = true
+								p.Activate()
+								panic("c1_reverse_p_visible_boom")
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(60).Height(30).Build())
+						},
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			fws["C1"].h.Frame(platform.FrameInfo{})
+			fws["C1"].h.FocusChanged(true)
+
+			c2, err := a.OpenWindow(WindowOptions{Title: "C2", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			fws["P"].activateCnt = 0
+			fws["P"].hideCnt = 0
+			fws["C1"].showNoActCnt = 0
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				p.Hide()
+			}()
+			if pv != "c1_reverse_p_visible_boom" {
+				t.Fatalf("P.Hide() panic = %v, want c1_reverse_p_visible_boom", pv)
+			}
+			if !p.Visible() || fws["P"].hideCnt != 0 || fws["P"].activateCnt == 0 || a.modalSyncDirty {
+				t.Fatalf("reversed P must flush native reveal/activate and clean modalSyncDirty: vis=%v hide=%d act=%d dirty=%v",
+					p.Visible(), fws["P"].hideCnt, fws["P"].activateCnt, a.modalSyncDirty)
+			}
+			if !c1.Visible() || c1.meta.modalFlags&winModalHiddenByParent != 0 || fws["C1"].showNoActCnt == 0 {
+				t.Fatalf("already-hidden child C1 must be restored and shown natively: vis=%v flags=%v showNoAct=%d",
+					c1.Visible(), c1.meta.modalFlags, fws["C1"].showNoActCnt)
+			}
+			if !c2.Visible() || c2.meta.modalFlags&winModalHiddenByParent != 0 {
+				t.Fatalf("sibling C2 must remain visible without hiddenByParent: vis=%v flags=%v",
+					c2.Visible(), c2.meta.modalFlags)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("activate_and_lifecycle_visibility_reversal_panic_flushes_native_hide", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// (a) runActivateConvergence reversal: hidden W.Activate() -> postEvent calls W.Hide()
+			// then panics -> outermost defer must flush native Hide so native and core stay aligned.
+			wAct, err := a.OpenWindow(WindowOptions{Title: "WAct"}, Div())
+			if err != nil {
+				t.Fatalf("open WAct: %v", err)
+			}
+			wAct.Hide()
+			fws["WAct"].hideCnt = 0
+			wAct.pipeline.enqueuePostEvent(func() {
+				wAct.Hide()
+				panic("activate_reverses_to_hide_boom")
+			})
+			var pvAct any
+			func() {
+				defer func() { pvAct = recover() }()
+				wAct.Activate()
+			}()
+			if pvAct != "activate_reverses_to_hide_boom" {
+				t.Fatalf("WAct.Activate panic = %v, want activate_reverses_to_hide_boom", pvAct)
+			}
+			if wAct.Visible() || fws["WAct"].hideCnt != 1 || wAct.ime.pendingNativeOp != imeNativeOpNone {
+				t.Fatalf("WAct reversal panic did not flush native Hide: vis=%v hideCnt=%d pending=%v",
+					wAct.Visible(), fws["WAct"].hideCnt, wAct.ime.pendingNativeOp)
+			}
+
+			// (b) Outer lifecycle OnActiveChange reversal: FocusChanged(false) -> OnActiveChange
+			// calls W.Hide() then panics -> outermost lifecycle defer must flush native Hide.
+			var wLife *Window
+			lifePanic := false
+			wLife, err = a.OpenWindow(WindowOptions{
+				Title: "WLife",
+				OnActiveChange: func(_ *Cx, active bool) {
+					if !active && lifePanic {
+						lifePanic = false
+						wLife.Hide()
+						panic("lifecycle_active_change_hide_boom")
+					}
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open WLife: %v", err)
+			}
+			fws["WLife"].h.FocusChanged(true)
+			fws["WLife"].hideCnt = 0
+			lifePanic = true
+			var pvLife any
+			func() {
+				defer func() { pvLife = recover() }()
+				fws["WLife"].h.FocusChanged(false)
+			}()
+			if pvLife != "lifecycle_active_change_hide_boom" {
+				t.Fatalf("FocusChanged(false) panic = %v, want lifecycle_active_change_hide_boom", pvLife)
+			}
+			if wLife.Visible() || fws["WLife"].hideCnt != 1 || wLife.ime.pendingNativeOp != imeNativeOpNone {
+				t.Fatalf("WLife reversal panic did not flush native Hide: vis=%v hideCnt=%d pending=%v",
+					wLife.Visible(), fws["WLife"].hideCnt, wLife.ime.pendingNativeOp)
+			}
+
+			// (c) Restored subtree reversal inside flushPendingNativeWindowOp: outer show reveals P,
+			// flush runs restored subtree C, C's postEvent calls P.Hide() then panics -> P must
+			// flush native Hide without dropping pendingNativeOp.
+			pSub, err := a.OpenWindow(WindowOptions{Title: "PSub"}, Div())
+			if err != nil {
+				t.Fatalf("open PSub: %v", err)
+			}
+			cSub, err := a.OpenWindow(WindowOptions{Title: "CSub", Parent: pSub}, Div())
+			if err != nil {
+				t.Fatalf("open CSub: %v", err)
+			}
+			pSub.Hide()
+			fws["PSub"].hideCnt = 0
+			cSub.pipeline.enqueuePostEvent(func() {
+				pSub.Hide()
+				panic("subtree_restore_reverses_parent_hide_boom")
+			})
+			var pvSub any
+			func() {
+				defer func() { pvSub = recover() }()
+				// Outer pSub.show() runs lifecycle convergence directly (pendingNativeOp == None),
+				// then flushPendingNativeWindowOp enters convergePendingRestoredSubtree.
+				pSub.show()
+			}()
+			if pvSub != "subtree_restore_reverses_parent_hide_boom" {
+				t.Fatalf("PSub.show subtree panic = %v, want subtree_restore_reverses_parent_hide_boom", pvSub)
+			}
+			if pSub.Visible() || fws["PSub"].hideCnt != 1 || pSub.ime.pendingNativeOp != imeNativeOpNone {
+				t.Fatalf("PSub subtree reversal panic did not flush native Hide: vis=%v hideCnt=%d pending=%v",
+					pSub.Visible(), fws["PSub"].hideCnt, pSub.ime.pendingNativeOp)
+			}
+
+			// (d) Bounded unwind guard: if a secondary callback during panic reconciliation
+			// panics again after reversing visibility, reconciliation terminates cleanly in one
+			// pass without infinite recursion and schedules safepoint for residual modalSyncDirty.
+			pBound, err := a.OpenWindow(WindowOptions{Title: "PBound"}, Div())
+			if err != nil {
+				t.Fatalf("open PBound: %v", err)
+			}
+			cBoundOv := NewState(true)
+			cBoundPanicked := false
+			secondaryRuns := 0
+			var cBound *Window
+			cBound, err = a.OpenWindow(WindowOptions{Title: "CBound", Parent: pBound}, Func(func(cx *Cx) Element {
+				var ov Element
+				if cBoundOv.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							cBoundOv.Set(false)
+							if !cBoundPanicked {
+								cBoundPanicked = true
+								pBound.Activate()
+								cBound.pipeline.enqueuePostEvent(func() {
+									secondaryRuns++
+									a.modalSyncDirty = true
+									pBound.Hide()
+									panic("secondary_unwind_boom")
+								})
+								panic("primary_hide_reversal_boom")
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(60).Height(30).Build())
+						},
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open CBound: %v", err)
+			}
+			fws["CBound"].h.Frame(platform.FrameInfo{})
+			fws["CBound"].h.FocusChanged(true)
+			var pvBound any
+			func() {
+				defer func() { pvBound = recover() }()
+				pBound.Hide()
+			}()
+			if pvBound != "primary_hide_reversal_boom" {
+				t.Fatalf("bounded unwind panic = %v, want primary_hide_reversal_boom", pvBound)
+			}
+			if secondaryRuns != 1 || pBound.ime.convergeDepth != 0 || pBound.ime.pendingNativeOp != imeNativeOpNone || !a.modalSyncScheduled {
+				t.Fatalf("bounded unwind state = (secondaryRuns=%d depth=%d pending=%v scheduled=%v), want 1/0/None/true",
+					secondaryRuns, pBound.ime.convergeDepth, pBound.ime.pendingNativeOp, a.modalSyncScheduled)
+			}
+			plat.drainPosts()
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("restore_modal_focus_skips_parent_with_closing_ancestor", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// Grandparent G has sibling branches P->C and S->SC. Closing S holds
+			// winModalClosingTree while SC.OnClosed closes C; C's post-close plan
+			// captures restoreParent = P, then C.OnClosed marks ancestor G deferred-closing
+			// (while S's active closing tree blocks immediate drain so P stays open and
+			// non-closing). restoreModalFocusAfterClose(P) must hit the ancestor guard
+			// P.isSelfOrAncestorClosingForModal() and skip activating P.
+			g, err := a.OpenWindow(WindowOptions{Title: "G"}, Div())
+			if err != nil {
+				t.Fatalf("open G: %v", err)
+			}
+			p, err := a.OpenWindow(WindowOptions{Title: "P", Parent: g}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			var sawAncestorOnly bool
+			c, err := a.OpenWindow(WindowOptions{
+				Title:  "C",
+				Parent: p,
+				Kind:   WindowKindDialog,
+				Modal:  WindowModalityWindow,
+				OnClosed: func() {
+					g.meta.modalFlags |= winModalDeferredClose
+					sawAncestorOnly = !p.closed && !p.isClosingForModal() && p.isSelfOrAncestorClosingForModal()
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			s, err := a.OpenWindow(WindowOptions{Title: "S", Parent: g}, Div())
+			if err != nil {
+				t.Fatalf("open S: %v", err)
+			}
+			_, err = a.OpenWindow(WindowOptions{
+				Title:  "SC",
+				Parent: s,
+				OnClosed: func() {
+					c.Close()
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open SC: %v", err)
+			}
+			fws["P"].activateCnt = 0
+			s.Close()
+			if !sawAncestorOnly {
+				t.Fatal("precondition: expected P to be non-closing with deferred-closing ancestor G during C.OnClosed")
+			}
+			if fws["P"].activateCnt != 0 {
+				t.Fatalf("intermediate parent P under deferred-closing grandparent G unexpectedly received focus: activateCnt=%d",
+					fws["P"].activateCnt)
+			}
+			plat.drainPosts()
+			if !g.closed || !p.closed || !c.closed || !s.closed || len(a.windows) != 0 {
+				t.Fatalf("deferred grandparent cascade did not finish: g=%v p=%v c=%v s=%v wins=%d",
+					g.closed, p.closed, c.closed, s.closed, len(a.windows))
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("utility_close_panic_resumes_remaining_utility_and_cancels_on_new_primary", func(t *testing.T) {
+		// (a) Real window: P closes cleanly, then U1.OnClosed panics mid-closeRemainingUtilityWindows;
+		// utilityClose must transition back to utilityClosePending and schedule a safepoint that
+		// closes remaining utility U2 and returns to utilityCloseIdle.
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			return &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}, nil
+		}
+		app1 := NewApp()
+		err := app1.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			a.quitOnLast = true
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			u1, err := a.OpenWindow(WindowOptions{
+				Title:    "U1",
+				Kind:     WindowKindUtility,
+				OnClosed: func() { panic("u1_on_closed_boom") },
+			}, Div())
+			if err != nil {
+				t.Fatalf("open U1: %v", err)
+			}
+			u2, err := a.OpenWindow(WindowOptions{Title: "U2", Kind: WindowKindUtility}, Div())
+			if err != nil {
+				t.Fatalf("open U2: %v", err)
+			}
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				p.Close()
+			}()
+			if pv != "u1_on_closed_boom" {
+				t.Fatalf("P.Close utility panic = %v, want u1_on_closed_boom", pv)
+			}
+			if !p.closed || !u1.closed || u2.closed || a.utilityClose != utilityClosePending || !a.modalSyncScheduled {
+				t.Fatalf("U1 panic must keep utilityClosePending and schedule safepoint for U2: p=%v u1=%v u2=%v phase=%v sched=%v",
+					p.closed, u1.closed, u2.closed, a.utilityClose, a.modalSyncScheduled)
+			}
+			plat.drainPosts()
+			if !u2.closed || a.utilityClose != utilityCloseIdle || len(a.windows) != 0 {
+				t.Fatalf("safepoint did not close remaining utility U2: u2=%v phase=%v wins=%d",
+					u2.closed, a.utilityClose, len(a.windows))
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(resume U2): %v", err)
+		}
+
+		// (b) Headless: P closes -> U1 panics in OnUnmount -> before safepoint runs, a new
+		// primary window P2 opens -> safepoint sees hasPrimaryWindow() and cancels utilityClose
+		// back to utilityCloseIdle without closing U2.
+		appH := NewApp()
+		defer appH.closeApp()
+		appH.quitOnLast = true
+		pH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "P1",
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
+		})
+		u1H := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "U1H", Kind: uint8(WindowKindUtility),
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() { panic("u1h_unmount_boom") }}
+			}),
+		})
+		u2H := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "U2H", Kind: uint8(WindowKindUtility),
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
+		})
+		var p2H *headlessCore
+		t.Cleanup(func() {
+			for _, hc := range []*headlessCore{pH, u1H, u2H, p2H} {
+				if hc != nil && hc.win != nil && hc.win.pipeline != nil && hc.win.pipeline.lastVerifyErr != nil {
+					t.Errorf("headless %q recorded sticky incremental verify error: %v", hc.win.Title(), hc.win.pipeline.lastVerifyErr)
+				}
+			}
+		})
+
+		var pvH any
+		func() {
+			defer func() { pvH = recover() }()
+			pH.Close()
+		}()
+		if pvH != "u1h_unmount_boom" {
+			t.Fatalf("headless U1 unmount panic = %v, want u1h_unmount_boom", pvH)
+		}
+		if !pH.closed || !u1H.closed || u2H.closed || appH.utilityClose != utilityClosePending || !appH.modalSyncScheduled {
+			t.Fatalf("headless U1 panic state = (p=%v u1=%v u2=%v phase=%v sched=%v)",
+				pH.closed, u1H.closed, u2H.closed, appH.utilityClose, appH.modalSyncScheduled)
+		}
+		p2H = newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "P2",
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 Div(),
+		})
+		p2H.Frame()
+		if err := p2H.VerifyIncremental(); err != nil {
+			t.Fatalf("p2H VerifyIncremental: %v", err)
+		}
+		if appH.utilityClose != utilityCloseIdle || u2H.closed || p2H.closed {
+			t.Fatalf("new primary P2 must cancel utilityClose and preserve U2: phase=%v u2Closed=%v p2Closed=%v",
+				appH.utilityClose, u2H.closed, p2H.closed)
+		}
+		u2H.Frame()
+		if err := u2H.VerifyIncremental(); err != nil {
+			t.Fatalf("u2H VerifyIncremental: %v", err)
 		}
 	})
 }

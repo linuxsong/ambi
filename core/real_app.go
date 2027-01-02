@@ -1224,9 +1224,7 @@ func (w *Window) runActivateConvergence(permit outboundPermit) (wasHidden, needR
 	defer func() {
 		w.ime.convergeDepth--
 		if !completed {
-			if w.ime.convergeDepth == 0 {
-				w.ime.pendingNativeOp = imeNativeOpNone
-			}
+			w.reconcilePendingNativeOpOnPanic()
 			return
 		}
 		if w.ime.convergeDepth == 0 {
@@ -1275,10 +1273,10 @@ func (w *Window) Hide() {
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
-		if firstPanic == nil || (!w.closed && w.effectiveHidden()) {
+		if firstPanic == nil {
 			firstPanic = mergePanic(firstPanic, callRecover(w.flushPendingNativeWindowOp))
-		} else if w.ime.convergeDepth == 0 {
-			w.ime.pendingNativeOp = imeNativeOpNone
+		} else {
+			w.reconcilePendingNativeOpOnPanic()
 		}
 		if firstPanic != nil {
 			panic(firstPanic)

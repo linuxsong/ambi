@@ -603,8 +603,7 @@ func TestWindowModalityStructSizes(t *testing.T) {
 		"syncingModal",
 		"modalSyncDirty",
 		"modalSyncScheduled",
-		"closingUtilities",
-		"pendingUtilityClose",
+		"utilityClose",
 		"modalBouncing",
 	} {
 		f, found := appType.FieldByName(name)

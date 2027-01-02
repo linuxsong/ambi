@@ -1768,8 +1768,8 @@ func (w *Window) convergeLifecycleState() {
 		w.ime.convergeDepth--
 		if completed {
 			w.flushPendingNativeWindowOp()
-		} else if w.ime.convergeDepth == 0 {
-			w.ime.pendingNativeOp = imeNativeOpNone
+		} else {
+			w.reconcilePendingNativeOpOnPanic()
 		}
 	}()
 	prevActive := w.active
@@ -1839,27 +1839,73 @@ func (w *Window) convergePendingRestoredSubtree(op *imeNativeOp) []*Window {
 	defer func() {
 		w.ime.convergeDepth--
 		if !completed {
+			w.reconcilePendingNativeOpOnPanic()
+			return
+		}
+		if w.closed {
+			w.ime.pendingNativeOp = imeNativeOpNone
+			return
+		}
+		if w.effectiveHidden() {
 			if w.ime.convergeDepth == 0 {
+				*op = imeNativeOpNone
+				w.flushPendingNativeWindowOp()
+			} else if w.ime.pendingNativeOp == imeNativeOpHide {
+				*op = imeNativeOpHide
+				w.ime.pendingNativeOp = imeNativeOpNone
+			} else {
+				*op = imeNativeOpNone
 				w.ime.pendingNativeOp = imeNativeOpNone
 			}
 			return
 		}
-		if w.ime.convergeDepth == 0 {
-			if w.closed || w.effectiveHidden() {
-				w.flushPendingNativeWindowOp()
-			} else {
-				if w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
-					*op = imeNativeOpRevealAndActivate
-				} else if *op == imeNativeOpNone && w.ime.pendingNativeOp == imeNativeOpActivate {
-					*op = imeNativeOpActivate
-				}
-				w.ime.pendingNativeOp = imeNativeOpNone
-			}
+		if w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
+			*op = imeNativeOpRevealAndActivate
+		} else if *op == imeNativeOpNone && w.ime.pendingNativeOp == imeNativeOpActivate {
+			*op = imeNativeOpActivate
 		}
+		w.ime.pendingNativeOp = imeNativeOpNone
 	}()
 	restored = w.convergeHiddenByParentSubtree()
 	completed = true
 	return restored
+}
+
+// reconcilePendingNativeOpOnPanic runs one bounded flush of any deferred native
+// Hide/Activate op, hiddenByParent subtree restoration, or dirty modal state
+// when unwinding out of the outermost convergence frame after a callback panic.
+// Secondary panics are isolated so the original panic always propagates, and
+// any residual modalSyncDirty is handed off to a safepoint.
+func (w *Window) reconcilePendingNativeOpOnPanic() {
+	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
+		return
+	}
+	if w.closed || w.isRealHostUnavailable() {
+		w.ime.pendingNativeOp = imeNativeOpNone
+		if w.app != nil && w.app.modalSyncDirty {
+			w.app.scheduleModalSyncSafepoint()
+		}
+		return
+	}
+	hasModalDirty := w.app != nil && w.app.modalSyncDirty
+	hasPendingSubtree := !w.effectiveHidden() && w.hasReachableChildHiddenByParent()
+	if w.ime.pendingNativeOp == imeNativeOpNone && !hasPendingSubtree && !hasModalDirty {
+		return
+	}
+	// Hold convergeDepth > 0 during this single unwind flush so any re-entrant
+	// Hide/Activate/lifecycle convergence inside secondary callbacks cannot
+	// recurse back into reconcilePendingNativeOpOnPanic.
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+		if w.ime.convergeDepth == 0 {
+			w.ime.pendingNativeOp = imeNativeOpNone
+			if w.app != nil && w.app.modalSyncDirty {
+				w.app.scheduleModalSyncSafepoint()
+			}
+		}
+	}()
+	_ = callRecover(w.flushPendingNativeWindowOpNow)
 }
 
 // flushPendingNativeWindowOp is the only outlet of Window.Hide and
@@ -1870,6 +1916,10 @@ func (w *Window) flushPendingNativeWindowOp() {
 	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
 		return
 	}
+	w.flushPendingNativeWindowOpNow()
+}
+
+func (w *Window) flushPendingNativeWindowOpNow() {
 	op := w.ime.pendingNativeOp
 	w.ime.pendingNativeOp = imeNativeOpNone
 	if w.closed || w.isRealHostUnavailable() {
@@ -1878,14 +1928,21 @@ func (w *Window) flushPendingNativeWindowOp() {
 	var restored []*Window
 	if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
 		restored = w.convergePendingRestoredSubtree(&op)
-		if w.closed || w.effectiveHidden() {
+		if w.closed || (w.effectiveHidden() && op != imeNativeOpHide) {
 			return
 		}
 	}
 	if !w.effectiveHidden() && w.app != nil && ((op != imeNativeOpHide && op != imeNativeOpNone) || w.app.modalSyncDirty) {
 		w.app.syncModalState()
-		if w.closed || w.effectiveHidden() {
+		if w.closed {
 			return
+		}
+		if w.effectiveHidden() {
+			if w.ime.pendingNativeOp != imeNativeOpHide {
+				return
+			}
+			op = imeNativeOpHide
+			w.ime.pendingNativeOp = imeNativeOpNone
 		}
 	}
 	pw, permit := w.admitWindowOutbound()

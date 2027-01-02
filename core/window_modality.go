@@ -549,7 +549,7 @@ func (a *App) scheduleModalSyncSafepoint() {
 	if !a.Post(func() {
 		a.modalSyncScheduled = false
 		defer func() {
-			if a.canAcceptWindow() && (a.modalSyncDirty || a.hasDeferredParentClose() || a.pendingUtilityClose) {
+			if a.canAcceptWindow() && (a.modalSyncDirty || a.hasDeferredParentClose() || a.utilityClose == utilityClosePending) {
 				a.scheduleModalSyncSafepoint()
 			}
 		}()
@@ -559,8 +559,7 @@ func (a *App) scheduleModalSyncSafepoint() {
 		if a.canAcceptWindow() && a.hasDeferredParentClose() {
 			a.drainDeferredParentCloses()
 		}
-		if a.pendingUtilityClose && a.canAcceptWindow() {
-			a.pendingUtilityClose = false
+		if a.utilityClose == utilityClosePending && a.canAcceptWindow() {
 			a.closeRemainingUtilityWindows(true)
 		}
 	}) {
@@ -1265,21 +1264,48 @@ func (a *App) hasPrimaryWindow() bool {
 	return false
 }
 
+func (a *App) hasOpenUtilityWindow() bool {
+	if a == nil {
+		return false
+	}
+	for _, w := range a.windows {
+		if w != nil && !w.closed && w.meta.kind == WindowKindUtility {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) schedulePendingUtilityCloseIfNeeded(wasPrimary, isRollback bool) {
-	if a == nil || !wasPrimary || isRollback || !a.quitOnLast || !a.canAcceptWindow() || a.hasPrimaryWindow() {
+	if a == nil || !wasPrimary || isRollback || !a.quitOnLast || !a.canAcceptWindow() || a.hasPrimaryWindow() || !a.hasOpenUtilityWindow() {
 		return
 	}
-	a.pendingUtilityClose = true
+	if a.utilityClose == utilityCloseIdle {
+		a.utilityClose = utilityClosePending
+	}
 	a.scheduleModalSyncSafepoint()
 }
 
 func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
-	if a == nil || !wasPrimary || !a.quitOnLast || a.closingUtilities || !a.canAcceptWindow() || a.hasPrimaryWindow() {
+	if a == nil || !wasPrimary || !a.quitOnLast || a.utilityClose == utilityCloseRunning || !a.canAcceptWindow() {
 		return
 	}
-	a.closingUtilities = true
+	if a.hasPrimaryWindow() {
+		a.utilityClose = utilityCloseIdle
+		return
+	}
+	a.utilityClose = utilityCloseRunning
+	completed := false
 	defer func() {
-		a.closingUtilities = false
+		if completed || !a.quitOnLast || !a.canAcceptWindow() || a.hasPrimaryWindow() || !a.hasOpenUtilityWindow() {
+			a.utilityClose = utilityCloseIdle
+			return
+		}
+		// Interrupted by a utility OnClosed/OnUnmount panic while other utilities
+		// remain and no primary window was reopened: stay pending so a safepoint
+		// resumes closing the remaining utilities.
+		a.utilityClose = utilityClosePending
+		a.scheduleModalSyncSafepoint()
 	}()
 	for !a.hasPrimaryWindow() && a.quitOnLast && a.canAcceptWindow() {
 		closedAny := false
@@ -1288,6 +1314,7 @@ func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
 				continue
 			}
 			if a.hasPrimaryWindow() || !a.quitOnLast || !a.canAcceptWindow() {
+				completed = true
 				return
 			}
 			u.Close()
@@ -1296,16 +1323,18 @@ func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
 			}
 		}
 		if !closedAny {
+			completed = true
 			return
 		}
 	}
+	completed = true
 }
 
 func (a *App) restoreModalFocusAfterClose(restoreParent *Window) {
 	if a == nil || !a.canAcceptWindow() || restoreParent == nil {
 		return
 	}
-	if restoreParent.closed || restoreParent.isClosingForModal() || restoreParent.effectiveHidden() {
+	if restoreParent.closed || restoreParent.isSelfOrAncestorClosingForModal() || restoreParent.effectiveHidden() {
 		return
 	}
 	if restoreParent.isModalBlocked() {
@@ -1347,10 +1376,10 @@ func (c *Window) hideChildByParent() {
 	c.ime.convergeDepth++
 	defer func() {
 		c.ime.convergeDepth--
-		if firstPanic == nil || (!c.closed && c.effectiveHidden()) {
+		if firstPanic == nil {
 			firstPanic = mergePanic(firstPanic, callRecover(c.flushPendingNativeWindowOp))
-		} else if c.ime.convergeDepth == 0 {
-			c.ime.pendingNativeOp = imeNativeOpNone
+		} else {
+			c.reconcilePendingNativeOpOnPanic()
 		}
 		if firstPanic != nil {
 			panic(firstPanic)

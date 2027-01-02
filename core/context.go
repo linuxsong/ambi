@@ -432,10 +432,17 @@ type App struct {
 	syncingModal           bool
 	modalSyncDirty         bool
 	modalSyncScheduled     bool
-	closingUtilities       bool
-	pendingUtilityClose    bool
+	utilityClose           utilityClosePhase
 	modalBouncing          bool
 }
+
+type utilityClosePhase uint8
+
+const (
+	utilityCloseIdle utilityClosePhase = iota
+	utilityClosePending
+	utilityCloseRunning
+)
 
 type appFontState struct {
 	sys    *text.FontSystem

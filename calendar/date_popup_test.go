@@ -277,13 +277,17 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	t.Parallel()
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
+	changes := 0
 	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
 				calendar.DateField(val.Get(cx)).
 					ID("df").
 					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
-					OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
+					OnChange(func(_ *core.Cx, next calendar.Date) {
+						changes++
+						val.Set(next)
+					}).
 					Element(),
 				core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(24).Height(24).Build()),
 			)
@@ -311,6 +315,26 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	}
 	if h.FocusedNode() != dayNode.NodeID() {
 		t.Fatalf("same-value completed digit focus = %v, want df/day %v", h.FocusedNode(), dayNode.NodeID())
+	}
+
+	// Same-value full date paste while popup is open and focus is on a segment:
+	// closes popup without invoking OnChange.
+	if err := h.ClickPath("df/calendar"); err != nil {
+		t.Fatalf("reopen popup for same-value paste: %v", err)
+	}
+	h.Settle()
+	focusByID(t, h, "df/month")
+	changesBeforePaste := changes
+	if err := h.SetClipboardText("2026-05-10"); err != nil {
+		t.Fatal(err)
+	}
+	h.SendKey(core.KeyEvent{Key: "v", Modifiers: modKeyForOS()})
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("same-value paste while popup open did not close popup")
+	}
+	if changes != changesBeforePaste || val.Peek() != calendar.DateOf(2026, time.May, 10) {
+		t.Fatalf("same-value paste unexpectedly triggered OnChange: delta=%d val=%v", changes-changesBeforePaste, val.Peek())
 	}
 
 	// Reopen popup, focus Year segment, Delete closes popup first without exposing Incomplete yet.
@@ -1062,7 +1086,48 @@ func TestDateFieldPopupLifecycle(t *testing.T) {
 		t.Fatal("clearing self ReadOnly resurrected popup")
 	}
 
-	// 7. Private DateField popup propagates Private() to Popover and Calendar and leaks zero dates when Redacted.
+	// 7. Opening via Alt+Down from a segment then focusing df/calendar and pressing Enter or Space
+	// must close the popup without reopening via same-frame OnDismiss->OnClick or poisoning dismissTicket
+	// for subsequent ancestor Field.Disabled / Hidden transitions.
+	for _, key := range []core.KeyName{core.KeyEnter, core.KeySpace} {
+		focusByID(t, h, "df/year")
+		h.Press(core.KeyDown, core.ModifierAlt)
+		h.Settle()
+		if _, ok := h.Find("df/popup"); !ok {
+			t.Fatalf("Alt+Down before %s did not open popup", key)
+		}
+		focusByID(t, h, "df/calendar")
+		h.Press(key)
+		h.Settle()
+		if _, ok := h.Find("df/popup"); ok {
+			t.Fatalf("pressing %s on focused df/calendar after Alt+Down reopened popup", key)
+		}
+	}
+	// Verify dismissTicket was not poisoned: reopen and dismiss via ancestor Field.Disabled(true) and Hidden(true).
+	openAndCheck("post_alt_down_toggle_disabled")
+	fieldDisabled.Set(true)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("ancestor Field.Disabled(true) after Alt+Down toggle did not dismiss popup")
+	}
+	fieldDisabled.Set(false)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("restoring ancestor Field.Disabled(false) after Alt+Down toggle resurrected popup")
+	}
+	openAndCheck("post_alt_down_toggle_hidden")
+	hidden.Set(true)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("Hidden(true) after Alt+Down toggle did not dismiss popup")
+	}
+	hidden.Set(false)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("restoring Hidden(false) after Alt+Down toggle resurrected popup")
+	}
+
+	// 8. Private DateField popup propagates Private() to Popover and Calendar and leaks zero dates when Redacted.
 	privHost := newFieldTestHost(t,
 		calendar.DateField(calendar.DateOf(2026, time.May, 10)).
 			ID("pdf").

@@ -133,9 +133,13 @@ func (c *dateFieldComp) buildCalendarButton(
 		})
 	}
 	if editable {
-		btn.OnClick(func(ecx *core.Cx) {
-			c.openPopup(ecx, c.calendarButtonRef)
-		})
+		if expanded {
+			btn.OnClick(c.closePopup)
+		} else {
+			btn.OnClick(func(ecx *core.Cx) {
+				c.openPopup(ecx, c.calendarButtonRef)
+			})
+		}
 	}
 	if p.common.ident.id != "" {
 		btn.ID("calendar")

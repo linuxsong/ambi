@@ -83,7 +83,7 @@ func TestDateFieldInternalPopupLatch(t *testing.T) {
 	comp.engine = newSegmentEngine(comp.adapter(), cfg)
 
 	// Make valid pending draft on Day ("2"), then call openPopup directly so same-stack
-	// reentrant step closes open and openPopup's post-settle guard exits without restoring true.
+	// reentrant step closes open and keeps the latch false after settlePopupOpen returns.
 	dummyCx := &core.Cx{}
 	comp.engine.typeText(dummyCx, cfg, cldr.Day, "2")
 	comp.openPopup(dummyCx, comp.calendarButtonRef)

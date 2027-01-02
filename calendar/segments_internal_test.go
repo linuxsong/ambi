@@ -94,6 +94,7 @@ func TestSegmentEngineSameValuePasteAndSetPartClearEnterRepeat(t *testing.T) {
 		mode:     mode,
 		external: "01:30:00",
 	}
+	beforeEdits := 0
 	eng := newSegmentEngine(segmentAdapter{
 		fromISO:    timeFromISO,
 		parsePaste: parsePasteTime,
@@ -101,25 +102,35 @@ func TestSegmentEngineSameValuePasteAndSetPartClearEnterRepeat(t *testing.T) {
 		evaluate: func(_ segmentConfig, _ segmentFieldState, _ bool) evaluation {
 			return evaluation{outcome: outcomeValid, canonicalWire: "01:30:00"}
 		},
+		onBeforeAcceptEdit: func(*core.Cx) { beforeEdits++ },
 	}, cfg)
 
+	dummyCx := &core.Cx{}
 	enterKey := core.KeyEvent{Key: core.KeyEnter}.Keystroke()
-	// Direct same-value paste (bypassing keyDown) must still clear enterRepeat before next==cur early return.
+	// Direct same-value paste (bypassing keyDown) must clear enterRepeat and invoke onBeforeAcceptEdit
+	// before next==cur early return.
 	eng.enterRepeat = enterRepeatState{key: enterKey, consumed: true, valid: true}
-	if !eng.paste(nil, cfg, "01:30") {
+	if !eng.paste(dummyCx, cfg, "01:30") {
 		t.Fatal("same-value paste returned false")
 	}
 	if eng.enterRepeat.valid {
 		t.Fatal("same-value paste did not invalidate enterRepeat before next==cur early return")
 	}
+	if beforeEdits != 1 {
+		t.Fatalf("same-value paste onBeforeAcceptEdit count = %d, want 1", beforeEdits)
+	}
 
-	// Direct same-value setPart (bypassing keyDown) must also clear enterRepeat before next==cur early return.
+	// Direct same-value setPart (bypassing keyDown) must also clear enterRepeat and invoke onBeforeAcceptEdit
+	// before next==cur early return.
 	eng.enterRepeat = enterRepeatState{key: enterKey, consumed: true, valid: true}
-	if !eng.setPart(nil, cfg, cldr.Hour, 1) {
+	if !eng.setPart(dummyCx, cfg, cldr.Hour, 1) {
 		t.Fatal("same-value setPart returned false")
 	}
 	if eng.enterRepeat.valid {
 		t.Fatal("same-value setPart did not invalidate enterRepeat before next==cur early return")
+	}
+	if beforeEdits != 2 {
+		t.Fatalf("same-value setPart onBeforeAcceptEdit count = %d, want 2", beforeEdits)
 	}
 }
 

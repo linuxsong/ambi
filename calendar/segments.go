@@ -470,7 +470,7 @@ func (e *segmentEngine) commitEvaluated(
 	ev evaluation,
 	closePopup bool,
 	invalidateEnter bool,
-) bool {
+) {
 	next.invalidReason = ev.invalidReason
 	committedChanged := false
 	switch ev.outcome {
@@ -495,16 +495,15 @@ func (e *segmentEngine) commitEvaluated(
 	if invalidateEnter {
 		e.invalidateEnterRepeat()
 	}
-	if next == cur {
-		return false
-	}
 	e.notifyBeforeAcceptEdit(cx, closePopup)
+	if next == cur {
+		return
+	}
 	e.state.Set(next)
 	if committedChanged && e.adapter.onCommit != nil && cx != nil {
 		e.adapter.onCommit(cx, next.committed)
 	}
 	e.publishPending(cx)
-	return true
 }
 
 func (e *segmentEngine) saveDraftOnly(
@@ -690,9 +689,7 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 	next.draft.set(part, number)
 	next.activeBuf = activeBuffer{}
 	ev := e.adapter.evaluate(cfg, next, false)
-	if !e.commitEvaluated(cx, cfg, cur, next, ev, true, true) {
-		e.notifyBeforeAcceptEdit(cx, true)
-	}
+	e.commitEvaluated(cx, cfg, cur, next, ev, true, true)
 	e.move(cx, cfg, part, 1)
 }
 
@@ -848,9 +845,7 @@ func (e *segmentEngine) handleEnter(cx *core.Cx, cfg segmentConfig, ev core.KeyE
 	}
 	next := e.flushActiveBuffer(cur, cfg, true)
 	res := e.adapter.evaluate(cfg, next, true)
-	if !e.commitEvaluated(cx, cfg, cur, next, res, true, false) {
-		e.notifyBeforeAcceptEdit(cx, true)
-	}
+	e.commitEvaluated(cx, cfg, cur, next, res, true, false)
 	return true
 }
 

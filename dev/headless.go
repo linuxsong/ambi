@@ -420,8 +420,9 @@ func (h *Headless) Resize(width, height, scale float32) {
 }
 
 // Errors returns accumulated diagnostic errors, including duplicate ID errors
-// and the most recent incremental verification mismatch. After Close, it
-// continues returning the snapshot recorded before shutdown.
+// and the first recorded incremental verification mismatch (sticky across
+// subsequent frames, falling back to the latest error if only that is set).
+// After Close, it continues returning the snapshot recorded before shutdown.
 func (h *Headless) Errors() []error {
 	if h.isNil() {
 		return nil

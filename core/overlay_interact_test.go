@@ -8,43 +8,6 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
-func sendMouseDown(w *Window, btn PointerButton, pt Point) {
-	w.sendPointer(PointerEvent{
-		Phase:     PointerDown,
-		Type:      PointerMouse,
-		PointerID: MousePointerID,
-		Button:    btn,
-		Position:  pt,
-	})
-}
-
-func sendMouseMove(w *Window, pt Point) {
-	w.sendPointer(PointerEvent{
-		Phase:     PointerMove,
-		Type:      PointerMouse,
-		PointerID: MousePointerID,
-		Position:  pt,
-	})
-}
-
-func sendMouseUp(w *Window, btn PointerButton, pt Point) {
-	w.sendPointer(PointerEvent{
-		Phase:     PointerUp,
-		Type:      PointerMouse,
-		PointerID: MousePointerID,
-		Button:    btn,
-		Position:  pt,
-	})
-}
-
-func sendKey(w *Window, key KeyName, mods Modifiers, repeat bool) {
-	w.sendKey(KeyEvent{
-		Key:       key,
-		Modifiers: mods,
-		Repeat:    repeat,
-	})
-}
-
 func TestOverlayInteractSpecValidationAndHotReload(t *testing.T) {
 	t.Parallel()
 

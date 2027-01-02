@@ -57,7 +57,7 @@ func TestDelaySyncAll5HooksDE1BAndWindowHideShow(t *testing.T) {
 		paintRef := NewRef()
 		transRef := NewRef()
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			recAnim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(60*time.Millisecond).Ease(Linear)).OnSettled(func(*Cx) {
 				settledCount++
 			})
@@ -89,7 +89,7 @@ func TestDelaySyncAll5HooksDE1BAndWindowHideShow(t *testing.T) {
 						Build(),
 				),
 			)
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -227,7 +227,7 @@ func TestDelayWakeDueOnNodeUnhideAndFrameStartFlushesBeforePhase1(t *testing.T) 
 		paintRef := NewRef()
 		gotCanvasVal := float32(-1)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			wrapStyle := NewStyle().Width(80).Height(40)
 			if hideWrap.Get(cx) {
 				wrapStyle.Hidden(true)
@@ -242,7 +242,7 @@ func TestDelayWakeDueOnNodeUnhideAndFrameStartFlushesBeforePhase1(t *testing.T) 
 					p.FillRect(0, 0, 10+v*10, 10, testRGB(0.2, 0.5, 0.8))
 				}).Style(NewStyle().Width(40).Height(20).Build()),
 			).Style(wrapStyle.Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -347,12 +347,12 @@ func TestDelayWakeDueOnNodeUnhideAndFrameStartFlushesBeforePhase1(t *testing.T) 
 		var anim Animated[float32]
 		var gotCanvas float32
 
-		hc := newAnimManualHeadless(t, Func(func(*Cx) Element {
+		hc := newTestCore(t, Func(func(*Cx) Element {
 			return Canvas(func(p *Painter) {
 				gotCanvas = anim.Value(p)
 				p.FillRect(0, 0, 10+gotCanvas*0.2, 10, testRGB(0.8, 0.3, 0.2))
 			}).Style(NewStyle().Width(60).Height(30).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 

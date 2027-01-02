@@ -12,22 +12,12 @@ import (
 	"github.com/linuxsong/ambi/internal/scene"
 )
 
-func newQueueFlushTestHeadless(t *testing.T, root Element, w, h float32, wakeCount *int) *headlessCore {
+func newQueueFlushTestHeadless(t *testing.T, root Element, w, h float32, wakeCount *int, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	if wakeCount != nil {
-		hc.win.setOnNeedsFrame(func() { *wakeCount++ })
-	}
-	t.Cleanup(hc.Close)
-	return hc
+	allOpts := make([]testCoreOption, 0, len(opts)+2)
+	allOpts = append(allOpts, withSize(w, h), withWakeCounter(wakeCount))
+	allOpts = append(allOpts, opts...)
+	return newTestCore(t, root, allOpts...)
 }
 
 func mouseEv(phase PointerPhase, btn PointerButton, x, y float32) PointerEvent {
@@ -1224,8 +1214,12 @@ func TestDiscreteInputFlushAndOracleSkipPaint(t *testing.T) {
 				gotOuter = err
 				return Text("outer-fb")
 			},
-		), 120, 100, nil)
+		), 120, 100, nil, withVerifyIncremental(true))
 		innerEB := findFirstKind(hc2.win.pipeline.tree.rootNode().children[0], kindErrorBoundary)
+		assertInFrameVerifyClean(t, hc2)
+		// White-box attaches an external Computed dependency not read by the
+		// declared Element tree; disable incremental oracle before mutating.
+		hc2.win.pipeline.verifyIncremental = false
 		rec := innerEB.cold.buildSub.beginRecord()
 		rec.record(&comp2.core)
 		_ = comp2.Get(&computedContext{app: hc2.app})

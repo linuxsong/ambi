@@ -53,13 +53,11 @@ func scrollCtrlTo(hc *headlessCore, ctrl *ScrollController, pt Point) {
 
 func newManualClockEditableHC(root Element, w, h, scale float32) *headlessCore {
 	return newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
+		Root:        root,
+		Width:       w,
+		Height:      h,
+		Scale:       scale,
+		ManualClock: true,
 	})
 }
 

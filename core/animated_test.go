@@ -11,18 +11,19 @@ import (
 	"github.com/linuxsong/ambi/internal/platform"
 )
 
-func newAnimManualHeadless(t *testing.T, root Element, verify bool) *headlessCore {
+// newAnimManualHeadless constructs a 320x200 manual-clock test core.
+// allowVerify=true inherits AMBI_VERIFY_INCREMENTAL (3-pass stratification);
+// pass withVerifyIncremental(true) in opts for tests that directly assert
+// in-frame oracle diagnostics, or allowVerify=false to disable oracle checks.
+func newAnimManualHeadless(t *testing.T, root Element, allowVerify bool, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                320,
-		Height:               200,
-		ManualClock:          true,
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	allOpts := make([]testCoreOption, 0, len(opts)+2)
+	allOpts = append(allOpts, withSize(320, 200))
+	if !allowVerify {
+		allOpts = append(allOpts, withVerifyIncremental(false))
+	}
+	allOpts = append(allOpts, opts...)
+	return newTestCore(t, root, allOpts...)
 }
 
 func TestBuildCrossSiblingReadAfterWriteAndFinishCommitDeps(t *testing.T) {

@@ -287,19 +287,36 @@ type lbBlockedKey struct {
 	scopeID NodeID
 }
 
-type lbActionKind uint8
+// lbWork is what one LayoutBuilder has to do next.
+type lbWork uint8
 
 const (
-	lbActionPath1 lbActionKind = iota + 1
-	lbActionPath2
-	lbActionNilUnmount
+	lbWorkNone       lbWork = iota
+	lbWorkAbsorb            // nothing can run, but dirtyPostLayout has to be cleared
+	lbWorkNilUnmount        // the builder is gone, its children are not
+	lbWorkPath2             // reconcile the existing children
+	lbWorkResize            // Path 1 only because the constraints changed
+	lbWorkPath1             // Path 1 with new input
 )
+
+// lbWorkInput holds what classifyLBNodeWork cannot read from the builder itself.
+type lbWorkInput struct {
+	allowPath1     bool
+	layoutFailed   bool
+	hasConstraints bool
+	constraints    BoxConstraints
+	subNeedsRun    bool
+	subReconcile   bool
+	reconciled     bool
+	depth          int
+	block          lbBlockedRecord
+}
 
 type lbWaveItem struct {
 	node        *RenderNode
 	constraints BoxConstraints
 	depth       int
-	action      lbActionKind
+	work        lbWork
 	allowPath1  bool
 }
 
@@ -431,15 +448,80 @@ func isNilDeadOrLayerBoundaryHost(n *RenderNode) bool {
 	return n == nil || n.flags&flagDead != 0 || n.isLayerBoundaryHost()
 }
 
-func lbHasPath1LogicalWork(t *treeStore, n *RenderNode, lb *layoutBuilderCold) bool {
-	subNeeds := nodeBuildSubNeedsRunSafe(n, t.app)
-	if lb.lastFrameBlocked != lbDiagNone {
-		return subNeeds || lb.needsBuild || lb.pendingParentMigrated
-	}
-	return n.dirty&dirtyPostLayout != 0 || lb.needsBuild || !lb.hasBuilt || lb.pendingParentMigrated || subNeeds
+// lbPath1Allowed narrows allow to content that is neither hidden nor collapsed.
+func lbPath1Allowed(t *treeStore, n *RenderNode, allow bool) bool {
+	return allow && n.flags&flagStyleHidden == 0 &&
+		(n.layoutID == invalidLayoutID || !t.layout.Collapsed(n.layoutID))
 }
 
-func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, allowPath1 bool) bool {
+func observedBoxConstraints(t *treeStore, n *RenderNode) (BoxConstraints, bool) {
+	if n.layoutID == invalidLayoutID {
+		return BoxConstraints{}, false
+	}
+	obs := t.layout.ObservedConstraints(n.layoutID)
+	return boxConstraintsFromObserved(obs), obs.Active
+}
+
+// classifyLBNodeWork is the one place that decides what a LayoutBuilder has to do. It
+// only reads; callers evaluate subscriptions first and apply the side effects.
+func classifyLBNodeWork(n *RenderNode, lb *layoutBuilderCold, in lbWorkInput) lbWork {
+	if lb.buildFn == nil && len(n.children) > 0 {
+		return lbWorkNilUnmount
+	}
+	triggered := n.dirty&dirtyPostLayout != 0
+	if in.allowPath1 {
+		newInput := in.subNeedsRun || lb.pendingParentMigrated
+		settled := lb.lastConstraints
+		switch {
+		case in.block.inheritedFreeze:
+			// Blocked in an earlier frame: wait for the input that blocked it to change.
+			newInput = newInput || in.subReconcile || in.reconciled || lb.needsBuild ||
+				in.block.code == lbDiagMaxDepth && in.depth <= maxLayoutBuilderNestingDepth
+			settled = in.block.constraints
+		case in.layoutFailed || in.block.code != lbDiagNone:
+			// needsBuild may only record that this frame could not build, so it must not
+			// cause another attempt here.
+			newInput = newInput || triggered
+			settled = in.constraints
+		default:
+			newInput = newInput || triggered || lb.needsBuild || !lb.hasBuilt
+		}
+		if newInput {
+			return lbWorkPath1
+		}
+		if in.hasConstraints && in.constraints != settled {
+			return lbWorkResize
+		}
+	}
+	if in.subReconcile && len(n.children) > 0 {
+		return lbWorkPath2
+	}
+	if triggered {
+		return lbWorkAbsorb
+	}
+	return lbWorkNone
+}
+
+// probeLBNodeWork classifies n outside a wave, where only the state kept from earlier
+// frames matters.
+func probeLBNodeWork(t *treeStore, n *RenderNode, depth int, allowPath1, subNeedsRun, subReconcile bool) lbWork {
+	lb := n.layoutBuilderCold()
+	in := lbWorkInput{
+		allowPath1:   allowPath1,
+		subNeedsRun:  subNeedsRun,
+		subReconcile: subReconcile,
+		depth:        depth,
+	}
+	if lb.lastFrameBlocked != lbDiagNone {
+		in.block = lbBlockedRecord{code: lb.lastFrameBlocked, constraints: lb.blockedConstraints, inheritedFreeze: true}
+	}
+	if allowPath1 {
+		in.constraints, in.hasConstraints = observedBoxConstraints(t, n)
+	}
+	return classifyLBNodeWork(n, lb, in)
+}
+
+func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, depth int, allowPath1 bool) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
 	}
@@ -449,16 +531,14 @@ func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, allowPath1 
 	if n.kind == kindVirtualScroll {
 		return n.dirty&dirtyPostLayout != 0 || resolveVirtualScrollRowsLogicalWork(t, n)
 	}
-	effectiveAllow := allowPath1 && n.flags&(flagStyleHidden|flagCollapsed) == 0
+	allowPath1 = lbPath1Allowed(t, n, allowPath1)
 	if n.isLayoutBuilder() {
-		lb := n.layoutBuilderCold()
-		if lb == nil || (lb.buildFn == nil && len(n.children) > 0) {
+		depth++
+		subNeedsRun := allowPath1 && nodeBuildSubNeedsRunSafe(n, t.app)
+		if probeLBNodeWork(t, n, depth, allowPath1, subNeedsRun, false) != lbWorkNone {
 			return true
 		}
-		if effectiveAllow && lbHasPath1LogicalWork(t, n, lb) {
-			return true
-		}
-		if lb.subReconcileDirty {
+		if lb := n.layoutBuilderCold(); lb.subReconcileDirty {
 			if resolveLBSubReconcileDirty(t, n) {
 				return true
 			}
@@ -472,7 +552,7 @@ func resolvePostLayoutLogicalWorkScoped(t *treeStore, n *RenderNode, allowPath1 
 		if ch.skipMainLayer() {
 			continue
 		}
-		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWorkScoped(t, ch, effectiveAllow) {
+		if ch.dirty&(dirtyPostLayout|subDirtyPostLayout) != 0 && resolvePostLayoutLogicalWorkScoped(t, ch, depth, allowPath1) {
 			return true
 		}
 	}
@@ -753,43 +833,20 @@ func (p *framePipeline) lbHasSubReconcileDirty(n *RenderNode, lb *layoutBuilderC
 	return dirty
 }
 
-func (p *framePipeline) lbNeedsPath1(n *RenderNode, lb *layoutBuilderCold, nextC BoxConstraints, depth int, scope lbScopeSpec, tx *presentRestartState) bool {
-	if lb == nil {
-		return false
-	}
-	subNeeds := p.lbSubNeedsRun(n)
-	if rec, blockedThisFrame := tx.getLBBlocked(n.id, scope.scopeID); blockedThisFrame {
-		if rec.inheritedFreeze {
-			subRec := p.lbHasSubReconcileDirty(n, lb, true)
-			unfreeze := subNeeds || subRec || lb.pendingParentMigrated ||
-				(rec.code == lbDiagMaxDepth && depth <= maxLayoutBuilderNestingDepth) ||
-				nextC != rec.constraints || tx.hasLBReconciled(n.id) || lb.needsBuild
-			if !unfreeze {
-				return false
-			}
-			tx.clearLBBlocked(n.id, scope.scopeID)
-			return true
-		}
-		if nextC == rec.constraints && !subNeeds && !lb.pendingParentMigrated && n.dirty&dirtyPostLayout == 0 {
-			return false
+// lbActiveBlock returns the block that still holds n. A block set in this frame ends
+// once the constraints differ from the blocked ones.
+func (p *framePipeline) lbActiveBlock(n *RenderNode, lb *layoutBuilderCold, constraints BoxConstraints, scope lbScopeSpec, tx *presentRestartState) lbBlockedRecord {
+	if rec, blocked := tx.getLBBlocked(n.id, scope.scopeID); blocked {
+		if rec.inheritedFreeze || rec.constraints == constraints {
+			return rec
 		}
 		tx.clearLBBlocked(n.id, scope.scopeID)
-	} else if lb.lastFrameBlocked != lbDiagNone && tx.lbNodeRoundCount(n.id) == 0 {
-		subRec := p.lbHasSubReconcileDirty(n, lb, true)
-		unfreeze := subNeeds || subRec || lb.pendingParentMigrated ||
-			(lb.lastFrameBlocked == lbDiagMaxDepth && depth <= maxLayoutBuilderNestingDepth) ||
-			nextC != lb.blockedConstraints || tx.hasLBReconciled(n.id) || lb.needsBuild
-		if !unfreeze {
-			tx.setLBBlocked(n.id, scope.scopeID, lbBlockedRecord{
-				code:            lb.lastFrameBlocked,
-				constraints:     lb.blockedConstraints,
-				inheritedFreeze: true,
-			})
-			return false
-		}
-		return true
+		return lbBlockedRecord{}
 	}
-	return n.dirty&dirtyPostLayout != 0 || lb.needsBuild || lb.pendingParentMigrated || subNeeds || !lb.hasBuilt || lb.lastConstraints != nextC
+	if lb.lastFrameBlocked != lbDiagNone && tx.lbNodeRoundCount(n.id) == 0 {
+		return lbBlockedRecord{code: lb.lastFrameBlocked, constraints: lb.blockedConstraints, inheritedFreeze: true}
+	}
+	return lbBlockedRecord{}
 }
 
 func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, tx *presentRestartState) (builtOK, recoveredRetry, needMainRestart bool, fatalErr error) {

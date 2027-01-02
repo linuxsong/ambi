@@ -289,7 +289,7 @@ func (p *framePipeline) allMountedRowsCleanForShortCircuit(vc *virtualScrollCold
 		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
 			return false
 		}
-		if rowSubtreeHasPendingLBWork(p.tree, rowNode) {
+		if rowSubtreeHasPendingLBWork(p.tree, rowNode, false) {
 			return false
 		}
 	}

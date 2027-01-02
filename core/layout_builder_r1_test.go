@@ -328,16 +328,11 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 								// but gets reconciled (needsBuild=true? No: give innerLB a separate Component or style-hidden).
 								// To test a pending-rebuild frozen LB: we mark dirtyPostLayout on Frame 2 while keeping constraints & state frozen!
 								return Row(
-									LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-										return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-											return Div().Style(NewStyle().Width(60).Height(20).Build())
-										}).Style(NewStyle().MinWidth(20).Height(20).Build())
-									}).Key("neg-cycle-driver").Style(NewStyle().Shrink(0).Height(20).Build()),
-									LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+									lbFeedbackGrid(LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
 										return makeDupHolder("dup-inner")
-									}).Key("neg-inner-lb").ID("neg-inner-lb").Style(NewStyle().Flex1().Height(20).Build()),
+									}).Key("neg-inner-lb").ID("neg-inner-lb").Style(NewStyle().Flex1().Height(20).Build())),
 									sib,
-								).Style(NewStyle().Width(200).Height(30).Build())
+								).Style(NewStyle().Width(200).Height(130).Build())
 							}
 							st := NewStyle().Width(40).Height(20)
 							if dup {
@@ -542,16 +537,9 @@ func TestLayoutBuilderR1P1SingleFrameHandoffAndNegative(t *testing.T) {
 
 func TestLayoutBuilderR1P1EarlyAbortPreservesBlockedState(t *testing.T) {
 	makeCyclePair := func(id string) Element {
-		return Row(
-			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-					return Div().Style(NewStyle().Width(80).Height(24).Build())
-				}).Style(NewStyle().MinWidth(30).Height(24).Build())
-			}).Style(NewStyle().Shrink(0).Height(24).Build()),
-			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-				return Div().Style(NewStyle().Width(20).Height(24).Build())
-			}).ID(id).Style(NewStyle().Flex1().Height(24).Build()),
-		).Style(NewStyle().Width(220).Height(30).Build())
+		return lbFeedbackGrid(LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
+			return Div().Style(NewStyle().Width(20).Height(24).Build())
+		}).ID(id).Style(NewStyle().Flex1().Height(24).Build()))
 	}
 
 	t.Run("overlay_sibling_measure_panic_preserves_lbDiagCycle", func(t *testing.T) {
@@ -956,21 +944,14 @@ func TestLayoutBuilderR1P1OracleTapeAndHostScopedKey(t *testing.T) {
 }
 
 func TestLayoutBuilderR1P1FrozenComputedLogicalWorkAndStyleDirtyStop(t *testing.T) {
-	// (a) Verify lbHasPath1LogicalWork frozen gate when subDirtyPostLayout is set by a Computed
+	// (a) Verify the frozen gate when subDirtyPostLayout is set by a Computed
 	// whose value stays unchanged (false) vs changes (true).
 	raw := NewState(0)
 	parity := NewComputed(func(rc ReadContext) bool { return raw.Get(rc) >= 10 })
-	root := Row(
-		LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-			return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-				return Div().Style(NewStyle().Width(80).Height(24).Build())
-			}).Style(NewStyle().MinWidth(30).Height(24).Build())
-		}).Style(NewStyle().Shrink(0).Height(24).Build()),
-		LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
-			_ = parity.Get(cx)
-			return Div().Style(NewStyle().Width(20).Height(24).Build())
-		}).ID("frozen-comp-lb").Style(NewStyle().Flex1().Height(24).Build()),
-	).Style(NewStyle().Width(220).Height(30).Build())
+	root := lbFeedbackGrid(LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+		_ = parity.Get(cx)
+		return Div().Style(NewStyle().Width(20).Height(24).Build())
+	}).ID("frozen-comp-lb").Style(NewStyle().Flex1().Height(24).Build()))
 
 	hc := newLBHeadless(t, root, 220, 40, false)
 	tree := hc.win.pipeline.tree

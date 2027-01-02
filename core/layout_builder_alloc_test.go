@@ -32,7 +32,7 @@ func TestLBWaveReuseZeroAlloc(t *testing.T) {
 	allocs := testing.AllocsPerRun(100, func() {
 		state.resetWave()
 		for range waveItems {
-			pipe.queueLBWaveItem(state, lbWaveItem{node: node, action: lbActionPath1})
+			pipe.queueLBWaveItem(state, lbWaveItem{node: node, work: lbWorkPath1})
 		}
 	})
 	if allocs != 0 || len(state.wave) != waveItems {

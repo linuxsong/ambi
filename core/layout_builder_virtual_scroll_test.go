@@ -75,7 +75,7 @@ func TestVirtualRowLBPendingPrecheckAndHiddenState(t *testing.T) {
 		t.Fatalf("missing row LB or wrong initial builds: vs=%v lb=%v builds=%d", vsNode != nil, lbNode != nil, builds)
 	}
 	hc.app.Batch(func() { raw.Set(3) })
-	if !rowSubtreeHasPendingLBWork(tree, lbNode) {
+	if !rowSubtreeHasPendingLBWork(tree, lbNode, false) {
 		t.Fatal("existing-state precheck must conservatively retain computedCheck work")
 	}
 	if builds != 1 {
@@ -312,5 +312,41 @@ func TestMergePurgedFaultMetaDeduplicates(t *testing.T) {
 	got := mergePurgedFaultMeta(left, right)
 	if len(got.refs) != 1 || len(got.nodeIDs) != 2 || len(got.deadOverlayIDs) != 1 {
 		t.Fatalf("merged metadata was not deduplicated: %+v", got)
+	}
+}
+
+// A Computed read by a builder inside a row can panic while discrete input checks for
+// pending work. The error belongs to the boundary in the row, not to the input.
+func TestRowLayoutBuilderComputedPanicReachesItsBoundary(t *testing.T) {
+	boom := NewState(false)
+	value := NewComputed(func(rc ReadContext) int {
+		if boom.Get(rc) {
+			panic("computed panic")
+		}
+		return 1
+	})
+	hc := newLBHeadless(t, VirtualScroll(VirtualScrollSpec{
+		Axis: ScrollAxisVertical, ItemCount: 1, ItemExtent: 40,
+		BuildItem: func(*VirtualScrollContext, int) Element {
+			return Div(ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+					value.Get(cx)
+					return Div().ID("row-leaf").Style(NewStyle().Width(20).Height(10).Build())
+				})
+			}, func(error, func()) Element {
+				return Div().ID("row-fallback").Style(NewStyle().Width(20).Height(10).Build())
+			}))
+		},
+	}).Style(NewStyle().Width(100).Height(80).Build()), 100, 80, true)
+	if _, err := hc.Inspect("row-leaf"); err != nil {
+		t.Fatal(err)
+	}
+	hc.app.Batch(func() { boom.Set(true) })
+	if !hc.win.hasLogicalWorkForDiscreteFlush() {
+		t.Fatal("the changed Computed reports no work")
+	}
+	mustOracleFrame(t, hc)
+	if _, err := hc.Inspect("row-fallback"); err != nil {
+		t.Fatalf("the boundary in the row did not catch the panic: %v", err)
 	}
 }

@@ -2,7 +2,9 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
@@ -56,6 +58,30 @@ func runLBFrames(t *testing.T, hc *headlessCore, fn func(app any)) {
 	if err := hc.win.pipeline.lastVerifyErr; err != nil {
 		t.Fatalf("following frame oracle mismatch: %v", err)
 	}
+}
+
+// lbFeedbackGrid lays out item next to two builders whose sizes never settle. A wide
+// second column makes the first builder tall. That leaves the second builder a short row,
+// where it gets wide and narrows the second column again. item fills that column, so it
+// sees a width of 100, then 80, then 20.
+func lbFeedbackGrid(item Element) Element {
+	pick := func(large bool) float32 {
+		if large {
+			return 80
+		}
+		return 20
+	}
+	return Div(Grid(
+		LayoutBuilder(func(_ *Cx, c BoxConstraints) Element {
+			return Div().Style(NewStyle().Width(10).Height(pick(c.MaxWidth > 50)).Build())
+		}).Style(NewStyle().GridColumn(1).GridRow(0).Build()),
+		LayoutBuilder(func(_ *Cx, c BoxConstraints) Element {
+			return Div().Style(NewStyle().Width(pick(c.MaxHeight < 50)).Height(10).Build())
+		}).Style(NewStyle().GridColumn(0).GridRow(1).Build()),
+		Row(item).Style(NewStyle().GridColumn(1).GridRow(2).Build()),
+	).Style(NewStyle().Width(100).Height(130).Shrink(0).
+		GridColumns(TrackAuto, TrackFraction(1)).
+		GridRows(TrackAuto, TrackFraction(1), TrackFixed(30)).Build()))
 }
 
 type lbStatefulCounter struct {
@@ -1098,5 +1124,93 @@ func TestLayoutBuilderReportsErrorsOfItsContent(t *testing.T) {
 				t.Fatalf("reported content %d, builder %d times, want %d and %d", inner, outer, test.inner, test.outer)
 			}
 		})
+	}
+}
+
+// Builders nested in an auto-sized sibling build one level per wave, and each level
+// moves the width left for the builder next to them. That builder has to end up with the
+// final width, and the chain is not a feedback cycle.
+func TestLayoutBuilderFollowsNestedBuildersOfItsSibling(t *testing.T) {
+	for depth := 1; depth < maxLayoutBuilderNestingDepth; depth++ {
+		for _, first := range []bool{true, false} {
+			t.Run(fmt.Sprintf("depth %d/first %v", depth, first), func(t *testing.T) {
+				extra := NewState[float32](20)
+				builds := 0
+				var last float32
+				var nest func(level int, width float32) Element
+				nest = func(level int, width float32) Element {
+					box := Div().Style(NewStyle().Width(width).Height(10).Shrink(0).Build())
+					if level == 0 {
+						return box
+					}
+					return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+						return Row(box, nest(level-1, width))
+					}).Style(NewStyle().Shrink(0).Build())
+				}
+				root := Func(func(cx *Cx) Element {
+					follower := LayoutBuilder(func(cx *Cx, c BoxConstraints) Element {
+						if !IsVerifyReadOnly(cx) {
+							builds++
+							last = c.MaxWidth
+						}
+						return Div().Style(NewStyle().Width(10).Height(10).Build())
+					}).ID("follower").Style(NewStyle().Flex1().Build())
+					items := []Element{follower, nest(depth, extra.Get(cx))}
+					if !first {
+						slices.Reverse(items)
+					}
+					return Column(Row(items...)).Style(NewStyle().Width(400).Height(100).Build())
+				})
+				hc := newLBHeadless(t, root, 400, 100, true)
+				check := func(label string, want float32) {
+					t.Helper()
+					if last != want || builds != 2 {
+						t.Fatalf("%s: last width %v after %d builds, want %v after 2", label, last, builds, want)
+					}
+					if info, err := hc.Inspect("follower"); err != nil || info.Bounds.Width != want {
+						t.Fatalf("%s: follower = %+v, err=%v, want width %v", label, info.Bounds, err, want)
+					}
+					if errs := hc.Errors(); len(errs) != 0 {
+						t.Fatalf("%s: errors = %v", label, errs)
+					}
+					builds = 0
+				}
+				levels := float32(depth + 1)
+				check("mount", 400-20*levels)
+				runLBFrames(t, hc, func(any) { extra.Set(30) })
+				check("update", 400-30*levels)
+			})
+		}
+	}
+}
+
+// The check for pending logical work must report a hidden builder's trigger. Otherwise
+// it clears the path to a node that is still dirty.
+func TestHiddenLayoutBuilderTriggerIsPendingWork(t *testing.T) {
+	hidden, val := NewState(false), NewState[float32](10)
+	hc := newLBHeadless(t, Func(func(cx *Cx) Element {
+		return Column(Div(LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			return Div().ID("leaf").Style(NewStyle().Width(val.Get(cx)).Height(10).Build())
+		}).ID("lb").Style(NewStyle().Width(80).Height(20).Hidden(hidden.Get(cx)).Build())))
+	}), 200, 100, true)
+	runLBFrames(t, hc, func(any) { hidden.Set(true) })
+	tree := hc.win.pipeline.tree
+	hc.app.Batch(func() { val.Set(30) })
+	if !resolvePostLayoutLogicalWork(tree, tree.rootNode()) {
+		t.Fatal("the trigger of the hidden builder is not reported")
+	}
+	lb := findNodeByID(tree.rootNode(), "lb")
+	for cur := lb.parentPtr; cur != nil; cur = cur.parentPtr {
+		if cur.dirty&subDirtyPostLayout == 0 {
+			t.Fatalf("%v above a pending builder lost subDirtyPostLayout", cur.kind)
+		}
+	}
+	mustOracleFrame(t, hc)
+	if resolvePostLayoutLogicalWork(tree, tree.rootNode()) {
+		t.Fatal("the hidden builder still reports work after a frame")
+	}
+	runLBFrames(t, hc, func(any) { hidden.Set(false) })
+	if info, err := hc.Inspect("leaf"); err != nil || info.Bounds.Width != 30 {
+		t.Fatalf("leaf = %+v, err=%v, want width 30", info.Bounds, err)
 	}
 }

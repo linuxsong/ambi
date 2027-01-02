@@ -361,7 +361,7 @@ func virtualScrollMountedRowsHaveLocalWork(t *treeStore, vc *virtualScrollCold) 
 		if rowNode.dirty&(dirtyReconcile|subDirtyReconcile|dirtyStyle|subDirtyStyle|dirtyLayout|subDirtyLayout) != 0 || rowNode.inhDirtyMask() != 0 {
 			return true
 		}
-		if rowSubtreeHasPendingLBWork(t, rowNode) {
+		if rowSubtreeHasPendingLBWork(t, rowNode, false) {
 			return true
 		}
 	}

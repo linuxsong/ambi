@@ -636,7 +636,7 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 		ctx.placedChanged ||
 		ctx.originChanged ||
 		rowNode.dirty&(dirtyLayout|subDirtyLayout) != 0 ||
-		rowSubtreeHasPendingLBWork(p.tree, rowNode) ||
+		rowSubtreeHasPendingLBWork(p.tree, rowNode, false) ||
 		layoutBoxStale
 
 	rowLID := invalidLayoutID

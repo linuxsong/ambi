@@ -775,7 +775,7 @@ func resolveSingleOverlayLogicalWorkScoped(t *treeStore, n *RenderNode, underBou
 }
 
 func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
-	return resolvePostLayoutLogicalWorkScoped(t, n, true)
+	return resolvePostLayoutLogicalWorkScoped(t, n, 0, true)
 }
 
 func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool {
@@ -796,11 +796,7 @@ func resolveVirtualScrollRowsLogicalWork(t *treeStore, vsNode *RenderNode) bool 
 				return true
 			}
 		}
-		if rowNode != nil && rowSubtreeHasPendingLBWork(t, rowNode) {
-			rowSubtreeEvaluateLBChecks(t, rowNode)
-			if !rowSubtreeHasPendingLBWork(t, rowNode) {
-				continue
-			}
+		if rowNode != nil && rowSubtreeHasPendingLBWork(t, rowNode, true) {
 			t.markDirty(vsNode, dirtyPostLayout)
 			return true
 		}

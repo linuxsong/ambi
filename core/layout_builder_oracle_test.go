@@ -1089,12 +1089,7 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 		pingStep := NewState(0)
 		lbBCalls := 0
 		var observedWidths []float32
-		cycleRoot := Row(
-			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-					return Div().Style(NewStyle().Width(80).Height(30).Build())
-				}).Style(NewStyle().MinWidth(30).Height(30).Build())
-			}).ID("cycle-driver").Style(NewStyle().Shrink(0).Height(30).Build()),
+		cycleRoot := lbFeedbackGrid(
 			LayoutBuilder(func(cx *Cx, constraints BoxConstraints) Element {
 				settled := pingStep.Get(cx) > 0
 				if !IsVerifyReadOnly(cx) {
@@ -1106,13 +1101,13 @@ func TestLayoutBuilderDepthRoundsScopeBudgetFreezeAndOracle(t *testing.T) {
 				}
 				return Div().ID("cycle-b-live").Style(NewStyle().Width(20).Height(30).Build())
 			}).ID("cycle-b").Style(NewStyle().Flex1().Height(30).Build()),
-		).Style(NewStyle().Width(300).Height(60).Build())
+		)
 
 		hc := newLBHeadless(t, cycleRoot, 300, 60, true)
 		if lbBCalls != 2 {
 			t.Fatalf("cycle-b should execute 2 rounds before 3rd-round block: calls=%d widths=%v", lbBCalls, observedWidths)
 		}
-		if len(observedWidths) != 2 || observedWidths[0] != 300 || observedWidths[1] != 270 {
+		if len(observedWidths) != 2 || observedWidths[0] != 100 || observedWidths[1] != 80 {
 			t.Fatalf("unexpected cycle-b observed widths: %v", observedWidths)
 		}
 		if cnt := countMatchingErrors(t, hc.Errors(), errLayoutBuilderCycle); cnt < 1 {

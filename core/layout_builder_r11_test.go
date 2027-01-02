@@ -315,15 +315,6 @@ func r11Nest(depth int, inner func() Element) Element {
 	return r10LB(func(*Cx) Element { return r11Nest(depth-1, inner) })
 }
 
-// r11CycleRow lays out a builder that needs more rounds than it is allowed.
-func r11CycleRow(frozen Element) Element {
-	driver := LayoutBuilder(func(*Cx, BoxConstraints) Element {
-		return LayoutBuilder(func(*Cx, BoxConstraints) Element { return r9Box("driver-leaf", 80) }).
-			Style(NewStyle().MinWidth(30).Height(20).Build())
-	}).Style(NewStyle().Shrink(0).Height(20).Build())
-	return Row(driver, frozen).Style(NewStyle().Width(100).Height(20).Build())
-}
-
 // A frozen builder keeps the constraints that blocked it, so its row has no pending
 // work and a clean VirtualScroll can still skip it.
 func TestVirtualRowFrozenLBKeepsShortCircuit(t *testing.T) {
@@ -334,7 +325,7 @@ func TestVirtualRowFrozenLBKeepsShortCircuit(t *testing.T) {
 		"max depth": {lbDiagMaxDepth, func(frozen Element) Element {
 			return r11Nest(maxLayoutBuilderNestingDepth, func() Element { return frozen })
 		}},
-		"cycle": {lbDiagCycle, r11CycleRow},
+		"cycle": {lbDiagCycle, lbFeedbackGrid},
 	}
 	for name, tc := range cases {
 		for mode, verify := range r10Modes {
@@ -368,24 +359,28 @@ func TestVirtualRowFrozenLBKeepsShortCircuit(t *testing.T) {
 				requireIdle("unrelated change")
 
 				lb := frozen().layoutBuilderCold()
-				if got := layoutBuilderRowNodeHasWork(tree, frozen(), maxLayoutBuilderNestingDepth, true); got != (tc.code == lbDiagMaxDepth) {
+				hasWorkAtDepth := func(depth int) bool {
+					subNeedsRun := frozen().cold.buildSub.state != computedClean
+					return probeLBNodeWork(tree, frozen(), depth, true, subNeedsRun, lb.subReconcileDirty) != lbWorkNone
+				}
+				if got := hasWorkAtDepth(maxLayoutBuilderNestingDepth); got != (tc.code == lbDiagMaxDepth) {
 					t.Fatalf("work at an allowed depth = %v", got)
 				}
 				blocked := lb.blockedConstraints
 				lb.blockedConstraints.MaxWidth++
-				if !layoutBuilderRowNodeHasWork(tree, frozen(), maxLayoutBuilderNestingDepth+1, true) {
+				if !hasWorkAtDepth(maxLayoutBuilderNestingDepth + 1) {
 					t.Fatal("changed constraints did not unfreeze the row")
 				}
 				lb.blockedConstraints = blocked
 				if !lb.hasBuilt {
 					lb.lastFrameBlocked = lbDiagNone // as when the blocking frame did not settle
-					if !layoutBuilderRowNodeHasWork(tree, frozen(), maxLayoutBuilderNestingDepth+1, true) {
+					if !hasWorkAtDepth(maxLayoutBuilderNestingDepth + 1) {
 						t.Fatal("a builder without content or a recorded block has no work")
 					}
 					return // it has read no state yet
 				}
 				hc.app.Batch(func() { trigger.Set(1) })
-				if !layoutBuilderRowNodeHasWork(tree, frozen(), maxLayoutBuilderNestingDepth+1, true) {
+				if !hasWorkAtDepth(maxLayoutBuilderNestingDepth + 1) {
 					t.Fatal("a state change did not unfreeze the row")
 				}
 				hc.Frame()
@@ -410,7 +405,7 @@ func TestBlockedLayoutBuilderStopsItsAnimation(t *testing.T) {
 			root := Func(func(cx *Cx) Element {
 				moving := Element(movingBuilder().GlobalKey(key))
 				if blocked.Get(cx) {
-					moving = r11CycleRow(moving)
+					moving = lbFeedbackGrid(moving)
 				} else {
 					moving = Column(moving)
 				}

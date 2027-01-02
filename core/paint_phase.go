@@ -48,74 +48,76 @@ func (rb *renderBridge) swap() {
 }
 
 type framePipeline struct {
-	win                       *Window
-	tree                      *treeStore
-	rootEl                    Element
-	lifecycle                 lifecycleHub
-	dirtyScrollPrev           []NodeID
-	dirtyPinnedPrev           []NodeID
-	pinnedRowSyncCalls        uint64
-	lastPinnedSemScale        float32
-	layoutScratch             []layout.NodeID
-	ovScratch                 overlayScratch
-	handleIndex               frameHandleIndex
-	postLayoutScratch         postLayoutScratch
-	overflowCommit            overflowCommitScratch
-	fonts                     *text.FontSystem
-	render                    renderBridge
-	scrollbar                 scrollbarPaintState
-	canvasImages              canvasImageTracker
-	paths                     *pathCache
-	pendingCheckPanic         *pendingCheckPanic
-	pendingCanvasSubLog       []*nodeSubscriber
-	pendingCanvasAnimLog      []NodeID
-	pendingCanvasDelayLog     []canvasDelayEntry
-	pendingDrawnCanvasLog     []NodeID
-	drawnCanvasIDs            map[NodeID]struct{}
-	nextDrawnCanvasIDs        map[NodeID]struct{}
-	pendingCanvasRecordings   []pendingCanvasRec
-	committedCanvasTape       map[string]*canvasSceneRecording
-	verifyCanvasAnimIDs       map[NodeID]struct{}
-	verifyCanvasDelayWakes    map[NodeID]time.Time
-	canvasPaintTxActive       bool
-	counters                  corebridge.FrameCounters
-	paintRC                   paintReadCtx
-	styleScratch              resolvedStyle
-	viewWidth                 float32
-	viewHeight                float32
-	viewScale                 float32
-	physWidth                 int
-	physHeight                int
-	now                       time.Time
-	lastFrameNow              time.Time
-	hasCommittedFrame         bool
-	manualClock               bool
-	verifyIncremental         bool
-	oracle                    *frameOracleRun
-	lastVerifyErr             error
-	layoutScale               float32
-	lastWidth                 float32
-	lastHeight                float32
-	lastScale                 float32
-	lastPhysW                 int
-	lastPhysH                 int
-	lastPaintedFocusRing      paintedFocusRingTarget
-	frameGen                  uint64
-	presentedGen              uint64
-	hasEverPresented          bool
-	lastPaintedSelSig         uint64
-	paintPhys                 physEffectState
-	verifyOnly                bool
-	producingFrame            bool
-	layoutResetInPaint        bool
-	overlayUnmountedInPaint   bool
-	focusWithinClearedInPaint bool
-	pendingBindingsSync       bool
-	frameRecoveryRounds       uint8
-	publishScratch            framePublishScratch
-	styleTx                   styleFrameTx
-	overlayTx                 overlayPublishTx
-	beforePublishStepHook     func(int)
+	win                            *Window
+	tree                           *treeStore
+	rootEl                         Element
+	lifecycle                      lifecycleHub
+	dirtyScrollPrev                []NodeID
+	dirtyPinnedPrev                []NodeID
+	pinnedRowSyncCalls             uint64
+	lastPinnedSemScale             float32
+	layoutScratch                  []layout.NodeID
+	ovScratch                      overlayScratch
+	handleIndex                    frameHandleIndex
+	postLayoutScratch              postLayoutScratch
+	overflowCommit                 overflowCommitScratch
+	fonts                          *text.FontSystem
+	render                         renderBridge
+	scrollbar                      scrollbarPaintState
+	canvasImages                   canvasImageTracker
+	paths                          *pathCache
+	pendingCheckPanic              *pendingCheckPanic
+	pendingCanvasSubLog            []*nodeSubscriber
+	pendingCanvasAnimLog           []NodeID
+	pendingCanvasDelayLog          []canvasDelayEntry
+	pendingDrawnCanvasLog          []NodeID
+	drawnCanvasIDs                 map[NodeID]struct{}
+	nextDrawnCanvasIDs             map[NodeID]struct{}
+	pendingCanvasRecordings        []pendingCanvasRec
+	committedCanvasTape            map[string]*canvasSceneRecording
+	verifyCanvasAnimIDs            map[NodeID]struct{}
+	verifyCanvasDelayWakes         map[NodeID]time.Time
+	canvasPaintTxActive            bool
+	counters                       corebridge.FrameCounters
+	paintRC                        paintReadCtx
+	styleScratch                   resolvedStyle
+	viewWidth                      float32
+	viewHeight                     float32
+	viewScale                      float32
+	physWidth                      int
+	physHeight                     int
+	now                            time.Time
+	lastFrameNow                   time.Time
+	hasCommittedFrame              bool
+	manualClock                    bool
+	verifyIncremental              bool
+	oracle                         *frameOracleRun
+	lastVerifyErr                  error
+	firstVerifyErr                 error
+	layoutScale                    float32
+	lastWidth                      float32
+	lastHeight                     float32
+	lastScale                      float32
+	lastPhysW                      int
+	lastPhysH                      int
+	lastPaintedFocusRing           paintedFocusRingTarget
+	lastPaintedFocusRingSuppressed bool
+	frameGen                       uint64
+	presentedGen                   uint64
+	hasEverPresented               bool
+	lastPaintedSelSig              uint64
+	paintPhys                      physEffectState
+	verifyOnly                     bool
+	producingFrame                 bool
+	layoutResetInPaint             bool
+	overlayUnmountedInPaint        bool
+	focusWithinClearedInPaint      bool
+	pendingBindingsSync            bool
+	frameRecoveryRounds            uint8
+	publishScratch                 framePublishScratch
+	styleTx                        styleFrameTx
+	overlayTx                      overlayPublishTx
+	beforePublishStepHook          func(int)
 }
 
 func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -393,10 +395,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
-		if p.lastVerifyErr == nil {
-			p.lastVerifyErr = p.verifyCommittedAlias()
+		err := p.verifyFrameAgainstOracleFull(rootEl, width, height, scale, p.now, scrollbarNow, preTree, oracle.tape, false, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
+		if err == nil {
+			err = p.verifyCommittedAlias()
 		}
+		p.recordVerifyErr(err)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

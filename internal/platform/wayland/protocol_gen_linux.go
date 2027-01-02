@@ -2,6 +2,7 @@
 // Core XML read 2026-11-21 from wayland/wayland@736d12ac67c20c60dc406dc49bb06be878501f86
 // and wayland/wayland-protocols@0091197f5c1b1f2c131f1410e99f9c95d50646be.
 // Stage 2 XML read 2026-11-22 from wayland/wayland-protocols@3eab2dccf4bfdd85c16d312a6c8c8fbc2a6e73a8.
+// Color management XML read 2027-01-02 from wayland-protocols 1.49 (staging/color-management/color-management-v1.xml).
 // The vendored XML files include their upstream licenses.
 
 //go:build linux && !android && (amd64 || arm64)
@@ -9,6 +10,82 @@
 package wayland
 
 var protocolSpecs = []interfaceSpec{
+	{"wp_color_manager_v1", 3, []messageSpec{
+		{"destroy", "", ""},
+		{"get_output", "no", "wp_color_management_output_v1 wl_output"},
+		{"get_surface", "no", "wp_color_management_surface_v1 wl_surface"},
+		{"get_surface_feedback", "no", "wp_color_management_surface_feedback_v1 wl_surface"},
+		{"create_icc_creator", "n", "wp_image_description_creator_icc_v1"},
+		{"create_parametric_creator", "n", "wp_image_description_creator_params_v1"},
+		{"create_windows_scrgb", "n", "wp_image_description_v1"},
+		{"get_image_description", "2no", "wp_image_description_v1 wp_image_description_reference_v1"},
+		{"create_windows_bt2100", "3n", "wp_image_description_v1"},
+	}, []messageSpec{
+		{"supported_intent", "u", "-"},
+		{"supported_feature", "u", "-"},
+		{"supported_tf_named", "u", "-"},
+		{"supported_primaries_named", "u", "-"},
+		{"done", "", ""},
+	}},
+	{"wp_color_management_output_v1", 3, []messageSpec{
+		{"destroy", "", ""},
+		{"get_image_description", "n", "wp_image_description_v1"},
+	}, []messageSpec{
+		{"image_description_changed", "", ""},
+	}},
+	{"wp_color_management_surface_v1", 3, []messageSpec{
+		{"destroy", "", ""},
+		{"set_image_description", "ou", "wp_image_description_v1 -"},
+		{"unset_image_description", "", ""},
+	}, []messageSpec{}},
+	{"wp_color_management_surface_feedback_v1", 3, []messageSpec{
+		{"destroy", "", ""},
+		{"get_preferred", "n", "wp_image_description_v1"},
+		{"get_preferred_parametric", "n", "wp_image_description_v1"},
+	}, []messageSpec{
+		{"preferred_changed", "u", "-"},
+		{"preferred_changed2", "2uu", "- -"},
+	}},
+	{"wp_image_description_creator_icc_v1", 3, []messageSpec{
+		{"create", "n", "wp_image_description_v1"},
+		{"set_icc_file", "huu", "- - -"},
+	}, []messageSpec{}},
+	{"wp_image_description_creator_params_v1", 3, []messageSpec{
+		{"create", "n", "wp_image_description_v1"},
+		{"set_tf_named", "u", "-"},
+		{"set_tf_power", "u", "-"},
+		{"set_primaries_named", "u", "-"},
+		{"set_primaries", "iiiiiiii", "- - - - - - - -"},
+		{"set_luminances", "uuu", "- - -"},
+		{"set_mastering_display_primaries", "iiiiiiii", "- - - - - - - -"},
+		{"set_mastering_luminance", "uu", "- -"},
+		{"set_max_cll", "u", "-"},
+		{"set_max_fall", "u", "-"},
+	}, []messageSpec{}},
+	{"wp_image_description_v1", 3, []messageSpec{
+		{"destroy", "", ""},
+		{"get_information", "n", "wp_image_description_info_v1"},
+	}, []messageSpec{
+		{"failed", "us", "- -"},
+		{"ready", "u", "-"},
+		{"ready2", "2uu", "- -"},
+	}},
+	{"wp_image_description_info_v1", 3, []messageSpec{}, []messageSpec{
+		{"done", "", ""},
+		{"icc_file", "hu", "- -"},
+		{"primaries", "iiiiiiii", "- - - - - - - -"},
+		{"primaries_named", "u", "-"},
+		{"tf_power", "u", "-"},
+		{"tf_named", "u", "-"},
+		{"luminances", "uuu", "- - -"},
+		{"target_primaries", "iiiiiiii", "- - - - - - - -"},
+		{"target_luminance", "uu", "- -"},
+		{"target_max_cll", "u", "-"},
+		{"target_max_fall", "u", "-"},
+	}},
+	{"wp_image_description_reference_v1", 1, []messageSpec{
+		{"destroy", "", ""},
+	}, []messageSpec{}},
 	{"wp_cursor_shape_manager_v1", 2, []messageSpec{
 		{"destroy", "", ""},
 		{"get_pointer", "no", "wp_cursor_shape_device_v1 wl_pointer"},

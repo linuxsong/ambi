@@ -41,13 +41,6 @@ func resolveNodeByRef(hc *headlessCore, ref *Ref) *RenderNode {
 	return t.arena.resolve(t.refs[ref])
 }
 
-func assertVerifyClean(t *testing.T, hc *headlessCore) {
-	t.Helper()
-	if err := hc.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental failed: %v", err)
-	}
-}
-
 // #1: TestStyleTxZeroDeltaCommit covers publishScratch.reset, PONR commitFramePublish,
 // commitSemanticsExport 3-arm write set, finalizePresentedStyleTx, stageEmptyFrameClear/
 // publishEmptyFrameClear (incl. p.paths != nil), and direct white-box clearEmptyFrame.
@@ -175,7 +168,7 @@ func TestStyleTxZeroDeltaCommit(t *testing.T) {
 	t.Run("nil_root_paths_endFrame_theme_sync_and_direct_clearEmptyFrame", func(t *testing.T) {
 		t.Parallel()
 		showRoot := NewState(true)
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			if !showRoot.Get(cx) {
 				return nil
 			}
@@ -187,7 +180,7 @@ func TestStyleTxZeroDeltaCommit(t *testing.T) {
 				pb.Close()
 				p.FillPath(pb, testRGB(0.3, 0.5, 0.7))
 			}).Style(NewStyle().Width(40).Height(40).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2272,6 +2265,7 @@ func TestStyleTransitionSameFramePhase2RestartPreservesScaleTransition(t *testin
 					Hover(NewStyle().ScaleEffect(2.0).Build()).Build(),
 			),
 			true,
+			withVerifyIncremental(true),
 		)
 		hc.Settle()
 		assertVerifyClean(t, hc)
@@ -2525,7 +2519,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 		blue := testRGB(0.1, 0.2, 0.9)
 		red := testRGB(0.9, 0.1, 0.1)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			gpColor := blue
 			if targetRed.Get(cx) {
 				gpColor = red
@@ -2552,7 +2546,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 					NewStyle().Width(80).Height(30).Transition(200 * time.Millisecond).Ease(Linear).Build(),
 				),
 			).Style(NewStyle().Width(100).Height(40).TextColor(gpColor).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2588,7 +2582,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 		red := testRGB(0.9, 0.1, 0.1)
 		blue := testRGB(0.1, 0.2, 0.9)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			c := red
 			if targetBlue.Get(cx) {
 				c = blue
@@ -2613,7 +2607,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 					Delay(100 * time.Millisecond).
 					Transition(200 * time.Millisecond).Ease(Linear).Build(),
 			)
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2830,7 +2824,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 				},
 			}).Style(NewStyle().Height(30).Build()),
 		)
-	}), true)
+	}), true, withVerifyIncremental(true))
 	hc.Resize(320, 120, 1)
 	hc.Settle()
 	assertVerifyClean(t, hc)
@@ -2940,7 +2934,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 					},
 				}).Style(NewStyle().Height(30).Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		subHC.Resize(320, 120, 1)
 		subHC.Settle()
 		assertVerifyClean(t, subHC)
@@ -3021,7 +3015,7 @@ func TestSkipPaintPureLayoutCollapseRestoresAnimTarget(t *testing.T) {
 					},
 				}).Style(NewStyle().Height(30).Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		subHC.Resize(320, 120, 1)
 		subHC.Settle()
 		assertVerifyClean(t, subHC)
@@ -3371,7 +3365,7 @@ func TestSkipPaintCleanDynamicNodesDiscreteInputOracleClean(t *testing.T) {
 		Div().Ref(cleanTransRef).Style(
 			NewStyle().Width(60).Height(30).Background(blue).Transition(150*time.Millisecond).Ease(Linear).Build(),
 		),
-	), true)
+	), true, withVerifyIncremental(true))
 	hc.Settle()
 	assertVerifyClean(t, hc)
 
@@ -3404,6 +3398,181 @@ func TestSkipPaintCleanDynamicNodesDiscreteInputOracleClean(t *testing.T) {
 	}
 	hc.Frame()
 	assertVerifyClean(t, hc)
+
+	t.Run("paint_bindings_style_closure_unchanged_and_changed_on_skip_paint", func(t *testing.T) {
+		t.Parallel()
+		bg := NewState(blue)
+		plainPaintRef := NewRef()
+		transPaintRef := NewRef()
+		hitBtnRef := NewRef()
+
+		hcPB := newAnimManualHeadless(t, Column(
+			Div().Ref(hitBtnRef).Style(
+				NewStyle().Width(60).Height(30).Background(blue).Active(NewStyle().Background(red).Build()).Build(),
+			),
+			Div().Ref(plainPaintRef).Style(
+				NewStyle().Width(60).Height(30).Build(),
+			).Paint(PaintBindings{
+				Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+					ps.Background(bg.Get(fc))
+				},
+			}),
+			Div().Ref(transPaintRef).Style(
+				NewStyle().Width(60).Height(30).Transition(160*time.Millisecond).Ease(Linear).Build(),
+			).Paint(PaintBindings{
+				Style: func(fc FrameClock, ps *PaintStyleBuilder) {
+					ps.Background(bg.Get(fc))
+				},
+			}),
+		), true, withVerifyIncremental(true))
+		hcPB.Settle()
+		assertInFrameVerifyClean(t, hcPB)
+
+		// 1. Unchanged PaintBindings.Style under skipPaint (main skips Phase 1, ref runs full Phase 1):
+		// must leave prevMap clean and dirtyStyle == 0 on both nodes and both trees.
+		pbPipe := hcPB.pipeline()
+		pbPipe.tree.markDirty(pbPipe.tree.rootNode(), dirtyLayout)
+		hcPB.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		assertInFrameVerifyClean(t, hcPB)
+		plainHost := resolveNodeByRef(hcPB, plainPaintRef)
+		transHost := resolveNodeByRef(hcPB, transPaintRef)
+		for name, n := range map[string]*RenderNode{"plain": plainHost, "trans": transHost} {
+			if _, exists := hcPB.liveTree().presented.prevMap[n.id]; exists {
+				t.Fatalf("unchanged %s PaintBindings.Style node must not enter prevMap on skipPaint", name)
+			}
+			if n.dirty&dirtyStyle != 0 {
+				t.Fatalf("unchanged %s PaintBindings.Style left dirtyStyle=0x%x", name, n.dirty)
+			}
+		}
+
+		// 2. Real PaintBindings.Style change across two consecutive skipPaint frames:
+		// - plain node promotes presented baseline (blue) into prevMap (first-write-wins);
+		// - transitioning node holds t=0 baseline (blue) in dyn.resolved and arms dirtyStyle via animEntries.
+		bg.Set(red)
+		pbPipe.tree.markDirty(pbPipe.tree.rootNode(), dirtyLayout)
+		cSkip1Before := hcPB.Counters()
+		hcPB.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseUp,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		if cAfter := hcPB.Counters(); cAfter.Layouts != cSkip1Before.Layouts+1 || cAfter.Paints != cSkip1Before.Paints {
+			t.Fatalf("expected first changed skipPaint flush: %+v -> %+v", cSkip1Before, cAfter)
+		}
+		assertInFrameVerifyClean(t, hcPB)
+		prev1, ok := hcPB.liveTree().presented.prevMap[plainHost.id]
+		if !ok || !prev1.hasStyle || !approxColor(prev1.rs.bg, blue.Resolve(LightTheme())) {
+			t.Fatalf("first skipPaint plain prevMap = (%+v, %v), want blue baseline", prev1, ok)
+		}
+		if plainHost.dirty&dirtyStyle == 0 || transHost.dirty&dirtyStyle == 0 {
+			t.Fatalf("changed PaintBindings.Style must retain dirtyStyle across skipPaint: plain=0x%x trans=0x%x",
+				plainHost.dirty, transHost.dirty)
+		}
+
+		bg.Set(green)
+		pbPipe.tree.markDirty(pbPipe.tree.rootNode(), dirtyLayout)
+		cSkip2Before := hcPB.Counters()
+		hcPB.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		if cAfter := hcPB.Counters(); cAfter.Layouts != cSkip2Before.Layouts+1 || cAfter.Paints != cSkip2Before.Paints {
+			t.Fatalf("expected second changed skipPaint flush: %+v -> %+v", cSkip2Before, cAfter)
+		}
+		assertInFrameVerifyClean(t, hcPB)
+		prev2, ok := hcPB.liveTree().presented.prevMap[plainHost.id]
+		if !ok || !prev2.hasStyle || !approxColor(prev2.rs.bg, blue.Resolve(LightTheme())) {
+			t.Fatalf("second skipPaint must preserve first-write-wins blue baseline, got (%+v, %v)", prev2, ok)
+		}
+
+		// Visible frame clears prevMap, resolves plainHost to green, and starts blue->green transition on transHost.
+		hcPB.Frame()
+		assertInFrameVerifyClean(t, hcPB)
+		if _, exists := hcPB.liveTree().presented.prevMap[plainHost.id]; exists {
+			t.Fatal("visible frame did not clear prevMap after consuming changes")
+		}
+		if !approxColor(plainHost.cold.dynStyle.resolved.bg, green.Resolve(LightTheme())) {
+			t.Fatalf("plain host visible frame bg = %+v, want green", plainHost.cold.dynStyle.resolved.bg)
+		}
+		if transHost.cold == nil || transHost.cold.anim == nil || transHost.cold.anim.channels[animChBg].phase == animSettled {
+			t.Fatalf("expected active background transition from blue to green, got anim=%+v", transHost.cold.anim)
+		}
+		hcPB.Advance(80 * time.Millisecond)
+		assertInFrameVerifyClean(t, hcPB)
+		gotMid := transHost.cold.dynStyle.resolved.bg
+		if approxColor(gotMid, blue.Resolve(LightTheme())) || approxColor(gotMid, green.Resolve(LightTheme())) {
+			t.Fatalf("expected mid-transition color between blue and green, got %+v", gotMid)
+		}
+	})
+
+	t.Run("bare_div_first_paint_bindings_preserves_static_prev_baseline", func(t *testing.T) {
+		t.Parallel()
+		attachPaint := NewState(false)
+		bg := NewState(red)
+		bareRef := NewRef()
+		hitBtnRef := NewRef()
+
+		hcBare := newAnimManualHeadless(t, Column(
+			Div().Ref(hitBtnRef).Style(
+				NewStyle().Width(60).Height(30).Background(blue).Active(NewStyle().Background(red).Build()).Build(),
+			),
+			Func(func(cx *Cx) Element {
+				if !attachPaint.Get(cx) {
+					return Div().Ref(bareRef)
+				}
+				return Div().Ref(bareRef).Paint(PaintBindings{
+					Background: bg,
+				})
+			}),
+		), true, withVerifyIncremental(true))
+		hcBare.Settle()
+		assertInFrameVerifyClean(t, hcBare)
+		bareNode := resolveNodeByRef(hcBare, bareRef)
+		if bareNode.hasResolvedDynStyle() {
+			t.Fatal("bare Div() precondition violated: expected !hasResolvedDynStyle()")
+		}
+
+		// Attaching PaintBindings for the first time on a bare static Div() hits
+		// paintNeedsPrev == true (paintChanged && !hasResolvedDynStyle) and records
+		// the static baseline before replacing node style state.
+		attachPaint.Set(true)
+		hcBare.SendPointer(corebridge.PointerInput{
+			Phase:     corebridge.PointerPhaseDown,
+			Type:      corebridge.PointerTypeMouse,
+			Primary:   true,
+			Button:    uint8(PointerButtonPrimary),
+			PointerID: int(MousePointerID),
+			PositionX: 10,
+			PositionY: 10,
+		})
+		assertInFrameVerifyClean(t, hcBare)
+		prev, ok := hcBare.liveTree().presented.prevMap[bareNode.id]
+		if !ok || prev.hasStyle {
+			t.Fatalf("bare Div first PaintBindings prevMap = (%+v, %v), want recorded empty static baseline (hasStyle=false)", prev, ok)
+		}
+		hcBare.Frame()
+		assertInFrameVerifyClean(t, hcBare)
+		if bareNode.cold == nil || bareNode.cold.dynStyle == nil || !approxColor(bareNode.cold.dynStyle.resolved.bg, red.Resolve(LightTheme())) {
+			t.Fatalf("bare Div after visible frame resolved background != red: %+v", bareNode.cold)
+		}
+	})
 }
 
 func TestStyleTransitionMotionEpochRoundTripNoResurrect(t *testing.T) {
@@ -3653,7 +3822,7 @@ func TestCrossWithThemeMigrationAfterSkipPaintRollbackAndOverlay(t *testing.T) {
 					return Column(btn, WithTheme(&themeA, Div()), WithTheme(&themeB, Div(container)))
 				}
 				return Column(btn, WithTheme(&themeA, Div(container)), WithTheme(&themeB, Div()))
-			}), true)
+			}), true, withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -3814,7 +3983,7 @@ func TestSkipPaintDueDelayWakeMatchesOracle(t *testing.T) {
 					Delay(50*time.Millisecond).Transition(200*time.Millisecond).Ease(Linear).Build(),
 			),
 		)
-	}), true)
+	}), true, withVerifyIncremental(true))
 	hc.Settle()
 	assertVerifyClean(t, hc)
 
@@ -3882,7 +4051,7 @@ func TestSkipPaintExactDelayStartDoesNotFreezeTransition(t *testing.T) {
 					Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
 					Div().Ref(boxRef).Style(sb.Build()),
 				)
-			}), true)
+			}), true, withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -4443,7 +4612,7 @@ func TestSkipPaintUnchangedNextAnimDelayChangeMarksDirtyStyle(t *testing.T) {
 				Div().Style(NewStyle().Width(60).Height(30).Active(NewStyle().Background(red).Build()).Build()),
 				Div().Ref(boxRef).Style(sb.Build()),
 			)
-		}), true)
+		}), true, withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -5259,7 +5428,7 @@ func TestCommitOverlayTxDoesNotResurrectDeadOverlayAnimAfterPaintRecovery(t *tes
 			tick := NewState(0)
 			var ovAnim Animated[float32]
 
-			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				return ErrorBoundary(
 					func(ecx *Cx) Element {
 						shouldPanic := boom.Get(ecx)
@@ -5290,7 +5459,7 @@ func TestCommitOverlayTxDoesNotResurrectDeadOverlayAnimAfterPaintRecovery(t *tes
 						return Div().ID("fb-body").Style(NewStyle().Width(60).Height(30).Background(red).Build())
 					},
 				)
-			}), true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -5501,7 +5670,7 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 			boom := NewState(false)
 			var colAnim Animated[Color]
 
-			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				return ErrorBoundary(
 					func(ecx *Cx) Element {
 						shouldPanic := boom.Get(ecx)
@@ -5524,7 +5693,7 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 						return Div().GlobalKey(gk).Ref(gkRef).Style(st.Build())
 					},
 				)
-			}), true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			hc.win.Run(func(*Cx) {
 				colAnim.Set(blue)
 			})

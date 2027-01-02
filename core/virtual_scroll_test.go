@@ -15,6 +15,25 @@ import (
 
 type vsPanicWriter struct{}
 
+func vsBoxStyle(w, h float32) Style {
+	return NewStyle().Width(w).Height(h).Build()
+}
+
+func findFirstVirtualScrollNode(n *RenderNode) *RenderNode {
+	if n == nil || n.flags&flagDead != 0 {
+		return nil
+	}
+	if n.kind == kindVirtualScroll {
+		return n
+	}
+	for _, ch := range n.children {
+		if found := findFirstVirtualScrollNode(ch); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
 func (vsPanicWriter) Write([]byte) (int, error) {
 	panic("simulated stderr writer panic")
 }
@@ -162,7 +181,7 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 
 	// 2. Asymmetric Padding & Border + Transparent host row root tight-box penetration.
 	t.Run("asymmetric_padding_border_and_transparent_host_tight_box", func(t *testing.T) {
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  10,
@@ -183,10 +202,8 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 				Border(2, RGBA(0x333333, 1)).
 				PaddingTop(10).PaddingBottom(20).PaddingLeft(6).PaddingRight(14).
 				Build()),
-			Width:                240,
-			Height:               160,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  240,
+			Height: 160,
 		})
 		defer hc.Close()
 
@@ -221,7 +238,7 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 	// 3. Horizontal RTL and LTR <-> RTL hot switch.
 	t.Run("horizontal_rtl_and_hot_switch", func(t *testing.T) {
 		dirState := NewState(LayoutDirectionRightToLeft)
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				dir := dirState.Get(cx)
 				return Div(
@@ -236,10 +253,8 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 					}).ID("hvs").Style(NewStyle().Width(150).Height(60).PaddingLeft(10).PaddingRight(20).Build()),
 				).Style(NewStyle().LayoutDirection(dir).Width(150).Height(60).Build())
 			}),
-			Width:                200,
-			Height:               100,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  200,
+			Height: 100,
 		})
 		defer hc.Close()
 
@@ -278,7 +293,7 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 	t.Run("shrink_empty_hidden_summary_and_reset_layout_ids", func(t *testing.T) {
 		countState := NewState(5)
 		hiddenState := NewState(false)
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				cnt := countState.Get(cx)
 				hid := hiddenState.Get(cx)
@@ -297,10 +312,8 @@ func TestVirtualScrollConfigPaddingRTLTightBoxHiddenAndReset(t *testing.T) {
 					}).ID("vs").Style(vsBoxStyle(200, 200)),
 				).Style(st.Build())
 			}),
-			Width:                240,
-			Height:               240,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  240,
+			Height: 240,
 		})
 		defer hc.Close()
 
@@ -429,6 +442,108 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 		}
 		if v0Builds <= 3 || v1Builds <= 3 {
 			t.Fatalf("expected BuildItem runs on spec update: v0=%d v1=%d", v0Builds, v1Builds)
+		}
+	})
+
+	// 1b. Fixed-extent exact window geometry & sub-row zero work (runs under -race / ambi_dev too).
+	t.Run("fixed_window_geometry_and_sub_row_zero_work", func(t *testing.T) {
+		buildCalls := 0
+		hc := newTestCore(t, VirtualScroll(VirtualScrollSpec{
+			Axis:       ScrollAxisVertical,
+			ItemCount:  200,
+			ItemExtent: 40,
+			Overscan:   1,
+			BuildItem: func(_ *VirtualScrollContext, index int) Element {
+				buildCalls++
+				return Div(Text("row-" + strconv.Itoa(index))).ID("r")
+			},
+		}).ID("vs").Style(vsBoxStyle(200, 120)), withSize(200, 120), withManualClock(false), withVerifyIncremental(false))
+
+		vsNode := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		if vsNode == nil {
+			t.Fatal("VirtualScroll node not found")
+		}
+		vc := vsNode.virtualCold()
+		if len(vc.mountedRows) != 4 || vc.windowStart != 0 || vc.windowEnd != 3 {
+			t.Fatalf("mountedRows=%d [%d..%d], want 4 [0..3]", len(vc.mountedRows), vc.windowStart, vc.windowEnd)
+		}
+		if info, err := hc.Inspect("vs"); err != nil || info.Scroll.ContentHeight != 8000 || info.Scroll.MaxY != 7880 {
+			t.Fatalf("Inspect(vs) = (%+v, %v), want contentH=8000 maxY=7880", info.Scroll, err)
+		}
+		if info, err := hc.InspectPath("%i2/r"); err != nil || info.Bounds != (corebridge.Rect{X: 0, Y: 80, Width: 200, Height: 40}) {
+			t.Fatalf("InspectPath(%%i2/r) = (%+v, %v), want (0,80,200,40)", info.Bounds, err)
+		}
+
+		// Prime 5px into row 0 so the window becomes [0..4] (crossing exact 120px boundary once).
+		hc.SendWheel(corebridge.WheelInput{PositionX: 100, PositionY: 60, DeltaY: 5})
+		hc.Frame()
+
+		// Scroll another 5px strictly within row 0 (5px -> 10px): 0 builds, 0 Renders, 0 Layouts.
+		buildsBefore := buildCalls
+		cBefore := hc.Counters()
+		hc.SendWheel(corebridge.WheelInput{PositionX: 100, PositionY: 60, DeltaY: 5})
+		hc.Frame()
+		cAfter := hc.Counters()
+		if buildCalls != buildsBefore || cAfter.Renders != cBefore.Renders || cAfter.Layouts != cBefore.Layouts {
+			t.Fatalf("sub-row wheel scroll triggered work: builds %d->%d renders %d->%d layouts %d->%d",
+				buildsBefore, buildCalls, cBefore.Renders, cAfter.Renders, cBefore.Layouts, cAfter.Layouts)
+		}
+	})
+
+	// 1c. Same-instance dynamic DataVersion transition from 0 -> 7 rescans once,
+	// then suppresses rescans on subsequent unrelated parent rebuilds.
+	t.Run("data_version_zero_to_nonzero_hot_switch", func(t *testing.T) {
+		parentTick := NewState(0)
+		verState := NewState[uint64](0)
+		labelPrefix := NewState("v0")
+		extentCalls := 0
+		varBuildCalls := 0
+		hcVar := newTestCore(t, Func(func(cx *Cx) Element {
+			_ = parentTick.Get(cx)
+			dv := verState.Get(cx)
+			pfx := labelPrefix.Get(cx)
+			return VirtualScroll(VirtualScrollSpec{
+				Axis:        ScrollAxisVertical,
+				ItemCount:   20,
+				DataVersion: dv,
+				ItemExtentAt: func(_ int) float32 {
+					extentCalls++
+					return 30
+				},
+				BuildItem: func(_ *VirtualScrollContext, index int) Element {
+					varBuildCalls++
+					return Div(Text(pfx + "-" + strconv.Itoa(index))).ID("item")
+				},
+			}).ID("vsv").Style(vsBoxStyle(200, 90))
+		}), withSize(200, 90), withManualClock(false), withVerifyIncremental(false))
+
+		if extentCalls != 20 {
+			t.Fatalf("initial extentCalls = %d, want 20", extentCalls)
+		}
+		hcVar.SendWheel(corebridge.WheelInput{PositionX: 100, PositionY: 45, DeltaY: 4})
+		hcVar.Frame()
+		if extentCalls != 20 {
+			t.Fatalf("wheel scroll caused extent rescan: %d, want 20", extentCalls)
+		}
+		varBuildsBefore := varBuildCalls
+		hcVar.Run(func(any) { labelPrefix.Set("v1") })
+		hcVar.Frame()
+		if extentCalls != 40 {
+			t.Fatalf("DataVersion==0 parent rebuild extentCalls = %d, want 40", extentCalls)
+		}
+		if varBuildCalls <= varBuildsBefore {
+			t.Fatalf("DataVersion==0 parent rebuild did not re-run BuildItem: %d -> %d", varBuildsBefore, varBuildCalls)
+		}
+		// Switch the same container from DataVersion 0 -> 7: rescans once, then stays clean on unrelated tick.
+		hcVar.Run(func(any) { verState.Set(7) })
+		hcVar.Frame()
+		if extentCalls != 60 {
+			t.Fatalf("DataVersion=7 rebuild extentCalls = %d, want 60", extentCalls)
+		}
+		hcVar.Run(func(any) { parentTick.Set(1) })
+		hcVar.Frame()
+		if extentCalls != 60 {
+			t.Fatalf("DataVersion=7 unrelated parent rebuild caused extent rescan: %d, want 60", extentCalls)
 		}
 	})
 
@@ -807,7 +922,7 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 		})
 		nestedBuilds := 0
 		c1Reads := 0
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				VirtualScroll(VirtualScrollSpec{
 					Axis:       ScrollAxisVertical,
@@ -841,10 +956,8 @@ func TestVirtualScrollDataVersionViewportAndRetainedSubtreeDirty(t *testing.T) {
 					},
 				}).ID("c1").Style(vsBoxStyle(100, 40)),
 			),
-			Width:                120,
-			Height:               120,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 120,
 		})
 		defer hc.Close()
 
@@ -1084,7 +1197,7 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 		shellSteal := NewState(false)
 		var shellErrs []error
 		var vsErrs []error
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				ErrorBoundary(
 					func(cx *Cx) Element {
@@ -1112,10 +1225,8 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 					func(error, func()) Element { return Div().ID("vs-fb") },
 				).OnError(func(err error) { vsErrs = append(vsErrs, err) }),
 			),
-			Width:                160,
-			Height:               160,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  160,
+			Height: 160,
 		})
 		defer hc.Close()
 
@@ -1392,7 +1503,7 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 			return 0
 		})
 		var gateErrs []error
-		hcGate := newHeadlessCore(corebridge.HeadlessConfig{
+		hcGate := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: ErrorBoundary(
 				func(*Cx) Element {
 					return VirtualScroll(VirtualScrollSpec{
@@ -1409,10 +1520,8 @@ func TestVirtualScrollIdentityScopeAntiSpoofAndFiveHandles(t *testing.T) {
 				},
 				func(error, func()) Element { return Div().ID("gate-fb") },
 			).OnError(func(err error) { gateErrs = append(gateErrs, err) }),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hcGate.Close()
 		panicInComp = true
@@ -1434,7 +1543,7 @@ func TestVirtualScrollFocusPinningTwoStagePanicAndFallback(t *testing.T) {
 	t.Run("pin_focused_false_vs_true", func(t *testing.T) {
 		runPin := func(pin bool) (focusedStillMounted bool, pinnedIdx int) {
 			ctrl := NewScrollController()
-			hc := newHeadlessCore(corebridge.HeadlessConfig{
+			hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 				Root: VirtualScroll(VirtualScrollSpec{
 					Axis:       ScrollAxisVertical,
 					Controller: ctrl,
@@ -1446,10 +1555,8 @@ func TestVirtualScrollFocusPinningTwoStagePanicAndFallback(t *testing.T) {
 						return Div(Text("f" + strconv.Itoa(index))).ID("frow").Focusable(true)
 					},
 				}).ID("vs").Style(vsBoxStyle(160, 80)),
-				Width:                200,
-				Height:               120,
-				VerifyIncremental:    true,
-				VerifyIncrementalSet: true,
+				Width:  200,
+				Height: 120,
 			})
 			defer hc.Close()
 
@@ -1482,7 +1589,7 @@ func TestVirtualScrollFocusPinningTwoStagePanicAndFallback(t *testing.T) {
 
 	// 2. Multi-root BuildItem raises errMultiElementInSingleSlot; nil & empty Fragment normalize to empty Div().
 	t.Run("multi_root_and_empty_normalization", func(t *testing.T) {
-		hcNorm := newHeadlessCore(corebridge.HeadlessConfig{
+		hcNorm := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  2,
@@ -1494,10 +1601,8 @@ func TestVirtualScrollFocusPinningTwoStagePanicAndFallback(t *testing.T) {
 					return When(false, Div())
 				},
 			}).ID("vs").Style(vsBoxStyle(120, 60)),
-			Width:                140,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  140,
+			Height: 80,
 		})
 		defer hcNorm.Close()
 		vsNode := findFirstVirtualScrollNode(hcNorm.liveTree().rootNode())
@@ -1643,12 +1748,10 @@ func TestVirtualScrollFocusPinningTwoStagePanicAndFallback(t *testing.T) {
 					}),
 				)
 			}
-			hc := newHeadlessCore(corebridge.HeadlessConfig{
-				Root:                 root,
-				Width:                200,
-				Height:               160,
-				VerifyIncremental:    true,
-				VerifyIncrementalSet: true,
+			hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+				Root:   root,
+				Width:  200,
+				Height: 160,
 			})
 			defer hc.Close()
 			if len(errs) == 0 {
@@ -1673,7 +1776,7 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 		anchorRef := NewRef()
 		sizeCalls := 0
 		visCalls := 0
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				VirtualScroll(VirtualScrollSpec{
 					Axis:       ScrollAxisVertical,
@@ -1696,10 +1799,8 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 					Content:   func(*Cx) Element { return Div(Text("tip")).ID("tip").Style(vsBoxStyle(60, 20)) },
 				}),
 			),
-			Width:                240,
-			Height:               200,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  240,
+			Height: 200,
 		})
 		defer hc.Close()
 
@@ -1866,6 +1967,111 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 		hcOv257.Run(func(any) { ovDirtyLast.Set(1) })
 		if ovLastBuilds != 2 {
 			t.Fatalf("expected single dirty Overlay #256 to converge in 1 frame, got builds=%d", ovLastBuilds)
+		}
+	})
+
+	// 2b. Single Overlay zero-eval fast-path sub-row wheel scroll (0 Builds/Renders/Layouts, runs under -race / ambi_dev).
+	t.Run("single_overlay_sub_row_zero_work", func(t *testing.T) {
+		ovBuilds := 0
+		ovPos := Point{X: 10, Y: 10}
+		hcOv := newTestCore(t, Div(
+			Overlay(OverlaySpec{
+				Position: &ovPos,
+				Content: func(_ *Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  100,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							ovBuilds++
+							return Div(Text(strconv.Itoa(index)))
+						},
+					}).ID("ov-vs").Style(vsBoxStyle(160, 90))
+				},
+			}),
+		).Style(vsBoxStyle(200, 120)), withSize(200, 120), withManualClock(false), withVerifyIncremental(false))
+		// Prime 5px into row 0 so the window becomes [0..3], then scroll another 5px strictly sub-row.
+		hcOv.SendWheel(corebridge.WheelInput{PositionX: 100, PositionY: 60, DeltaY: 5})
+		hcOv.Frame()
+		ovInfoBefore, err := hcOv.Inspect("ov-vs")
+		if err != nil {
+			t.Fatalf("Inspect(ov-vs) before err: %v", err)
+		}
+		ovBuildsBefore := ovBuilds
+		ovCountersBefore := hcOv.Counters()
+		hcOv.SendWheel(corebridge.WheelInput{PositionX: 100, PositionY: 60, DeltaY: 5})
+		hcOv.Frame()
+		ovCountersAfter := hcOv.Counters()
+		ovInfoAfter, err := hcOv.Inspect("ov-vs")
+		if err != nil {
+			t.Fatalf("Inspect(ov-vs) after err: %v", err)
+		}
+		if ovInfoAfter.Scroll.OffsetY <= ovInfoBefore.Scroll.OffsetY {
+			t.Fatalf("overlay sub-row wheel did not advance offset: %v -> %v", ovInfoBefore.Scroll.OffsetY, ovInfoAfter.Scroll.OffsetY)
+		}
+		if ovBuilds != ovBuildsBefore || ovCountersAfter.Renders != ovCountersBefore.Renders || ovCountersAfter.Layouts != ovCountersBefore.Layouts {
+			t.Fatalf("overlay sub-row wheel triggered work: builds %d->%d renders %d->%d layouts %d->%d",
+				ovBuildsBefore, ovBuilds, ovCountersBefore.Renders, ovCountersAfter.Renders, ovCountersBefore.Layouts, ovCountersAfter.Layouts)
+		}
+	})
+
+	// 2c. Nested VirtualScroll descent alongside sibling check-only Computed rebuild in the same frame.
+	t.Run("nested_vs_descent_with_sibling_check_only_computed", func(t *testing.T) {
+		src := NewState(0)
+		derived := NewComputed(func(cx ReadContext) int {
+			return src.Get(cx) * 2
+		})
+		n0Tick := NewState(0)
+		n0Built := 0
+		c1Built := 0
+		hcRetry := newTestCore(t, Div(
+			VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 40,
+				BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  1,
+						ItemExtent: 20,
+						BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+							_ = n0Tick.Get(vc)
+							if !IsVerifyReadOnly(vc) {
+								n0Built++
+							}
+							return Div().ID("n0-row")
+						},
+					}).Style(vsBoxStyle(180, 40))
+				},
+			}).Style(vsBoxStyle(200, 40)),
+			VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 40,
+				BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+					_ = derived.Get(vc)
+					if !IsVerifyReadOnly(vc) {
+						c1Built++
+					}
+					return Div().ID("c1-row")
+				},
+			}).Style(vsBoxStyle(200, 40)),
+		).Style(vsBoxStyle(200, 80)), withSize(200, 80), withManualClock(false), withVerifyIncremental(true))
+		assertInFrameVerifyClean(t, hcRetry)
+		n0Before := n0Built
+		c1Before := c1Built
+		hcRetry.Run(func(any) {
+			hcRetry.App().(*App).Batch(func() {
+				n0Tick.Set(1)
+				src.Set(1)
+			})
+		})
+		assertInFrameVerifyClean(t, hcRetry)
+		if c1Built != c1Before+1 {
+			t.Fatalf("C1 did not rebuild after check-only Computed update: %d -> %d", c1Before, c1Built)
+		}
+		if n0Built != n0Before+1 {
+			t.Fatalf("nested N0 was not rebuilt in the same frame: n0Built %d -> %d", n0Before, n0Built)
 		}
 	})
 
@@ -2036,7 +2242,7 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 	t.Run("capacity_slow_paths_placed_buf_9_and_scratch_65", func(t *testing.T) {
 		const count = 66 // exceeds both 8 (postLayoutPlacedBuf) and 64 (postLayoutScratchRetainCap)
 		tick := NewState(0)
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				v := tick.Get(cx)
 				cols := make([]Element, count)
@@ -2052,10 +2258,8 @@ func TestVirtualScrollOverlayFastPathCursorObserverADR092(t *testing.T) {
 				}
 				return Column(cols...)
 			}),
-			Width:                60,
-			Height:               700,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  60,
+			Height: 700,
 		})
 		defer hc.Close()
 
@@ -2087,7 +2291,7 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 		ctrl := NewScrollController()
 		count := NewState(20)
 		ver := NewState(uint64(1))
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				cnt := count.Get(cx)
 				v := ver.Get(cx)
@@ -2121,13 +2325,12 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 					},
 				}).ID("vs").Style(NewStyle().Width(180).Height(100).Padding(4).Build())
 			}),
-			Width:                220,
-			Height:               140,
-			ManualClock:          true,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
-		})
+			Width:       220,
+			Height:      140,
+			ManualClock: true,
+		}, withVerifyIncremental(true))
 		defer hc.Close()
+		assertInFrameVerifyClean(t, hc)
 
 		// Focus row 0, then ScrollToIndex zero-extent row 7, then wheel scroll, then shrink & version bump.
 		r0, err := hc.InspectPath("%kk0/item")
@@ -2136,26 +2339,32 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 		}
 		hc.Focus(r0.NodeID)
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.Run(func(any) {
 			ctrl.ScrollToIndex(hc.liveTree().baseCx(), 7, ScrollOptions{})
 		})
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.SendWheel(corebridge.WheelInput{PositionX: 80, PositionY: 50, DeltaY: 50})
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.Run(func(any) {
 			count.Set(6)
 			ver.Set(2)
 		})
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.Run(func(any) { count.Set(0) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.Run(func(any) { count.Set(15) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 	})
 
 	// M1.4c native overlay scrollbar full lifecycle on VirtualScroll under VerifyIncremental=true:
@@ -2163,7 +2372,7 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 	t.Run("m1_4c_scrollbar_oracle_matrix_on_virtual_scroll", func(t *testing.T) {
 		ctrl := NewScrollController()
 		sbVis := NewState(ScrollbarVisibilityAutomatic)
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				vis := sbVis.Get(cx)
 				return VirtualScroll(VirtualScrollSpec{
@@ -2178,27 +2387,28 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 					},
 				}).ID("vs").Style(vsBoxStyle(120, 120))
 			}),
-			Width:                160,
-			Height:               160,
-			ManualClock:          true,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
-		})
-		defer hc.Close()
+			Width:       160,
+			Height:      160,
+			ManualClock: true,
+		}, withVerifyIncremental(true))
 
 		hc.win.app.setScrollbarAutoHide(true)
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		// FlashScrollbars reveals thumb under auto-hide.
 		hc.Run(func(any) { ctrl.FlashScrollbars(hc.liveTree().baseCx()) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 		// Advance into FadeOut.
 		hc.Advance(scrollbarIdleDelay + 50*time.Millisecond)
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		// Explicit Visible -> hover enter/leave -> thumb drag -> track click -> Hidden -> Automatic.
 		hc.Run(func(any) { sbVis.Set(ScrollbarVisibilityVisible) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		hc.win.sendPointer(mouseEv(PointerMove, PointerButtonNone, 115, 15))
 		hc.Frame()
@@ -2208,6 +2418,7 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 		hc.Frame()
 		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 115, 65))
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 
 		info, err := hc.Inspect("vs")
 		if err != nil || info.Scroll.OffsetY <= 0 {
@@ -2220,6 +2431,7 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 		hc.Frame()
 		hc.win.sendPointer(mouseEv(PointerUp, PointerButtonPrimary, 115, 5))
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 		info, _ = hc.Inspect("vs")
 		if info.Scroll.OffsetY >= beforeTop {
 			t.Fatalf("VirtualScroll scrollbar track page click did not scroll up: %v -> %v", beforeTop, info.Scroll.OffsetY)
@@ -2228,8 +2440,264 @@ func TestVirtualScrollIncrementalOracleMatrix(t *testing.T) {
 		// Visibility toggle Hidden -> Automatic.
 		hc.Run(func(any) { sbVis.Set(ScrollbarVisibilityHidden) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 		hc.Run(func(any) { sbVis.Set(ScrollbarVisibilityAutomatic) })
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
+	})
+}
+
+// TestVirtualScrollShellRollbackIsolationAndOutOfTxDiagnostics preserves the
+// unique white-box rollback and out-of-tx diagnostic invariants migrated from
+// the superseded virtual_scroll_phase_test.go (per D4724 #1 / D3617).
+func TestVirtualScrollShellRollbackIsolationAndOutOfTxDiagnostics(t *testing.T) {
+	t.Run("shell_phase1_global_key_rollback_keeps_clean_vs_scoped_owner", func(t *testing.T) {
+		gkP1 := NewGlobalKey()
+		emitP1 := NewState(false)
+		hcP1 := newTestCore(t, Div(
+			ErrorBoundary(
+				func(cx *Cx) Element {
+					if emitP1.Get(cx) {
+						return Div(
+							Div().GlobalKey(gkP1).ID("p1-shell-dup"),
+							Func(func(*Cx) Element { panic("p1-shell-boom") }),
+						)
+					}
+					return Div().ID("p1-shell-ok")
+				},
+				func(_ error, _ func()) Element { return Text("p1-shell-fb").ID("p1-shell-fb") },
+			),
+			VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  2,
+				ItemExtent: 30,
+				BuildItem: func(_ *VirtualScrollContext, index int) Element {
+					if index == 0 {
+						return Div().GlobalKey(gkP1).ID("p1-vs-gk")
+					}
+					return Div().ID("p1-vs-row")
+				},
+			}).ID("p1-vs").Style(vsBoxStyle(200, 60)),
+		).Style(vsBoxStyle(200, 100)), withSize(200, 100), withManualClock(false), withVerifyIncremental(false))
+
+		vsP1 := findFirstVirtualScrollNode(hcP1.liveTree().rootNode())
+		row0P1 := vsP1.virtualCold().mountedRows[0].nodeID
+		sgkP1 := scopedGlobalKey{hostID: vsP1.id, key: gkP1}
+		emitP1.Set(true)
+		p1 := hcP1.win.pipeline.tree.runRootPhase1(
+			hcP1.win.pipeline.rootEl,
+			hcP1.win.pipeline.tree.baseCx(),
+			false,
+			hcP1.win.pipeline.enqueueBoundaryError,
+		)
+		if p1.seenGlobalKeys[gkP1] != 0 {
+			t.Fatalf("expected Phase 1 rollback tombstone 0 for gkP1, got %d", p1.seenGlobalKeys[gkP1])
+		}
+		if got := hcP1.liveTree().globalKeys[sgkP1]; got != row0P1 {
+			t.Fatalf("Phase 1 shell rollback clobbered {vsID, gk}: got=%d want=%d", got, row0P1)
+		}
+		if _, leaked := hcP1.liveTree().globalKeys[scopedGlobalKey{hostID: 0, key: gkP1}]; leaked {
+			t.Fatal("Phase 1 shell rollback leaked {0, gk}")
+		}
+		if n := hcP1.liveTree().arena.resolve(row0P1); n == nil || n.flags&flagDead != 0 {
+			t.Fatalf("Phase 1 shell rollback killed clean VS live row %d", row0P1)
+		}
+	})
+
+	t.Run("shell_rollback_tombstone_stops_at_virtual_scroll_boundary", func(t *testing.T) {
+		gkShared := NewGlobalKey()
+		emitInShell := NewState(false)
+		var shellCaught error
+		var vsRollbackCaught error
+		hc := newTestCore(t, Div(
+			ErrorBoundary(
+				func(cx *Cx) Element {
+					if emitInShell.Get(cx) {
+						return Div(
+							Div().GlobalKey(gkShared).ID("shell-dup"),
+							Func(func(*Cx) Element { panic("shell-phase1-boom") }),
+						)
+					}
+					return Div().ID("shell-ok")
+				},
+				func(_ error, _ func()) Element { return Text("shell-fb").ID("shell-fb") },
+			).OnError(func(err error) { shellCaught = err }),
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  3,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().GlobalKey(gkShared).ID("vs-gk")
+							}
+							return Div().ID("vs-row")
+						},
+					}).ID("vs-clean").Style(vsBoxStyle(200, 90))
+				},
+				func(_ error, _ func()) Element { return Text("vs-fb").ID("vs-fb") },
+			).OnError(func(err error) { vsRollbackCaught = err }),
+		).Style(vsBoxStyle(200, 120)), withSize(200, 120), withManualClock(false), withVerifyIncremental(true))
+
+		vsClean := findFirstVirtualScrollNode(hc.liveTree().rootNode())
+		row0ID := vsClean.virtualCold().mountedRows[0].nodeID
+		sgkVS := scopedGlobalKey{hostID: vsClean.id, key: gkShared}
+		if hc.liveTree().globalKeys[sgkVS] != row0ID {
+			t.Fatalf("expected clean VS globalKey under hostID=%d", vsClean.id)
+		}
+		// D4724 #1: shell rollback tombstone stops at deferred VirtualScroll boundary.
+		hc.Run(func(any) { emitInShell.Set(true) })
+		assertInFrameVerifyClean(t, hc)
+		if shellCaught == nil || !strings.Contains(shellCaught.Error(), "shell-phase1-boom") {
+			t.Fatalf("expected shell ErrorBoundary to catch shell-phase1-boom, got %v", shellCaught)
+		}
+		if vsRollbackCaught != nil {
+			t.Fatalf("shell tombstone must stop at VirtualScroll boundary, got vsErr=%v", vsRollbackCaught)
+		}
+		if _, err := hc.Inspect("shell-fb"); err != nil {
+			t.Fatalf("expected shell-fb fallback rendered: %v", err)
+		}
+		if _, err := hc.Inspect("vs-gk"); err != nil {
+			t.Fatalf("expected clean VS row vs-gk to survive shell rollback: %v", err)
+		}
+	})
+
+	t.Run("live_shell_winner_rejects_clean_vs_duplicate_global_key", func(t *testing.T) {
+		gkLiveDup := NewGlobalKey()
+		stealLive := NewState(false)
+		var liveDupVSErr error
+		hcLiveDup := newTestCore(t, Div(
+			Func(func(cx *Cx) Element {
+				if stealLive.Get(cx) {
+					return Div().GlobalKey(gkLiveDup).ID("live-shell-winner")
+				}
+				return Div().ID("live-shell-idle")
+			}),
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().GlobalKey(gkLiveDup).ID("live-vs-dup")
+							}
+							return Div().ID("live-vs-other")
+						},
+					}).Style(vsBoxStyle(200, 60))
+				},
+				func(_ error, _ func()) Element { return Text("live-vs-fb").ID("live-vs-fb") },
+			).OnError(func(err error) { liveDupVSErr = err }),
+		).Style(vsBoxStyle(200, 100)), withSize(200, 100), withManualClock(false), withVerifyIncremental(true))
+		assertInFrameVerifyClean(t, hcLiveDup)
+		hcLiveDup.Run(func(any) { stealLive.Set(true) })
+		assertInFrameVerifyClean(t, hcLiveDup)
+		if !errors.Is(liveDupVSErr, errDuplicateGlobalKey) {
+			t.Fatalf("expected live shell winner to reject duplicate VS row, got %v", liveDupVSErr)
+		}
+		if _, err := hcLiveDup.Inspect("live-shell-winner"); err != nil {
+			t.Fatalf("expected live-shell-winner mounted: %v", err)
+		}
+		if _, err := hcLiveDup.Inspect("live-vs-fb"); err != nil {
+			t.Fatalf("expected live-vs-fb mounted: %v", err)
+		}
+	})
+
+	t.Run("shell_ref_rollback_preserves_clean_virtual_scroll_ref", func(t *testing.T) {
+		refShared := NewRef()
+		emitRefInShell := NewState(false)
+		var refShellCaught error
+		var refVSCaught error
+		hcRef := newTestCore(t, Div(
+			ErrorBoundary(
+				func(cx *Cx) Element {
+					if emitRefInShell.Get(cx) {
+						return Div(
+							Div().Ref(refShared).ID("shell-ref-dup"),
+							Func(func(*Cx) Element { panic("shell-ref-boom") }),
+						)
+					}
+					return Div().ID("shell-ref-ok")
+				},
+				func(_ error, _ func()) Element { return Text("shell-ref-fb").ID("shell-ref-fb") },
+			).OnError(func(err error) { refShellCaught = err }),
+			ErrorBoundary(
+				func(*Cx) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  2,
+						ItemExtent: 30,
+						BuildItem: func(_ *VirtualScrollContext, index int) Element {
+							if index == 0 {
+								return Div().Ref(refShared).ID("vs-ref-row")
+							}
+							return Div().ID("vs-ref-other")
+						},
+					}).ID("vs-ref-clean").Style(vsBoxStyle(200, 60))
+				},
+				func(_ error, _ func()) Element { return Text("vs-ref-fb").ID("vs-ref-fb") },
+			).OnError(func(err error) { refVSCaught = err }),
+		).Style(vsBoxStyle(200, 100)), withSize(200, 100), withManualClock(false), withVerifyIncremental(true))
+
+		vsRefNode := findFirstVirtualScrollNode(hcRef.liveTree().rootNode())
+		refRow0ID := vsRefNode.virtualCold().mountedRows[0].nodeID
+		hcRef.Run(func(any) { emitRefInShell.Set(true) })
+		assertInFrameVerifyClean(t, hcRef)
+		if refShellCaught == nil || !strings.Contains(refShellCaught.Error(), "shell-ref-boom") {
+			t.Fatalf("expected shell-ref-boom, got %v", refShellCaught)
+		}
+		if refVSCaught != nil {
+			t.Fatalf("expected clean VS untouched after shell Ref rollback, got %v", refVSCaught)
+		}
+		if refShared.NodeID() != refRow0ID {
+			t.Fatalf("shell Ref rollback corrupted live VS Ref: got=%d want=%d", refShared.NodeID(), refRow0ID)
+		}
+	})
+
+	t.Run("out_of_tx_on_error_panic_preserves_committed_virtual_scroll_rows", func(t *testing.T) {
+		appDiag := NewApp()
+		defer appDiag.closeApp()
+		diagPanicked := false
+		appDiag.OnError(func(err error) {
+			if errors.Is(err, errVirtualScrollInvalidAxis) {
+				diagPanicked = true
+				panic("onerror-boom")
+			}
+		})
+		var caughtDiag any
+		var hcDiag *headlessCore
+		func() {
+			defer func() { caughtDiag = recover() }()
+			hcDiag = newHeadlessCore(corebridge.HeadlessConfig{
+				App: appDiag,
+				Root: VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisBoth,
+					ItemCount:  3,
+					ItemExtent: 30,
+					BuildItem: func(_ *VirtualScrollContext, index int) Element {
+						return Div(Text(strconv.Itoa(index))).ID("d")
+					},
+				}).Style(vsBoxStyle(200, 90)),
+				Width:                200,
+				Height:               90,
+				VerifyIncrementalSet: true,
+				VerifyIncremental:    false,
+			})
+		}()
+		if hcDiag != nil {
+			defer hcDiag.Close()
+		}
+		if !diagPanicked || caughtDiag != "onerror-boom" {
+			t.Fatalf("expected OnError panic outside atomic commit, diagPanicked=%v caught=%v", diagPanicked, caughtDiag)
+		}
+		if len(appDiag.windows) > 0 {
+			vsDiag := findFirstVirtualScrollNode(appDiag.windows[0].pipeline.tree.rootNode())
+			if vsDiag == nil || len(vsDiag.virtualCold().mountedRows) != 3 {
+				t.Fatalf("expected committed 3 mounted rows despite OnError panic, vsDiag=%v", vsDiag)
+			}
+		}
 	})
 }
 
@@ -2400,7 +2868,7 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 	// Negative tampering test: mutating compared fields on virtualScrollCold / inheritedStyleCtx /
 	// virtualScrollPlacedSnapshot / blockedExtentIndex / nodeCold must be caught by Oracle comparison.
 	t.Run("negative_field_tampering_detected", func(t *testing.T) {
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:         ScrollAxisVertical,
 				ItemCount:    4,
@@ -2408,10 +2876,8 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 				ItemKey:      func(i int) string { return "k-" + strconv.Itoa(i) },
 				BuildItem:    func(_ *VirtualScrollContext, i int) Element { return Div().ID("tamper-" + strconv.Itoa(i)) },
 			}).Style(vsBoxStyle(100, 60)),
-			Width:                100,
-			Height:               60,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  100,
+			Height: 60,
 		})
 		defer hc.Close()
 		mainTree := hc.liveTree()

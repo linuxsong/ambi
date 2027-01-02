@@ -107,7 +107,7 @@ func TestControlledIMEQueriesUseFrameProjection(t *testing.T) {
 						during.composing = w.ime.comp.active
 					}).Style(NewStyle().Width(10).Height(10).Build()),
 				)
-			}), 260, 100)
+			}), 260, 100, withVerifyIncremental(true))
 			w = hc.win
 			id := focusEditableByID(t, hc, "ed")
 			ec = w.pipeline.tree.arena.resolve(id).editableCold()
@@ -200,7 +200,7 @@ func TestControlledIMEProjectionPreservesExistingQueryCache(t *testing.T) {
 				cacheDuring = w.ime.queryCache
 			}).Style(NewStyle().Width(10).Height(10).Build()),
 		)
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	w = hc.win
 	id := focusEditableByID(t, hc, "ed")
 	ec = w.pipeline.tree.arena.resolve(id).editableCold()
@@ -262,7 +262,7 @@ func TestControlledIMEProjectionUnwindDoesNotPopulateQueryCache(t *testing.T) {
 				cacheDuring = hc.win.ime.queryCache.valid
 			}).Style(NewStyle().Width(10).Height(10).Build()),
 		)
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	w := hc.win
 	id := focusEditableByID(t, hc, "ed")
 	w.sendPreedit("ni", 2)
@@ -320,7 +320,7 @@ func TestControlledIMEModeTransitionMatrix(t *testing.T) {
 							current = nextState
 						}
 						return EditableText(EditableTextSpec{State: current, Controlled: control.Get(cx)}).ID("ed").Style(imeFieldStyle())
-					}), 260, 80)
+					}), 260, 80, withVerifyIncremental(true))
 					w := hc.win
 					id := focusEditableByID(t, hc, "ed")
 					ec := w.pipeline.tree.arena.resolve(id).editableCold()
@@ -462,7 +462,7 @@ func TestControlledIMESelectionOnlyRevert(t *testing.T) {
 				st.SetText("abc")
 			}
 		},
-	}).ID("ed").Style(imeFieldStyle()), 260, 80)
+	}).ID("ed").Style(imeFieldStyle()), 260, 80, withVerifyIncremental(true))
 	hc.app.attachPlatform(&stubRichPlatform{holdRead: true})
 	id := focusEditableByID(t, hc, "ed")
 	w := hc.win
@@ -508,7 +508,7 @@ func TestControlledIMEExternal(t *testing.T) {
 			EditableText(EditableTextSpec{State: st, Controlled: control.Get(cx)}).ID("ed").Style(style),
 			EditableText(EditableTextSpec{State: other, Controlled: sibling.Get(cx)}).ID("other").Style(style),
 		)
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	w := hc.win
 	sink := &spyIMESink{}
 	w.setIMECaptureHook(sink)
@@ -590,7 +590,7 @@ func TestControlledIMEMovedState(t *testing.T) {
 				State: b, Controlled: ControlledText{Mode: ControlledTextExternal, Text: "other"},
 			}).ID("next").Style(style),
 		)
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	id := focusEditableByID(t, hc, "ed")
 	w := hc.win
 	w.sendPreedit("ni", 2)
@@ -630,7 +630,7 @@ func TestControlledIMEStateSwapClearsSameNodeComposition(t *testing.T) {
 				return EditableText(EditableTextSpec{
 					State: current, Controlled: ControlledText{Mode: ControlledTextExternal, Text: text},
 				}).ID("ed").Style(imeFieldStyle())
-			}), 260, 80)
+			}), 260, 80, withVerifyIncremental(true))
 			w := hc.win
 			id := focusEditableByID(t, hc, "ed")
 			w.sendPreedit("ni", 2)
@@ -669,7 +669,7 @@ func TestControlledIMEDeferredSync(t *testing.T) {
 					State:      st,
 					Controlled: ControlledText{Mode: ControlledTextExternal, Text: target.Get(cx)},
 				}).ID("ed").Style(style)
-			}), 260, 80)
+			}), 260, 80, withVerifyIncremental(true))
 			w := hc.win
 			p := w.pipeline
 			sink := &spyIMESink{}

@@ -653,6 +653,7 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 	case publishStagePaintStaged:
 		p.render.swap()
 		p.lastPaintedFocusRing = st.resolvedFocusRing.target
+		p.lastPaintedFocusRingSuppressed = p.suppressesLegacyFocusRing(st.resolvedFocusRing)
 		if !p.verifyOnly {
 			p.scrollbar.lastPaintNow = p.now
 			p.scrollbar.hasLastPaintNow = true
@@ -699,6 +700,7 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 
 func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 	p.lastPaintedFocusRing = paintedFocusRingTarget{}
+	p.lastPaintedFocusRingSuppressed = false
 	p.clearEmptyCanvasState()
 	p.tree.clearOverlays()
 	p.handleIndex.layers = p.handleIndex.layers[:0]

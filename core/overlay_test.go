@@ -14,21 +14,8 @@ import (
 
 func newOverlayOracleHeadless(t *testing.T, cfg corebridge.HeadlessConfig) *headlessCore {
 	t.Helper()
-	if cfg.Width == 0 {
-		cfg.Width = 400
-	}
-	if cfg.Height == 0 {
-		cfg.Height = 300
-	}
-	if cfg.Scale == 0 {
-		cfg.Scale = 1
-	}
 	cfg.ManualClock = true
-	cfg.VerifyIncremental = true
-	cfg.VerifyIncrementalSet = true
-	hc := newHeadlessCore(cfg)
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCoreWithConfig(t, cfg)
 }
 
 func assertNoVerifyErr(t *testing.T, hc *headlessCore) {
@@ -1880,6 +1867,8 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 		t.Parallel()
 		renders := 0
 		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				if !IsVerifyReadOnly(cx) {
 					renders++
@@ -1903,9 +1892,7 @@ func TestOverlayHardBoundaryRecoveryAndEdgeCases(t *testing.T) {
 		// Check Frame() immediately (before Settle() processes hover-exit from hiding the hovered host).
 		hc.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 40, Y: 40}})
 		hc.Frame()
-		if hc.win.pipeline.lastVerifyErr != nil {
-			t.Fatalf("VerifyIncremental failed on hidden-host frame: %v", hc.win.pipeline.lastVerifyErr)
-		}
+		assertInFrameVerifyClean(t, hc)
 		if renders != beforeRenders {
 			t.Fatalf("expected Phase 1 skipped (renders %d -> %d)", beforeRenders, renders)
 		}
@@ -2881,6 +2868,8 @@ func TestOverlayR2Regressions(t *testing.T) {
 		pureAncRef := NewRef()
 		pureRenders := 0
 		hcPurePre := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				if !IsVerifyReadOnly(cx) {
 					pureRenders++
@@ -2908,9 +2897,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 		hcPurePre.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 10}})
 		pureBoom.Set(true)
 		hcPurePre.Frame()
-		if hcPurePre.win.pipeline.lastVerifyErr != nil {
-			t.Fatalf("VerifyIncremental failed on pure-style anchor preflight frame: %v", hcPurePre.win.pipeline.lastVerifyErr)
-		}
+		assertInFrameVerifyClean(t, hcPurePre)
 		if pureRenders != rendersBefore {
 			t.Fatalf("expected phase1Ran==false on pure-style anchor preflight: renders %d -> %d", rendersBefore, pureRenders)
 		}
@@ -2924,6 +2911,8 @@ func TestOverlayR2Regressions(t *testing.T) {
 		o1Ref := NewRef()
 		b0 := NewState(false)
 		hcMulti := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Column(
 				Overlay(OverlaySpec{
 					AnchorRef: o1Ref,
@@ -2960,9 +2949,7 @@ func TestOverlayR2Regressions(t *testing.T) {
 		hcMulti.win.sendPointer(PointerEvent{Phase: PointerMove, Type: PointerMouse, PointerID: MousePointerID, Position: Point{X: 20, Y: 15}})
 		b0.Set(true)
 		hcMulti.Frame()
-		if hcMulti.win.pipeline.lastVerifyErr != nil {
-			t.Fatalf("VerifyIncremental failed on multi-overlay preflight frame: %v", hcMulti.win.pipeline.lastVerifyErr)
-		}
+		assertInFrameVerifyClean(t, hcMulti)
 		if _, err := hcMulti.Inspect("o0-fb"); err == nil {
 			t.Fatal("O0 must deactivate silently instead of running fallback when O1 hides its anchor")
 		}

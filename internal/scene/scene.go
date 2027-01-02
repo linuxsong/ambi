@@ -366,7 +366,9 @@ type GradMask struct {
 type GlyphKey struct {
 	Face  uint32
 	Glyph uint32
-	Size  float32 // physical pixels per em
+	// Size is the font size in physical pixels per em. Renderers quantize it
+	// with SnapGlyphSize when indexing glyph caches.
+	Size float32
 	// SubX is the horizontal subpixel phase, 0..SubpixelPhases-1: the glyph
 	// is rasterized with its pen SubX/SubpixelPhases px right of a whole
 	// pixel. The renderer derives it from Glyph.X with SnapGlyphX and
@@ -382,6 +384,10 @@ type GlyphKey struct {
 // get their own rasterization (GlyphKey.SubX).
 const SubpixelPhases = 4
 
+// glyphSizeStep is the 1/64 px quantization grid (matching 26.6 fixed-point
+// font scaling) used by SnapGlyphSize.
+const glyphSizeStep = 64
+
 // SnapGlyphX quantizes a horizontal pen position to the nearest
 // 1/SubpixelPhases px and splits it into a whole pixel and a phase, so the
 // glyph is drawn at whole + sub/SubpixelPhases. Whole positions map to
@@ -395,6 +401,21 @@ func SnapGlyphX(x float32) (whole float32, sub uint8) {
 		return float32(w), 0
 	}
 	return float32(w), uint8(s)
+}
+
+// SnapGlyphSize quantizes a physical glyph size in pixels per em to the
+// nearest 1/64 px, matching the text shaper's 26.6 precision so 1-ULP
+// round-trip drift collapses to a single glyph cache key. Non-positive, NaN,
+// and infinite inputs return 0; finite inputs >= 1<<24 are already exact
+// integers in float32 and are returned unchanged.
+func SnapGlyphSize(size float32) float32 {
+	if !(size > 0) || math.IsInf(float64(size), 0) {
+		return 0
+	}
+	if size >= 1<<24 {
+		return size
+	}
+	return float32(math.Round(float64(size)*glyphSizeStep) / glyphSizeStep)
 }
 
 // Glyph places one glyph with its baseline origin at (X, Y).

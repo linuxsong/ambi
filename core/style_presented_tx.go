@@ -371,6 +371,10 @@ func (p *framePipeline) deferStyleAnimTxForSkipPaint() {
 					!rec.transitionAt.Equal(e.delayAt)
 			}
 			if animChanged {
+				// Re-arm paintSub so the next visible frame cannot short-circuit
+				// past a transition deferred at t=0 when dyn.resolved stayed equal
+				// to e.prevSnap and left prevMap empty.
+				markNodePaintSubDirty(n)
 				t.markDirty(n, dirtyStyle)
 			}
 		}

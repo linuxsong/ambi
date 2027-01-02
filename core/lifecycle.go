@@ -409,6 +409,23 @@ func (p *framePipeline) hasDrainableCommitEffects() bool {
 	return p != nil && p.tree != nil && p.tree.hasPendingCommitEffects() && !p.tree.hasPendingCommitBarrier()
 }
 
+func (p *framePipeline) recordVerifyErr(err error) {
+	p.lastVerifyErr = err
+	if err != nil && p.firstVerifyErr == nil {
+		p.firstVerifyErr = err
+	}
+}
+
+func (p *framePipeline) verifyErr() error {
+	if p == nil {
+		return nil
+	}
+	if p.firstVerifyErr != nil {
+		return p.firstVerifyErr
+	}
+	return p.lastVerifyErr
+}
+
 func (p *framePipeline) runIdleOracleCheck() {
 	p.runIdleOracleCheckWithSkipPaint(false)
 }
@@ -420,10 +437,11 @@ func (p *framePipeline) runIdleOracleCheckWithSkipPaint(skipPaint bool) {
 	if p.scrollbar.hasLastPaintNow {
 		scrollbarNow = p.scrollbar.lastPaintNow
 	}
-	p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, skipPaint, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
-	if p.lastVerifyErr == nil {
-		p.lastVerifyErr = p.verifyCommittedAlias()
+	err := p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, normalizeScale(p.viewScale), now, scrollbarNow, preTree, nil, skipPaint, nil, nil, p.resolveIdleMainTextSelection(), true, p.pendingBindingsSync)
+	if err == nil {
+		err = p.verifyCommittedAlias()
 	}
+	p.recordVerifyErr(err)
 }
 
 func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
@@ -701,10 +719,11 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		if p.scrollbar.hasLastPaintNow {
 			scrollbarNow = p.scrollbar.lastPaintNow
 		}
-		p.lastVerifyErr = p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
-		if p.lastVerifyErr == nil {
-			p.lastVerifyErr = p.verifyCommittedAlias()
+		err := p.verifyFrameAgainstOracleFull(p.rootEl, p.viewWidth, p.viewHeight, scale, p.now, scrollbarNow, preTree, oracle.tape, skipPaint, &presentSt.scrollBatch, presentSt.truncatedVSIDs, presentSt.resolvedTextSel, false, hadPendingBindingsSync)
+		if err == nil {
+			err = p.verifyCommittedAlias()
 		}
+		p.recordVerifyErr(err)
 	}
 	p.flushStaleCanvasImagesAfterOracle()
 	if !p.verifyOnly {

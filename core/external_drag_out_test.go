@@ -136,8 +136,8 @@ func TestExternalDraggableStartErrorRollsBackSessionAndFlags(t *testing.T) {
 			return nil
 		},
 	}
-	fileA := &extSpyFile{name: "a.txt", path: "/tmp/a.txt"}
-	fileB := &extSpyFile{name: "b.txt", path: "/tmp/b.txt"}
+	fileA := &spyFileHandle{name: "a.txt", path: "/tmp/a.txt"}
+	fileB := &spyFileHandle{name: "b.txt", path: "/tmp/b.txt"}
 	attempt := 0
 	endCalls := 0
 	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
@@ -197,7 +197,7 @@ func TestExternalDraggableStartPanicUnregistersAndCloses(t *testing.T) {
 			panic("platform drag crash")
 		},
 	}
-	fileA := &extSpyFile{name: "panic.txt", path: "/tmp/panic.txt"}
+	fileA := &spyFileHandle{name: "panic.txt", path: "/tmp/panic.txt"}
 	endCalls := 0
 	root := Div().ID("src").
 		Style(NewStyle().Width(100).Height(100).Build()).
@@ -235,8 +235,8 @@ func TestExternalDraggableHeadlessRejectsArbitraryStreamWithoutBlockingRead(t *t
 	t.Parallel()
 	// Arbitrary stream whose OpenRead blocks forever on unclosed channel (simulating Web reader deadlock).
 	blockCh := make(chan struct{})
-	blockingStream := &extSpyFile{name: "web.bin", size: 128, blockRead: blockCh}
-	localFirst := &extSpyFile{name: "first.txt", path: "/tmp/first.txt"}
+	blockingStream := &spyFileHandle{name: "web.bin", size: 128, blockRead: blockCh}
+	localFirst := &spyFileHandle{name: "first.txt", path: "/tmp/first.txt"}
 	endCalls := 0
 	var payload DataPackage
 
@@ -317,7 +317,7 @@ func TestExternalDraggableHeadlessProviderReentryReturnsUnavailable(t *testing.T
 func TestExternalDraggableNativeRejectsPathlessVirtualHandle(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
-	virtualFile := &extSpyFile{name: "virtual.bin", path: ""}
+	virtualFile := &spyFileHandle{name: "virtual.bin", path: ""}
 	root := Div().ID("src").
 		Style(NewStyle().Width(100).Height(100).Build()).
 		ExternalDraggable(func(*Cx) (DataPackage, DropOperation) {
@@ -447,7 +447,7 @@ func TestExternalDraggableHeadlessTriggerAfterHideShow(t *testing.T) {
 	reenterHideShow := false
 	var hc *headlessCore
 	var endChosen DropOperation
-	fileReenter := &extSpyFile{name: "r.txt", path: "/tmp/r.txt"}
+	fileReenter := &spyFileHandle{name: "r.txt", path: "/tmp/r.txt"}
 
 	root := Div().ID("src").
 		Style(NewStyle().Width(100).Height(100).
@@ -611,7 +611,7 @@ func TestExternalDraggableProviderReentryCloseWindowAndAppNoLeak(t *testing.T) {
 		app := NewApp()
 		app.plat = plat
 		defer app.closeApp()
-		fileA := &extSpyFile{name: "w.txt", path: "/tmp/w.txt"}
+		fileA := &spyFileHandle{name: "w.txt", path: "/tmp/w.txt"}
 		var hc *headlessCore
 		root := Div().ID("src").
 			Style(NewStyle().Width(100).Height(100).Build()).
@@ -631,7 +631,7 @@ func TestExternalDraggableProviderReentryCloseWindowAndAppNoLeak(t *testing.T) {
 	t.Run("close_app", func(t *testing.T) {
 		t.Parallel()
 		plat := &extDragMockPlatform{}
-		fileA := &extSpyFile{name: "a.txt", path: "/tmp/a.txt"}
+		fileA := &spyFileHandle{name: "a.txt", path: "/tmp/a.txt"}
 		var hc *headlessCore
 		root := Div().ID("src").
 			Style(NewStyle().Width(100).Height(100).Build()).
@@ -659,7 +659,7 @@ func TestExternalDraggablePathReentryCloseWindowAndAppNoLeak(t *testing.T) {
 		app.plat = plat
 		defer app.closeApp()
 		var hc *headlessCore
-		fileA := &extSpyFile{
+		fileA := &spyFileHandle{
 			name: "pw.txt",
 			onPath: func(int32) string {
 				hc.Close()
@@ -684,7 +684,7 @@ func TestExternalDraggablePathReentryCloseWindowAndAppNoLeak(t *testing.T) {
 		t.Parallel()
 		plat := &extDragMockPlatform{}
 		var hc *headlessCore
-		fileA := &extSpyFile{
+		fileA := &spyFileHandle{
 			name: "pa.txt",
 			onPath: func(int32) string {
 				hc.app.closeApp()
@@ -709,7 +709,7 @@ func TestExternalDraggablePathReentryCloseWindowAndAppNoLeak(t *testing.T) {
 		app := NewApp()
 		defer app.closeApp()
 		var hc *headlessCore
-		fileA := &extSpyFile{
+		fileA := &spyFileHandle{
 			name: "hpw.txt",
 			onPath: func(int32) string {
 				hc.Close()
@@ -736,7 +736,7 @@ func TestExternalDraggablePathReentryCloseWindowAndAppNoLeak(t *testing.T) {
 	t.Run("headless_close_app", func(t *testing.T) {
 		t.Parallel()
 		var hc *headlessCore
-		fileA := &extSpyFile{
+		fileA := &spyFileHandle{
 			name: "hpa.txt",
 			onPath: func(int32) string {
 				hc.app.closeApp()
@@ -788,7 +788,7 @@ func TestExternalDraggableWindowCloseCancelingWaitsForOSDone(t *testing.T) {
 	app.plat = plat
 	defer app.closeApp()
 
-	fileA := &extSpyFile{name: "wait.txt", path: "/tmp/wait.txt"}
+	fileA := &spyFileHandle{name: "wait.txt", path: "/tmp/wait.txt"}
 	endCalls := 0
 	hc1 := newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: Div().ID("src1").
 		Style(NewStyle().Width(100).Height(100).Build()).
@@ -878,7 +878,7 @@ func TestExternalDraggableCrossWindowSingleSessionGuard(t *testing.T) {
 func TestExternalDraggableCloseAppForceCloseWithLateDoneRace(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
-	fileA := &extSpyFile{name: "race.txt", path: "/tmp/race.txt"}
+	fileA := &spyFileHandle{name: "race.txt", path: "/tmp/race.txt"}
 	var endCalls atomic.Int32
 	root := Div().ID("src").
 		Style(NewStyle().Width(100).Height(100).Build()).
@@ -909,7 +909,7 @@ func TestExternalDraggableCloseAppForceCloseWithLateDoneRace(t *testing.T) {
 func TestExternalDraggableDuplicateDoneIdempotent(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
-	fileA := &extSpyFile{name: "dup.txt", path: "/tmp/dup.txt"}
+	fileA := &spyFileHandle{name: "dup.txt", path: "/tmp/dup.txt"}
 	endCalls := 0
 	root := Div().ID("src").
 		Style(NewStyle().Width(100).Height(100).Build()).
@@ -940,7 +940,7 @@ func TestExternalDraggableDisabledSourceClearsStyleWithoutCancelingSession(t *te
 	t.Parallel()
 	plat := &extDragMockPlatform{}
 	disabled := NewState(false)
-	fileA := &extSpyFile{name: "dis.txt", path: "/tmp/dis.txt"}
+	fileA := &spyFileHandle{name: "dis.txt", path: "/tmp/dis.txt"}
 	var endChosen DropOperation
 	root := Func(func(cx *Cx) Element {
 		return Div().ID("src").Disabled(disabled.Get(cx)).
@@ -988,7 +988,7 @@ func TestExternalDraggableUnmountKeepsFilesUntilOSDone(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
 	mounted := NewState(true)
-	fileA := &extSpyFile{name: "unmount.txt", path: "/tmp/unmount.txt"}
+	fileA := &spyFileHandle{name: "unmount.txt", path: "/tmp/unmount.txt"}
 	endCalls := 0
 	root := Func(func(cx *Cx) Element {
 		if !mounted.Get(cx) {
@@ -1297,7 +1297,7 @@ func TestExternalDraggableLateDoneAfterWindowCloseDoesNotWakeClosedWindow(t *tes
 func TestExternalDraggableDoneOnNeedsFramePanicStillClosesFilesAndCallsOnEnd(t *testing.T) {
 	t.Parallel()
 	plat := &extDragMockPlatform{}
-	spyFile := &extSpyFile{name: "done-panic.txt", path: "/tmp/done-panic.txt"}
+	spyFile := &spyFileHandle{name: "done-panic.txt", path: "/tmp/done-panic.txt"}
 	var endCalls int
 	var gotOp DropOperation
 	root := Div().ID("src").
@@ -1345,7 +1345,7 @@ func TestExternalDraggableHeadlessSilentCancelOnDropNoneOrEmptyPackage(t *testin
 	id, _ := hc.win.pipeline.tree.lookupByID("src")
 
 	// 1. allowed == DropNone silently cancels and closes any owned files.
-	spy1 := &extSpyFile{name: "drop-none.txt", path: "/tmp/drop-none.txt"}
+	spy1 := &spyFileHandle{name: "drop-none.txt", path: "/tmp/drop-none.txt"}
 	payload = DataPackage{Files: []FileHandle{spy1}}
 	allowedRet = DropNone
 	raw, allowed, err := hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy))
@@ -1358,7 +1358,7 @@ func TestExternalDraggableHeadlessSilentCancelOnDropNoneOrEmptyPackage(t *testin
 	}
 
 	// 2. Unknown operation bits masked to DropNone also silently cancel and close files.
-	spy2 := &extSpyFile{name: "masked-none.txt", path: "/tmp/masked-none.txt"}
+	spy2 := &spyFileHandle{name: "masked-none.txt", path: "/tmp/masked-none.txt"}
 	payload = DataPackage{Text: "masked", hasText: true, Files: []FileHandle{spy2}}
 	allowedRet = DropOperation(0x80)
 	raw, allowed, err = hc.TriggerExternalDragNode(uint64(id), uint8(DropCopy))
@@ -1376,7 +1376,7 @@ func TestExternalDraggableHeadlessSilentCancelOnDropNoneOrEmptyPackage(t *testin
 	}
 
 	// 4. Malformed non-empty payload still surfaces prepareDataPackage error and closes files.
-	spy3 := &extSpyFile{name: "bad-img.txt", path: "/tmp/bad-img.txt"}
+	spy3 := &spyFileHandle{name: "bad-img.txt", path: "/tmp/bad-img.txt"}
 	payload = DataPackage{
 		Image: image.NewRGBA(image.Rect(0, 0, 0, 0)),
 		Files: []FileHandle{spy3},

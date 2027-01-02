@@ -85,6 +85,20 @@ func (n *selectorKeyNode[K]) selectorCoreNode() *selectorCore { return &n.parent
 
 func (n *selectorKeyNode[K]) depOwner() *App { return n.parent.sel.core.ownerApp }
 
+// canonicalVerifyDep maps chained uncommitted same-key buckets back to the
+// attached head bucket so incremental oracle verification compares logical
+// selector keys rather than transient bucket pointers. Unattached nodes are
+// kept as-is so oracle checks still flag dangling unsubscribed dependencies.
+func (n *selectorKeyNode[K]) canonicalVerifyDep() depNode {
+	if n == nil || n.parent == nil || !n.attached {
+		return n
+	}
+	if head := n.parent.lookupBucketNormalized(n.key, n.special); head != nil {
+		return head
+	}
+	return n
+}
+
 func (n *selectorKeyNode[K]) depValidateOwner(app *App, op string, seen map[depNode]struct{}) {
 	n.parent.sel.core.depValidateOwner(app, op, seen)
 }

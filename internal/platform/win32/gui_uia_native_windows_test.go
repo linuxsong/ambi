@@ -336,8 +336,8 @@ func buildStage1TestTree(phase int) *platform.AXNode {
 
 // TestWin32UIANativeStage1E2E spawns itself with an MTA CUIAutomation8 client
 // to verify the native UIA stage 1 tree, 27 properties, HostRawElementProvider,
-// Overlay RefuseNonClientSupport, trayPanel, AMBI_ACCESSKIT=0 precedence, and
-// real OS delivery of all four StructureChanged event kinds.
+// Overlay RefuseNonClientSupport, trayPanel, and real OS delivery of all four
+// StructureChanged event kinds.
 func TestWin32UIANativeStage1E2E(t *testing.T) {
 	if raw := os.Getenv(win32UIANativeStage1ClientEnv); raw != "" {
 		runWin32UIANativeStage1Client(t, raw)
@@ -346,19 +346,8 @@ func TestWin32UIANativeStage1E2E(t *testing.T) {
 	t.Setenv("AMBI_WIN32_UIA", "1")
 	t.Setenv("AMBI_ACCESSKIT", "")
 
-	// 1. AMBI_ACCESSKIT=0 must override AMBI_WIN32_UIA=1 and return ax == nil.
-	t.Run("AccessKit0OverridesUIA1", func(t *testing.T) {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		t.Setenv("AMBI_ACCESSKIT", "0")
-		pOff, wOff, stopOff := newUIATestWindow(t, platform.WindowOptions{Title: "Disabled", Width: 200, Height: 120}, &recorder{})
-		installSkipDisconnectAllGuard(t, pOff)
-		defer stopOff()
-		if wOff.ax != nil || wOff.PublishesAccessibility() {
-			t.Fatalf("AMBI_ACCESSKIT=0 did not override AMBI_WIN32_UIA=1: ax=%v", wOff.ax)
-		}
-	})
-
+	// Env precedence (including AMBI_ACCESSKIT=0 overriding AMBI_WIN32_UIA=1) is
+	// covered by TestAccessibilityEnvPrecedence in accessibility_windows_test.go.
 	pRaw, err := New()
 	if err != nil {
 		t.Fatal(err)

@@ -63,7 +63,8 @@ var defaultTargets = []specTarget{
 		buildTag: "linux && !android && (amd64 || arm64)",
 		source: `// Core XML read 2026-11-21 from wayland/wayland@736d12ac67c20c60dc406dc49bb06be878501f86
 // and wayland/wayland-protocols@0091197f5c1b1f2c131f1410e99f9c95d50646be.
-// Stage 2 XML read 2026-11-22 from wayland/wayland-protocols@3eab2dccf4bfdd85c16d312a6c8c8fbc2a6e73a8.`,
+// Stage 2 XML read 2026-11-22 from wayland/wayland-protocols@3eab2dccf4bfdd85c16d312a6c8c8fbc2a6e73a8.
+// Color management XML read 2027-01-02 from wayland-protocols 1.49 (staging/color-management/color-management-v1.xml).`,
 	},
 	{
 		pattern:  "protocol/test/*.xml",

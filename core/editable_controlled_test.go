@@ -33,7 +33,7 @@ func TestControlledOneFrame(t *testing.T) {
 				OnSelectionChange: func(*Cx, TextSelection) { panic("unexpected selection") },
 				OnEditEnd:         func(*Cx, EditEndEvent) { panic("unexpected edit end") },
 			}).ID("field")
-		}))
+		}), withVerifyIncremental(true))
 		p := hc.pipeline()
 		ec := mustLayerNode(t, hc, "field").editableCold()
 		check := func(want string) {
@@ -85,7 +85,7 @@ func TestControlledNonInteractive(t *testing.T) {
 	field := func(i int) *EditableTextElement {
 		return EditableText(EditableTextSpec{State: states[i], ReadOnly: i == 0, Controlled: ControlledText{Mode: ControlledTextStrict, Text: "content"}})
 	}
-	hc := newLayerCore(t, Column(field(0), field(1).Disabled(true), field(2).Style(NewStyle().Hidden(true).Build()), WithSemantics(NewSemantics().Secure(true).Build(), field(3))))
+	hc := newLayerCore(t, Column(field(0), field(1).Disabled(true), field(2).Style(NewStyle().Hidden(true).Build()), WithSemantics(NewSemantics().Secure(true).Build(), field(3))), withVerifyIncremental(true))
 	assertFrameOracle(t, hc, "noninteractive")
 	for i, s := range states {
 		if s.text != "content" || s.PeekCanUndo() {
@@ -124,7 +124,7 @@ func checkStrictCallback(t *testing.T, action string) {
 				}
 			},
 		}).ID("field")
-	}))
+	}), withVerifyIncremental(true))
 	id := focusEditableByID(t, hc, "field")
 	ec := hc.liveTree().arena.resolve(id).editableCold()
 	w := hc.win
@@ -281,7 +281,7 @@ func TestControlledStrictClearRejectedSelection(t *testing.T) {
 						}
 					},
 				}).ID("clear-selection")
-			}))
+			}), withVerifyIncremental(true))
 			focusEditableByID(t, hc, "clear-selection")
 			hc.SendText("x")
 			if changes != 1 {
@@ -318,7 +318,7 @@ func TestControlledUnwindBeforePublishPreservesSnapshots(t *testing.T) {
 			control := NewState(ControlledText{Mode: mode, Text: "a"})
 			hc := newLayerCore(t, Func(func(cx *Cx) Element {
 				return EditableText(EditableTextSpec{State: state, Controlled: control.Get(cx)}).ID("field")
-			}))
+			}), withVerifyIncremental(true))
 			id := focusEditableByID(t, hc, "field")
 			ec := hc.liveTree().arena.resolve(id).editableCold()
 			if mode == ControlledTextStrict {
@@ -396,7 +396,7 @@ func checkControlledUnwind(t *testing.T, kind string) {
 			panic("phase one")
 		}
 		return Div()
-	})))
+	})), withVerifyIncremental(true))
 	p := hc.pipeline()
 	oldEntry := p.tree.textFieldHosts[before]
 	if !phase1 {
@@ -456,7 +456,7 @@ func TestControlledUnwindStateSwapRestoresStrictBaseline(t *testing.T) {
 			}
 			return Div()
 		}),
-	))
+	), withVerifyIncremental(true))
 	id := focusEditableByID(t, hc, "field")
 	w := hc.win
 	editedBefore := w.focus.activeEdit.editedSinceFocus
@@ -511,7 +511,7 @@ func TestControlledUnwindStateSwapRestoresExternalEpoch(t *testing.T) {
 			}
 			return Div()
 		}),
-	))
+	), withVerifyIncremental(true))
 	id := focusEditableByID(t, hc, "field")
 	w := hc.win
 	w.sendPreedit("ni", 2)
@@ -562,7 +562,7 @@ func TestControlledSuccessfulStateSwapDropsOldSnapshot(t *testing.T) {
 					current = next
 				}
 				return EditableText(EditableTextSpec{State: current, Controlled: control.Get(cx)}).ID("field")
-			}))
+			}), withVerifyIncremental(true))
 			id := focusEditableByID(t, hc, "field")
 			hc.SendText("x")
 			swapped.Set(true)

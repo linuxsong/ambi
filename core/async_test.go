@@ -23,20 +23,7 @@ func (c *customTestReadCtx) recordRead(depNode) { c.reads++ }
 
 func newAsyncTestHeadless(t *testing.T, root Element, app *App) *headlessCore {
 	t.Helper()
-	cfg := corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                200,
-		Height:               120,
-		Scale:                1,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	}
-	if app != nil {
-		cfg.App = app
-	}
-	hc := newHeadlessCore(cfg)
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(200, 120), withApp(app), withManualClock(false))
 }
 
 type asyncTestAgentHook struct {
@@ -499,7 +486,7 @@ func TestHandleLifecycleMigrationAndZeroAlloc(t *testing.T) {
 		return WithEnvironment(envKey, "env-right", Row(child))
 	})
 
-	hc := newAsyncTestHeadless(t, root, app)
+	hc := newTestCore(t, root, withSize(200, 120), withApp(app), withManualClock(false), withVerifyIncremental(true))
 	if capturedInRO == nil || capturedInRO.Update(func(*Cx) {}) {
 		t.Fatal("Handle captured under VerifyReadOnly must be inert")
 	}
@@ -1065,7 +1052,7 @@ func TestPhaseDisposingFullEntryMatrix(t *testing.T) {
 		)
 	}))
 
-	hc := newAsyncTestHeadless(t, root, app)
+	hc := newTestCore(t, root, withSize(200, 120), withApp(app), withManualClock(false), withVerifyIncremental(true))
 	// Warm up propsSrc and make dirtyComp/dirtySel dirty without running a frame.
 	showDead.Set(false)
 	hc.Frame()

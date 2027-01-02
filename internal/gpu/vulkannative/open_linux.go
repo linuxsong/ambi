@@ -107,8 +107,9 @@ func openWithOptionsWith(
 		return finishErr(webgpu.StageLibrary, extErr)
 	}
 	wsi := wsiInstanceExts{
-		xlib:    extErr == nil && instExts.hasKHRSurface && instExts.hasKHRXlibSurface,
-		wayland: extErr == nil && instExts.hasKHRSurface && instExts.hasKHRWaylandSurface,
+		xlib:                extErr == nil && instExts.hasKHRSurface && instExts.hasKHRXlibSurface,
+		wayland:             extErr == nil && instExts.hasKHRSurface && instExts.hasKHRWaylandSurface,
+		swapchainColorspace: extErr == nil && instExts.hasKHRSurface && (instExts.hasKHRXlibSurface || instExts.hasKHRWaylandSurface) && instExts.hasExtSwapchainColorspace,
 	}
 	if opts.CompatibleSurface != nil {
 		switch opts.CompatibleSurface.Kind {
@@ -214,6 +215,7 @@ func openWithOptionsWith(
 	rep.XlibWSIEnabled = dev.wsiCaps.hasXlibWSI
 	rep.WaylandWSIEnabled = dev.wsiCaps.hasWaylandWSI
 	rep.SwapchainEnabled = dev.wsiCaps.hasSwapchain
+	rep.SwapchainColorspaceEnabled = dev.wsiCaps.hasSwapchainColorspace
 
 	dev.instance = instance
 	dev.instFn = instAPI
@@ -268,9 +270,10 @@ func openFirstPlannedDevice(
 			continue
 		}
 		wsiCaps := deviceWSICaps{
-			hasXlibWSI:    wsi.xlib,
-			hasWaylandWSI: wsi.wayland,
-			hasSwapchain:  enableSwapchain,
+			hasXlibWSI:             wsi.xlib,
+			hasWaylandWSI:          wsi.wayland,
+			hasSwapchain:           enableSwapchain,
+			hasSwapchainColorspace: wsi.any() && wsi.swapchainColorspace,
 		}
 		dev, devErr := newVulkanDevice(0, nil, 0, 0, nil, sel, vkDev, devAPI, devScratch, nil, maxInFlight, wsiCaps)
 		if devErr != nil {

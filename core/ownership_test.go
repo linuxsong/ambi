@@ -71,7 +71,7 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 	//    zero data races, successful peekCopy never observes zeroed value,
 	//    handOff and releaseWith are mutually exclusive (exactly one wins).
 	for range 200 {
-		h := &testFileHandle{name: "race"}
+		h := &spyFileHandle{name: "race"}
 		tok := newInboundOwnership([]FileHandle{h})
 		var (
 			wg        sync.WaitGroup
@@ -102,11 +102,11 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 		if handedOff.Load() == released.Load() {
 			t.Fatalf("expected exactly one winner between handOff (%t) and releaseWith (%t)", handedOff.Load(), released.Load())
 		}
-		if handedOff.Load() && h.closedCnt.Load() != 0 {
-			t.Fatalf("handed-off handle was closed: %d", h.closedCnt.Load())
+		if handedOff.Load() && h.closeCalls.Load() != 0 {
+			t.Fatalf("handed-off handle was closed: %d", h.closeCalls.Load())
 		}
-		if released.Load() && h.closedCnt.Load() != 1 {
-			t.Fatalf("released handle close count = %d, want 1", h.closedCnt.Load())
+		if released.Load() && h.closeCalls.Load() != 1 {
+			t.Fatalf("released handle close count = %d, want 1", h.closeCalls.Load())
 		}
 		// Subsequent operations on terminal token are no-ops.
 		if tok.markQueued() || tok.commitUserOwned() || tok.releaseWith(closeFilesIgnoredErr) || tok.releaseQueuedWith(closeFilesIgnoredErr) {
@@ -121,13 +121,13 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 	}
 
 	// 2. commitUserOwned blocks releaseWith / releaseQueuedWith.
-	hc0 := &testFileHandle{name: "commit"}
+	hc0 := &spyFileHandle{name: "commit"}
 	tokCommit := newInboundOwnership([]FileHandle{hc0})
 	if !tokCommit.commitUserOwned() {
 		t.Fatal("commitUserOwned failed")
 	}
-	if tokCommit.releaseWith(closeFilesIgnoredErr) || hc0.closedCnt.Load() != 0 {
-		t.Fatalf("committed token closed handle: %d", hc0.closedCnt.Load())
+	if tokCommit.releaseWith(closeFilesIgnoredErr) || hc0.closeCalls.Load() != 0 {
+		t.Fatalf("committed token closed handle: %d", hc0.closeCalls.Load())
 	}
 
 	// 3. postWithOwnership 4 paths (+ panic during Close in onDrop).
@@ -135,7 +135,7 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 	{
 		app := NewApp()
 		defer app.closeApp()
-		h := &testFileHandle{name: "pathA"}
+		h := &spyFileHandle{name: "pathA"}
 		tok := newInboundOwnership([]FileHandle{h})
 		var got []FileHandle
 		func() {
@@ -147,12 +147,12 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 			}
 		}()
 		// Caller returned with defer executed; handle MUST remain open until UI drain.
-		if h.closedCnt.Load() != 0 {
-			t.Fatalf("Path A premature close before UI drain: %d", h.closedCnt.Load())
+		if h.closeCalls.Load() != 0 {
+			t.Fatalf("Path A premature close before UI drain: %d", h.closeCalls.Load())
 		}
 		app.drainExternalPosts()
-		if len(got) != 1 || got[0] != h || h.closedCnt.Load() != 0 {
-			t.Fatalf("Path A handOff failed: got=%v closed=%d", got, h.closedCnt.Load())
+		if len(got) != 1 || got[0] != h || h.closeCalls.Load() != 0 {
+			t.Fatalf("Path A handOff failed: got=%v closed=%d", got, h.closeCalls.Load())
 		}
 	}
 
@@ -160,7 +160,7 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 	{
 		app := NewApp()
 		defer app.closeApp()
-		h := &testFileHandle{name: "pathB"}
+		h := &spyFileHandle{name: "pathB"}
 		tok := newInboundOwnership([]FileHandle{h})
 		func() {
 			defer tok.releaseWith(closeFilesIgnoredErr)
@@ -170,19 +170,19 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 				t.Fatal("Path B postWithOwnership failed")
 			}
 		}()
-		if h.closedCnt.Load() != 0 {
-			t.Fatalf("Path B premature close: %d", h.closedCnt.Load())
+		if h.closeCalls.Load() != 0 {
+			t.Fatalf("Path B premature close: %d", h.closeCalls.Load())
 		}
 		app.drainExternalPosts()
-		if h.closedCnt.Load() != 1 {
-			t.Fatalf("Path B close count = %d, want 1", h.closedCnt.Load())
+		if h.closeCalls.Load() != 1 {
+			t.Fatalf("Path B close count = %d, want 1", h.closeCalls.Load())
 		}
 	}
 
 	// Path C: Enqueue succeeds on window, window closes before drain -> onDrop closes ONCE + onDropExtra runs.
 	{
 		hc := newHeadlessCore(corebridge.HeadlessConfig{Root: Div()})
-		h := &testFileHandle{name: "pathC"}
+		h := &spyFileHandle{name: "pathC"}
 		tok := newInboundOwnership([]FileHandle{h})
 		extraRuns := 0
 		func() {
@@ -196,8 +196,8 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 			}
 		}()
 		hc.Close()
-		if h.closedCnt.Load() != 1 || extraRuns != 1 {
-			t.Fatalf("Path C closed=%d extra=%d, want 1/1", h.closedCnt.Load(), extraRuns)
+		if h.closeCalls.Load() != 1 || extraRuns != 1 {
+			t.Fatalf("Path C closed=%d extra=%d, want 1/1", h.closeCalls.Load(), extraRuns)
 		}
 	}
 
@@ -205,7 +205,7 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 	{
 		app := NewApp()
 		app.closeApp()
-		h := &testFileHandle{name: "pathD", panicMsg: "close-boom"}
+		h := &spyFileHandle{name: "pathD", panicOnClose: "close-boom"}
 		tok := newInboundOwnership([]FileHandle{h})
 		extraRuns := 0
 		pv := callRecover(func() {
@@ -216,8 +216,8 @@ func TestInboundOwnershipRaceAndQueuedHandoffFourPaths(t *testing.T) {
 				t.Error("Path D postWithOwnership should fail on closed app")
 			}
 		})
-		if pv != "close-boom" || h.closedCnt.Load() != 1 || extraRuns != 1 {
-			t.Fatalf("Path D panic=%v closed=%d extra=%d", pv, h.closedCnt.Load(), extraRuns)
+		if pv != "close-boom" || h.closeCalls.Load() != 1 || extraRuns != 1 {
+			t.Fatalf("Path D panic=%v closed=%d extra=%d", pv, h.closeCalls.Load(), extraRuns)
 		}
 	}
 
@@ -237,7 +237,7 @@ func TestOwnershipZeroSizedAndDynamicIncomparableHandles(t *testing.T) {
 	if adaptFileHandles(nil) != nil {
 		t.Fatal("adaptFileHandles(nil) != nil")
 	}
-	h1 := &testFileHandle{name: "a"}
+	h1 := &spyFileHandle{name: "a"}
 	adapted := adaptFileHandles([]platform.FileHandle{h1})
 	if len(adapted) != 1 || adapted[0] != h1 {
 		t.Fatalf("adaptFileHandles = %+v", adapted)
@@ -248,7 +248,7 @@ func TestOwnershipZeroSizedAndDynamicIncomparableHandles(t *testing.T) {
 	if dedupFileHandles(nil) != nil {
 		t.Fatal("dedupFileHandles(nil) != nil")
 	}
-	var typedNil *testFileHandle
+	var typedNil *spyFileHandle
 	if dedupFileHandles([]FileHandle{nil, typedNil}) != nil {
 		t.Fatal("dedupFileHandles(all nil) != nil")
 	}
@@ -294,8 +294,8 @@ func TestOwnershipZeroSizedAndDynamicIncomparableHandles(t *testing.T) {
 
 func TestPartitionNilKeepAndPredicatePanicSafety(t *testing.T) {
 	// 1. partitionFileHandles with nil keep retains all unique non-nil handles.
-	h1 := &testFileHandle{name: "a"}
-	h2 := &testFileHandle{name: "b"}
+	h1 := &spyFileHandle{name: "a"}
+	h2 := &spyFileHandle{name: "b"}
 	src1 := newInboundOwnership([]FileHandle{h1, h1, nil, h2})
 	deliv1, pruned1, ok1 := partitionFileHandles(src1, nil)
 	if !ok1 || len(pruned1) != 0 {
@@ -311,8 +311,8 @@ func TestPartitionNilKeepAndPredicatePanicSafety(t *testing.T) {
 	}
 
 	// 2. partitionFileHandles with predicate splits mutually exclusively.
-	h3 := &testFileHandle{name: "keep"}
-	h4 := &testFileHandle{name: "drop"}
+	h3 := &spyFileHandle{name: "keep"}
+	h4 := &spyFileHandle{name: "drop"}
 	deliv2, pruned2, ok2 := partitionFileHandles(newInboundOwnership([]FileHandle{h3, h4}), func(h FileHandle) bool {
 		return h.Name() == "keep"
 	})
@@ -325,8 +325,8 @@ func TestPartitionNilKeepAndPredicatePanicSafety(t *testing.T) {
 	}
 
 	// 3. Predicate panic closes ENTIRE unique set before re-panicking (zero leaks).
-	hp1 := &testFileHandle{name: "p1"}
-	hp2 := &testFileHandle{name: "p2"}
+	hp1 := &spyFileHandle{name: "p1"}
+	hp2 := &spyFileHandle{name: "p2"}
 	pv := callRecover(func() {
 		_, _, _ = partitionFileHandles(newInboundOwnership([]FileHandle{hp1, hp2}), func(h FileHandle) bool {
 			if h == hp2 {
@@ -335,14 +335,14 @@ func TestPartitionNilKeepAndPredicatePanicSafety(t *testing.T) {
 			return true
 		})
 	})
-	if pv != "keep-boom" || hp1.closedCnt.Load() != 1 || hp2.closedCnt.Load() != 1 {
-		t.Fatalf("predicate panic safety failed: pv=%v closed=(%d,%d)", pv, hp1.closedCnt.Load(), hp2.closedCnt.Load())
+	if pv != "keep-boom" || hp1.closeCalls.Load() != 1 || hp2.closeCalls.Load() != 1 {
+		t.Fatalf("predicate panic safety failed: pv=%v closed=(%d,%d)", pv, hp1.closeCalls.Load(), hp2.closeCalls.Load())
 	}
 
 	// 4. partitionDataPackage: accept filtering, accept without DataFormatFiles prunes all files,
 	//    accept with DataFormatFiles & nil keepFile retains all unique files, consumed returns false.
-	pf1 := &testFileHandle{name: "f1"}
-	pf2 := &testFileHandle{name: "f2"}
+	pf1 := &spyFileHandle{name: "f1"}
+	pf2 := &spyFileHandle{name: "f2"}
 	pkgSrc := newInboundOwnership(DataPackage{
 		Text:      "",
 		hasText:   true,

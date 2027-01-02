@@ -43,9 +43,14 @@ func TestReadSourceClosedWindowCrossThreadRaceFree(t *testing.T) {
 			{"Window.SetSizeLimits", func() { w.SetSizeLimits(Size{Width: 60, Height: 60}, Size{Width: 400, Height: 300}) }},
 			{"Window.SetSize", func() { w.SetSize(Size{Width: 200, Height: 150}) }},
 			{"Window.SetWindowState", func() { w.setHeadlessWindowState(WindowStateMaximized) }},
+			{"Window.State", func() { _ = w.State() }},
+			{"Window.SetMaximized", func() { w.SetMaximized(true) }},
+			{"Window.SetFullScreen", func() { w.SetFullScreen(true) }},
+			{"Window.Minimize", func() { w.Minimize() }},
+			{"Window.ToggleMaximize", func() { w.ToggleMaximize() }},
 		}
 
-		// Concurrent Close() (with OnUnmount toggling app.phase and w.closed) vs all 11 off-UI-thread entries.
+		// Concurrent Close() (with OnUnmount toggling app.phase and w.closed) vs all 16 off-UI-thread entries.
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 		for _, tc := range cases {

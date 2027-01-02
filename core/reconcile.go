@@ -433,9 +433,15 @@ func (st *phase1State) flushPendingBoundaryErrors() {
 	}
 	if st.onBoundaryError != nil {
 		for _, entry := range st.pendingBoundaryErrors {
-			if entry.fn != nil {
-				st.onBoundaryError(entry.fn, entry.err)
+			if entry.fn == nil {
+				continue
 			}
+			if st.tree != nil && entry.nodeID.Valid() {
+				if n := st.tree.arena.resolve(entry.nodeID); n == nil || n.flags&flagDead != 0 {
+					continue
+				}
+			}
+			st.onBoundaryError(entry.fn, entry.err)
 		}
 	}
 	clear(st.pendingBoundaryErrors)
@@ -734,7 +740,7 @@ func (t *treeStore) repairGlobalKeysAfterUnwind(st *phase1State, reachable map[N
 			winner := chooseGlobalKeyUnwindWinner(st, group)
 			t.globalKeys[sgk] = winner.id
 			for _, node := range group {
-				t.markRebuildOwnerDirty(node)
+				t.markRebuildOwnerDirty(node.parentPtr)
 			}
 			continue
 		}
@@ -3011,9 +3017,10 @@ func (t *treeStore) boundarySubNeedsRun(st *phase1State, n *RenderNode, b *error
 	oldChildren := slices.Clone(n.children)
 	claimMark := len(st.claimedOrder)
 	mountMark := len(st.pendingMount)
+	errMark := len(st.pendingBoundaryErrors)
 	defer func() {
 		if r := recover(); r != nil {
-			t.rollbackBoundarySubtree(st, n, oldChildren, claimMark, mountMark)
+			t.rollbackBoundarySubtree(st, n, oldChildren, claimMark, mountMark, errMark)
 			if isUncatchablePanic(r) {
 				panic(r)
 			}
@@ -3029,6 +3036,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	oldChildren := slices.Clone(bn.children)
 	claimMark := len(st.claimedOrder)
 	mountMark := len(st.pendingMount)
+	errMark := len(st.pendingBoundaryErrors)
 	rec := sub.beginRecord()
 	committed := false
 	defer func() {
@@ -3037,7 +3045,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 			sub.abortRecord()
 		}
 		if r != nil {
-			t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+			t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark, errMark)
 			if isUncatchablePanic(r) {
 				panic(r)
 			}
@@ -3065,6 +3073,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	claimMark := len(st.claimedOrder)
 	mountMark := len(st.pendingMount)
 	detachMark := len(st.detachedRoots)
+	errMark := len(st.pendingBoundaryErrors)
 	prevCascade := st.cascadeDepth
 	var caught any
 	failed := false
@@ -3098,7 +3107,7 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 			}
 		}
 	}
-	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark)
+	t.rollbackBoundarySubtree(st, bn, oldChildren, claimMark, mountMark, errMark)
 	if b.failed {
 		panic(wrapBoundaryDoubleError(b.err, err))
 	}
@@ -3135,7 +3144,11 @@ func (t *treeStore) callInBoundary(st *phase1State, bn *RenderNode, childCx *Cx,
 	st.cascadeDepth = prevCascade
 }
 
-func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, claimMark, mountMark int) {
+func (t *treeStore) rollbackBoundarySubtree(st *phase1State, bn *RenderNode, oldChildren []*RenderNode, claimMark, mountMark, errMark int) {
+	if errMark < len(st.pendingBoundaryErrors) {
+		clear(st.pendingBoundaryErrors[errMark:])
+		st.pendingBoundaryErrors = st.pendingBoundaryErrors[:errMark]
+	}
 	if mountMark < len(st.pendingMount) {
 		clear(st.pendingMount[mountMark:])
 		st.pendingMount = st.pendingMount[:mountMark]

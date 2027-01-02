@@ -1656,7 +1656,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
-		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadNodeTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		if vp := visualParent(n); vp != nil {

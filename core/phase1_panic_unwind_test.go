@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func countLiveArenaNodes(t *treeStore) int {
@@ -2098,6 +2099,529 @@ func TestPhase1PanicUnwind_SentinelIdentityOracleAndDeferredHosts(t *testing.T) 
 		}
 		if ovUnmounts != 1 || vsRowUnmounts < 1 {
 			t.Fatalf("after recovery unmounts: ov=%d vsRows=%d, want ov=1 and vsRows>=1", ovUnmounts, vsRowUnmounts)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+}
+
+type conflictCompAlpha struct {
+	unmountFn func()
+}
+
+func (c *conflictCompAlpha) Build(*Cx) Element {
+	return Text("alpha-body").ID("alpha-body")
+}
+
+func (c *conflictCompAlpha) OnUnmount() {
+	if c.unmountFn != nil {
+		c.unmountFn()
+	}
+}
+
+type conflictCompBeta struct {
+	unmountFn func()
+}
+
+func (c *conflictCompBeta) Build(*Cx) Element {
+	return Text("beta-body").ID("beta-body")
+}
+
+func (c *conflictCompBeta) OnUnmount() {
+	if c.unmountFn != nil {
+		c.unmountFn()
+	}
+}
+
+// Covers dirtying the declaring parent owner (node.parentPtr) for conflicting
+// concrete Component nodes sharing a GlobalKey so removing the original owner
+// on recovery re-registers the surviving component in both headless Oracle and
+// bare treeStore paths.
+func TestPhase1PanicUnwind_CrossComponentGlobalKeyConflictRebuildsDeclaringParent(t *testing.T) {
+	t.Parallel()
+
+	t.Run("headless_verified_recovery", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		mountAlpha := NewState(false)
+		keepBeta := NewState(true)
+		panicMid := NewState(false)
+		var alphaUnmounts, betaUnmounts int
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !mountAlpha.Get(cx) {
+					return Text("slot-0-empty")
+				}
+				return Mount(func(*InitContext) *conflictCompAlpha {
+					return &conflictCompAlpha{unmountFn: func() { alphaUnmounts++ }}
+				}).GlobalKey(gk).ID("comp-alpha")
+			}),
+			Func(func(cx *Cx) Element {
+				if panicMid.Get(cx) {
+					panic("cross-comp-mid-boom")
+				}
+				return Text("mid-ok")
+			}),
+			Func(func(cx *Cx) Element {
+				if !keepBeta.Get(cx) {
+					return Text("beta-removed")
+				}
+				return Mount(func(*InitContext) *conflictCompBeta {
+					return &conflictCompBeta{unmountFn: func() { betaUnmounts++ }}
+				}).GlobalKey(gk).ID("comp-beta")
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		compBeta := findNodeByID(pipe.tree.rootNode(), "comp-beta")
+		if compBeta == nil {
+			t.Fatalf("comp-beta missing after frame 1")
+		}
+
+		// Frame 2: Func0 attaches conflictCompAlpha with gk, then mid sibling panics
+		// before Func2 runs; both concrete components coexist with the same GlobalKey.
+		mountAlpha.Set(true)
+		panicMid.Set(true)
+		expectPanicString(t, "cross-comp-mid-boom", hc.Frame)
+
+		compAlpha := findNodeByID(pipe.tree.rootNode(), "comp-alpha")
+		if compAlpha == nil {
+			t.Fatalf("comp-alpha missing after frame 2 unwind")
+		}
+		if gotID := pipe.tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != compBeta.id {
+			t.Fatalf("globalKeys[gk] after unwind = %d, want pre-existing compBeta.id %d", gotID, compBeta.id)
+		}
+
+		// Frame 3: Panicker recovers and Func2 legally removes compBeta while Func0's
+		// own State did not change; Func0 must still rebuild to re-register compAlpha.
+		panicMid.Set(false)
+		keepBeta.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after cross-component GlobalKey recovery: %v", err)
+		}
+		recoveredAlpha := findNodeByID(pipe.tree.rootNode(), "comp-alpha")
+		if recoveredAlpha == nil {
+			t.Fatalf("comp-alpha missing after recovery")
+		}
+		if gotID := pipe.tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != recoveredAlpha.id {
+			t.Fatalf("globalKeys[gk] after recovery = %d, want recoveredAlpha.id %d", gotID, recoveredAlpha.id)
+		}
+		if betaUnmounts != 1 || alphaUnmounts != 0 {
+			t.Fatalf("after recovery unmounts: alpha=%d beta=%d, want 0/1", alphaUnmounts, betaUnmounts)
+		}
+		hc.Close()
+		if alphaUnmounts != 1 || pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("after Close: alphaUnmounts=%d liveCount=%d, want 1/0", alphaUnmounts, pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("bare_tree_runRoot_recovery", func(t *testing.T) {
+		t.Parallel()
+		gk := NewGlobalKey()
+		mountAlpha := NewState(false)
+		keepBeta := NewState(true)
+		panicMid := NewState(false)
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				if !mountAlpha.Get(cx) {
+					return Text("slot-0-empty")
+				}
+				return Mount(func(*InitContext) *conflictCompAlpha {
+					return &conflictCompAlpha{}
+				}).GlobalKey(gk).ID("comp-alpha")
+			}),
+			Func(func(cx *Cx) Element {
+				if panicMid.Get(cx) {
+					panic("bare-cross-comp-mid-boom")
+				}
+				return Text("mid-ok")
+			}),
+			Func(func(cx *Cx) Element {
+				if !keepBeta.Get(cx) {
+					return Text("beta-removed")
+				}
+				return Mount(func(*InitContext) *conflictCompBeta {
+					return &conflictCompBeta{}
+				}).GlobalKey(gk).ID("comp-beta")
+			}),
+		)
+
+		tree := newTreeStore(NewApp())
+		tree.runRoot(root, false)
+		compBeta := findNodeByID(tree.rootNode(), "comp-beta")
+		if compBeta == nil {
+			t.Fatalf("comp-beta missing after frame 1")
+		}
+
+		mountAlpha.Set(true)
+		panicMid.Set(true)
+		expectPanicString(t, "bare-cross-comp-mid-boom", func() {
+			tree.runRoot(root, false)
+		})
+		compAlpha := findNodeByID(tree.rootNode(), "comp-alpha")
+		if compAlpha == nil {
+			t.Fatalf("comp-alpha missing after frame 2 unwind")
+		}
+
+		panicMid.Set(false)
+		keepBeta.Set(false)
+		tree.runRoot(root, false)
+		recoveredAlpha := findNodeByID(tree.rootNode(), "comp-alpha")
+		if recoveredAlpha == nil {
+			t.Fatalf("comp-alpha missing after bare tree recovery")
+		}
+		if gotID := tree.globalKeys[scopedGlobalKey{hostID: 0, key: gk}]; gotID != recoveredAlpha.id {
+			t.Fatalf("bare tree globalKeys[gk] after recovery = %d, want recoveredAlpha.id %d", gotID, recoveredAlpha.id)
+		}
+	})
+}
+
+// Covers truncating st.pendingBoundaryErrors when an outer ErrorBoundary rolls
+// back an inner boundary during normal frame completion.
+func TestPhase1PanicUnwind_OuterBoundaryRollbackTruncatesInnerOnError(t *testing.T) {
+	t.Parallel()
+
+	t.Run("body_sibling_failure_truncates_inner_boundary_error", func(t *testing.T) {
+		t.Parallel()
+		var onInner, onOuter int
+
+		root := ErrorBoundary(
+			func(*Cx) Element {
+				return Row(
+					ErrorBoundary(
+						func(*Cx) Element { panic(errors.New("inner-captured-err")) },
+						func(error, func()) Element { return Text("inner-fb") },
+					).OnError(func(error) { onInner++ }),
+					Func(func(*Cx) Element { panic(errors.New("outer-sibling-err")) }),
+				)
+			},
+			func(error, func()) Element { return Text("outer-fb").ID("outer-fb") },
+		).OnError(func(error) { onOuter++ })
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		t.Cleanup(hc.Close)
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after outer rollback: %v", err)
+		}
+		if onInner != 0 || onOuter != 1 {
+			t.Fatalf("OnError counts: inner=%d outer=%d, want 0/1", onInner, onOuter)
+		}
+		if _, err := hc.Inspect("outer-fb"); err != nil {
+			t.Fatalf("expected outer-fb rendered: %v", err)
+		}
+	})
+
+	t.Run("fallback_failure_truncates_nested_boundary_error", func(t *testing.T) {
+		t.Parallel()
+		var onDeep, onMid, onOuter int
+
+		root := ErrorBoundary(
+			func(*Cx) Element {
+				return ErrorBoundary(
+					func(*Cx) Element { panic(errors.New("mid-body-err")) },
+					func(error, func()) Element {
+						return Row(
+							ErrorBoundary(
+								func(*Cx) Element { panic(errors.New("deep-fb-err")) },
+								func(error, func()) Element { return Text("deep-fb") },
+							).OnError(func(error) { onDeep++ }),
+							Func(func(*Cx) Element { panic(errors.New("mid-fb-boom")) }),
+						)
+					},
+				).OnError(func(error) { onMid++ })
+			},
+			func(error, func()) Element { return Text("outer-fb-2").ID("outer-fb-2") },
+		).OnError(func(error) { onOuter++ })
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		t.Cleanup(hc.Close)
+
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after nested fallback rollback: %v", err)
+		}
+		if onDeep != 0 || onMid != 0 || onOuter != 1 {
+			t.Fatalf("OnError counts: deep=%d mid=%d outer=%d, want 0/0/1", onDeep, onMid, onOuter)
+		}
+	})
+}
+
+// Covers preserving the real ErrorBoundary nodeID across VirtualScroll Step 1 -> Step 2
+// so an outer boundary recovering in Step 2 suppresses the dead inner boundary's OnError.
+func TestPhase1PanicUnwind_VirtualScrollStep2OuterBoundarySuppressesDeadInnerOnError(t *testing.T) {
+	t.Parallel()
+
+	var onInner, onOuter int
+
+	root := VirtualScroll(VirtualScrollSpec{
+		Axis:       ScrollAxisVertical,
+		ItemCount:  1,
+		ItemExtent: 40,
+		BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+			return ErrorBoundary(
+				func(*Cx) Element {
+					return ErrorBoundary(
+						func(*Cx) Element { panic(errors.New("vs-step1-inner-err")) },
+						func(error, func()) Element {
+							// Trigger a Step 2 style panic on the inner fallback so the outer
+							// boundary recovers and unmounts the inner boundary before drain.
+							return Div().Style(NewStyle().Width(80).Height(24).Build()).Paint(PaintBindings{
+								Background: NewComputed(func(ReadContext) Color {
+									panic(errors.New("vs-step2-style-err"))
+								}),
+							})
+						},
+					).OnError(func(error) { onInner++ })
+				},
+				func(error, func()) Element {
+					return Text("vs-outer-fb").ID("vs-outer-fb")
+				},
+			).OnError(func(error) { onOuter++ })
+		},
+	}).Style(NewStyle().Width(200).Height(80).Build())
+
+	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		Width:                220,
+		Height:               100,
+		VerifyIncremental:    true,
+		VerifyIncrementalSet: true,
+		Root:                 root,
+	})
+	t.Cleanup(hc.Close)
+
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatalf("VerifyIncremental after VirtualScroll Step 2 outer recovery: %v", err)
+	}
+	if onInner != 0 || onOuter != 1 {
+		t.Fatalf("VirtualScroll nested OnError counts: inner=%d outer=%d, want 0/1", onInner, onOuter)
+	}
+	if _, err := hc.Inspect("vs-outer-fb"); err != nil {
+		t.Fatalf("expected vs-outer-fb rendered: %v", err)
+	}
+}
+
+// Covers preserving committed TextFieldState hosts and subscriptions when a live
+// EditableText swaps S1 -> S2 and a pre-PONR Paint fallback failure or
+// VirtualScroll uncatchable panic unwinds the frame.
+func TestPhase1PanicUnwind_LiveEditableSwapPreservedAcrossPrePONRFaults(t *testing.T) {
+	t.Parallel()
+
+	t.Run("paint_fallback_failure_preserves_committed_editable_state", func(t *testing.T) {
+		t.Parallel()
+		s1 := NewTextFieldState("first")
+		s2 := NewTextFieldState("second")
+		swapped := NewState(false)
+		resetEpoch := NewState(0)
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				st := s1
+				if swapped.Get(cx) {
+					st = s2
+				}
+				return EditableText(EditableTextSpec{State: st}).ID("swap-ed")
+			}),
+			Func(func(cx *Cx) Element {
+				return ErrorBoundary(
+					func(*Cx) Element {
+						return Div().Style(NewStyle().Width(40).Height(20).Build()).ID("paint-fault-body")
+					},
+					func(error, func()) Element {
+						return Text("paint-fault-fb").ID("paint-fault-fb")
+					},
+				).ResetKey(resetEpoch.Get(cx))
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		edNode := findNodeByID(pipe.tree.rootNode(), "swap-ed")
+		if edNode == nil || edNode.cold == nil || edNode.cold.editable == nil {
+			t.Fatalf("swap-ed missing after frame 1")
+		}
+		origEntry := pipe.tree.textFieldHosts[s1]
+		if origEntry.nodeID != edNode.id || edNode.cold.editable.committedState != s1 {
+			t.Fatalf("frame 1 editable host mismatch: entry=%+v committed=%p", origEntry, edNode.cold.editable.committedState)
+		}
+
+		// Frame 2: swap live EditableText to s2 in Phase 1, then fail both body and fallback
+		// during Paint so runFallbackInPaintTx defer runs before PONR.
+		pipe.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
+			if n.cold != nil && (n.cold.explicitID == "paint-fault-body" || n.cold.explicitID == "paint-fault-fb") {
+				panic("paint-fallback-boom")
+			}
+		}
+		swapped.Set(true)
+		_ = expectErrorBoundaryPanic(t, hc.Frame)
+
+		// Pre-PONR unwind must preserve committed s1 mapping, committedState, and subscriptions.
+		if got := pipe.tree.textFieldHosts[s1]; got != origEntry {
+			t.Fatalf("paint fallback unwind mutated textFieldHosts[s1]: got=%+v want=%+v", got, origEntry)
+		}
+		if edNode.cold.editable.committedState != s1 {
+			t.Fatalf("paint fallback unwind cleared committedState: got=%p want=%p", edNode.cold.editable.committedState, s1)
+		}
+		if s1.textDep.src.subs.len() != 1 || s1.selDep.src.subs.len() != 1 {
+			t.Fatalf("s1 subscriptions lost on paint fallback unwind: text=%d sel=%d",
+				s1.textDep.src.subs.len(), s1.selDep.src.subs.len())
+		}
+		if s2.textDep.src.subs.len() != 0 || s2.selDep.src.subs.len() != 0 {
+			t.Fatalf("s2 subscribed prematurely before PONR: text=%d sel=%d",
+				s2.textDep.src.subs.len(), s2.selDep.src.subs.len())
+		}
+
+		// Frame 3: clear fault hook and reset boundary so recovery commits cleanly to s2.
+		pipe.tree.beforePaintNode = nil
+		resetEpoch.Set(1)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after paint fallback recovery: %v", err)
+		}
+		if _, hasS1 := pipe.tree.textFieldHosts[s1]; hasS1 {
+			t.Fatalf("s1 still present in textFieldHosts after recovery")
+		}
+		if pipe.tree.textFieldHosts[s2].nodeID != edNode.id || edNode.cold.editable.committedState != s2 {
+			t.Fatalf("recovery did not commit s2 host: entry=%+v committed=%p",
+				pipe.tree.textFieldHosts[s2], edNode.cold.editable.committedState)
+		}
+		if s1.textDep.src.subs.len() != 0 || s1.selDep.src.subs.len() != 0 ||
+			s2.textDep.src.subs.len() != 1 || s2.selDep.src.subs.len() != 1 {
+			t.Fatalf("unexpected subscriptions after recovery: s1=(%d,%d) s2=(%d,%d)",
+				s1.textDep.src.subs.len(), s1.selDep.src.subs.len(),
+				s2.textDep.src.subs.len(), s2.selDep.src.subs.len())
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("virtual_scroll_uncatchable_panic_preserves_committed_editable_state", func(t *testing.T) {
+		t.Parallel()
+		s1 := NewTextFieldState("vs-first")
+		s2 := NewTextFieldState("vs-second")
+		swapped := NewState(false)
+		vsVersion := NewState(uint64(1))
+		tripUncatchable := false
+
+		root := Row(
+			Func(func(cx *Cx) Element {
+				st := s1
+				if swapped.Get(cx) {
+					st = s2
+				}
+				return EditableText(EditableTextSpec{State: st}).ID("vs-swap-ed")
+			}),
+			Func(func(cx *Cx) Element {
+				ver := vsVersion.Get(cx)
+				return VirtualScroll(VirtualScrollSpec{
+					Axis:        ScrollAxisVertical,
+					ItemCount:   1,
+					ItemExtent:  24,
+					DataVersion: ver,
+					BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+						if tripUncatchable {
+							// Writing an app-bound State during Build triggers an uncatchable lifecyclePhaseError.
+							vsVersion.Set(99)
+						}
+						return Text("vs-item")
+					},
+				}).Style(NewStyle().Width(100).Height(60).Build())
+			}),
+		)
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                240,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		edNode := findNodeByID(pipe.tree.rootNode(), "vs-swap-ed")
+		if edNode == nil || edNode.cold == nil || edNode.cold.editable == nil {
+			t.Fatalf("vs-swap-ed missing after frame 1")
+		}
+		origEntry := pipe.tree.textFieldHosts[s1]
+		if origEntry.nodeID != edNode.id || edNode.cold.editable.committedState != s1 {
+			t.Fatalf("frame 1 editable host mismatch: entry=%+v committed=%p", origEntry, edNode.cold.editable.committedState)
+		}
+
+		// Frame 2: swap live EditableText to s2 in Phase 1, then trigger an uncatchable
+		// panic inside VirtualScroll Step 1 (hits finalizeContainerEscapeRecovery uncatchable path).
+		tripUncatchable = true
+		swapped.Set(true)
+		vsVersion.Set(2)
+		caught := expectErrorBoundaryPanic(t, hc.Frame)
+		if !isUncatchablePanic(caught) {
+			t.Fatalf("expected uncatchable panic, got %T (%v)", caught, caught)
+		}
+
+		if got := pipe.tree.textFieldHosts[s1]; got != origEntry {
+			t.Fatalf("virtual scroll uncatchable unwind mutated textFieldHosts[s1]: got=%+v want=%+v", got, origEntry)
+		}
+		if edNode.cold.editable.committedState != s1 {
+			t.Fatalf("virtual scroll uncatchable unwind cleared committedState: got=%p want=%p",
+				edNode.cold.editable.committedState, s1)
+		}
+		if s1.textDep.src.subs.len() != 1 || s1.selDep.src.subs.len() != 1 {
+			t.Fatalf("s1 subscriptions lost on virtual scroll unwind: text=%d sel=%d",
+				s1.textDep.src.subs.len(), s1.selDep.src.subs.len())
+		}
+		if s2.textDep.src.subs.len() != 0 || s2.selDep.src.subs.len() != 0 {
+			t.Fatalf("s2 subscribed prematurely before PONR: text=%d sel=%d",
+				s2.textDep.src.subs.len(), s2.selDep.src.subs.len())
+		}
+
+		// Frame 3: disarm fault and recover cleanly to s2.
+		tripUncatchable = false
+		vsVersion.Set(3)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after virtual scroll uncatchable recovery: %v", err)
+		}
+		if _, hasS1 := pipe.tree.textFieldHosts[s1]; hasS1 {
+			t.Fatalf("s1 still present in textFieldHosts after recovery")
+		}
+		if pipe.tree.textFieldHosts[s2].nodeID != edNode.id || edNode.cold.editable.committedState != s2 {
+			t.Fatalf("recovery did not commit s2 host: entry=%+v committed=%p",
+				pipe.tree.textFieldHosts[s2], edNode.cold.editable.committedState)
+		}
+		if s1.textDep.src.subs.len() != 0 || s1.selDep.src.subs.len() != 0 ||
+			s2.textDep.src.subs.len() != 1 || s2.selDep.src.subs.len() != 1 {
+			t.Fatalf("unexpected subscriptions after recovery: s1=(%d,%d) s2=(%d,%d)",
+				s1.textDep.src.subs.len(), s1.selDep.src.subs.len(),
+				s2.textDep.src.subs.len(), s2.selDep.src.subs.len())
 		}
 		hc.Close()
 		if pipe.tree.arena.liveCount != 0 {

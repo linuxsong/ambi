@@ -704,18 +704,11 @@ func (p *framePipeline) reportLBScopeLimitDiagnostic(scope lbScopeSpec) {
 	}
 }
 
-func isNestedFailedFallbackBoundary(n *RenderNode, scope lbScopeSpec) bool {
-	return scope.kind == lbScopeFallback && n != scope.root && isFailedErrorBoundary(n)
-}
-
 func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, tx *presentRestartState) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
 	if n.isLayerBoundaryHost() {
-		return
-	}
-	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
 	if n.flags&(flagStyleHidden|flagCollapsed) != 0 {
@@ -748,10 +741,6 @@ func (p *framePipeline) projectBlockedLBStateInScope(scope lbScopeSpec, tx *pres
 	switch scope.kind {
 	case lbScopeOverlay:
 		for _, ch := range overlayContentChildren(scope.root) {
-			p.projectBlockedLBNode(ch, scope, tx)
-		}
-	case lbScopeFallback:
-		for _, ch := range scope.root.children {
 			p.projectBlockedLBNode(ch, scope, tx)
 		}
 	default:
@@ -849,7 +838,7 @@ func (p *framePipeline) lbActiveBlock(n *RenderNode, lb *layoutBuilderCold, cons
 	return lbBlockedRecord{}
 }
 
-func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, tx *presentRestartState) (builtOK, recoveredRetry, needMainRestart bool, fatalErr error) {
+func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, tx *presentRestartState) (builtOK, recoveredRetry, needMainRestart bool) {
 	lbNode := item.node
 	lb := lbNode.layoutBuilderCold()
 	t := p.tree
@@ -869,12 +858,12 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	localSt.cascadeDepth = p.frameRecoveryRounds
 	defer func() {
 		if r := recover(); r != nil {
-			if scope.kind != lbScopeVirtualRow || !isUncatchablePanic(r) || scope.failure == nil {
+			if scope.kind != lbScopeVirtualRow || !isUncatchablePanic(r) {
 				panic(r)
 			}
 			extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
 			*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: r, extraPurged: extraPurged}
-			builtOK, recoveredRetry, needMainRestart, fatalErr = false, false, true, nil
+			builtOK, recoveredRetry, needMainRestart = false, false, true
 		}
 	}()
 	if p.shouldTrackPhase() {
@@ -927,8 +916,8 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 			panic(caught)
 		}
 		extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
-		recRetry, restart, fErr := p.routeLBFailure(lbNode, recoveredToError(caught), scope, tx, extraPurged)
-		return false, recRetry, restart, fErr
+		recRetry, restart := p.routeLBFailure(lbNode, recoveredToError(caught), scope, tx, extraPurged)
+		return false, recRetry, restart
 	}
 
 	childStyleCtx := lb.childStyleCtx
@@ -942,8 +931,8 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	pendingInner, styleErr := p.resolveLBChildrenStylePreCommit(lbNode, childStyleCtx, inhMask)
 	if styleErr != nil {
 		extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
-		recRetry, restart, fErr := p.routeLBFailure(lbNode, styleErr, scope, tx, extraPurged)
-		return false, recRetry, restart, fErr
+		recRetry, restart := p.routeLBFailure(lbNode, styleErr, scope, tx, extraPurged)
+		return false, recRetry, restart
 	}
 	sub.commitRecord()
 	subCommitted = true
@@ -969,15 +958,15 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	lbNode.dirty &^= dirtyPostLayout | dirtyReconcile | subDirtyReconcile
 	if len(pendingInner) > 0 {
 		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, tx, pendingInner); postErr != nil {
-			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
-			return false, recRetry, restart, fErr
+			recRetry, restart := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
+			return false, recRetry, restart
 		}
 	}
 	clearSubDirtyStyleUpward(lbNode)
-	return true, false, false, nil
+	return true, false, false
 }
 
-func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx *presentRestartState) (mutatedLayout, recoveredRetry, needMainRestart bool, fatalErr error) {
+func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx *presentRestartState) (mutatedLayout, recoveredRetry, needMainRestart bool) {
 	lbNode := item.node
 	lb := lbNode.layoutBuilderCold()
 	t := p.tree
@@ -997,12 +986,12 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 	localSt.cascadeDepth = p.frameRecoveryRounds
 	defer func() {
 		if r := recover(); r != nil {
-			if scope.kind != lbScopeVirtualRow || !isUncatchablePanic(r) || scope.failure == nil {
+			if scope.kind != lbScopeVirtualRow || !isUncatchablePanic(r) {
 				panic(r)
 			}
 			extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
 			*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: r, extraPurged: extraPurged}
-			mutatedLayout, recoveredRetry, needMainRestart, fatalErr = false, false, true, nil
+			mutatedLayout, recoveredRetry, needMainRestart = false, false, true
 		}
 	}()
 	if p.shouldTrackPhase() {
@@ -1042,8 +1031,8 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 			panic(caught)
 		}
 		extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
-		recRetry, restart, fErr := p.routeLBFailure(lbNode, recoveredToError(caught), scope, tx, extraPurged)
-		return false, recRetry, restart, fErr
+		recRetry, restart := p.routeLBFailure(lbNode, recoveredToError(caught), scope, tx, extraPurged)
+		return false, recRetry, restart
 	}
 
 	childStyleCtx := lb.childStyleCtx
@@ -1053,8 +1042,8 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 	pendingInner, styleErr := p.resolveLBChildrenStylePreCommit(lbNode, childStyleCtx, 0)
 	if styleErr != nil {
 		extraPurged := p.rollbackLayoutBuilderBuild(localSt, lbNode, oldChildren, scope, tx)
-		recRetry, restart, fErr := p.routeLBFailure(lbNode, styleErr, scope, tx, extraPurged)
-		return false, recRetry, restart, fErr
+		recRetry, restart := p.routeLBFailure(lbNode, styleErr, scope, tx, extraPurged)
+		return false, recRetry, restart
 	}
 
 	var extraPurged *purgedFaultMeta
@@ -1075,12 +1064,12 @@ func (p *framePipeline) buildPath2ScopeLB(item lbWaveItem, scope lbScopeSpec, tx
 	lbNode.dirty &^= dirtyReconcile | subDirtyReconcile
 	if len(pendingInner) > 0 {
 		if postErr := p.resolveLBChildrenPostCommitRecovery(lbNode, childStyleCtx, baseTheme, baseDir, tx, pendingInner); postErr != nil {
-			recRetry, restart, fErr := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
-			return false, recRetry, restart, fErr
+			recRetry, restart := p.routeLBFailure(lbNode, postErr, scope, tx, extraPurged)
+			return false, recRetry, restart
 		}
 	}
 	clearSubDirtyStyleUpward(lbNode)
-	return item.allowPath1 || slices.ContainsFunc(lbNode.children, rowSubtreeHasLB), false, false, nil
+	return item.allowPath1 || slices.ContainsFunc(lbNode.children, rowSubtreeHasLB), false, false
 }
 
 func (p *framePipeline) setLBReconcileAnimation(id NodeID, moving bool, delayWakeAt time.Time) {
@@ -1322,69 +1311,6 @@ func (p *framePipeline) runMainLayoutWithBuildersTx(root *RenderNode, width, hei
 	if !res.hasUnsettledLayoutMutation {
 		clearLayoutDirty(root)
 	}
-}
-
-func (p *framePipeline) computeFallbackLayoutWithBuilders(
-	bn *RenderNode,
-	targetRect Rect,
-	scale float32,
-	tx *presentRestartState,
-) (fbLID layout.NodeID, didReset bool, err error) {
-	localTx := false
-	if tx == nil {
-		localTx = true
-		tx = &presentRestartState{
-			width:     targetRect.Width,
-			height:    targetRect.Height,
-			scale:     p.layoutScale,
-			baseTheme: p.tree.app.Theme(),
-			baseDir:   p.tree.effectiveLayoutDir(),
-		}
-	}
-	defer func() {
-		if !localTx {
-			return
-		}
-		if commitErr := p.commitLiveHandles(); err == nil && commitErr != nil {
-			err = commitErr
-		}
-	}()
-	scope := lbScopeSpec{
-		kind:    lbScopeFallback,
-		scopeID: bn.id,
-		root:    bn,
-	}
-	var fatalErr error
-	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
-		lid := p.syncLayoutTree(bn)
-		if lid == invalidLayoutID {
-			return lbComputeOutcome{fbLID: invalidLayoutID}
-		}
-		pep, compErr := p.computeSubtreeLayoutSafe(lid, targetRect, scale)
-		if pep == nil && compErr == nil {
-			return lbComputeOutcome{fbLID: lid, computedVisible: true}
-		}
-		if pep == nil {
-			fatalErr = wrapBoundaryDoubleError(bn.boundaryCold().err, compErr)
-			return lbComputeOutcome{fbLID: invalidLayoutID, compErr: compErr}
-		}
-		p.resetLayoutTreeForRecovery()
-		p.layoutResetInPaint = true
-		if rErr := p.recoverFallbackLayoutPanic(bn, pep, tx); rErr != nil {
-			fatalErr = rErr
-			return lbComputeOutcome{didReset: true, fbLID: invalidLayoutID, compErr: rErr}
-		}
-		return lbComputeOutcome{recovered: true, didReset: true}
-	})
-	if res.fatalErr != nil {
-		return invalidLayoutID, res.didReset, res.fatalErr
-	}
-	if fatalErr != nil {
-		return invalidLayoutID, res.didReset, fatalErr
-	}
-	// Builders that stop at the scope limit leave fbLID out of date. The caller restarts
-	// the frame for it exactly as it does after a reset.
-	return res.fbLID, res.didReset || res.hasUnsettledLayoutMutation, nil
 }
 
 func overlaySubtreeHasLB(ovNode *RenderNode) bool {

@@ -372,9 +372,9 @@ func TestLBPostCommitEscapeKeepsReplacedSubtreePurgedMeta(t *testing.T) {
 			if path2 {
 				build = pipe.buildPath2ScopeLB
 			}
-			built, recovered, restart, fatalErr := build(item, scope, tx)
-			if built || !recovered || restart || fatalErr != nil || outerErr == nil {
-				t.Fatalf("build = (%v, %v, %v, %v), outerErr=%v; want recovery at the outer boundary", built, recovered, restart, fatalErr, outerErr)
+			built, recovered, restart := build(item, scope, tx)
+			if built || !recovered || restart || outerErr == nil {
+				t.Fatalf("build = (%v, %v, %v), outerErr=%v; want recovery at the outer boundary", built, recovered, restart, outerErr)
 			}
 			if got := tx.purgedRefHosts[oldRef]; got != hostOverlay.id {
 				t.Fatalf("replaced ref host = %d, want %d", got, hostOverlay.id)
@@ -389,90 +389,40 @@ func TestLBPostCommitEscapeKeepsReplacedSubtreePurgedMeta(t *testing.T) {
 	}
 }
 
-func TestLBPostCommitRecoveryOverlayAndFallback(t *testing.T) {
-	newFailingLB := func(mode *State[int]) Element {
-		return LayoutBuilder(func(*Cx, BoxConstraints) Element {
-			return Func(func(cx *Cx) Element {
-				current := 1
-				if mode != nil {
-					current = mode.Get(cx)
-				}
-				return ErrorBoundary(func(*Cx) Element {
-					bindings := PaintBindings{}
-					if current != 0 {
-						bindings.Style = func(FrameClock, *PaintStyleBuilder) { panic("nested-body-style") }
-					}
-					return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(bindings)
-				}, func(error, func()) Element {
-					bindings := PaintBindings{}
-					if current != 0 {
-						bindings.Style = func(FrameClock, *PaintStyleBuilder) { panic("nested-fallback-style") }
-					}
-					return Div().Style(NewStyle().Width(20).Height(20).Build()).Paint(bindings)
-				})
-			})
-		}).Style(NewStyle().Width(60).Shrink(0).Height(30).Build())
+func TestLBPostCommitRecoveryInOverlay(t *testing.T) {
+	fails := PaintBindings{Style: func(FrameClock, *PaintStyleBuilder) { panic("nested style") }}
+	box := func() Element { return Div().Style(fixedBoxStyle(20, 20, false)).Paint(fails) }
+	anchorRef := NewRef()
+	var outerErr error
+	root := ErrorBoundary(func(*Cx) Element {
+		return Column(
+			Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
+			Overlay(OverlaySpec{
+				AnchorRef: anchorRef,
+				Placement: OverlayBelow,
+				Content: func(*Cx) Element {
+					return plainLB(func(*Cx) Element {
+						return ErrorBoundary(func(*Cx) Element { return box() }, func(error, func()) Element { return box() })
+					})
+				},
+			}),
+		).Style(fixedBoxStyle(100, 60, false))
+	}, func(err error, _ func()) Element {
+		outerErr = err
+		return Div().ID("overlay-outer-fallback")
+	})
+	hc := newLBHeadless(t, root, 100, 60, true)
+	if outerErr == nil {
+		t.Fatal("the failure did not reach the outer boundary")
 	}
-
-	t.Run("overlay", func(t *testing.T) {
-		anchorRef := NewRef()
-		var outerErr error
-		root := ErrorBoundary(func(*Cx) Element {
-			return Column(
-				Div().Ref(anchorRef).Style(NewStyle().Width(40).Height(20).Build()),
-				Overlay(OverlaySpec{
-					AnchorRef: anchorRef,
-					Placement: OverlayBelow,
-					Content:   func(*Cx) Element { return newFailingLB(nil) },
-				}),
-			).Style(NewStyle().Width(100).Height(60).Build())
-		}, func(err error, _ func()) Element {
-			outerErr = err
-			return Div().ID("overlay-outer-fallback")
-		})
-		hc := newLBHeadless(t, root, 100, 60, true)
-		if outerErr == nil {
-			t.Fatal("overlay post-commit failure did not reach outer boundary")
-		}
-		if _, err := hc.Inspect("overlay-outer-fallback"); err != nil {
-			t.Fatalf("missing overlay outer fallback: %v", err)
-		}
-	})
-
-	t.Run("fallback", func(t *testing.T) {
-		mode := NewState(0)
-		root := ErrorBoundary(func(*Cx) Element {
-			return Fail(errors.New("fallback-host-build"))
-		}, func(error, func()) Element {
-			return ErrorBoundary(func(*Cx) Element {
-				return newFailingLB(mode)
-			}, func(error, func()) Element {
-				return Div().ID("fallback-recovered").Style(NewStyle().Width(20).Height(20).Build())
-			})
-		})
-		hc := newLBHeadless(t, root, 100, 60, true)
-		mode.Set(1)
-		pipe := hc.win.pipeline
-		bn := findFirstKind(pipe.tree.rootNode(), kindErrorBoundary)
-		tx := &presentRestartState{
-			width:     100,
-			height:    60,
-			scale:     1,
-			baseTheme: pipe.tree.app.Theme(),
-			baseDir:   pipe.tree.effectiveLayoutDir(),
-		}
-		if _, _, err := pipe.computeFallbackLayoutWithBuilders(bn, Rect{Width: 60, Height: 30}, 1, tx); err != nil {
-			t.Fatalf("fallback recovery failed: %v", err)
-		}
-		if _, err := hc.Inspect("fallback-recovered"); err != nil {
-			t.Fatalf("missing fallback recovery content: %v", err)
-		}
-	})
+	if _, err := hc.Inspect("overlay-outer-fallback"); err != nil {
+		t.Fatalf("missing the outer fallback: %v", err)
+	}
 }
 
 func TestVirtualRowLayoutOutcome(t *testing.T) {
 	rowNode := &RenderNode{id: 42}
-	fatal := errors.New("fatal")
+	layoutErr := errors.New("layout")
 	tests := []struct {
 		name          string
 		res           lbLoopResult
@@ -483,7 +433,7 @@ func TestVirtualRowLayoutOutcome(t *testing.T) {
 	}{
 		{name: "settled", res: lbLoopResult{fbLID: 7, hasUnsettledLayoutMutation: true}, wantLID: 7, wantUnsettled: true},
 		{name: "main restart", res: lbLoopResult{needMainRestart: true}, wantLID: int(invalidLayoutID), wantFailure: true},
-		{name: "fatal", res: lbLoopResult{fatalErr: fatal}, wantLID: int(invalidLayoutID), wantErr: fatal},
+		{name: "layout error", res: lbLoopResult{fbLID: 7, compErr: layoutErr}, wantLID: 7, wantErr: layoutErr},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -536,12 +486,12 @@ func TestLBVirtualRowFailureDoesNotReuseConsumedPurgedMeta(t *testing.T) {
 	}
 	var failure *virtualRowStep2Failure
 	scope := lbScopeSpec{kind: lbScopeVirtualRow, scopeID: vsNode.id, root: rowNode, failure: &failure}
-	recovered, restart, fatalErr := pipe.routeLBFailureVirtualRow(
+	recovered, restart := pipe.routeLBFailureVirtualRow(
 		lbNode, errors.New("row-first-failure"), scope, tx,
 		&purgedFaultMeta{refs: []*Ref{extraRef}},
 	)
-	if recovered || !restart || fatalErr != nil || failure == nil {
-		t.Fatalf("route result = (%v, %v, %v), failure=%+v", recovered, restart, fatalErr, failure)
+	if recovered || !restart || failure == nil {
+		t.Fatalf("route result = (%v, %v), failure=%+v", recovered, restart, failure)
 	}
 	if pipe.frameRecoveryRounds != 1 {
 		t.Fatalf("recovery rounds = %d, want only the first in-row boundary", pipe.frameRecoveryRounds)
@@ -842,39 +792,6 @@ func TestVirtualRowLBLayoutErrorReachesBoundary(t *testing.T) {
 				t.Fatalf("fallback leaf = %+v, err=%v, want width 40", info.Bounds, err)
 			}
 		})
-	}
-}
-
-// A fallback laid out during paint has one round left when its builders reach the scope
-// limit. Its caller must learn that the layout it got is already out of date.
-func TestFallbackLayoutReportsUnsettledBuilders(t *testing.T) {
-	width := NewState[float32](20)
-	hc := newLBHeadless(t, ErrorBoundary(func(*Cx) Element { panic("body") }, func(error, func()) Element {
-		return plainLB(func(*Cx) Element { return lbTestFunc("leaf", func(cx *Cx) float32 { return width.Get(cx) }) })
-	}), 100, 40, false)
-	pipe := hc.win.pipeline
-	boundary := findFirstKind(pipe.tree.rootNode(), kindErrorBoundary)
-	layoutAgain := func(rounds uint8) bool {
-		t.Helper()
-		tx := &presentRestartState{
-			width: 100, height: 40, scale: 1,
-			baseTheme:    pipe.tree.app.Theme(),
-			baseDir:      pipe.tree.effectiveLayoutDir(),
-			lbScopeIters: map[NodeID]uint8{boundary.id: rounds},
-		}
-		fallbackID, needsRestart, err := pipe.computeFallbackLayoutWithBuilders(boundary, Rect{Width: 100, Height: 40}, 1, tx)
-		if err != nil || fallbackID == invalidLayoutID {
-			t.Fatalf("fallback layout = %v, err=%v", fallbackID, err)
-		}
-		return needsRestart
-	}
-	hc.app.Batch(func() { width.Set(30) })
-	if layoutAgain(0) {
-		t.Fatal("a settled fallback asked for another layout")
-	}
-	hc.app.Batch(func() { width.Set(40) })
-	if !layoutAgain(maxLayoutBuilderScopeIters) {
-		t.Fatal("a fallback stopped at the scope limit reported a finished layout")
 	}
 }
 

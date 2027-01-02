@@ -12,7 +12,6 @@ type lbScopeKind uint8
 const (
 	lbScopeMain lbScopeKind = iota
 	lbScopeOverlay
-	lbScopeFallback
 	lbScopeVirtualRow
 )
 
@@ -33,12 +32,10 @@ type lbWaveResult struct {
 	mutatedLayout   bool
 	recoveredRetry  bool
 	needMainRestart bool
-	fatalErr        error
 }
 
 type lbComputeOutcome struct {
 	recovered       bool
-	didReset        bool
 	hitLayoutPanic  bool
 	compErr         error
 	fbLID           layout.NodeID
@@ -50,13 +47,11 @@ type lbComputeOutcome struct {
 }
 
 type lbLoopResult struct {
-	didReset                   bool
 	compErr                    error
 	fbLID                      layout.NodeID
 	anyComputed                bool
 	needMainRestart            bool
 	hasUnsettledLayoutMutation bool
-	fatalErr                   error
 }
 
 func rowSubtreeHasLB(rowNode *RenderNode) bool {
@@ -108,29 +103,11 @@ func rowSubtreeHasPendingLBWork(t *treeStore, rowNode *RenderNode, evaluate bool
 	return walk(rowNode, 0, true)
 }
 
-func countAncestorLayoutBuildersInLayer(n *RenderNode) int {
-	depth := 0
-	for cur := n; cur != nil; cur = cur.parentPtr {
-		if cur.isLayerBoundaryHost() {
-			break
-		}
-		if cur.isLayoutBuilder() {
-			depth++
-		}
-	}
-	return depth
-}
-
 func (p *framePipeline) collectScopeLBWave(scope lbScopeSpec, s *lbPipelineState, tx *presentRestartState) {
 	switch scope.kind {
 	case lbScopeOverlay:
 		for _, ch := range overlayContentChildren(scope.root) {
 			p.collectLBWaveNode(ch, 0, !scope.noLayout || scope.layoutFailed, scope, s, tx)
-		}
-	case lbScopeFallback:
-		baseDepth := countAncestorLayoutBuildersInLayer(scope.root.parentPtr)
-		for _, ch := range scope.root.children {
-			p.collectLBWaveNode(ch, baseDepth, true, scope, s, tx)
 		}
 	default:
 		p.collectLBWaveNode(scope.root, 0, !scope.noLayout || scope.layoutFailed, scope, s, tx)
@@ -143,9 +120,6 @@ func (p *framePipeline) queueLBWaveItem(s *lbPipelineState, item lbWaveItem) {
 
 func (p *framePipeline) collectLBWaveNode(n *RenderNode, depth int, allowPath1 bool, scope lbScopeSpec, s *lbPipelineState, tx *presentRestartState) {
 	if isNilDeadOrLayerBoundaryHost(n) {
-		return
-	}
-	if isNestedFailedFallbackBoundary(n, scope) {
 		return
 	}
 	allowPath1 = lbPath1Allowed(p.tree, n, allowPath1)
@@ -285,21 +259,17 @@ func (p *framePipeline) runLBWaveItem(item lbWaveItem, scope lbScopeSpec, tx *pr
 		return false
 	case lbWorkPath1, lbWorkResize:
 		tx.incLBNodeRound(item.node.id)
-		builtOK, recoveredRetry, needMainRestart, fatalErr := p.buildSingleScopeLB(item, scope, tx)
-		return recordLBStepResult(builtOK, recoveredRetry, needMainRestart, fatalErr, res)
+		builtOK, recoveredRetry, needMainRestart := p.buildSingleScopeLB(item, scope, tx)
+		return recordLBStepResult(builtOK, recoveredRetry, needMainRestart, res)
 	case lbWorkPath2:
-		mutated, recoveredRetry, needMainRestart, fatalErr := p.buildPath2ScopeLB(item, scope, tx)
-		return recordLBStepResult(mutated, recoveredRetry, needMainRestart, fatalErr, res)
+		mutated, recoveredRetry, needMainRestart := p.buildPath2ScopeLB(item, scope, tx)
+		return recordLBStepResult(mutated, recoveredRetry, needMainRestart, res)
 	default:
 		return false
 	}
 }
 
-func recordLBStepResult(mutated, recoveredRetry, needMainRestart bool, fatalErr error, res *lbWaveResult) bool {
-	if fatalErr != nil {
-		res.fatalErr = fatalErr
-		return true
-	}
+func recordLBStepResult(mutated, recoveredRetry, needMainRestart bool, res *lbWaveResult) bool {
 	if needMainRestart {
 		res.needMainRestart = true
 		return true
@@ -330,9 +300,6 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 	}()
 	for {
 		out := computeFn()
-		if out.didReset {
-			res.didReset = true
-		}
 		if out.recovered {
 			continue
 		}
@@ -360,10 +327,6 @@ func (p *framePipeline) runLayoutBuilderScopeLoop(
 			}
 		}
 		waveRes := p.settleLayoutBuildersInScope(scope, tx)
-		if waveRes.fatalErr != nil {
-			res.fatalErr = waveRes.fatalErr
-			return res
-		}
 		if waveRes.needMainRestart {
 			res.needMainRestart = true
 			return res

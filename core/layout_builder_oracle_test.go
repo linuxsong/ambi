@@ -742,32 +742,6 @@ func TestLayoutBuilderOverlayFastPathHiddenRootAndFallback(t *testing.T) {
 		if _, err := hcOv.Inspect("fb-ov-panel"); err != nil {
 			t.Fatalf("Overlay mounted by Fallback LB must survive errOverlayTopologyRestart: %v", err)
 		}
-
-		// 3) Fatal compErr inside computeFallbackLayoutWithBuilders wraps the double error.
-		app := NewApp()
-		t.Cleanup(app.closeApp)
-		tree := newTreeStore(app)
-		pipe := newFramePipeline(tree, nil)
-		fatalRoot := ErrorBoundary(
-			func(*Cx) Element { return Div().ID("f-body").Style(NewStyle().Width(60).Height(40).Build()) },
-			func(error, func()) Element {
-				return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
-					return Div().Style(NewStyle().Width(20).Height(20).Build())
-				}).Style(NewStyle().Width(60).Height(40).Build())
-			},
-		).ID("fatal-eb")
-		pipe.runSyncFrame(fatalRoot, 100, 80, 1)
-		bn := findNodeByID(tree.rootNode(), "fatal-eb")
-		if err := pipe.recoverBoundaryTx(bn, errors.New("orig-err"), app.Theme(), tree.effectiveLayoutDir(), nil, nil); err != nil {
-			t.Fatalf("recoverBoundaryTx: %v", err)
-		}
-		_ = pipe.runStylePhaseScoped(tree.rootNode(), bn, app.Theme(), tree.effectiveLayoutDir(), false, nil)
-		// Exceed layout depth or inject layout error via invalid scale/NaN-free tree error -> test via direct layout err.
-		tree.layout.SetStyle(layout.NodeID(999999), layout.DefaultStyle())
-		_, _, fbErr := pipe.computeFallbackLayoutScoped(bn, Rect{Width: 60, Height: 40}, 1, nil)
-		if fbErr == nil {
-			t.Fatal("expected fatal compErr wrapped as double error")
-		}
 	})
 }
 

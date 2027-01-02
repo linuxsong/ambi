@@ -142,9 +142,6 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 	defer func() {
 		p.layoutScale = prevScale
 	}()
-	if p.tree.layoutBuilderCount > 0 && targetRect.Width > 0 && targetRect.Height > 0 {
-		return p.computeFallbackLayoutWithBuilders(bn, targetRect, scale, tx)
-	}
 	for {
 		fbLID = p.syncLayoutTree(bn)
 		if fbLID == invalidLayoutID || targetRect.Width <= 0 || targetRect.Height <= 0 {
@@ -160,37 +157,31 @@ func (p *framePipeline) computeFallbackLayoutScoped(bn *RenderNode, targetRect R
 		p.resetLayoutTreeForRecovery()
 		p.layoutResetInPaint = true
 		didReset = true
-		if err := p.recoverFallbackLayoutPanic(bn, pep, tx); err != nil {
-			return invalidLayoutID, didReset, err
-		}
-	}
-}
-
-func (p *framePipeline) recoverFallbackLayoutPanic(bn *RenderNode, pep *phaseErrorPanic, tx *presentRestartState) error {
-	curNode := p.tree.arena.resolve(pep.nodeID)
-	curErr := pep.err
-	for {
-		innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
-		if innerBN == nil {
-			return routedErr
-		}
-		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			return p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
-		}
-		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
-			curNode = innerBN.parentPtr
-			curErr = fbErr
-			continue
-		}
-		if ov := enclosingOverlay(bn); ov != nil {
-			if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
-				return styleErr
+		curNode := p.tree.arena.resolve(pep.nodeID)
+		curErr := pep.err
+		for {
+			innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
+			if innerBN == nil {
+				return invalidLayoutID, didReset, routedErr
 			}
-		} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
-			return styleErr
+			if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
+				return invalidLayoutID, didReset, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
+			}
+			p.frameRecoveryRounds++
+			if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
+				curNode = innerBN.parentPtr
+				curErr = fbErr
+				continue
+			}
+			if ov := enclosingOverlay(bn); ov != nil {
+				if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
+					return invalidLayoutID, didReset, styleErr
+				}
+			} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
+				return invalidLayoutID, didReset, styleErr
+			}
+			break
 		}
-		return nil
 	}
 }
 

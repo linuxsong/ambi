@@ -431,7 +431,7 @@ func TestLayoutBuilderHandsOffHandlesWithinFrame(t *testing.T) {
 	t.Run("paint_fallback_with_hidden_main_lb_cold_wave", func(t *testing.T) {
 		// Main tree has a hidden LayoutBuilder (layoutBuilderCount == 1) that never queues a wave,
 		// The wave stays empty when a sibling ErrorBoundary fails in Paint and
-		// enters computeFallbackLayoutWithBuilders.
+		// lays out its fallback.
 		root := Column(
 			LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
 				return Div().Style(NewStyle().Width(10).Height(10).Build())
@@ -621,7 +621,6 @@ func TestFallbackLayoutBuilderSeesHandlesOfItsOverlay(t *testing.T) {
 						ErrorBoundary(func(*Cx) Element {
 							panic("enter-ov-fallback")
 						}, func(_ error, _ func()) Element {
-							// Fallback runs computeFallbackLayoutWithBuilders (scope.ovScratch==nil, seedMainOnly).
 							// LB inside fallback must see enclosing Overlay sibling ownership (ovSibRef).
 							return LayoutBuilder(func(_ *Cx, _ BoxConstraints) Element {
 								return Div().Ref(ovSibRef).ID("enclosing-fb-dup").Style(NewStyle().Width(20).Height(20).Build())

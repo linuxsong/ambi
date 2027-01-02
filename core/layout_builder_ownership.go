@@ -149,35 +149,30 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 	return meta
 }
 
-func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
+func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool) {
 	switch scope.kind {
 	case lbScopeOverlay:
 		return p.routeLBFailureOverlay(lbNode, err, scope, tx, extraPurged)
-	case lbScopeFallback:
-		return p.routeLBFailureFallback(lbNode, err, scope, tx, extraPurged)
 	case lbScopeVirtualRow:
 		return p.routeLBFailureVirtualRow(lbNode, err, scope, tx, extraPurged)
 	default:
 		baseTheme, baseDir := p.lbScopeBaseThemeDir(scope, tx)
 		p.recoverMainBoundary(lbNode.parentPtr, err, baseTheme, baseDir, tx, extraPurged)
-		return true, false, nil
+		return true, false
 	}
 }
 
-func (p *framePipeline) routeLBFailureVirtualRow(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
+func (p *framePipeline) routeLBFailureVirtualRow(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool) {
 	rowNode := scope.root
 	recovered, remaining, escaped := p.recoverInRowBoundaryStep2(tx, rowNode.parentPtr, rowNode, lbNode.parentPtr, err, extraPurged)
 	if recovered {
-		return true, false, nil
+		return true, false
 	}
-	if scope.failure != nil {
-		*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: escaped, extraPurged: remaining}
-		return false, true, nil
-	}
-	return false, false, escaped
+	*scope.failure = &virtualRowStep2Failure{failedNodeID: lbNode.id, caught: escaped, extraPurged: remaining}
+	return false, true
 }
 
-func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
+func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool) {
 	ovNode := scope.root
 	ctx := scope.ovCtx
 	curNode := lbNode.parentPtr
@@ -199,7 +194,7 @@ func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, sco
 			continue
 		}
 		if enclosingOverlay(bn) != ovNode {
-			return false, true, nil
+			return false, true
 		}
 		styleCtx := overlayInheritedCtxWithFallback(ovNode.overlayCold(), ctx.baseTheme, ctx.baseDir)
 		_, needRestart, styleErr := p.runOverlayStylePhase(ovNode, styleCtx, tx, false)
@@ -207,40 +202,8 @@ func (p *framePipeline) routeLBFailureOverlay(lbNode *RenderNode, err error, sco
 			panic(styleErr)
 		}
 		if needRestart {
-			return false, true, nil
+			return false, true
 		}
-		return true, false, nil
-	}
-}
-
-func (p *framePipeline) routeLBFailureFallback(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
-	bn := scope.root
-	curNode := lbNode.parentPtr
-	curErr := err
-	baseTheme, baseDir := p.lbScopeBaseThemeDir(scope, tx)
-	for {
-		innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
-		if innerBN == nil {
-			return false, false, wrapBoundaryDoubleError(bn.boundaryCold().err, routedErr)
-		}
-		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			return false, false, p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
-		}
-		p.frameRecoveryRounds++
-		fbErr := p.recoverBoundaryTx(innerBN, routedErr, baseTheme, baseDir, tx, extraPurged)
-		extraPurged = nil
-		if fbErr != nil {
-			curNode = innerBN.parentPtr
-			curErr = fbErr
-			continue
-		}
-		if ov := enclosingOverlay(bn); ov != nil {
-			if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
-				return false, false, styleErr
-			}
-		} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, baseTheme, baseDir, false, tx); styleErr != nil {
-			return false, false, styleErr
-		}
-		return true, false, nil
+		return true, false
 	}
 }

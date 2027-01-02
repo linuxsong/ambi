@@ -726,9 +726,6 @@ func virtualRowLayoutOutcome(rowNode *RenderNode, res lbLoopResult, failure *vir
 	if res.needMainRestart {
 		return invalidLayoutID, false, &virtualRowStep2Failure{failedNodeID: rowNode.id, caught: errOverlayTopologyRestart}, nil
 	}
-	if res.fatalErr != nil {
-		return invalidLayoutID, false, nil, res.fatalErr
-	}
 	return res.fbLID, res.hasUnsettledLayoutMutation, nil, res.compErr
 }
 

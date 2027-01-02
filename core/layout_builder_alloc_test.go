@@ -3,7 +3,6 @@
 package core
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -64,36 +63,6 @@ func TestLayoutBuilderPureLayoutZeroAlloc(t *testing.T) {
 			if allocs != 0 {
 				t.Fatalf("main pure layout nilTx=%v allocated %v allocs/op", nilTx, allocs)
 			}
-		}
-	})
-
-	t.Run("fallback nil-tx", func(t *testing.T) {
-		root := ErrorBoundary(func(*Cx) Element {
-			return Fail(errors.New("fallback-allocs"))
-		}, func(error, func()) Element {
-			return LayoutBuilder(func(*Cx, BoxConstraints) Element {
-				return Div().Style(NewStyle().Width(50).Height(20).Build())
-			}).Style(NewStyle().Width(60).Height(30).Build())
-		})
-		hc := newLBAllocHeadless(t, root, 100, 60)
-		pipe := hc.win.pipeline
-		bn := findFirstKind(pipe.tree.rootNode(), kindErrorBoundary)
-		if bn == nil {
-			t.Fatal("missing fallback boundary")
-		}
-		target := Rect{Width: 60, Height: 30}
-		if _, _, err := pipe.computeFallbackLayoutWithBuilders(bn, target, 1, nil); err != nil {
-			t.Fatalf("warm fallback layout: %v", err)
-		}
-		allocs := testing.AllocsPerRun(100, func() {
-			beforeGeneration := pipe.tree.layout.Generation()
-			lid, _, err := pipe.computeFallbackLayoutWithBuilders(bn, target, 1, nil)
-			if err != nil || lid == invalidLayoutID || pipe.tree.layout.Generation() == beforeGeneration {
-				t.Fatalf("fallback pure layout did not execute Compute: lid=%d err=%v", lid, err)
-			}
-		})
-		if allocs != 0 {
-			t.Fatalf("fallback pure layout allocated %v allocs/op", allocs)
 		}
 	})
 

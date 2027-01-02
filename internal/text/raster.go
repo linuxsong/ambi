@@ -20,6 +20,8 @@ const maxMask = 4096
 var (
 	_ scene.GlyphRasterizer     = (*FontSystem)(nil)
 	_ scene.GlyphRasterizer     = (*GlyphRasterizer)(nil)
+	_ scene.GlyphSubpixelPhaser = (*FontSystem)(nil)
+	_ scene.GlyphSubpixelPhaser = (*GlyphRasterizer)(nil)
 	_ scene.GlyphToneBucketizer = (*FontSystem)(nil)
 	_ scene.GlyphToneBucketizer = (*GlyphRasterizer)(nil)
 )
@@ -32,6 +34,12 @@ const obliqueSkew = 0.2126
 const (
 	rasterPageShift = 6
 	rasterPageSize  = 1 << rasterPageShift
+
+	// rasterDenseStateLimit bounds the dense slice backing GlyphRasterizer.states
+	// so late-registered SFNT faces after many monotonic web-epoch face IDs never
+	// force O(maxFaceID) dense allocation; face IDs above this limit spill into
+	// the sparse highStates map.
+	rasterDenseStateLimit = 256
 )
 
 // rasterFaceSpec is the immutable descriptor published once when FontSystem.load
@@ -50,8 +58,14 @@ type rasterFaceSpec struct {
 	variable      bool
 	oblique       bool
 	syntheticBold bool
+	webEvicted    bool
 	color         ColorFormat
 }
+
+// evictedWebSpec is the immutable sentinel stored in rasterSpecTable when a
+// cold web glyph epoch is evicted so the epoch and its original spec become
+// GC-eligible while lock-free readers still recognize the retired face in O(1).
+var evictedWebSpec = rasterFaceSpec{webEvicted: true}
 
 func (s *rasterFaceSpec) newFace() *font.Face {
 	face := font.NewFace(s.ft)
@@ -73,7 +87,8 @@ type rasterSpecPage struct {
 // rasterSpecTable is an append-only, lock-free table indexed by Face ID - 1.
 // Writes occur only under FontSystem.mu; lock-free readers read pages atomically.
 type rasterSpecTable struct {
-	pages atomic.Pointer[[]*rasterSpecPage]
+	pages  atomic.Pointer[[]*rasterSpecPage]
+	hasWeb atomic.Bool
 }
 
 func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
@@ -101,7 +116,26 @@ func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
 		t.pages.Store(&next)
 		psPtr = &next
 	}
+	if spec.web != nil {
+		t.hasWeb.Store(true)
+	}
 	(*psPtr)[pageIdx].specs[slot].Store(spec)
+}
+
+func (t *rasterSpecTable) retireWeb(id uint32) {
+	if id == 0 {
+		return
+	}
+	psPtr := t.pages.Load()
+	if psPtr == nil {
+		return
+	}
+	idx := uint64(id - 1)
+	pageIdx := idx >> rasterPageShift
+	if pageIdx >= uint64(len(*psPtr)) {
+		return
+	}
+	(*psPtr)[pageIdx].specs[idx&(rasterPageSize-1)].Store(&evictedWebSpec)
 }
 
 func (t *rasterSpecTable) get(id uint32) *rasterFaceSpec {
@@ -137,7 +171,8 @@ type rasterFaceState struct {
 // descriptors.
 type GlyphRasterizer struct {
 	specs       *rasterSpecTable
-	states      []rasterFaceState // indexed by Face ID - 1
+	states      []rasterFaceState           // dense cache for Face ID in [1, rasterDenseStateLimit]
+	highStates  map[uint32]*rasterFaceState // sparse cache for Face ID > rasterDenseStateLimit
 	ctRefs      *ctRasterRefs
 	ctCleanup   runtime.Cleanup
 	dwRefs      *dwRasterRefs
@@ -148,10 +183,67 @@ type GlyphRasterizer struct {
 	toneBuckets bool
 }
 
+func (r *GlyphRasterizer) stateFor(face uint32) *rasterFaceState {
+	if face <= rasterDenseStateLimit {
+		idx := int(face) - 1
+		if idx >= 0 && idx < len(r.states) {
+			return &r.states[idx]
+		}
+		return nil
+	}
+	return r.highStates[face]
+}
+
+func (r *GlyphRasterizer) ensureState(face uint32) *rasterFaceState {
+	if face <= rasterDenseStateLimit {
+		idx := int(face - 1)
+		if idx >= len(r.states) {
+			r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
+		}
+		return &r.states[idx]
+	}
+	if r.highStates == nil {
+		r.highStates = make(map[uint32]*rasterFaceState)
+	}
+	st := r.highStates[face]
+	if st == nil {
+		st = new(rasterFaceState)
+		r.highStates[face] = st
+	}
+	return st
+}
+
 // NewGlyphRasterizer returns an independent, lock-free GlyphRasterizer backed
 // by fs's published read-only face descriptors.
 func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
 	return &GlyphRasterizer{specs: &fs.rasterSpecs, toneBuckets: fs.directWrite || fs.freeType}
+}
+
+// GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser. Built-in fixed-
+// bitmap caption icons and web glyph epochs (live or evicted) ignore SubX and
+// snap to whole pixels; SFNT faces and vector icons use subpixel phases.
+func (fs *FontSystem) GlyphSubpixelPhases(face uint32) bool {
+	if face == CaptionIconFace || face == gnomeCaptionIconFace {
+		return false
+	}
+	if fs == nil || !fs.rasterSpecs.hasWeb.Load() {
+		return true
+	}
+	spec := fs.rasterSpecs.get(face)
+	return spec == nil || (spec.web == nil && !spec.webEvicted)
+}
+
+// GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser without acquiring
+// FontSystem.mu.
+func (r *GlyphRasterizer) GlyphSubpixelPhases(face uint32) bool {
+	if face == CaptionIconFace || face == gnomeCaptionIconFace {
+		return false
+	}
+	if r == nil || r.specs == nil || !r.specs.hasWeb.Load() {
+		return true
+	}
+	spec := r.specs.get(face)
+	return spec == nil || (spec.web == nil && !spec.webEvicted)
 }
 
 // GlyphToneBuckets implements scene.GlyphToneBucketizer. It returns true only
@@ -176,8 +268,8 @@ func (r *GlyphRasterizer) GlyphToneBuckets(face uint32) bool {
 			return spec.dw != nil || spec.ftSpec != nil
 		}
 	}
-	idx := int(face - 1)
-	return idx >= 0 && idx < len(r.states) && (r.states[idx].dw != nil || r.states[idx].ftSpec != nil)
+	st := r.stateFor(face)
+	return st != nil && (st.dw != nil || st.ftSpec != nil)
 }
 
 // Close releases any native rasterizer resources retained by r and clears its
@@ -206,6 +298,7 @@ func (r *GlyphRasterizer) Close() {
 	r.scratch = nil
 	r.specs = nil
 	r.states = nil
+	r.highStates = nil
 	r.toneBuckets = false
 }
 
@@ -219,12 +312,10 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		return nil, 0, 0, false
 	}
 	spec := r.specs.get(key.Face)
-	idx := int(key.Face - 1)
 	if spec == nil {
 		// Retain already-acquired native descriptors across FontSystem.Close so
 		// an in-flight GlyphRasterizer stays usable until its own Close call.
-		if idx >= 0 && idx < len(r.states) {
-			st := &r.states[idx]
+		if st := r.stateFor(key.Face); st != nil {
 			if st.dw != nil {
 				return r.rasterizeDWState(st, key)
 			}
@@ -237,13 +328,13 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		}
 		return nil, 0, 0, false
 	}
-	if idx >= len(r.states) {
-		r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
-	}
-	st := &r.states[idx]
 	if spec.web != nil {
-		return spec.web.rasterizeMono(key, &st.ink)
+		return spec.web.rasterizeMono(key)
 	}
+	if spec.webEvicted {
+		return nil, 0, 0, false
+	}
+	st := r.ensureState(key.Face)
 	if spec.dw != nil {
 		if st.dw == nil {
 			if !r.retainDW(st, spec) {
@@ -540,8 +631,13 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 	if fs == nil {
 		return 0, 0, 0, 0, false
 	}
-	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
-		return spec.web.inkBounds(key)
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+		if spec.web != nil {
+			return spec.web.inkBounds(key)
+		}
+		if spec.webEvicted {
+			return 0, 0, 0, 0, false
+		}
 	}
 	x0, y0, x1, y1, ok, webEp := fs.glyphInkBoundsLocked(key)
 	if webEp != nil {
@@ -609,12 +705,17 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 	if fs == nil {
 		return nil, 0, 0, false
 	}
-	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
-		return spec.web.rasterizeMono(key, nil)
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+		if spec.web != nil {
+			return spec.web.rasterizeMono(key)
+		}
+		if spec.webEvicted {
+			return nil, 0, 0, false
+		}
 	}
 	mask, offsetX, offsetY, ok, webEp := fs.rasterizeGlyphLocked(key)
 	if webEp != nil {
-		return webEp.rasterizeMono(key, nil)
+		return webEp.rasterizeMono(key)
 	}
 	return mask, offsetX, offsetY, ok
 }

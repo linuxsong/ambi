@@ -49,6 +49,7 @@ func compileGlyph(
 	g *scene.Glyph,
 	raster scene.GlyphRasterizer,
 	bucketizer scene.GlyphToneBucketizer,
+	phaser scene.GlyphSubpixelPhaser,
 	dx, dy float32,
 	scissor intRect,
 	clipHead int32,
@@ -57,10 +58,15 @@ func compileGlyph(
 	if !finite32(g.X) || !finite32(g.Y) || !(clamp01(g.Color.A) > 0) || g.Key.Size != g.Key.Size {
 		return compiledCoverage{}, intRect{}, false, nil
 	}
-	whole, sub := scene.SnapGlyphX(g.X)
 	k := g.Key
 	k.Size = scene.SnapGlyphSize(g.Key.Size)
-	k.SubX = sub
+	var whole float32
+	if phaser != nil && !phaser.GlyphSubpixelPhases(k.Face) {
+		whole = scene.SnapGlyphWholeX(g.X)
+		k.SubX = 0
+	} else {
+		whole, k.SubX = scene.SnapGlyphX(g.X)
+	}
 	if bucketizer != nil && bucketizer.GlyphToneBuckets(k.Face) {
 		k.Tone = glyphTone(g.Color)
 	} else {

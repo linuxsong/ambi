@@ -1239,3 +1239,79 @@ func TestGlyphSizeSnapCacheConvergence(t *testing.T) {
 		}
 	})
 }
+
+type phaserStubRasterizer struct {
+	stubGlyphRasterizer
+	subpixel map[uint32]bool
+}
+
+func (p *phaserStubRasterizer) GlyphSubpixelPhases(face uint32) bool {
+	if allow, ok := p.subpixel[face]; ok {
+		return allow
+	}
+	return true
+}
+
+func TestGlyphSubpixelPhaserWholePixelSnapAndReuse(t *testing.T) {
+	r := New()
+	var seen []scene.GlyphKey
+	raster := &phaserStubRasterizer{
+		subpixel: map[uint32]bool{1: false, 2: true},
+	}
+	raster.fn = func(k scene.GlyphKey) (*image.Alpha, int, int, bool) {
+		seen = append(seen, k)
+		return solidAlpha(2, 2, 255), 0, -2, true
+	}
+
+	xs := []float32{10.0, 10.25, 10.5, 10.75, 10.87}
+	wantX := []int{10, 10, 11, 11, 11}
+	white := color.RGBA{255, 255, 255, 255}
+	black := color.RGBA{0, 0, 0, 255}
+
+	for i, x := range xs {
+		var sc scene.Scene
+		sc.Reset(32, 16, scene.Color{A: 1})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, SubX: 3},
+			X:     x,
+			Y:     8,
+			Color: scene.Color{R: 1, G: 1, B: 1, A: 1},
+		})
+		img, err := r.RenderImage(&sc, raster)
+		if err != nil {
+			t.Fatalf("x=%v RenderImage: %v", x, err)
+		}
+		wx := wantX[i]
+		if got := img.RGBAAt(wx, 6); got != white {
+			t.Fatalf("x=%v pixel (%d,6) = %v, want white", x, wx, got)
+		}
+		if got := img.RGBAAt(wx-1, 6); got != black {
+			t.Fatalf("x=%v pixel (%d,6) = %v, want black (left neighbor)", x, wx-1, got)
+		}
+		if got := img.RGBAAt(wx+2, 6); got != black {
+			t.Fatalf("x=%v pixel (%d,6) = %v, want black (right neighbor)", x, wx+2, got)
+		}
+	}
+
+	if raster.calls != 1 || len(r.glyphs) != 1 {
+		t.Fatalf("fixed-bitmap face calls=%d cached=%d, want 1 and 1 (seen=%+v)", raster.calls, len(r.glyphs), seen)
+	}
+	if seen[0].SubX != 0 {
+		t.Fatalf("fixed-bitmap cached SubX=%d, want 0", seen[0].SubX)
+	}
+
+	// Subpixel-enabled face still splits into distinct SubX entries.
+	var scMixed scene.Scene
+	scMixed.Reset(32, 16, scene.Color{A: 1})
+	scMixed.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 7, Size: 16}, X: 10.25, Y: 8, Color: scene.Color{R: 1, G: 1, B: 1, A: 1}})
+	scMixed.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 7, Size: 16}, X: 10.75, Y: 8, Color: scene.Color{R: 1, G: 1, B: 1, A: 1}})
+	if _, err := r.RenderImage(&scMixed, raster); err != nil {
+		t.Fatalf("mixed RenderImage: %v", err)
+	}
+	if raster.calls != 3 || len(r.glyphs) != 3 {
+		t.Fatalf("mixed calls=%d cached=%d, want 3 and 3 (seen=%+v)", raster.calls, len(r.glyphs), seen)
+	}
+	if seen[1].SubX != 1 || seen[2].SubX != 3 {
+		t.Fatalf("subpixel face phases = (%d,%d), want (1,3)", seen[1].SubX, seen[2].SubX)
+	}
+}

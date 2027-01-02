@@ -344,7 +344,7 @@ func TestGlyphLinearToneSuppressionAndEviction(t *testing.T) {
 		// Direct evictGlyphsMode call keeps active Tone=0 linear glyphs and
 		// emits uv[3]==0 for every atlas-copy redraw instance.
 		c.cache.frame++
-		if err := c.evictGlyphsMode(&sc, r, webgpu.SurfaceColorSpaceExtendedLinearSRGB); err != nil {
+		if err := c.evictGlyphsMode(&sc, r, nil, webgpu.SurfaceColorSpaceExtendedLinearSRGB); err != nil {
 			t.Fatalf("direct evictGlyphsMode: %v", err)
 		}
 		if len(c.glyphData) == 0 {
@@ -394,7 +394,7 @@ func TestGlyphLinearToneSuppressionAndEviction(t *testing.T) {
 					}
 				}
 				c.cache.frame++
-				if err := c.evictGlyphsMode(&sc, r, tc.space); err != nil {
+				if err := c.evictGlyphsMode(&sc, r, nil, tc.space); err != nil {
 					t.Fatalf("evictGlyphsMode: %v", err)
 				}
 				if _, ok := c.atlas.entries[k3]; !ok {

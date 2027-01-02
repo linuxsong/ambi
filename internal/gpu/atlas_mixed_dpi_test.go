@@ -421,7 +421,7 @@ func TestGlyphAtlasEvictionSkipsEmptyRedraw(t *testing.T) {
 		oldTex, oldView, oldGen := c.atlas.texture, c.atlas.view, c.atlas.gen
 		callsBefore := len(d.Calls)
 		c.cache.frame++
-		if err := c.evictGlyphsMode(&sc, nil, webgpu.SurfaceColorSpaceSRGB); err != nil {
+		if err := c.evictGlyphsMode(&sc, nil, nil, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatalf("evictGlyphsMode: %v", err)
 		}
 		if len(c.glyphData) != 0 {
@@ -476,7 +476,7 @@ func TestGlyphAtlasEvictionSkipsEmptyRedraw(t *testing.T) {
 
 		callsBefore := len(d.Calls)
 		c.cache.frame++
-		if err := c.evictGlyphsMode(&sc, nil, webgpu.SurfaceColorSpaceSRGB); err != nil {
+		if err := c.evictGlyphsMode(&sc, nil, nil, webgpu.SurfaceColorSpaceSRGB); err != nil {
 			t.Fatalf("evictGlyphsMode: %v", err)
 		}
 		draws := 0

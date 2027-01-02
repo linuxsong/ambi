@@ -825,7 +825,7 @@ func TestWorkingSpaceColorConversionAndGlyphTone(t *testing.T) {
 	p3Red := colorForWorkingSpace(red, webgpu.SurfaceColorSpaceDisplayP3)
 	g := scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 65, Size: 16}, X: 10, Y: 20, Color: red}
 	tb := &toneRecordingRaster{}
-	k, _ := glyphKey(&g, tb, webgpu.SurfaceColorSpaceDisplayP3)
+	k, _ := glyphKey(&g, tb, nil, webgpu.SurfaceColorSpaceDisplayP3)
 	wantTone := glyphTone(red)
 	// Confirm tone is derived from raw sRGB color (bucket 0: lum=0.2126 < 0.25)
 	// while emitted P3 color changes luminance above 0.25 or differs visibly.

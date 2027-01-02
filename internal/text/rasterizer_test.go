@@ -15,6 +15,7 @@ import (
 	"golang.org/x/image/font/gofont/goregular"
 
 	"github.com/linuxsong/ambi/internal/scene"
+	"github.com/linuxsong/ambi/internal/webglyph"
 )
 
 type glyphBaseline struct {
@@ -523,5 +524,245 @@ func TestRasterSpecTableCrossPageAndConcurrent(t *testing.T) {
 		if sp := concurrentTable.get(id); sp == nil || sp.upem != float64(id) {
 			t.Fatalf("after concurrent publish get(%d) = %+v", id, sp)
 		}
+	}
+}
+
+func TestGlyphSubpixelPhasesMatrix(t *testing.T) {
+	var nilFS *FontSystem
+	var nilGR *GlyphRasterizer
+	for _, face := range []uint32{CaptionIconFace, gnomeCaptionIconFace} {
+		if nilFS.GlyphSubpixelPhases(face) || nilGR.GlyphSubpixelPhases(face) {
+			t.Fatalf("nil receiver must report false for fixed caption icon face %#x", face)
+		}
+	}
+	if !nilFS.GlyphSubpixelPhases(IconFace) || !nilGR.GlyphSubpixelPhases(IconFace) || !nilFS.GlyphSubpixelPhases(1) || !nilGR.GlyphSubpixelPhases(1) {
+		t.Fatal("nil receiver must report true for non-caption faces")
+	}
+
+	fs, err := NewFontSystem(Options{})
+	if err != nil {
+		t.Fatalf("NewFontSystem: %v", err)
+	}
+	gr := fs.NewGlyphRasterizer()
+	defer gr.Close()
+
+	// Before any web glyph epoch is published, hasWeb fast path returns true for
+	// SFNT/IconFace/unknown and false for fixed-bitmap caption icons.
+	if fs.rasterSpecs.hasWeb.Load() {
+		t.Fatal("hasWeb must start false")
+	}
+	// Register Go Regular explicitly so this test does not depend on bundled
+	// Go fonts (which are omitted under -tags ambi_web_no_gofont).
+	fams, err := fs.RegisterFont(goregular.TTF)
+	if err != nil || len(fams) == 0 {
+		t.Fatalf("RegisterFont(goregular): fams=%v err=%v", fams, err)
+	}
+	sfntFace := fs.Layout("A", Style{Size: 16, Family: FormatFamilies(fams...)}, LayoutOptions{}).Lines[0].Glyphs[0].Face
+	checkAll := func(label string, face uint32, want bool) {
+		t.Helper()
+		if got := fs.GlyphSubpixelPhases(face); got != want {
+			t.Errorf("%s: FontSystem.GlyphSubpixelPhases(%d) = %v, want %v", label, face, got, want)
+		}
+		if got := gr.GlyphSubpixelPhases(face); got != want {
+			t.Errorf("%s: GlyphRasterizer.GlyphSubpixelPhases(%d) = %v, want %v", label, face, got, want)
+		}
+	}
+	checkAll("pre_web_sfnt", sfntFace, true)
+	checkAll("pre_web_icon", IconFace, true)
+	checkAll("pre_web_caption", CaptionIconFace, false)
+	checkAll("pre_web_gnome_caption", gnomeCaptionIconFace, false)
+	checkAll("pre_web_zero", 0, true)
+	checkAll("pre_web_unknown", 999999, true)
+
+	prov := &fakeWebGlyphProvider{
+		fn: func(req webglyph.Request) webglyph.Result {
+			if req.ColorMode == webglyph.ColorModeColor {
+				return makeColorResult(4, 4, [4]byte{1, 2, 3, 255}, 0, 4, 8, len(req.ClusterStarts))
+			}
+			return makeMonoResult(4, 4, 0x80, 0, 4, 8, len(req.ClusterStarts))
+		},
+	}
+	fs.SetWebGlyphProvider(prov)
+	monoEntry, monoRes := fs.ResolveWebGlyph(makeWebRequest("中", 16))
+	colorEntry, colorRes := fs.ResolveWebGlyph(makeColorWebRequest("😀", 16))
+	if monoRes.Status != webglyph.StatusReady || colorRes.Status != webglyph.StatusReady {
+		t.Fatalf("web glyph resolve failed: mono=%+v color=%+v", monoRes, colorRes)
+	}
+	if !fs.rasterSpecs.hasWeb.Load() {
+		t.Fatal("hasWeb must be true after publishing a web glyph epoch")
+	}
+
+	checkAll("post_web_sfnt", sfntFace, true)
+	checkAll("post_web_icon", IconFace, true)
+	checkAll("post_web_mono", monoEntry.Face, false)
+	checkAll("post_web_color", colorEntry.Face, false)
+	checkAll("post_web_caption", CaptionIconFace, false)
+	checkAll("post_web_gnome_caption", gnomeCaptionIconFace, false)
+	checkAll("post_web_unknown", 999999, true)
+
+	// Evict a cold web epoch and verify retired web face keeps returning false.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 2
+	fs.webGlyph.mu.Unlock()
+	evictEntry, evictRes := fs.ResolveWebGlyph(makeWebRequest("退", 24))
+	if evictRes.Status != webglyph.StatusReady || evictEntry.Face <= colorEntry.Face {
+		t.Fatalf("evicting web resolve = (%+v, %+v)", evictEntry, evictRes)
+	}
+	checkAll("retired_web_mono", monoEntry.Face, false)
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Unlock()
+
+	// Concurrent reads + dynamic epoch publication + Close under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 3 {
+		wg.Go(func() {
+			localGR := fs.NewGlyphRasterizer()
+			defer localGR.Close()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				_ = fs.GlyphSubpixelPhases(sfntFace)
+				_ = fs.GlyphSubpixelPhases(monoEntry.Face)
+				_ = fs.GlyphSubpixelPhases(CaptionIconFace)
+				_ = localGR.GlyphSubpixelPhases(sfntFace)
+				_ = localGR.GlyphSubpixelPhases(monoEntry.Face)
+				_ = localGR.GlyphSubpixelPhases(gnomeCaptionIconFace)
+			}
+		})
+	}
+	for sz := float32(12); sz <= 36; sz += 2 {
+		_, _ = fs.ResolveWebGlyph(makeWebRequest("文", sz))
+	}
+	fs.Close()
+	close(stop)
+	wg.Wait()
+
+	// After Close, fixed caption icons remain false and detached web faces degrade safely to true.
+	checkAll("post_close_caption", CaptionIconFace, false)
+	checkAll("post_close_gnome_caption", gnomeCaptionIconFace, false)
+	checkAll("post_close_web", monoEntry.Face, true)
+	checkAll("post_close_sfnt", sfntFace, true)
+
+	gr.Close()
+	if gr.GlyphSubpixelPhases(CaptionIconFace) || gr.GlyphSubpixelPhases(gnomeCaptionIconFace) {
+		t.Fatal("closed GlyphRasterizer must still report false for caption icons")
+	}
+	if !gr.GlyphSubpixelPhases(monoEntry.Face) || !gr.GlyphSubpixelPhases(IconFace) {
+		t.Fatal("closed GlyphRasterizer must safely report true for non-caption faces")
+	}
+}
+
+func TestGlyphRasterizerSparseHighFaceIDStates(t *testing.T) {
+	fs, err := NewFontSystem(Options{})
+	if err != nil {
+		t.Fatalf("NewFontSystem: %v", err)
+	}
+	defer fs.Close()
+
+	lowFams, err := fs.RegisterFont(goregular.TTF)
+	if err != nil || len(lowFams) == 0 {
+		t.Fatalf("RegisterFont(goregular): fams=%v err=%v", lowFams, err)
+	}
+	lowGlyph := fs.Layout("A", Style{Size: 16, Family: FormatFamilies(lowFams...)}, LayoutOptions{}).Lines[0].Glyphs[0]
+	if lowGlyph.Face == 0 || lowGlyph.Face > rasterDenseStateLimit {
+		t.Fatalf("low SFNT face = %d, want in [1, %d]", lowGlyph.Face, rasterDenseStateLimit)
+	}
+
+	// Push monotonic faceID past rasterDenseStateLimit via rolling web epochs.
+	fs.SetWebGlyphProvider(&fakeWebGlyphProvider{
+		fn: func(req webglyph.Request) webglyph.Result {
+			return makeMonoResult(4, 4, 0x80, 0, 4, 8, len(req.ClusterStarts))
+		},
+	})
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 2
+	fs.webGlyph.maxGIDPerEpoch = 1
+	fs.webGlyph.mu.Unlock()
+	for i := range rasterDenseStateLimit + 40 {
+		ent, res := fs.ResolveWebGlyph(makeWebRequest(fmt.Sprintf("w%d", i), 16))
+		if res.Status != webglyph.StatusReady || ent.Face == 0 {
+			t.Fatalf("web epoch %d resolve = (%+v, %+v)", i, ent, res)
+		}
+	}
+
+	// Register a distinct SFNT face after the web churn so its faceID > rasterDenseStateLimit.
+	tabs := goRegularTablesMap(t)
+	tabs["name"] = buildNameTable("Sparse HighID", "Sparse HighID", "Regular")
+	highFams, err := fs.RegisterFont(buildTestSFNT(tabs))
+	if err != nil || len(highFams) == 0 {
+		t.Fatalf("RegisterFont(highID): fams=%v err=%v", highFams, err)
+	}
+	highGlyph := fs.Layout("A", Style{Size: 16, Family: FormatFamilies(highFams...)}, LayoutOptions{}).Lines[0].Glyphs[0]
+	if highGlyph.Face <= rasterDenseStateLimit {
+		t.Fatalf("high SFNT face = %d, want > %d", highGlyph.Face, rasterDenseStateLimit)
+	}
+
+	gr := fs.NewGlyphRasterizer()
+	defer gr.Close()
+
+	highKey := scene.GlyphKey{Face: highGlyph.Face, Glyph: highGlyph.ID, Size: 16}
+	wantM, wantOX, wantOY, wantOK := fs.RasterizeGlyph(highKey)
+	if !wantOK || wantM == nil {
+		t.Fatalf("FontSystem.RasterizeGlyph(%+v) failed", highKey)
+	}
+	// Rasterize twice to exercise both sparse map creation and reuse paths.
+	for pass := range 2 {
+		gotM, gotOX, gotOY, gotOK := gr.RasterizeGlyph(highKey)
+		assertRasterMatch(t, fmt.Sprintf("high_id_pass_%d", pass), highKey, gotM, wantM, gotOX, gotOY, wantOX, wantOY, gotOK, wantOK)
+	}
+	if len(gr.states) != 0 {
+		t.Fatalf("dense GlyphRasterizer.states grew to %d for high SFNT face %d, want 0", len(gr.states), highGlyph.Face)
+	}
+	if len(gr.highStates) != 1 {
+		t.Fatalf("sparse GlyphRasterizer.highStates len = %d, want 1", len(gr.highStates))
+	}
+
+	// Low-ID SFNT face still uses the dense slice alongside highStates.
+	lowKey := scene.GlyphKey{Face: lowGlyph.Face, Glyph: lowGlyph.ID, Size: 16}
+	wantLowM, wantLowOX, wantLowOY, wantLowOK := fs.RasterizeGlyph(lowKey)
+	gotLowM, gotLowOX, gotLowOY, gotLowOK := gr.RasterizeGlyph(lowKey)
+	assertRasterMatch(t, "low_id", lowKey, gotLowM, wantLowM, gotLowOX, gotLowOY, wantLowOX, wantLowOY, gotLowOK, wantLowOK)
+	if len(gr.states) != int(lowGlyph.Face) || len(gr.highStates) != 1 {
+		t.Fatalf("states=%d highStates=%d, want %d and 1", len(gr.states), len(gr.highStates), lowGlyph.Face)
+	}
+
+	// After FontSystem.Close, rasterSpecs is cleared so GlyphRasterizer falls back
+	// to stateFor for both dense and sparse retained states and GlyphToneBuckets.
+	fs.Close()
+	if _, _, _, ok := gr.RasterizeGlyph(scene.GlyphKey{Face: rasterDenseStateLimit + 999, Glyph: 1, Size: 16}); ok {
+		t.Fatal("unknown high face ID succeeded after FontSystem.Close")
+	}
+	if _, _, _, ok := gr.RasterizeGlyph(scene.GlyphKey{Face: rasterDenseStateLimit, Glyph: 1, Size: 16}); ok {
+		t.Fatal("unpopulated dense face ID succeeded after FontSystem.Close")
+	}
+	// Exercise stateFor lookup on retained high/low states across FontSystem.Close.
+	_, _, _, _ = gr.RasterizeGlyph(highKey)
+	_, _, _, _ = gr.RasterizeGlyph(lowKey)
+
+	// Exercise GlyphToneBuckets fallback through stateFor across both dense and sparse tiers.
+	gr.toneBuckets = true
+	if gr.GlyphToneBuckets(highGlyph.Face) || gr.GlyphToneBuckets(lowGlyph.Face) ||
+		gr.GlyphToneBuckets(rasterDenseStateLimit) || gr.GlyphToneBuckets(rasterDenseStateLimit+999) {
+		t.Fatal("GlyphToneBuckets unexpectedly returned true without dw/ftSpec")
+	}
+	gr.highStates[highGlyph.Face].ftSpec = &ftFaceSpec{}
+	gr.states[lowGlyph.Face-1].ftSpec = &ftFaceSpec{}
+	if !gr.GlyphToneBuckets(highGlyph.Face) {
+		t.Fatal("GlyphToneBuckets missed sparse highStates ftSpec")
+	}
+	if !gr.GlyphToneBuckets(lowGlyph.Face) {
+		t.Fatal("GlyphToneBuckets missed dense states ftSpec")
+	}
+	gr.highStates[highGlyph.Face].ftSpec = nil
+	gr.states[lowGlyph.Face-1].ftSpec = nil
+
+	gr.Close()
+	if gr.states != nil || gr.highStates != nil {
+		t.Fatalf("Close did not release states/highStates: states=%v highStates=%v", gr.states != nil, gr.highStates != nil)
 	}
 }

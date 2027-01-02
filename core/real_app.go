@@ -1661,7 +1661,7 @@ func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWi
 }
 
 func (h *realAppHost) recordReceiptWake(wh *realWindowHost, surfaceGen, deviceEpoch uint64) {
-	if !wh.platVisible || wh.isOccluded() {
+	if !wh.platVisible {
 		return
 	}
 	h.pendingEffects = append(h.pendingEffects, renderEffect{

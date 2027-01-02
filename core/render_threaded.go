@@ -461,7 +461,7 @@ func (exec *threadedRenderExecutor) permitWindow(wh *realWindowHost) {
 	exec.mu.Unlock()
 }
 
-func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
+func retireSubmissionMemory(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
 	if sub.sceneSlot >= 0 && sub.leaseID != 0 && wh != nil && wh.win != nil {
 		wh.win.pipeline.render.unpin(sub.sceneSlot, sub.leaseID)
 	}
@@ -474,6 +474,10 @@ func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost,
 			wh.presentDirty |= presentDirtySurfaceConfig
 		}
 	}
+}
+
+func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
+	retireSubmissionMemory(wh, sub, restoreDirty)
 	if !exec.destroyAbandoned && sub.presentFrame != nil && sub.presentCtrl != nil {
 		sub.presentCtrl.CompletePresent(sub.presentFrame, false)
 	}
@@ -560,6 +564,14 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 
 	if !accepted {
 		exec.settleReplacedSubmission(wh, sub, true)
+		if info.SyncResize && h.exec.impl != exec && !h.executor().isThreadedActive() && !wh.shouldAbortFrame() && wh.surfaceState == realSurfaceNone {
+			if wh.surface == nil && h.openGPU != nil && wh.win.plat != nil {
+				wh.ensureInlineSurface()
+			}
+			if wh.surface != nil && !wh.shouldAbortFrame() {
+				h.executor().submitFrame(h, wh, sc, info)
+			}
+		}
 		return
 	}
 	if hadReplaced {
@@ -745,7 +757,7 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		}
 		exec.mu.Unlock()
 		if hadPending {
-			exec.settleReplacedSubmission(wh, retired, false)
+			retireSubmissionMemory(wh, retired, false)
 		}
 		return false
 	}
@@ -771,15 +783,32 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	exec.mu.Unlock()
 
 	if hadPending {
-		exec.settleReplacedSubmission(wh, retired, false)
+		retireSubmissionMemory(wh, retired, false)
+	}
+	var waitPanic any
+	deliverRetired := func() {
+		if !hadPending || exec.destroyAbandoned || retired.presentFrame == nil || retired.presentCtrl == nil {
+			return
+		}
+		if p := callCompletePresentRecover(retired.presentCtrl, retired.presentFrame, false); p != nil {
+			waitPanic = mergePanic(waitPanic, p)
+		}
 	}
 	if !needWait {
+		deliverRetired()
+		if waitPanic != nil {
+			panic(waitPanic)
+		}
 		return true
 	}
 	if exec.isAbandonedOrTimedOut() {
 		return false
 	}
 	if exec.isShutdownStopped() {
+		deliverRetired()
+		if waitPanic != nil {
+			panic(waitPanic)
+		}
 		return true
 	}
 
@@ -787,7 +816,12 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	exec.beginExecWait(h)
 	completed := false
 	defer func() {
+		waitPanic = mergePanic(waitPanic, recover())
 		exec.endExecWait(h, completed)
+		deliverRetired()
+		if waitPanic != nil {
+			panic(waitPanic)
+		}
 	}()
 
 	stopped := false
@@ -1548,12 +1582,16 @@ func (exec *threadedRenderExecutor) handleCloseWindowCmd(cmd renderCommand) {
 
 func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
 	var staleSurfs []renderSurface
+	retired := false
 	exec.mu.Lock()
 	for wh, slot := range exec.slots {
 		if slot == nil || slot.deviceEpoch >= cmd.deviceEpoch {
 			continue
 		}
-		exec.retireSlotPendingLocked(slot)
+		if slot.hasPending {
+			exec.retireSlotPendingLocked(slot)
+			retired = true
+		}
 		if slot.surf != nil {
 			staleSurfs = append(staleSurfs, slot.surf)
 			slot.surf = nil
@@ -1562,6 +1600,9 @@ func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
 	}
 	exec.mu.Unlock()
 
+	if retired {
+		exec.notifyUIAfterReceipt()
+	}
 	for _, s := range staleSurfs {
 		destroySurfaceOutsideLock(s, false)
 	}

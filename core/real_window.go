@@ -281,43 +281,44 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errWindowClosedDuringOpen
 	}
 	wh.targetKind = target.Kind
+	var openingExec *threadedRenderExecutor
+	registeredOnExec := false
 	if exec, ok := h.exec.impl.(*threadedRenderExecutor); ok && exec != nil && exec.isThreadedActive() {
+		openingExec = exec
 		if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
 			oto.SetOffThreadSurface(true)
 			wh.offThreadSurface = true
 		}
-		wh.surfaceGen++
-		wh.surfaceState = realSurfaceOpening
-		exec.registerWindow(wh, target, fonts)
 		if wh.openingAborted() {
 			return nil, errWindowClosedDuringOpen
+		}
+		if h.exec.impl != exec || !exec.isThreadedActive() {
+			if err := wh.reconcileOpeningThreadedSwitch(h, exec, false, target); err != nil {
+				return nil, err
+			}
+			openingExec = nil
+		} else {
+			wh.surfaceGen++
+			wh.surfaceState = realSurfaceOpening
+			exec.registerWindow(wh, target, fonts)
+			registeredOnExec = true
+			if wh.openingAborted() {
+				return nil, errWindowClosedDuringOpen
+			}
 		}
 	} else {
-		if err := h.ensureGPU(fonts); err != nil {
+		if err := wh.createOpeningInlineSurface(h, target); err != nil {
 			return nil, err
-		}
-		if wh.openingAborted() {
-			return nil, errWindowClosedDuringOpen
-		}
-		var surf renderSurface
-		err = h.withGPUOp(func() error {
-			var serr error
-			surf, serr = h.gpu.newSurface(target)
-			return serr
-		})
-		if err != nil {
-			return nil, err
-		}
-		wh.surface = surf
-		wh.surfaceGen++
-		wh.surfaceState = realSurfaceReady
-		if wh.openingAborted() {
-			return nil, errWindowClosedDuringOpen
 		}
 	}
 	w.syncNativeGeometry(true)
 	if wh.openingAborted() {
 		return nil, errWindowClosedDuringOpen
+	}
+	if openingExec != nil && (h.exec.impl != openingExec || !openingExec.isThreadedActive()) {
+		if err := wh.reconcileOpeningThreadedSwitch(h, openingExec, registeredOnExec, target); err != nil {
+			return nil, err
+		}
 	}
 	if physW > 0 && physH > 0 {
 		wh.presentDirty = presentDirtySurfaceConfig | presentDirtyFrame
@@ -352,6 +353,64 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		wh.requestNativeFrame()
 	}
 	return w, nil
+}
+
+func (wh *realWindowHost) createOpeningInlineSurface(h *realAppHost, target platform.SurfaceTarget) error {
+	if err := h.ensureGPU(wh.win.pipeline.fonts); err != nil {
+		return err
+	}
+	if wh.openingAborted() {
+		return errWindowClosedDuringOpen
+	}
+	var surf renderSurface
+	err := h.withGPUOp(func() error {
+		var serr error
+		surf, serr = h.gpu.newSurface(target)
+		return serr
+	})
+	if err != nil {
+		return err
+	}
+	wh.surface = surf
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceReady
+	if wh.openingAborted() {
+		return errWindowClosedDuringOpen
+	}
+	return nil
+}
+
+// reconcileOpeningThreadedSwitch handles a reentrant fallbackToInline() or
+// orphanThreadedExecutor() observed after SetOffThreadSurface(true) or
+// syncNativeGeometry(true) while w is still opening.
+func (wh *realWindowHost) reconcileOpeningThreadedSwitch(
+	h *realAppHost,
+	exec *threadedRenderExecutor,
+	registered bool,
+	target platform.SurfaceTarget,
+) error {
+	if h.exec.impl == exec && exec.isThreadedActive() {
+		return nil
+	}
+	if registered && exec.isDestroyAbandoned() {
+		// Render thread may still be stuck touching target inside cmdCreateSurface;
+		// mark the window orphaned rather than creating a second inline surface.
+		wh.surfaceGen++
+		wh.surfaceState = realSurfaceOrphaned
+		wh.animBackpressured = false
+		return nil
+	}
+	if wh.offThreadSurface {
+		wh.clearOffThreadSurfaceOwner()
+		if wh.openingAborted() {
+			return errWindowClosedDuringOpen
+		}
+	}
+	wh.surfaceGen++
+	wh.surfaceState = realSurfaceNone
+	wh.surface = nil
+	wh.animBackpressured = false
+	return wh.createOpeningInlineSurface(h, target)
 }
 
 func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any {
@@ -1038,19 +1097,19 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 		return
 	}
 
-	// Re-read the active executor after p.runFrame() because build or mount
-	// callbacks may have opened an inline-only window and switched to inline.
-	exec = h.executor()
-
 	if wh.presentDirty == 0 {
+		exec = h.executor()
 		if info.SyncResize && exec.isThreadedActive() && wh.submittedGen > wh.lastAckedGen && exec.hasFrameActive(wh) {
 			exec.promoteSyncResize(h, wh)
 		}
 		return
 	}
-	if !wh.platVisible || w.hidden || wh.isOccluded() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surfaceState == realSurfaceOrphaned {
+	if !wh.platVisible || w.hidden || wh.isOccluded() || wh.shouldAbortFrame() || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.surfaceState == realSurfaceOrphaned {
 		return
 	}
+	// Re-read the active executor AFTER p.runFrame() and wh.isOccluded() because
+	// either external call may have triggered fallbackToInline() or orphan.
+	exec = h.executor()
 	if exec.isThreadedActive() {
 		if wh.surfaceState != realSurfaceOpening && wh.surfaceState != realSurfaceReady {
 			return
@@ -1188,7 +1247,7 @@ func (wh *realWindowHost) scheduleRetryWake() {
 func (wh *realWindowHost) clearAnimBackpressureAndWake(stageWake bool) {
 	wasBackpressured := wh.animBackpressured
 	wh.animBackpressured = false
-	if !wasBackpressured || !wh.isOpen() || !wh.platVisible || wh.isOccluded() || !wh.win.pipeline.needsAnimationFrame() {
+	if !wasBackpressured || !wh.isOpen() || !wh.platVisible || !wh.win.pipeline.needsAnimationFrame() {
 		return
 	}
 	if stageWake {
@@ -1200,7 +1259,9 @@ func (wh *realWindowHost) clearAnimBackpressureAndWake(stageWake bool) {
 		})
 		return
 	}
-	wh.onNeedsFrame()
+	if !wh.isOccluded() {
+		wh.onNeedsFrame()
+	}
 }
 
 func (wh *realWindowHost) applyPresentedVisualState(

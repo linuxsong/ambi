@@ -84,35 +84,43 @@ type pkgBeforePool struct {
 }
 
 var (
-	reTokRound         = regexp.MustCompile(`^r[0-9]+$`)
-	reTokRoundWord     = regexp.MustCompile(`^round[0-9]+$`)
-	reTokDecision      = regexp.MustCompile(`^d[0-9]{4}$`)
-	reTokFourDigits    = regexp.MustCompile(`^[0-9]{4}$`)
-	reTokDigitsOnly    = regexp.MustCompile(`^[0-9]+$`)
-	reTokADR           = regexp.MustCompile(`^adr[0-9]+$`)
-	reTokStage         = regexp.MustCompile(`^stage[0-9]+[a-z0-9]*$`)
-	reTokPhaseDelivery = regexp.MustCompile(`^phase[0-9]+[a-z][a-z0-9]*$`)
-	reTokRouteWave     = regexp.MustCompile(`^(?:route|wave)[0-9]+$`)
-	reTokNumSuffix     = regexp.MustCompile(`^[0-9]+[a-z0-9]*$`)
-	reTokMilestoneM    = regexp.MustCompile(`^m[0-9]+$`)
-	reTokMilestoneSub  = regexp.MustCompile(`^M[0-9]+[a-c][0-9]*$`)
-	reTokMilestoneFile = regexp.MustCompile(`^m[0-9]+[a-c][0-9]*$`)
-	reTokPriority      = regexp.MustCompile(`^p[0-2]$`)
-	reTokAnyPriority   = regexp.MustCompile(`^p[0-9]+$`)
+	reTokRound                = regexp.MustCompile(`^r[0-9]+$`)
+	reTokRoundWord            = regexp.MustCompile(`^round[0-9]+$`)
+	reTokDecision             = regexp.MustCompile(`^d[0-9]{4}$`)
+	reTokFourDigits           = regexp.MustCompile(`^[0-9]{4}$`)
+	reTokDigitsOnly           = regexp.MustCompile(`^[0-9]+$`)
+	reTokADR                  = regexp.MustCompile(`^adr[0-9]+$`)
+	reTokStage                = regexp.MustCompile(`^stage[0-9]+[a-z0-9]*$`)
+	reTokPhaseNum             = regexp.MustCompile(`^phase[0-9]+$`)
+	reTokPhaseDelivery        = regexp.MustCompile(`^phase[0-9]+[a-z][a-z0-9]*$`)
+	reTokPhaseSplitSuffix     = regexp.MustCompile(`^(?:[A-F]|[a-fA-F][0-9]+)$`)
+	reTokRouteWave            = regexp.MustCompile(`^(?:route|wave)[0-9]+$`)
+	reTokNumSuffix            = regexp.MustCompile(`^[0-9]+[a-z0-9]*$`)
+	reTokMilestoneM           = regexp.MustCompile(`^m[0-9]+$`)
+	reTokMilestone            = regexp.MustCompile(`^m[0-9]+[a-c][0-9]*$`)
+	reTokMilestoneSplitSuffix = regexp.MustCompile(`^(?:[A-C]|[a-cA-C][0-9]+)$`)
+	reTokPriority             = regexp.MustCompile(`^p[0-2]$`)
+	reTokAnyPriority          = regexp.MustCompile(`^p[0-9]+$`)
 )
 
 var graphicsR8Context = map[string]bool{
 	"mask": true, "masks": true, "tex": true, "texture": true, "textures": true,
-	"format": true, "surface": true, "glyph": true, "glyphs": true, "atlas": true,
-	"channel": true, "buffer": true, "alpha": true, "unorm": true, "pixel": true,
-	"pixels": true, "image": true, "a8": true,
-	"gpu": true, "render": true, "renderer": true, "raster": true,
-	"sampling": true, "sampler": true,
+	"glyph": true, "glyphs": true, "atlas": true, "alpha": true, "unorm": true,
+	"pixel": true, "pixels": true, "image": true, "images": true, "a8": true,
+	"rgba": true, "bgra": true, "srgb": true, "yuv": true, "bitmap": true,
+	"mipmap": true, "raster": true, "rasterizer": true, "sampler": true,
+	"blit": true, "blitter": true, "blend": true, "swizzle": true,
+	"subpixel": true, "texel": true, "texels": true,
+}
+
+var graphicsRenderContext = map[string]bool{
+	"render": true, "renderer": true, "gpu": true, "paint": true,
+	"swrender": true, "shader": true, "shaders": true,
 }
 
 var strongBezierContext = map[string]bool{
-	"bezier": true, "cubic": true, "quad": true, "quadratic": true,
-	"spline": true, "control": true, "ctrl": true, "p3": true,
+	"bezier": true, "cubic": true, "quadratic": true,
+	"spline": true, "catmull": true, "hermite": true,
 }
 
 func isProcessFilenameWord(tok string) bool {
@@ -125,21 +133,46 @@ func isProcessFilenameWord(tok string) bool {
 }
 
 func hasGraphicsR8Context(tokens []string) bool {
-	for _, tok := range tokens {
-		if graphicsR8Context[strings.ToLower(tok)] {
+	hasSampling := false
+	hasRender := false
+	for _, raw := range tokens {
+		tok := strings.ToLower(raw)
+		if graphicsR8Context[tok] {
+			return true
+		}
+		if tok == "sampling" {
+			hasSampling = true
+		}
+		if graphicsRenderContext[tok] {
+			hasRender = true
+		}
+	}
+	return hasSampling && hasRender
+}
+
+func hasStrongBezierContext(tokens []string) bool {
+	for i, raw := range tokens {
+		tok := strings.ToLower(raw)
+		if strongBezierContext[tok] {
+			return true
+		}
+		if isControlPointPair(tokens, i, tok) {
 			return true
 		}
 	}
 	return false
 }
 
-func hasStrongBezierContext(tokens []string) bool {
-	for _, tok := range tokens {
-		if strongBezierContext[strings.ToLower(tok)] {
-			return true
-		}
+func isControlPointPair(tokens []string, idx int, tok string) bool {
+	if (tok != "control" && tok != "ctrl") || idx+1 >= len(tokens) {
+		return false
 	}
-	return false
+	switch strings.ToLower(tokens[idx+1]) {
+	case "point", "points", "pt", "pts":
+		return true
+	default:
+		return false
+	}
 }
 
 func isRadiusContext(tokens []string, idx int) bool {
@@ -150,8 +183,8 @@ func isRadiusContext(tokens []string, idx int) bool {
 	return next == "radius" || next == "radii"
 }
 
-func isAllowedRoundToken(tokens, ctxTokens []string, idx int, tok string) bool {
-	if tok == "r8" && (hasGraphicsR8Context(tokens) || hasGraphicsR8Context(ctxTokens)) {
+func isAllowedRoundToken(tokens []string, idx int, tok string) bool {
+	if tok == "r8" && hasGraphicsR8Context(tokens) {
 		return true
 	}
 	return isRadiusContext(tokens, idx)
@@ -174,7 +207,15 @@ func isSplitADRID(tokens []string, idx int, tok string) bool {
 }
 
 func isMilestonePair(tokens []string, idx int, tok string) bool {
-	return reTokMilestoneM.MatchString(tok) && idx+1 < len(tokens) && reTokNumSuffix.MatchString(strings.ToLower(tokens[idx+1]))
+	if !reTokMilestoneM.MatchString(tok) || idx+1 >= len(tokens) {
+		return false
+	}
+	nextRaw := tokens[idx+1]
+	return reTokNumSuffix.MatchString(strings.ToLower(nextRaw)) || reTokMilestoneSplitSuffix.MatchString(nextRaw)
+}
+
+func isSplitPhaseDeliveryPair(tokens []string, idx int, tok string) bool {
+	return reTokPhaseNum.MatchString(tok) && idx+1 < len(tokens) && reTokPhaseSplitSuffix.MatchString(tokens[idx+1])
 }
 
 func isPreMilestonePair(tokens []string, idx int, tok string) bool {
@@ -196,18 +237,15 @@ func matchProcessTestFilename(relPath string) (string, bool) {
 	if !strings.HasSuffix(base, "_test.go") {
 		return "", false
 	}
-	stem := strings.ToLower(strings.TrimSuffix(base, "_test.go"))
-	tokens := strings.Split(stem, "_")
-	dirTokens := strings.Split(strings.ToLower(path.Dir(relPath)), "/")
-	for i, tok := range tokens {
-		if tok == "" {
-			continue
-		}
-		if reason, hit := matchCommonProcessToken(tokens, dirTokens, i, tok, tok, true); hit {
+	stem := strings.TrimSuffix(base, "_test.go")
+	tokens := splitIdentTokens(stem)
+	for i, raw := range tokens {
+		tok := strings.ToLower(raw)
+		if reason, hit := matchCommonProcessToken(tokens, i, raw, tok); hit {
 			return reason, true
 		}
 		if isProcessFilenameWord(tok) {
-			return fmt.Sprintf("process bucket token %q", tok), true
+			return fmt.Sprintf("process bucket token %q", raw), true
 		}
 	}
 	return "", false
@@ -287,7 +325,7 @@ func matchProcessSubtestName(name string) (string, bool) {
 func matchIdentifierTokens(tokens []string) (string, bool) {
 	for i, raw := range tokens {
 		tok := strings.ToLower(raw)
-		if reason, hit := matchCommonProcessToken(tokens, nil, i, raw, tok, false); hit {
+		if reason, hit := matchCommonProcessToken(tokens, i, raw, tok); hit {
 			return reason, true
 		}
 		if reason, hit := matchProcessBucketToken(tokens, i, tok); hit {
@@ -297,7 +335,7 @@ func matchIdentifierTokens(tokens []string) (string, bool) {
 	return "", false
 }
 
-func matchCommonProcessToken(tokens, ctxTokens []string, idx int, raw, tok string, isFilename bool) (string, bool) {
+func matchCommonProcessToken(tokens []string, idx int, raw, tok string) (string, bool) {
 	switch {
 	case isExplicitReviewTicket(tokens, idx, tok):
 		return fmt.Sprintf("review ticket tag %q", tokens[idx-1]+"_"+raw), true
@@ -312,7 +350,7 @@ func matchCommonProcessToken(tokens, ctxTokens []string, idx int, raw, tok strin
 	case isSplitADRID(tokens, idx, tok):
 		return fmt.Sprintf("ADR ID %q (put ADR-number in comments)", raw+"_"+tokens[idx+1]), true
 	case reTokRound.MatchString(tok):
-		if isAllowedRoundToken(tokens, ctxTokens, idx, tok) {
+		if isAllowedRoundToken(tokens, idx, tok) {
 			return "", false
 		}
 		return fmt.Sprintf("review round tag %q", raw), true
@@ -327,15 +365,15 @@ func matchCommonProcessToken(tokens, ctxTokens []string, idx int, raw, tok strin
 		return fmt.Sprintf("delivery stage tag %q", raw), true
 	case reTokPhaseDelivery.MatchString(tok):
 		return fmt.Sprintf("delivery phase tag %q", raw), true
+	case isSplitPhaseDeliveryPair(tokens, idx, tok):
+		return fmt.Sprintf("delivery phase tag %q", raw+tokens[idx+1]), true
 	case reTokRouteWave.MatchString(tok):
 		return fmt.Sprintf("process route/wave tag %q", raw), true
 	case isMilestonePair(tokens, idx, tok):
 		return fmt.Sprintf("milestone tag %q", raw+"_"+tokens[idx+1]), true
 	case isPreMilestonePair(tokens, idx, tok):
 		return fmt.Sprintf("pre-milestone tag %q", raw+"_"+tokens[idx+1]), true
-	case isFilename && reTokMilestoneFile.MatchString(tok):
-		return fmt.Sprintf("milestone tag %q", raw), true
-	case !isFilename && reTokMilestoneSub.MatchString(raw):
+	case reTokMilestone.MatchString(tok):
 		return fmt.Sprintf("milestone tag %q", raw), true
 	default:
 		return "", false
@@ -397,9 +435,12 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 			continue
 		}
 		if fn.Recv != nil {
+			enclosing := fn.Name.Name
 			if recvName := receiverBaseIdent(fn.Recv); recvName != "" {
 				methodCounts[recvName]++
+				enclosing = recvName + "." + fn.Name.Name
 			}
+			collectSubtestLiterals(fset, enclosing, fn.Body, testingParamNames(fn.Type), s)
 			continue
 		}
 		line := fset.Position(fn.Pos()).Line
@@ -475,12 +516,12 @@ func testingParamNames(ft *ast.FuncType) map[string]bool {
 	return names
 }
 
-func allParamNames(ft *ast.FuncType) []string {
-	if ft == nil || ft.Params == nil {
+func fieldListNames(fl *ast.FieldList) []string {
+	if fl == nil {
 		return nil
 	}
 	var names []string
-	for _, field := range ft.Params.List {
+	for _, field := range fl.List {
 		for _, id := range field.Names {
 			if id != nil && id.Name != "_" {
 				names = append(names, id.Name)
@@ -490,50 +531,245 @@ func allParamNames(ft *ast.FuncType) []string {
 	return names
 }
 
-func nextClosureTestingScope(outer map[string]bool, ft *ast.FuncType) map[string]bool {
-	nested := maps.Clone(outer)
-	if nested == nil {
-		nested = make(map[string]bool)
+func allFuncScopeNames(ft *ast.FuncType) []string {
+	if ft == nil {
+		return nil
 	}
-	for _, p := range allParamNames(ft) {
-		delete(nested, p)
+	names := fieldListNames(ft.Params)
+	return append(names, fieldListNames(ft.Results)...)
+}
+
+func cloneScope(outer map[string]bool) map[string]bool {
+	if outer == nil {
+		return make(map[string]bool)
+	}
+	return maps.Clone(outer)
+}
+
+func nextClosureTestingScope(outer map[string]bool, ft *ast.FuncType) map[string]bool {
+	nested := cloneScope(outer)
+	for _, name := range allFuncScopeNames(ft) {
+		delete(nested, name)
 	}
 	maps.Copy(nested, testingParamNames(ft))
 	return nested
 }
 
-func collectSubtestLiterals(fset *token.FileSet, enclosing string, node ast.Node, testingIdents map[string]bool, s *testFileSummary) {
-	if node == nil {
+// lexicalScopeWalker traverses a Go function body in lexical declaration order
+// with block-scoped symbol shadowing.
+type lexicalScopeWalker struct {
+	enterFuncLit bool
+	onCall       func(call *ast.CallExpr, scope map[string]bool) bool
+	onClosure    func(outer map[string]bool, ft *ast.FuncType) map[string]bool
+	bindIdent    func(scope map[string]bool, name string)
+	stopped      bool
+}
+
+func (w *lexicalScopeWalker) bindExpr(scope map[string]bool, expr ast.Expr) {
+	if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
+		w.bindIdent(scope, id.Name)
+	}
+}
+
+func (w *lexicalScopeWalker) walkStmts(stmts []ast.Stmt, scope map[string]bool) {
+	for _, stmt := range stmts {
+		if w.stopped {
+			return
+		}
+		w.walkNode(stmt, scope)
+	}
+}
+
+func (w *lexicalScopeWalker) walkExprs(exprs []ast.Expr, scope map[string]bool) {
+	for _, expr := range exprs {
+		if w.stopped {
+			return
+		}
+		w.walkNode(expr, scope)
+	}
+}
+
+func (w *lexicalScopeWalker) walkNode(node ast.Node, scope map[string]bool) {
+	if node == nil || w.stopped {
 		return
 	}
-	ast.Inspect(node, func(n ast.Node) bool {
-		if lit, ok := n.(*ast.FuncLit); ok {
-			collectSubtestLiterals(fset, enclosing, lit.Body, nextClosureTestingScope(testingIdents, lit.Type), s)
+	switch n := node.(type) {
+	case *ast.BlockStmt:
+		w.walkStmts(n.List, cloneScope(scope))
+	case *ast.AssignStmt:
+		w.walkAssignStmt(n, scope)
+	case *ast.DeclStmt:
+		w.walkDeclStmt(n, scope)
+	case *ast.IfStmt:
+		w.walkIfStmt(n, scope)
+	case *ast.ForStmt:
+		w.walkForStmt(n, scope)
+	case *ast.RangeStmt:
+		w.walkRangeStmt(n, scope)
+	case *ast.SwitchStmt:
+		w.walkSwitchStmt(n, scope)
+	case *ast.TypeSwitchStmt:
+		w.walkTypeSwitchStmt(n, scope)
+	case *ast.SelectStmt:
+		w.walkNode(n.Body, cloneScope(scope))
+	case *ast.CaseClause:
+		caseScope := cloneScope(scope)
+		w.walkExprs(n.List, caseScope)
+		w.walkStmts(n.Body, caseScope)
+	case *ast.CommClause:
+		commScope := cloneScope(scope)
+		w.walkNode(n.Comm, commScope)
+		w.walkStmts(n.Body, commScope)
+	case *ast.FuncLit:
+		if w.enterFuncLit {
+			w.walkNode(n.Body, w.onClosure(scope, n.Type))
+		}
+	case *ast.CallExpr:
+		if !w.onCall(n, scope) {
+			w.stopped = true
+			return
+		}
+		w.walkNode(n.Fun, scope)
+		w.walkExprs(n.Args, scope)
+	default:
+		w.walkChildren(node, scope)
+	}
+}
+
+func (w *lexicalScopeWalker) walkAssignStmt(n *ast.AssignStmt, scope map[string]bool) {
+	w.walkExprs(n.Rhs, scope)
+	if n.Tok != token.DEFINE {
+		w.walkExprs(n.Lhs, scope)
+		return
+	}
+	for _, lhs := range n.Lhs {
+		w.bindExpr(scope, lhs)
+	}
+}
+
+func (w *lexicalScopeWalker) walkDeclStmt(n *ast.DeclStmt, scope map[string]bool) {
+	gen, ok := n.Decl.(*ast.GenDecl)
+	if !ok {
+		return
+	}
+	for _, spec := range gen.Specs {
+		vs, ok := spec.(*ast.ValueSpec)
+		if !ok {
+			continue
+		}
+		w.walkExprs(vs.Values, scope)
+		for _, id := range vs.Names {
+			w.bindExpr(scope, id)
+		}
+	}
+}
+
+func (w *lexicalScopeWalker) walkIfStmt(n *ast.IfStmt, scope map[string]bool) {
+	ifScope := cloneScope(scope)
+	w.walkNode(n.Init, ifScope)
+	w.walkNode(n.Cond, ifScope)
+	w.walkNode(n.Body, ifScope)
+	w.walkNode(n.Else, ifScope)
+}
+
+func (w *lexicalScopeWalker) walkForStmt(n *ast.ForStmt, scope map[string]bool) {
+	forScope := cloneScope(scope)
+	w.walkNode(n.Init, forScope)
+	w.walkNode(n.Cond, forScope)
+	w.walkNode(n.Post, forScope)
+	w.walkNode(n.Body, forScope)
+}
+
+func (w *lexicalScopeWalker) walkRangeStmt(n *ast.RangeStmt, scope map[string]bool) {
+	rangeScope := cloneScope(scope)
+	w.walkNode(n.X, rangeScope)
+	if n.Tok == token.DEFINE {
+		w.bindExpr(rangeScope, n.Key)
+		w.bindExpr(rangeScope, n.Value)
+	} else {
+		w.walkNode(n.Key, rangeScope)
+		w.walkNode(n.Value, rangeScope)
+	}
+	w.walkNode(n.Body, rangeScope)
+}
+
+func (w *lexicalScopeWalker) walkSwitchStmt(n *ast.SwitchStmt, scope map[string]bool) {
+	swScope := cloneScope(scope)
+	w.walkNode(n.Init, swScope)
+	w.walkNode(n.Tag, swScope)
+	w.walkNode(n.Body, swScope)
+}
+
+func (w *lexicalScopeWalker) walkTypeSwitchStmt(n *ast.TypeSwitchStmt, scope map[string]bool) {
+	swScope := cloneScope(scope)
+	w.walkNode(n.Init, swScope)
+	var boundLHS ast.Expr
+	if assign, ok := n.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+		w.walkExprs(assign.Rhs, swScope)
+		if len(assign.Lhs) == 1 {
+			boundLHS = assign.Lhs[0]
+		}
+	} else {
+		w.walkNode(n.Assign, swScope)
+	}
+	if n.Body == nil {
+		return
+	}
+	for _, stmt := range n.Body.List {
+		cc, ok := stmt.(*ast.CaseClause)
+		if !ok {
+			w.walkNode(stmt, swScope)
+			continue
+		}
+		caseScope := cloneScope(swScope)
+		w.walkExprs(cc.List, caseScope)
+		w.bindExpr(caseScope, boundLHS)
+		w.walkStmts(cc.Body, caseScope)
+	}
+}
+
+func (w *lexicalScopeWalker) walkChildren(node ast.Node, scope map[string]bool) {
+	ast.Inspect(node, func(child ast.Node) bool {
+		if child == nil || w.stopped {
 			return false
 		}
-		if len(testingIdents) == 0 {
+		if child == node {
 			return true
 		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) != 2 {
-			return true
-		}
-		if !isTestingRunCall(call.Fun, testingIdents) {
-			return true
-		}
-		lit, ok := call.Args[0].(*ast.BasicLit)
-		if !ok || lit.Kind != token.STRING {
-			return true
-		}
-		val, err := strconv.Unquote(lit.Value)
-		if err != nil || val == "" {
-			return true
-		}
-		line := fset.Position(lit.Pos()).Line
-		s.subtests = append(s.subtests, subtestLoc{enclosing: enclosing, name: val, line: line})
-		s.subtestCounts[subtestKey{enclosing: enclosing, name: val}]++
-		return true
+		w.walkNode(child, scope)
+		return false
 	})
+}
+
+func collectSubtestLiterals(fset *token.FileSet, enclosing string, body *ast.BlockStmt, testingIdents map[string]bool, s *testFileSummary) {
+	if body == nil {
+		return
+	}
+	w := &lexicalScopeWalker{
+		enterFuncLit: true,
+		onClosure:    nextClosureTestingScope,
+		bindIdent: func(scope map[string]bool, name string) {
+			delete(scope, name)
+		},
+		onCall: func(call *ast.CallExpr, scope map[string]bool) bool {
+			if len(scope) == 0 || len(call.Args) != 2 || !isTestingRunCall(call.Fun, scope) {
+				return true
+			}
+			lit, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				return true
+			}
+			val, err := strconv.Unquote(lit.Value)
+			if err != nil || val == "" {
+				return true
+			}
+			line := fset.Position(lit.Pos()).Line
+			s.subtests = append(s.subtests, subtestLoc{enclosing: enclosing, name: val, line: line})
+			s.subtestCounts[subtestKey{enclosing: enclosing, name: val}]++
+			return true
+		},
+	}
+	w.walkNode(body, cloneScope(testingIdents))
 }
 
 func isTestingRunCall(fun ast.Expr, testingIdents map[string]bool) bool {
@@ -549,61 +785,26 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 	if fn.Recv != nil || fn.Body == nil || ast.IsExported(fn.Name.Name) || !hasTestingParam(fn.Type) {
 		return false
 	}
-	shadowed := collectLocalShadowNames(fn)
-	callsHeadless := false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if callsHeadless {
-			return false
-		}
-		if _, isClosure := n.(*ast.FuncLit); isClosure {
-			return false
-		}
-		call, ok := n.(*ast.CallExpr)
-		if !ok {
-			return true
-		}
-		if isDirectHeadlessCall(call.Fun, cbAliases, shadowed) {
-			callsHeadless = true
-			return false
-		}
-		return true
-	})
-	return callsHeadless
-}
-
-func collectLocalShadowNames(fn *ast.FuncDecl) map[string]bool {
 	shadowed := make(map[string]bool)
-	for _, p := range allParamNames(fn.Type) {
-		shadowed[p] = true
+	for _, name := range allFuncScopeNames(fn.Type) {
+		shadowed[name] = true
 	}
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if _, isClosure := n.(*ast.FuncLit); isClosure {
-			return false
-		}
-		recordShadowingNode(n, shadowed)
-		return true
-	})
-	return shadowed
-}
-
-func recordShadowingNode(n ast.Node, shadowed map[string]bool) {
-	switch stmt := n.(type) {
-	case *ast.AssignStmt:
-		if stmt.Tok != token.DEFINE {
-			return
-		}
-		for _, lhs := range stmt.Lhs {
-			if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
-				shadowed[id.Name] = true
+	callsHeadless := false
+	w := &lexicalScopeWalker{
+		enterFuncLit: false,
+		bindIdent: func(scope map[string]bool, name string) {
+			scope[name] = true
+		},
+		onCall: func(call *ast.CallExpr, scope map[string]bool) bool {
+			if isDirectHeadlessCall(call.Fun, cbAliases, scope) {
+				callsHeadless = true
+				return false
 			}
-		}
-	case *ast.ValueSpec:
-		for _, id := range stmt.Names {
-			if id != nil && id.Name != "_" {
-				shadowed[id.Name] = true
-			}
-		}
+			return true
+		},
 	}
+	w.walkNode(fn.Body, shadowed)
+	return callsHeadless
 }
 
 func isDirectHeadlessCall(fun ast.Expr, cbAliases, shadowed map[string]bool) bool {

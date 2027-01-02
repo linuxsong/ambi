@@ -10,61 +10,8 @@ import (
 
 func TestScroll30kZeroAllocs(t *testing.T) {
 	const rowCount = 30000
-	mainCtrl := NewScrollController()
-	ovCtrl := NewScrollController()
-	staticRef := NewRef()
-
-	root := Row(
-		Column(
-			ScrollView(ScrollViewSpec{
-				Axis:       ScrollAxisVertical,
-				Controller: mainCtrl,
-				Child:      Column(makePlainRows(rowCount)...),
-			}).Style(NewStyle().Width(200).Height(200).Build()),
-			Div().Ref(staticRef).Style(NewStyle().Width(100).Height(20).Build()),
-		),
-		Overlay(OverlaySpec{
-			Position: &Point{X: 220, Y: 10},
-			Content: func(*Cx) Element {
-				return ScrollView(ScrollViewSpec{
-					Axis:       ScrollAxisVertical,
-					Controller: ovCtrl,
-					Child:      Column(makePlainRows(rowCount)...),
-				}).Style(NewStyle().Width(200).Height(200).Build())
-			},
-		}),
-		Overlay(OverlaySpec{
-			Position: &Point{X: 430, Y: 10},
-			Content: func(*Cx) Element {
-				return Div().Style(NewStyle().Width(80).Height(30).Build())
-			},
-		}),
-		Overlay(OverlaySpec{
-			AnchorRef: staticRef,
-			Placement: OverlayBelow,
-			Content: func(*Cx) Element {
-				return Div().Style(NewStyle().Width(80).Height(30).Build())
-			},
-		}),
-		Overlay(OverlaySpec{
-			AnchorRef: staticRef,
-			Placement: OverlayBeside,
-			Content: func(*Cx) Element {
-				return Div().Style(NewStyle().Hidden(true).Build())
-			},
-		}),
-	)
-
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                640,
-		Height:               480,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    false,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
+	root, _ := newScrollTreeWithOverlays(rowCount)
+	hc := newTestCore(t, root, withSize(640, 480), withVerifyIncremental(false))
 
 	hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: 20})
 	hc.SendWheel(corebridge.WheelInput{PositionX: 250, PositionY: 50, DeltaY: 20})

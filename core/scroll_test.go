@@ -13,17 +13,7 @@ import (
 
 func newScrollOracleHeadless(t *testing.T, root Element, w, h float32) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(w, h))
 }
 
 func makePlainRows(count int) []Element {
@@ -1603,13 +1593,11 @@ func TestScrollOverlaysForwardReverseAndFastPathFallback(t *testing.T) {
 	}
 }
 
-func TestScroll30kZeroRenderLayoutAllocAndHoverIsolation(t *testing.T) {
-	const rowCount = 30000
+func newScrollTreeWithOverlays(rowCount int) (Element, *ScrollController) {
 	mainCtrl := NewScrollController()
 	ovCtrl := NewScrollController()
 	staticRef := NewRef()
 
-	// 30k rows inside main tree + 30k rows inside Dialog A + Toast B + O2 on static anchor + empty beside overlay.
 	root := Row(
 		Column(
 			ScrollView(ScrollViewSpec{
@@ -1650,17 +1638,18 @@ func TestScroll30kZeroRenderLayoutAllocAndHoverIsolation(t *testing.T) {
 			},
 		}),
 	)
+	return root, mainCtrl
+}
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                640,
-		Height:               480,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    false,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
+func TestScroll30kZeroRenderLayoutAllocAndHoverIsolation(t *testing.T) {
+	// 200 rows exceed the 200px viewport (4000px content) and exercise the same
+	// O(1) summary cache and hover isolation invariants under -race and 3-pass
+	// checks without repeating 90k node constructions; 30k zero-alloc scale is
+	// locked in scroll_alloc_test.go (TestScroll30kZeroAllocs).
+	const rowCount = 200
+	root, mainCtrl := newScrollTreeWithOverlays(rowCount)
+
+	hc := newTestCore(t, root, withSize(640, 480), withVerifyIncremental(false))
 
 	// Warm up both main and overlay scroll containers.
 	hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: 20})
@@ -1677,33 +1666,24 @@ func TestScroll30kZeroRenderLayoutAllocAndHoverIsolation(t *testing.T) {
 	}
 	after := hc.Counters()
 	if after.Renders != before.Renders {
-		t.Fatalf("30k scroll triggered Renders: %d -> %d", before.Renders, after.Renders)
+		t.Fatalf("steady scroll triggered Renders: %d -> %d", before.Renders, after.Renders)
 	}
 	if after.Layouts != before.Layouts {
-		t.Fatalf("30k scroll triggered Layouts (incl. overlays): %d -> %d", before.Layouts, after.Layouts)
+		t.Fatalf("steady scroll triggered Layouts (incl. overlays): %d -> %d", before.Layouts, after.Layouts)
 	}
 
-	// Single-row hover using real .Hover(...) + SendPointer(Move) must not invalidate O(1) summary cache (R0-P2-5).
+	// Single-row hover using real .Hover(...) + SendPointer(Move) must not invalidate O(1) summary cache.
 	hoverRows := make([]Element, rowCount)
 	hoverStyle := NewStyle().Height(20).Width(200).Background(RGB(0x112233)).Hover(NewStyle().Background(RGB(0x445566)).Build()).Build()
 	for i := range rowCount {
 		hoverRows[i] = Div().Style(hoverStyle)
 	}
 	hCtrl := NewScrollController()
-	hcHover := newHeadlessCore(corebridge.HeadlessConfig{
-		Root: ScrollView(ScrollViewSpec{
-			Axis:       ScrollAxisVertical,
-			Controller: hCtrl,
-			Child:      Column(hoverRows...),
-		}).Style(NewStyle().Width(200).Height(200).Build()),
-		Width:                400,
-		Height:               300,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    false,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hcHover.Close)
+	hcHover := newTestCore(t, ScrollView(ScrollViewSpec{
+		Axis:       ScrollAxisVertical,
+		Controller: hCtrl,
+		Child:      Column(hoverRows...),
+	}).Style(NewStyle().Width(200).Height(200).Build()), withVerifyIncremental(false))
 	hNode := hcHover.win.pipeline.tree.arena.resolve(hCtrl.NodeID())
 	hSC := hNode.scrollCold()
 	hEpochBefore := hSC.childrenGeomEpoch

@@ -28,7 +28,7 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 		return 0
 	})
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		App: app,
 		Root: Column(
 			ErrorBoundary(
@@ -65,10 +65,8 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 				},
 			}).ID("c1").Style(vsBoxStyle(120, 20)),
 		),
-		Width:                160,
-		Height:               80,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
+		Width:  160,
+		Height: 80,
 	})
 	defer hc.Close()
 
@@ -126,7 +124,7 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 		tripS2 := NewState(false)
 		c1Tick := NewState(0)
 		var s2Caught error
-		hcS2 := newHeadlessCore(corebridge.HeadlessConfig{
+		hcS2 := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				ErrorBoundary(
 					func(*Cx) Element {
@@ -153,10 +151,8 @@ func TestVirtualScrollR1P0GateBTwoSiblingRollback(t *testing.T) {
 					},
 				}).Style(vsBoxStyle(80, 20)),
 			),
-			Width:                100,
-			Height:               60,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  100,
+			Height: 60,
 		})
 		defer hcS2.Close()
 
@@ -506,7 +502,7 @@ func TestVirtualScrollR1P0BudgetTruncationFullHandleAudit(t *testing.T) {
 			}).Style(vsBoxStyle(20, 20))
 		}
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				Func(func(cx *Cx) Element {
 					if dupInShell.Get(cx) {
@@ -516,14 +512,13 @@ func TestVirtualScrollR1P0BudgetTruncationFullHandleAudit(t *testing.T) {
 				}),
 				makeNested(0),
 			),
-			Width:                60,
-			Height:               60,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  60,
+			Height: 60,
 		})
 		defer hc.Close()
 
 		hc.Run(func(any) { dupInShell.Set(true) })
+		assertLastVerifyClean(t, hc)
 		if deepCaught != nil {
 			t.Fatalf("depth 16 unmounted container should not collide, got %v", deepCaught)
 		}
@@ -532,6 +527,9 @@ func TestVirtualScrollR1P0BudgetTruncationFullHandleAudit(t *testing.T) {
 		}
 
 		// Also verify depth >= 16 truncation audit conflict path when a depth-16 host has a live row.
+		// White-box mutation below injects a synthetic row that a cold rebuild cannot produce at depth 16,
+		// so disable incremental oracle parity before mutating the live tree directly.
+		hc.win.pipeline.verifyIncremental = false
 		deepVS := hc.liveTree().rootNode()
 		for range maxVirtualScrollNestDepth + 1 {
 			nextVS := findFirstVirtualScrollNode(deepVS)
@@ -593,12 +591,10 @@ func TestVirtualScrollR1P0OverflowCheckOnlyComputedNoStarvation(t *testing.T) {
 		}).Style(vsBoxStyle(40, 4))
 	}
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 Column(children...),
-		Width:                60,
-		Height:               1200,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+		Root:   Column(children...),
+		Width:  60,
+		Height: 1200,
 	})
 	defer hc.Close()
 	hc.Frame()
@@ -627,7 +623,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 		app := NewApp()
 		ctrl := NewScrollController()
 		keyCalls := 0
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			App: app,
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
@@ -645,10 +641,8 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 					return Div(Text(strconv.Itoa(i))).ID("r")
 				},
 			}).ID("vs-key").Style(vsBoxStyle(100, 200)),
-			Width:                120,
-			Height:               220,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 220,
 		})
 		defer hc.Close()
 
@@ -670,7 +664,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 
 	t.Run("steady_window_duplicate_key_backward_scroll_matches_oracle", func(t *testing.T) {
 		ctrl := NewScrollController()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  10,
@@ -687,10 +681,8 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 					return Div(Text(strconv.Itoa(i))).ID("r")
 				},
 			}).ID("vs-dup-back").Style(vsBoxStyle(100, 60)),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hc.Close()
 
@@ -704,7 +696,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 
 		// Forward scroll entering duplicate key (prevIdx < i -> vRowTempIdx) and leaving-row key reuse.
 		ctrlFwd := NewScrollController()
-		hcFwd := newHeadlessCore(corebridge.HeadlessConfig{
+		hcFwd := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  6,
@@ -725,10 +717,8 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 					return Div(Text(strconv.Itoa(i))).ID("rf-" + strconv.Itoa(i))
 				},
 			}).ID("vs-dup-fwd").Style(vsBoxStyle(100, 40)),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hcFwd.Close()
 
@@ -748,7 +738,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 		ctrl := NewScrollController()
 		refRow2 := NewRef()
 		refRow4 := NewRef()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  40,
@@ -766,10 +756,8 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 					return d
 				},
 			}).ID("vs-multi").Style(vsBoxStyle(100, 60)),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hc.Close()
 
@@ -812,7 +800,7 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 		ebReset := NewState(0)
 		var caught []error
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Func(func(cx *Cx) Element {
 				rk := ebReset.Get(cx)
 				return Column(
@@ -859,10 +847,8 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 					).Key("eb-"+strconv.Itoa(rk)).OnError(func(err error) { caught = append(caught, err) }),
 				)
 			}),
-			Width:                120,
-			Height:               100,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 100,
 		})
 		defer hc.Close()
 
@@ -892,7 +878,7 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 
 		gkMigrate := NewGlobalKey()
 		ctrl := NewScrollController()
-		hcMig := newHeadlessCore(corebridge.HeadlessConfig{
+		hcMig := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  6,
@@ -911,10 +897,8 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 					return Div()
 				},
 			}).ID("vs-mig").Style(vsBoxStyle(100, 40)),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hcMig.Close()
 
@@ -938,7 +922,7 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 				var outerErr error
 				var innerErr error
 
-				hc := newHeadlessCore(corebridge.HeadlessConfig{
+				hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 					Root: Column(
 						Func(func(cx *Cx) Element {
 							if emitShell.Get(cx) {
@@ -973,10 +957,8 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 							func(_ error, _ func()) Element { return Div().ID("eb-outer-fb") },
 						).OnError(func(err error) { outerErr = err }),
 					),
-					Width:                120,
-					Height:               100,
-					VerifyIncremental:    true,
-					VerifyIncrementalSet: true,
+					Width:  120,
+					Height: 100,
 				})
 				defer hc.Close()
 
@@ -1012,7 +994,7 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 		var eb0Err error
 		var eb1Err error
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				Func(func(cx *Cx) Element {
 					_ = parentTick.Get(cx)
@@ -1069,10 +1051,8 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 					func(_ error, _ func()) Element { return Div().ID("eb1-fb") },
 				).OnError(func(err error) { eb1Err = err }),
 			),
-			Width:                120,
-			Height:               100,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 100,
 		})
 		defer hc.Close()
 
@@ -1098,7 +1078,7 @@ func TestVirtualScrollR1P1OverlayHostDomainAndNestedFailingHost(t *testing.T) {
 func TestVirtualScrollR1P1SubpixelReusePinFocusedUnmountAndStage2PendingOnError(t *testing.T) {
 	t.Run("p1_6_subpixel_padding_change_relayouts_reused_row", func(t *testing.T) {
 		rowBuilds := 0
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:        ScrollAxisVertical,
 				ItemCount:   2,
@@ -1117,10 +1097,8 @@ func TestVirtualScrollR1P1SubpixelReusePinFocusedUnmountAndStage2PendingOnError(
 					s.PaddingTop(0.4)
 				}).Build(),
 			),
-			Width:                120,
-			Height:               80,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 80,
 		})
 		defer hc.Close()
 
@@ -1157,7 +1135,7 @@ func TestVirtualScrollR1P1SubpixelReusePinFocusedUnmountAndStage2PendingOnError(
 			t.Run(name, func(t *testing.T) {
 				ctrl := NewScrollController()
 				showBtn := NewState(true)
-				hc := newHeadlessCore(corebridge.HeadlessConfig{
+				hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 					Root: Column(
 						Div().ID("ext-focus").Focusable(true).Style(vsBoxStyle(40, 20)),
 						VirtualScroll(VirtualScrollSpec{
@@ -1182,10 +1160,8 @@ func TestVirtualScrollR1P1SubpixelReusePinFocusedUnmountAndStage2PendingOnError(
 							},
 						}).ID("vs-pin").Style(vsBoxStyle(100, 40)),
 					),
-					Width:                120,
-					Height:               100,
-					VerifyIncremental:    true,
-					VerifyIncrementalSet: true,
+					Width:  120,
+					Height: 100,
 				})
 				defer hc.Close()
 
@@ -1274,12 +1250,10 @@ func TestVirtualScrollR1P1SubpixelReusePinFocusedUnmountAndStage2PendingOnError(
 					)
 				}
 
-				hc := newHeadlessCore(corebridge.HeadlessConfig{
-					Root:                 root,
-					Width:                120,
-					Height:               80,
-					VerifyIncremental:    true,
-					VerifyIncrementalSet: true,
+				hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+					Root:   root,
+					Width:  120,
+					Height: 80,
 				})
 				defer hc.Close()
 
@@ -1439,7 +1413,7 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 			}
 			return 1
 		})
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: ErrorBoundary(
 				func(*Cx) Element {
 					return Overlay(OverlaySpec{
@@ -1458,10 +1432,8 @@ func TestVirtualScrollR1P1ExpiredReadContextVerifyPropsImageFlushAndOverlayGuard
 				},
 				func(_ error, _ func()) Element { return Div().ID("ov-eb-fb") },
 			),
-			Width:                80,
-			Height:               60,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  80,
+			Height: 60,
 		})
 		defer hc.Close()
 
@@ -1609,7 +1581,7 @@ func TestVirtualScrollR1P2FloatPrecisionFiniteWindowScrollbarDragAndZeroNudge(t 
 
 	t.Run("p2_3_non_finite_row_placement_filtered_fixed_and_variable", func(t *testing.T) {
 		ctrl := NewScrollController()
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  4,
@@ -1619,10 +1591,8 @@ func TestVirtualScrollR1P2FloatPrecisionFiniteWindowScrollbarDragAndZeroNudge(t 
 					return Div(Text(strconv.Itoa(i))).ID("huge-" + strconv.Itoa(i))
 				},
 			}).ID("vs-huge").Style(vsBoxStyle(100, 100)),
-			Width:                120,
-			Height:               120,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 120,
 		})
 		defer hc.Close()
 
@@ -1730,7 +1700,7 @@ func TestVirtualScrollR1P2FloatPrecisionFiniteWindowScrollbarDragAndZeroNudge(t 
 			upPos   = 16_777_219
 			downPos = 16_777_317
 		)
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  6,
@@ -1755,10 +1725,8 @@ func TestVirtualScrollR1P2FloatPrecisionFiniteWindowScrollbarDragAndZeroNudge(t 
 					return Div(Text(strconv.Itoa(i))).ID("z-" + strconv.Itoa(i))
 				},
 			}).ID("vs-zero-ulp").Style(vsBoxStyle(100, 100)),
-			Width:                120,
-			Height:               120,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  120,
+			Height: 120,
 		})
 		defer hc.Close()
 
@@ -1814,7 +1782,7 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 	envVal := NewState("scoped-a")
 	cs := NewComponentStyles(ComponentStylesOptions{})
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		Root: Func(func(cx *Cx) Element {
 			tracker.Track(cx, func(rc ReadContext) { _ = st.Get(rc) })
 			return WithTheme(themeVal.Get(cx),
@@ -1847,10 +1815,8 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 				),
 			)
 		}),
-		Width:                120,
-		Height:               80,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
+		Width:  120,
+		Height: 80,
 	})
 	defer hc.Close()
 
@@ -2047,7 +2013,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 			return 2
 		})
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: Column(
 				ErrorBoundary(
 					func(*Cx) Element {
@@ -2084,10 +2050,8 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 					},
 				}),
 			),
-			Width:                100,
-			Height:               100,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  100,
+			Height: 100,
 		})
 		defer hc.Close()
 
@@ -2178,7 +2142,7 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 		selAny := NewSelector(func(rc ReadContext) any { return stAny.Get(rc) })
 		selInt := NewSelector(func(rc ReadContext) int { return stAny.Get(rc).(int) })
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Root: VirtualScroll(VirtualScrollSpec{
 				Axis:       ScrollAxisVertical,
 				ItemCount:  1,
@@ -2190,10 +2154,8 @@ func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {
 					return Div().ID("sel-shadow-row")
 				},
 			}).Style(vsBoxStyle(60, 20)),
-			Width:                80,
-			Height:               40,
-			VerifyIncremental:    true,
-			VerifyIncrementalSet: true,
+			Width:  80,
+			Height: 40,
 		})
 		defer hc.Close()
 

@@ -417,13 +417,15 @@ func glyphTone(c scene.Color) uint8 {
 	}
 }
 
-// glyphKey returns the atlas key of g with the subpixel phase of g.X in SubX
-// (any SubX set by the scene producer is replaced), Tone set only when
-// bucketizer reports true for g.Key.Face (otherwise forced to 0), and the
-// whole-pixel x that the mask offset is relative to.
+// glyphKey returns the atlas key of g with Size quantized by SnapGlyphSize,
+// the subpixel phase of g.X in SubX (any SubX set by the scene producer is
+// replaced), Tone set only when bucketizer reports true for g.Key.Face
+// (otherwise forced to 0), and the whole-pixel x that the mask offset is
+// relative to.
 func glyphKey(g *scene.Glyph, bucketizer scene.GlyphToneBucketizer) (scene.GlyphKey, float32) {
 	x, sub := scene.SnapGlyphX(g.X)
 	k := g.Key
+	k.Size = scene.SnapGlyphSize(g.Key.Size)
 	k.SubX = sub
 	if bucketizer != nil && bucketizer.GlyphToneBuckets(k.Face) {
 		k.Tone = glyphTone(g.Color)

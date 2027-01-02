@@ -11,42 +11,6 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-type renderBridge struct {
-	buffers       [2]*scene.Scene
-	scrollbarSnap [2]presentedScrollbarSnapshot
-	front         int
-	visualStale   bool
-	hasPresented  bool
-}
-
-func newRenderBridge() renderBridge {
-	return renderBridge{
-		buffers:     [2]*scene.Scene{{}, {}},
-		visualStale: true,
-	}
-}
-
-func (rb *renderBridge) workBuffer() *scene.Scene {
-	return rb.buffers[1-rb.front]
-}
-
-func (rb *renderBridge) presentedScene() *scene.Scene {
-	return rb.buffers[rb.front]
-}
-
-func (rb *renderBridge) workScrollbarSnap() *presentedScrollbarSnapshot {
-	return &rb.scrollbarSnap[1-rb.front]
-}
-
-func (rb *renderBridge) presentedScrollbars() *presentedScrollbarSnapshot {
-	return &rb.scrollbarSnap[rb.front]
-}
-
-func (rb *renderBridge) swap() {
-	rb.front = 1 - rb.front
-	rb.visualStale = false
-}
-
 type framePipeline struct {
 	win                       *Window
 	tree                      *treeStore
@@ -488,6 +452,7 @@ func (p *framePipeline) resolvePhysSize(width, height, scale float32) (int, int)
 
 func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale float32) bool {
 	clearColor := toSceneColor(th.Background.Resolve(th))
+	presented := p.render.presentedScene()
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||
 		width != p.lastWidth ||
@@ -495,7 +460,8 @@ func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale flo
 		scale != p.lastScale ||
 		p.physWidth != p.lastPhysW ||
 		p.physHeight != p.lastPhysH ||
-		p.render.presentedScene().Clear != clearColor
+		presented == nil ||
+		presented.Clear != clearColor
 	if !needClear {
 		return false
 	}
@@ -509,6 +475,7 @@ func (p *framePipeline) stageEmptyFrameClear(th *Theme, width, height, scale flo
 
 func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale float32) {
 	clearColor := toSceneColor(th.Background.Resolve(th))
+	presented := p.render.presentedScene()
 	needClear := p.render.hasPresented ||
 		p.render.visualStale ||
 		width != p.lastWidth ||
@@ -516,7 +483,8 @@ func (p *framePipeline) publishEmptyFrameClear(th *Theme, width, height, scale f
 		scale != p.lastScale ||
 		p.physWidth != p.lastPhysW ||
 		p.physHeight != p.lastPhysH ||
-		p.render.presentedScene().Clear != clearColor
+		presented == nil ||
+		presented.Clear != clearColor
 	if !needClear {
 		return
 	}

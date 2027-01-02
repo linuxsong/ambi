@@ -737,6 +737,7 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 		p.tree.ids.dirty = true
 		p.syncFocusWithinChainIfNeeded()
 	}
+	p.render.abortWork()
 	p.render.visualStale = true
 	p.unbindDeadOverflowStatesOnUnwind()
 	p.enqueueOverlayHiddenDismissEvents(st, false)

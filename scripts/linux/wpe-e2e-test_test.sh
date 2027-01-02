@@ -129,12 +129,13 @@ if [[ ${MOCK_XVFB_CRASH:-0} == 1 ]]; then
   echo "mock Xvfb crashed immediately" >&2
   exit 1
 fi
+: >"$MOCK_XVFB_READY"
 exec sleep 30
 SH
 cat >"$mock_bin/xdpyinfo" <<'SH'
 #!/usr/bin/env bash
 printf 'xdpyinfo %s\n' "$*" >>"$MOCK_CALL_LOG"
-if [[ ${MOCK_XVFB_CRASH:-0} == 1 ]]; then
+if [[ ${MOCK_XVFB_CRASH:-0} == 1 || ! -f ${MOCK_XVFB_READY:-} ]]; then
   exit 1
 fi
 exit 0
@@ -190,6 +191,8 @@ run_mock_wpe() {
   local out_file=$2
   local call_log=$3
   shift 3
+  local xvfb_ready="$work/xvfb.ready"
+  rm -f "$xvfb_ready"
   : >"$call_log"
   : >"$OPENED"
   local rc=0
@@ -203,6 +206,7 @@ run_mock_wpe() {
     MISSING="" \
     VK_DRIVER_FILES="$fake_icd" \
     MOCK_CALL_LOG="$call_log" \
+    MOCK_XVFB_READY="$xvfb_ready" \
     MOCK_UNIT_OUT="$unit_pass" \
     MOCK_WL_OUT="$wl_pass" \
     MOCK_X11_OUT="$x11_pass" \

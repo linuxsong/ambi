@@ -407,12 +407,13 @@ func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
 }
 
 // detachAbandonedExecutor atomically detaches oldExec under L3, stops its
-// watchdog, abandons all tracked GPU surfaces outside L3, safely unpins
-// completed receipts, performs symmetric NativeSignal close, and records
-// oldExec in orphanedExecutors without running any user callbacks.
-func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) ([]abandonedSlotPin, []*realWindowHost) {
+// watchdog, safely unpins completed receipts, performs symmetric NativeSignal
+// close, and records oldExec in orphanedExecutors without running any external
+// surface or user callbacks. Callers must invoke Abandon() on returned surfaces
+// only after completing all pure-memory state transitions.
+func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) ([]abandonedSlotPin, []*realWindowHost, []renderSurface) {
 	if h == nil || oldExec == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	h.abandonExecutor(oldExec)
 
@@ -461,9 +462,6 @@ func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) (
 	oldExec.mu.Unlock()
 
 	oldExec.watchdog.stop()
-	for _, surf := range abandonedSurfs {
-		surf.Abandon()
-	}
 	for i := range staleReceipts {
 		unpinReceiptScene(&staleReceipts[i])
 	}
@@ -477,7 +475,18 @@ func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) (
 		oldExec.signalWake()
 	}
 	h.recordOrphanedExecutor(oldExec)
-	return pinned, boundWins
+	return pinned, boundWins, abandonedSurfs
+}
+
+func abandonSurfacesRecover(surfs []renderSurface) any {
+	var firstPanic any
+	for _, surf := range surfs {
+		if surf == nil {
+			continue
+		}
+		firstPanic = mergePanic(firstPanic, callRecover(surf.Abandon))
+	}
+	return firstPanic
 }
 
 // abandonThreadedExecutorCore performs the shared timeout abandonment sequence
@@ -486,9 +495,13 @@ func (h *realAppHost) abandonThreadedExecutorCore(oldExec *threadedRenderExecuto
 	if h == nil || oldExec == nil {
 		return nil
 	}
-	_, _ = h.detachAbandonedExecutor(oldExec)
+	_, _, abandonedSurfs := h.detachAbandonedExecutor(oldExec)
+	if h.exec.impl == oldExec {
+		h.exec = renderExecutorHandle{}
+	}
 
-	firstPanic := oldExec.cancelAllPendingShots(shotReleaseAbandon, reason)
+	firstPanic := abandonSurfacesRecover(abandonedSurfs)
+	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
 	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 	return firstPanic
 }
@@ -517,13 +530,13 @@ type abandonedSlotPin struct {
 
 // orphanThreadedExecutor is the single runtime abandonment transaction shared
 // by stopWindowBounded timeout and fallbackToInline timeout. All pure-memory
-// state transitions complete before any user screenshot-cancel callbacks run,
-// and any panic from cancel callbacks is preserved.
+// state transitions complete before any external surface Abandon() or user
+// screenshot-cancel callbacks run, and any panic from callbacks is preserved.
 func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, reason string) {
 	if h == nil || oldExec == nil {
 		return
 	}
-	pinned, boundWins := h.detachAbandonedExecutor(oldExec)
+	pinned, boundWins, abandonedSurfs := h.detachAbandonedExecutor(oldExec)
 
 	for _, p := range pinned {
 		if p.wh != nil && p.wh.win != nil {
@@ -531,7 +544,7 @@ func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, re
 		}
 	}
 	// Mark all windows bound to oldExec as orphaned BEFORE running callbacks so
-	// any new inline window opened inside a cancel callback is never corrupted.
+	// any new inline window opened inside a callback is never corrupted.
 	for _, wh := range boundWins {
 		if wh == nil || !wh.isOpen() || wh.surfaceState == realSurfaceNone {
 			continue
@@ -554,7 +567,8 @@ func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, re
 	h.fatalBarrier = false
 	h.exec = renderExecutorHandle{}
 
-	firstPanic := oldExec.cancelAllPendingShots(shotReleaseAbandon, reason)
+	firstPanic := abandonSurfacesRecover(abandonedSurfs)
+	firstPanic = mergePanic(firstPanic, oldExec.cancelAllPendingShots(shotReleaseAbandon, reason))
 	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 	if firstPanic != nil {
 		panic(firstPanic)
@@ -1434,6 +1448,14 @@ func callCompletePresentRecover(pc platform.PresentationController, pf platform.
 	return nil
 }
 
+func callClearOffThreadRecover(oto platform.OffThreadSurfaceOwner) (recovered any) {
+	defer func() {
+		recovered = recover()
+	}()
+	oto.SetOffThreadSurface(false)
+	return nil
+}
+
 func (h *realAppHost) drainReceiptBatchPhaseA(
 	receipts []renderReceipt,
 	exec *threadedRenderExecutor,
@@ -1457,6 +1479,12 @@ func (h *realAppHost) drainReceiptBatchPhaseA(
 		cb := platCallbacks[i]
 		if cb.presentFrame != nil && cb.pc != nil {
 			firstPanic = mergePanic(firstPanic, callCompletePresentRecover(cb.pc, cb.presentFrame, cb.presented))
+		}
+		if exec != nil && exec.isDestroyAbandoned() {
+			break
+		}
+		if cb.offThreadOwner != nil {
+			firstPanic = mergePanic(firstPanic, callClearOffThreadRecover(cb.offThreadOwner))
 		}
 		if exec != nil && exec.isDestroyAbandoned() {
 			break
@@ -1485,10 +1513,24 @@ func (h *realAppHost) settleReceiptPhaseA1(
 	if r.wh != nil && r.submitGen > r.wh.lastAckedGen {
 		r.wh.lastAckedGen = r.submitGen
 	}
-	if r.closeLease != nil {
-		if release := r.closeLease.settle(exec); release != nil {
-			platCallbacks = append(platCallbacks, platCallbackItem{releaseDestroy: release})
+	var offThreadOwner platform.OffThreadSurfaceOwner
+	if r.kind == receiptWindowClosed && r.closeLease != nil && !abandoned && r.wh != nil && r.wh.offThreadSurface {
+		r.wh.offThreadSurface = false
+		if pw, permit := r.wh.win.acquireWindowOutbound(); permit == outboundNative {
+			if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
+				offThreadOwner = oto
+			}
 		}
+	}
+	var release func()
+	if r.closeLease != nil {
+		release = r.closeLease.settle(exec)
+	}
+	if offThreadOwner != nil || release != nil {
+		platCallbacks = append(platCallbacks, platCallbackItem{
+			offThreadOwner: offThreadOwner,
+			releaseDestroy: release,
+		})
 	}
 	if !abandoned && r.presentFrame != nil && r.presentCtrl != nil {
 		platCallbacks = append(platCallbacks, platCallbackItem{
@@ -1539,7 +1581,12 @@ func (h *realAppHost) stageScreenshotReceipt(r *renderReceipt, terminal bool) {
 	}
 }
 
-func (h *realAppHost) shouldIgnoreStaleFatal(wh *realWindowHost, surfaceGen, deviceEpoch uint64, err error) bool {
+func (h *realAppHost) shouldIgnoreStaleFatal(
+	wh *realWindowHost,
+	surfaceGen, deviceEpoch uint64,
+	err error,
+	allowOpening bool,
+) bool {
 	if h == nil {
 		return true
 	}
@@ -1547,7 +1594,11 @@ func (h *realAppHost) shouldIgnoreStaleFatal(wh *realWindowHost, surfaceGen, dev
 		return true
 	}
 	if stage, ok := webgpu.StageOf(err); ok && stage == webgpu.StageSurface {
-		if wh == nil || !wh.isOpen() || surfaceGen != wh.surfaceGen {
+		live := wh != nil && wh.isOpen()
+		if allowOpening {
+			live = wh != nil && wh.isOpenOrOpening()
+		}
+		if !live || surfaceGen != wh.surfaceGen {
 			return true
 		}
 	}
@@ -1569,7 +1620,7 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt) {
 		return
 	}
 	if r.kind == receiptSurfaceCreateFailed {
-		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err) {
+		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err, true) {
 			return
 		}
 		h.fatalBarrier = true
@@ -1583,7 +1634,7 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt) {
 		return
 	}
 	if r.err != nil && isFatalRenderErr(r.err, r.fromConfigure) {
-		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err) {
+		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err, true) {
 			return
 		}
 		h.fatalBarrier = true
@@ -1597,7 +1648,7 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt) {
 		return
 	}
 	wh := r.wh
-	if wh == nil || !wh.isOpen() || r.surfaceGen != wh.surfaceGen || r.deviceEpoch != h.currentDeviceEpoch() {
+	if wh == nil || !wh.isOpenOrOpening() || r.surfaceGen != wh.surfaceGen || r.deviceEpoch != h.currentDeviceEpoch() {
 		return
 	}
 	if r.kind == receiptFramePresented && r.presented && r.err == nil {
@@ -1691,7 +1742,7 @@ func (h *realAppHost) drainPendingEffects() {
 		}
 		switch eff.kind {
 		case effectSurfaceCreateFailed, effectFatalGPUError:
-			if h.shouldIgnoreStaleFatal(eff.wh, eff.surfaceGen, eff.deviceEpoch, eff.err) {
+			if h.shouldIgnoreStaleFatal(eff.wh, eff.surfaceGen, eff.deviceEpoch, eff.err, false) {
 				if !h.hasPendingFatalEffect() {
 					h.fatalBarrier = false
 				}

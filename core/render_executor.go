@@ -194,6 +194,7 @@ type platCallbackItem struct {
 	pc             platform.PresentationController
 	presentFrame   platform.PresentationFrame
 	presented      bool
+	offThreadOwner platform.OffThreadSurfaceOwner
 	releaseDestroy func()
 }
 

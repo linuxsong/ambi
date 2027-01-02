@@ -234,10 +234,15 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 
 	w.plat = pw
+	var openingExec *threadedRenderExecutor
+	registeredOnExec := false
 	handedOff := false
 	defer func() {
 		if !handedOff {
 			primary := recover()
+			if registeredOnExec && openingExec != nil && openingExec.isDestroyAbandoned() {
+				wh.surfaceState = realSurfaceOrphaned
+			}
 			secondary := wh.abortOpening(pw, wh.surface != nil || wh.surfaceState != realSurfaceNone)
 			if merged := mergePanic(primary, secondary); merged != nil {
 				panic(merged)
@@ -281,13 +286,11 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errWindowClosedDuringOpen
 	}
 	wh.targetKind = target.Kind
-	var openingExec *threadedRenderExecutor
-	registeredOnExec := false
 	if exec, ok := h.exec.impl.(*threadedRenderExecutor); ok && exec != nil && exec.isThreadedActive() {
 		openingExec = exec
 		if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
-			oto.SetOffThreadSurface(true)
 			wh.offThreadSurface = true
+			oto.SetOffThreadSurface(true)
 		}
 		if wh.openingAborted() {
 			return nil, errWindowClosedDuringOpen
@@ -421,8 +424,16 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any 
 		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	var firstPanic any
+	keepOffThread := false
 	if hasSurface {
-		firstPanic = mergePanic(firstPanic, callRecover(wh.releaseSurfaceWithDeferredDestroy))
+		var surfPanic any
+		outerPanic := callRecover(func() {
+			keepOffThread, surfPanic = wh.releaseSurfaceWithDeferredDestroyTracked()
+		})
+		firstPanic = mergePanic(firstPanic, mergePanic(surfPanic, outerPanic))
+	}
+	if !keepOffThread && wh.offThreadSurface && wh.surfaceState != realSurfaceOrphaned {
+		firstPanic = mergePanic(firstPanic, callRecover(wh.clearOffThreadSurfaceOwner))
 	}
 	if pw != nil {
 		firstPanic = mergePanic(firstPanic, callRecover(pw.Close))
@@ -520,8 +531,20 @@ func (wh *realWindowHost) destroySurfaceNow(surf renderSurface, abandon bool, re
 }
 
 func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
+	_, releasePanic := wh.releaseSurfaceWithDeferredDestroyTracked()
+	if releasePanic != nil {
+		panic(releasePanic)
+	}
+}
+
+// releaseSurfaceWithDeferredDestroyTracked releases wh's inline or threaded
+// GPU surface and reports whether offThreadSurface ownership must remain set
+// because destruction is either deferred asynchronously (awaiting
+// receiptWindowClosed) or abandoned on a stuck render thread, along with any
+// recovered callback panic.
+func (wh *realWindowHost) releaseSurfaceWithDeferredDestroyTracked() (bool, any) {
 	if wh == nil {
-		return
+		return false, nil
 	}
 	if wh.surface != nil {
 		wh.surfaceState = realSurfaceNone
@@ -539,10 +562,16 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 			wh.pendingSurfaceDestroy = surf
 			wh.pendingSurfaceAbandon = abandon
 			wh.pendingSurfaceHoldRelease = releaseHold
-			return
+			return false, nil
 		}
-		wh.destroySurfaceNow(surf, abandon, releaseHold)
-		return
+		destroyPanic := callRecover(func() {
+			wh.destroySurfaceNow(surf, abandon, releaseHold)
+		})
+		var offThreadPanic any
+		if wh.offThreadSurface {
+			offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
+		}
+		return false, mergePanic(destroyPanic, offThreadPanic)
 	}
 	if wh.appHost != nil {
 		if exec, ok := wh.appHost.exec.impl.(*threadedRenderExecutor); ok && exec != nil && exec.isThreadedActive() &&
@@ -550,9 +579,7 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 			wh.surfaceState = realSurfaceNone
 			wh.animBackpressured = false
 			var releaseHold func()
-			var nativeWin platform.Window
 			if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
-				nativeWin = pw
 				if dd, ok := pw.(platform.DeferredDestroy); ok {
 					releaseHold = dd.HoldDestroy()
 				}
@@ -561,20 +588,27 @@ func (wh *realWindowHost) releaseSurfaceWithDeferredDestroy() {
 			if releaseHold != nil {
 				lease := &closeLease{hold: releaseHold, counted: true}
 				exec.closeWindowAsync(wh, lease, abandon)
-				return
+				return true, nil
 			}
-			stopped := exec.stopWindowBounded(wh.appHost, wh, exec.getStopWindowTimeout(), abandon)
+			stopped, stopPanic := exec.stopWindowBounded(wh.appHost, wh, exec.getStopWindowTimeout(), abandon)
+			var offThreadPanic any
 			if stopped && wh.offThreadSurface {
-				if oto, ok := nativeWin.(platform.OffThreadSurfaceOwner); ok {
-					oto.SetOffThreadSurface(false)
-				}
-				wh.offThreadSurface = false
+				offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
 			}
-			return
+			return !stopped, mergePanic(stopPanic, offThreadPanic)
 		}
 	}
+	wasOrphaned := wh.surfaceState == realSurfaceOrphaned
 	wh.surfaceState = realSurfaceNone
 	wh.animBackpressured = false
+	if wasOrphaned {
+		return true, nil
+	}
+	var offThreadPanic any
+	if wh.offThreadSurface {
+		offThreadPanic = callRecover(wh.clearOffThreadSurfaceOwner)
+	}
+	return false, offThreadPanic
 }
 
 func (wh *realWindowHost) closeNativeAndCore() {
@@ -767,6 +801,10 @@ func (wh *realWindowHost) openingAborted() bool {
 
 func (wh *realWindowHost) isOpen() bool {
 	return wh != nil && wh.win != nil && wh.state == realWinOpen && !wh.win.closed
+}
+
+func (wh *realWindowHost) isOpenOrOpening() bool {
+	return wh != nil && wh.win != nil && (wh.state == realWinOpening || wh.state == realWinOpen) && !wh.win.closed
 }
 
 func (wh *realWindowHost) canDispatchEvent() bool {

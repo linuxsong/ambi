@@ -478,9 +478,31 @@ func retireSubmissionMemory(wh *realWindowHost, sub renderSubmission, restoreDir
 
 func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
 	retireSubmissionMemory(wh, sub, restoreDirty)
-	if !exec.destroyAbandoned && sub.presentFrame != nil && sub.presentCtrl != nil {
+	if !exec.isAbandonedOrTimedOut() && sub.presentFrame != nil && sub.presentCtrl != nil {
 		sub.presentCtrl.CompletePresent(sub.presentFrame, false)
 	}
+}
+
+func (exec *threadedRenderExecutor) tryRetrySyncResizeInline(
+	h *realAppHost,
+	wh *realWindowHost,
+	sc *scene.Scene,
+	info platform.FrameInfo,
+) {
+	if !info.SyncResize || h.exec.impl == exec || h.executor().isThreadedActive() {
+		return
+	}
+	if wh.shouldAbortFrame() || wh.surfaceState != realSurfaceNone ||
+		!wh.platVisible || wh.win.hidden || wh.physWidth <= 0 || wh.physHeight <= 0 || wh.isOccluded() {
+		return
+	}
+	if wh.surface == nil && h.openGPU != nil && wh.win.plat != nil {
+		wh.ensureInlineSurface()
+	}
+	if wh.surface == nil || wh.shouldAbortFrame() || !wh.platVisible || wh.win.hidden || wh.physWidth <= 0 || wh.physHeight <= 0 {
+		return
+	}
+	h.executor().submitFrame(h, wh, sc, info)
 }
 
 func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHost, sc *scene.Scene, info platform.FrameInfo) {
@@ -506,6 +528,7 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 			pc = ctrl
 			pf = pc.PreparePresent()
 			if pf == nil {
+				exec.tryRetrySyncResizeInline(h, wh, sc, info)
 				return
 			}
 		}
@@ -564,14 +587,7 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 
 	if !accepted {
 		exec.settleReplacedSubmission(wh, sub, true)
-		if info.SyncResize && h.exec.impl != exec && !h.executor().isThreadedActive() && !wh.shouldAbortFrame() && wh.surfaceState == realSurfaceNone {
-			if wh.surface == nil && h.openGPU != nil && wh.win.plat != nil {
-				wh.ensureInlineSurface()
-			}
-			if wh.surface != nil && !wh.shouldAbortFrame() {
-				h.executor().submitFrame(h, wh, sc, info)
-			}
-		}
+		exec.tryRetrySyncResizeInline(h, wh, sc, info)
 		return
 	}
 	if hadReplaced {
@@ -684,7 +700,7 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		}
 		exec.mu.Unlock()
 		if hadPending {
-			exec.settleReplacedSubmission(wh, retired, false)
+			retireSubmissionMemory(wh, retired, false)
 		}
 		return
 	}
@@ -739,9 +755,9 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 	}
 }
 
-func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWindowHost, timeout time.Duration, abandon bool) bool {
+func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWindowHost, timeout time.Duration, abandon bool) (stopped bool, waitPanic any) {
 	if exec == nil || h == nil || wh == nil {
-		return true
+		return true, nil
 	}
 	var retired renderSubmission
 	hadPending := false
@@ -759,7 +775,7 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		if hadPending {
 			retireSubmissionMemory(wh, retired, false)
 		}
-		return false
+		return false, nil
 	}
 	if slot != nil {
 		slot.state = slotStateClosing
@@ -785,9 +801,8 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	if hadPending {
 		retireSubmissionMemory(wh, retired, false)
 	}
-	var waitPanic any
 	deliverRetired := func() {
-		if !hadPending || exec.destroyAbandoned || retired.presentFrame == nil || retired.presentCtrl == nil {
+		if !hadPending || exec.isAbandonedOrTimedOut() || retired.presentFrame == nil || retired.presentCtrl == nil {
 			return
 		}
 		if p := callCompletePresentRecover(retired.presentCtrl, retired.presentFrame, false); p != nil {
@@ -795,21 +810,19 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		}
 	}
 	if !needWait {
-		deliverRetired()
-		if waitPanic != nil {
-			panic(waitPanic)
+		if !exec.isAbandonedOrTimedOut() {
+			deliverRetired()
 		}
-		return true
+		return true, waitPanic
 	}
 	if exec.isAbandonedOrTimedOut() {
-		return false
+		return false, nil
 	}
 	if exec.isShutdownStopped() {
-		deliverRetired()
-		if waitPanic != nil {
-			panic(waitPanic)
+		if !exec.isAbandonedOrTimedOut() {
+			deliverRetired()
 		}
-		return true
+		return true, waitPanic
 	}
 
 	deadline := time.Now().Add(timeout)
@@ -817,22 +830,27 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	completed := false
 	defer func() {
 		waitPanic = mergePanic(waitPanic, recover())
-		exec.endExecWait(h, completed)
-		deliverRetired()
-		if waitPanic != nil {
-			panic(waitPanic)
+		if !stopped && !exec.isAbandonedOrTimedOut() {
+			waitPanic = mergePanic(waitPanic, callRecover(func() {
+				h.orphanThreadedExecutor(exec, "window surface close aborted")
+			}))
+		}
+		exec.endExecWait(h, completed && waitPanic == nil)
+		if stopped && !exec.isAbandonedOrTimedOut() {
+			deliverRetired()
 		}
 	}()
 
-	stopped := false
 	for !exec.isAbandonedOrTimedOut() {
 		if exec.isShutdownStopped() {
 			stopped = true
 			break
 		}
 		exec.wakeSig.Reset()
-		exec.drainReceipts(h, true)
-		if exec.destroyAbandoned {
+		waitPanic = mergePanic(waitPanic, callRecover(func() {
+			exec.drainReceipts(h, true)
+		}))
+		if exec.isAbandonedOrTimedOut() {
 			break
 		}
 		exec.mu.Lock()
@@ -849,13 +867,15 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			h.orphanThreadedExecutor(exec, "window surface close timed out")
+			waitPanic = mergePanic(waitPanic, callRecover(func() {
+				h.orphanThreadedExecutor(exec, "window surface close timed out")
+			}))
 			break
 		}
 		exec.wakeSig.WaitOnUIThread(rem)
 	}
 	completed = true
-	return stopped
+	return stopped, waitPanic
 }
 
 func (exec *threadedRenderExecutor) resetDevice(_ *realAppHost, epoch uint64) {
@@ -1580,31 +1600,81 @@ func (exec *threadedRenderExecutor) handleCloseWindowCmd(cmd renderCommand) {
 	exec.notifyUIAfterReceipt()
 }
 
+func (s *renderWindowSlot) isStaleForDeviceEpoch(epoch uint64) bool {
+	return s != nil && s.deviceEpoch < epoch && s.state != slotStateAbandoned
+}
+
 func (exec *threadedRenderExecutor) handleResetDeviceCmd(cmd renderCommand) {
-	var staleSurfs []renderSurface
-	retired := false
+	type staleSurfaceClose struct {
+		surf    renderSurface
+		abandon bool
+	}
+	var staleSurfs []staleSurfaceClose
+	var staleWins []*realWindowHost
 	exec.mu.Lock()
+	if exec.waitTimedOut {
+		exec.mu.Unlock()
+		return
+	}
 	for wh, slot := range exec.slots {
-		if slot == nil || slot.deviceEpoch >= cmd.deviceEpoch {
+		if !slot.isStaleForDeviceEpoch(cmd.deviceEpoch) {
 			continue
 		}
-		if slot.hasPending {
-			exec.retireSlotPendingLocked(slot)
-			retired = true
-		}
+		slot.permitted = false
+		slot.permitGen++
+		staleWins = append(staleWins, wh)
 		if slot.surf != nil {
-			staleSurfs = append(staleSurfs, slot.surf)
+			staleSurfs = append(staleSurfs, staleSurfaceClose{
+				surf:    slot.surf,
+				abandon: slot.state == slotStateClosing && slot.closeAbandon,
+			})
 			slot.surf = nil
 		}
-		delete(exec.slots, wh)
 	}
 	exec.mu.Unlock()
 
-	if retired {
-		exec.notifyUIAfterReceipt()
-	}
+	defer func() {
+		retired := false
+		wokeClosing := false
+		exec.mu.Lock()
+		timedOut := exec.waitTimedOut
+		if !timedOut {
+			for _, wh := range staleWins {
+				slot := exec.slots[wh]
+				if !slot.isStaleForDeviceEpoch(cmd.deviceEpoch) {
+					continue
+				}
+				if slot.state == slotStateClosing {
+					wokeClosing = true
+				}
+				if slot.hasPending {
+					exec.retireSlotPendingLocked(slot)
+					retired = true
+				}
+				if lease := slot.takeCloseLeaseLocked(); lease != nil {
+					exec.receipts = append(exec.receipts, renderReceipt{
+						kind:       receiptWindowClosed,
+						wh:         wh,
+						closeLease: lease,
+					})
+					retired = true
+				}
+				slot.state = slotStateClosed
+				delete(exec.slots, wh)
+			}
+		}
+		exec.mu.Unlock()
+		if !timedOut {
+			if retired {
+				exec.notifyUIAfterReceipt()
+			} else if wokeClosing {
+				exec.signalWake()
+			}
+		}
+	}()
+
 	for _, s := range staleSurfs {
-		destroySurfaceOutsideLock(s, false)
+		destroySurfaceOutsideLock(s.surf, s.abandon)
 	}
 	if exec.gpu != nil {
 		g := exec.gpu

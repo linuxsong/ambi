@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba",
-  "expected_spirv_sha256": "f3b09224ce1583fe7ca7c48ee2f89451a12e236174409a73647098a378655499",
+  "expected_wgsl_sha256": "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562",
+  "expected_spirv_sha256": "e8c2d20a92dd36bdf1cca3d5c7b253971b6c45f77cd0635ea65cf62d1214cc8d",
   "spirv_cross_revision": "Git commit:  Timestamp: 2026-12-02T10:34:39",
   "spirv_cross_binary_sha256": "06aa7f4bfe144d275a13f1c359beacb4043d7fd2361d31c363376b7b55ebadf3",
   "spirv_cross_args": [
@@ -15,7 +15,7 @@
       "stage": "fragment",
       "entry": "fs_atlas",
       "file": "fragment_fs_atlas.hlsl",
-      "sha256": "8fa2e5d095be59d53149907022be18080ba445419b3d5a5a88b17b573b592e06",
+      "sha256": "219d36e642571483fb7bab1364a6395e4073d3f12a4b9218a36a283a1bc14b73",
       "registers": [
         "t0"
       ]
@@ -24,7 +24,7 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.hlsl",
-      "sha256": "7ba661a4a58f7503c16c22f17a33f636a9f2f7509b5323e7349f46d87f478aa4",
+      "sha256": "5d8eb9cc7b65161eec01dd588fc8d08c3924063a55d8098b10b3ace5f7362cca",
       "registers": [
         "t0",
         "t1"
@@ -84,7 +84,7 @@
       "stage": "vertex",
       "entry": "vs_glyph",
       "file": "vertex_vs_glyph.hlsl",
-      "sha256": "901ab60ce0fbd5d2eb5956cad62a6243747dc465b44ec378596321e044a32cff",
+      "sha256": "74391d082d6897b48d70d41463a7f1fae7fb75211a7842dc1d5edcb8d4a76584",
       "registers": [
         "b0"
       ],

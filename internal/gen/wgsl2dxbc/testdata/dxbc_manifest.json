@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "expected_wgsl_sha256": "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba",
-  "expected_spirv_sha256": "f3b09224ce1583fe7ca7c48ee2f89451a12e236174409a73647098a378655499",
-  "expected_dxbc_sha256": "d105a310e5edef342d4233b1c58666fbf16ec9ac1ddc034f0164fa3879a5d31c",
+  "expected_wgsl_sha256": "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562",
+  "expected_spirv_sha256": "e8c2d20a92dd36bdf1cca3d5c7b253971b6c45f77cd0635ea65cf62d1214cc8d",
+  "expected_dxbc_sha256": "617ab73e958cc60c43fcbf2fed4b99a257b5b796441412d56606c63c1b301305",
   "compiler_dll_path": "C:\\WINDOWS\\SYSTEM32\\d3dcompiler_47.dll",
   "compiler_dll_version": "10.0.26100.9457",
   "compiler_dll_sha256": "f3448e24e83671da4db96f98356928a0a54b0294470308fdc8a8919cb8108a7a",
@@ -14,7 +14,7 @@
       "entry": "fs_atlas",
       "file": "fragment_fs_atlas.dxbc",
       "bytes": 716,
-      "sha256": "15e485133e306f59ca30a28e12f4deb568c1d17367cbbc3f4443a24fec50641e",
+      "sha256": "ca84adefe32c88fdd96cbf89b5d9f7b6b1c247bd2bda4798e0a87454a2a97328",
       "registers": [
         "t0"
       ],
@@ -25,8 +25,8 @@
       "stage": "fragment",
       "entry": "fs_glyph",
       "file": "fragment_fs_glyph.dxbc",
-      "bytes": 19360,
-      "sha256": "3848f188860d8bcef2a1822d5deb949c8958a7de90d1def00b014fe4b4c5d41c",
+      "bytes": 19480,
+      "sha256": "5dc8e64431a53d9933074553d4880c90d10ac6a6c8c1061f468497b1503cfcc2",
       "registers": [
         "t0",
         "t1"
@@ -104,7 +104,7 @@
       "entry": "vs_glyph",
       "file": "vertex_vs_glyph.dxbc",
       "bytes": 860,
-      "sha256": "eecd9b31dc4e2852fecb6a37159c78bdef88f21789e655510e7d7885a29be22d",
+      "sha256": "7e706d213c86d3b8ef6d703bf5dd56998e6ec7d6a1f02e52314e249db7f05a5c",
       "registers": [
         "b0"
       ],

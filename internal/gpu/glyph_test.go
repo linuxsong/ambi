@@ -245,7 +245,7 @@ func TestAtlasToneBucketsMixedFaces(t *testing.T) {
 	c.atlas.entries[stale] = atlasEntry{w: 16, h: 16, ink: true, used: c.cache.frame - 1}
 	c.atlas.size = 32
 	c.cache.frame++
-	if err := c.evictGlyphsMode(&sc, r); err != nil {
+	if err := c.evictGlyphsMode(&sc, r, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("evictGlyphsMode: %v", err)
 	}
 	if _, ok := c.atlas.entries[kF1T3]; !ok {
@@ -295,21 +295,28 @@ func TestGlyphKeyToneBuckets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		gOff := &scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
-		off, _ := glyphKey(gOff, bucketizer)
+		off, _ := glyphKey(gOff, bucketizer, webgpu.SurfaceColorSpaceSRGB)
 		if off.Tone != 0 {
 			t.Errorf("%s: disallowed face produced Tone=%d, want 0", tc.name, off.Tone)
 		}
-		gNil, _ := glyphKey(gOff, nil)
+		gNil, _ := glyphKey(gOff, nil, webgpu.SurfaceColorSpaceSRGB)
 		if gNil.Tone != 0 {
 			t.Errorf("%s: nil bucketizer produced Tone=%d, want 0", tc.name, gNil.Tone)
 		}
 		gOn := &scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
-		on, _ := glyphKey(gOn, bucketizer)
+		on, _ := glyphKey(gOn, bucketizer, webgpu.SurfaceColorSpaceSRGB)
 		if on.Tone != tc.want {
 			t.Errorf("%s: allowed face produced Tone=%d, want %d", tc.name, on.Tone, tc.want)
 		}
 		if on.SubX != 1 {
 			t.Errorf("%s: SubX=%d, want 1", tc.name, on.SubX)
+		}
+		lin, _ := glyphKey(gOn, bucketizer, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+		if lin.Tone != 0 {
+			t.Errorf("%s: linear working space produced Tone=%d, want 0", tc.name, lin.Tone)
+		}
+		if lin.SubX != 1 {
+			t.Errorf("%s: linear working space SubX=%d, want 1", tc.name, lin.SubX)
 		}
 	}
 }

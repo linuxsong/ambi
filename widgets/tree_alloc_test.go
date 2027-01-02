@@ -85,6 +85,7 @@ func TestTreeLocalInteractionSkipsFlatten(t *testing.T) {
 		expanded[i] = r.key
 	}
 	heightCalls := 0
+	var lastSel widgets.Selection
 	h := dev.NewHeadless(widgets.Tree(m, func(_ *core.Cx, it *treeItem) core.Element {
 		return core.Text(it.label).ID("cell-" + it.key)
 	}).ID("tree").
@@ -95,6 +96,7 @@ func TestTreeLocalInteractionSkipsFlatten(t *testing.T) {
 		DataVersion(1).
 		DefaultExpanded(expanded...).
 		SelectionMode(widgets.SelectionModeMultiple).
+		OnSelectionChange(func(_ *core.Cx, sel widgets.Selection) { lastSel = sel }).
 		Typeahead(func(it *treeItem) string { return it.label }).
 		Element(),
 		dev.WithSize(240, 240), dev.WithManualClock(), dev.WithVerifyIncremental(false))
@@ -104,12 +106,28 @@ func TestTreeLocalInteractionSkipsFlatten(t *testing.T) {
 	rootsBefore := m.rootsCalls
 	childrenBefore := m.childrenCalls
 	heightsBefore := heightCalls
+	rendersBefore := h.Counters().Renders
 
 	treeClickID(t, h, "cell-r0-c0", 0)
+	if !lastSel.Equal(widgets.SelectionOf("r0-c0")) || treeRootNode(t, h).ActiveDescendantID() != treeRowSemID("r0-c0") {
+		t.Fatalf("after click: sel=%v active=%q", lastSel, treeRootNode(t, h).ActiveDescendantID())
+	}
 	h.Press(core.KeyDown)
+	if !lastSel.Equal(widgets.SelectionOf("r0-c1")) || treeRootNode(t, h).ActiveDescendantID() != treeRowSemID("r0-c1") {
+		t.Fatalf("after Down: sel=%v active=%q", lastSel, treeRootNode(t, h).ActiveDescendantID())
+	}
 	h.Press(core.KeyDown, core.ModifierShift)
+	if !lastSel.Equal(widgets.SelectionOf("r0-c1", "r0-c2")) || treeRootNode(t, h).ActiveDescendantID() != treeRowSemID("r0-c2") {
+		t.Fatalf("after Shift+Down: sel=%v active=%q", lastSel, treeRootNode(t, h).ActiveDescendantID())
+	}
 	h.Press("r")
+	if !lastSel.Equal(widgets.SelectionOf("r0-c3")) || treeRootNode(t, h).ActiveDescendantID() != treeRowSemID("r0-c3") {
+		t.Fatalf("after typeahead 'r': sel=%v active=%q", lastSel, treeRootNode(t, h).ActiveDescendantID())
+	}
 
+	if h.Counters().Renders <= rendersBefore {
+		t.Fatalf("local interaction did not render: renders %d -> %d", rendersBefore, h.Counters().Renders)
+	}
 	if m.rootsCalls != rootsBefore || m.childrenCalls != childrenBefore {
 		t.Fatalf("local interaction triggered flatten: roots %d->%d children %d->%d",
 			rootsBefore, m.rootsCalls, childrenBefore, m.childrenCalls)

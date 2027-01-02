@@ -301,6 +301,18 @@ func TestTreeExpansionAndLazyChildren(t *testing.T) {
 		model := widgets.TreeOf(roots, func(it *treeItem) string { return it.key }, func(it *treeItem) []*treeItem { return it.children })
 		roots[0] = itemNode("mutated")
 
+		// Verify DefaultExpanded freezes the caller's slice before Element() mounts.
+		initialKeys := []string{"a"}
+		defBuilder := widgets.Tree(model, treeRowText).ID("tree").RowHeight(28).DefaultExpanded(initialKeys...)
+		initialKeys[0] = "b"
+		hFrozen := treeHost(t, defBuilder.Element(), 200)
+		if _, ok := hFrozen.Find(treeRowSemID("a1")); !ok {
+			t.Fatal("mutating DefaultExpanded slice before Element() collapsed a")
+		}
+		if _, ok := hFrozen.Find(treeRowSemID("b1")); ok {
+			t.Fatal("mutating DefaultExpanded slice before Element() expanded b")
+		}
+
 		defExp := core.NewState("a")
 		h := treeHost(t, core.Func(func(cx *core.Cx) core.Element {
 			return widgets.Tree(model, treeRowText).ID("tree").RowHeight(28).
@@ -620,16 +632,35 @@ func TestTreeKeyboardNavigationAndRTL(t *testing.T) {
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a") {
 			t.Fatalf("Home active=%q want a", got)
 		}
+		// PageDown / PageUp exact page step (viewport 90 / rowHeight 30 = 3 rows).
 		h.Press(core.KeyPageDown)
-		if got := treeRootNode(t, h).ActiveDescendantID(); got == treeRowSemID("a") {
-			t.Fatal("PageDown did not move active downward")
+		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("d") {
+			t.Fatalf("PageDown active=%q want d", got)
 		}
 		h.Press(core.KeyPageUp)
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a") {
 			t.Fatalf("PageUp active=%q want a", got)
 		}
+		if treePrimaryMod(t) != core.ModifierCommand {
+			// On non-macOS platforms, Ctrl+Arrow moves focus cursor without altering selection.
+			selBefore := gotSel
+			h.Press(core.KeyDown, core.ModifierControl)
+			if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("b") {
+				t.Fatalf("Ctrl+Down active=%q want b", got)
+			}
+			if !gotSel.Equal(selBefore) {
+				t.Fatalf("Ctrl+Down altered selection: got %v want %v", gotSel, selBefore)
+			}
+			h.Press(core.KeyHome)
+		}
 		h.Press(core.KeyDown)
+		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("b") {
+			t.Fatalf("Down active=%q want b", got)
+		}
 		h.Press(core.KeyUp)
+		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a") {
+			t.Fatalf("Up active=%q want a", got)
+		}
 		h.SendKey(core.KeyEvent{Key: core.KeySpace, Repeat: true})
 		h.Settle()
 		h.Press(core.KeySpace)
@@ -644,13 +675,91 @@ func TestTreeKeyboardNavigationAndRTL(t *testing.T) {
 		if !slices.Equal(activated, []string{"a"}) {
 			t.Fatalf("activated=%v want [a]", activated)
 		}
+
+		// PageDown / PageUp clamping across contiguous disabled rows.
+		mClamp := newCountingModel(
+			itemNode("first"),
+			itemNode("off1"),
+			itemNode("off2"),
+			itemNode("off3"),
+			itemNode("last"),
+		)
+		hClamp := treeHost(t, widgets.Tree(mClamp, treeRowText).ID("tree").RowHeight(30).
+			ItemDisabled(func(it *treeItem) bool { return strings.HasPrefix(it.key, "off") }).
+			Element(), 60)
+		focusTree(t, hClamp)
+		hClamp.Press(core.KeyPageDown)
+		if got := treeRootNode(t, hClamp).ActiveDescendantID(); got != treeRowSemID("last") {
+			t.Fatalf("PageDown across disabled active=%q want last", got)
+		}
+		hClamp.Press(core.KeyPageUp)
+		if got := treeRootNode(t, hClamp).ActiveDescendantID(); got != treeRowSemID("first") {
+			t.Fatalf("PageUp across disabled active=%q want first", got)
+		}
 	})
 
 	t.Run("rtl_mirrored_keys_and_indent", func(t *testing.T) {
 		t.Parallel()
+		bgStyle := core.NewStyle().Background(core.RGB(0xffffff)).Build()
+		mLTR := newCountingModel(itemNode("root", itemNode("child")))
+		hLTR := treeHost(t, widgets.Tree(mLTR, treeRowText).ID("tree").RowHeight(28).Indent(20).
+			Style(bgStyle).Element(), 160)
 		m := newCountingModel(itemNode("root", itemNode("child")))
-		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).Indent(20).Element(),
-			160, withHeadlessOpt(dev.WithDirection(core.LayoutDirectionRightToLeft)))
+		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).Indent(20).
+			Style(bgStyle).Element(), 160, withHeadlessOpt(dev.WithDirection(core.LayoutDirectionRightToLeft)))
+
+		// Verify collapsed disclosure chevron points right in LTR (tip right of wings)
+		// and mirrors to point left in RTL (tip left of wings).
+		chevronTipVsWingsX := func(hh *dev.Headless, id string) (midX, wingX float64, ink int) {
+			info, err := dev.Inspect(hh, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			img, err := hh.Screenshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			x0, y0 := int(info.Bounds.X), int(info.Bounds.Y)
+			x1, y1 := int(info.Bounds.X+info.Bounds.Width), int(info.Bounds.Y+info.Bounds.Height)
+			midY := (y0 + y1) / 2
+			var midSum, wingSum float64
+			var midCnt, wingCnt int
+			for y := max(0, y0); y < min(img.Bounds().Dy(), y1); y++ {
+				for x := max(0, x0); x < min(img.Bounds().Dx(), x1); x++ {
+					off := img.PixOffset(x, y)
+					if img.Pix[off] < 240 || img.Pix[off+1] < 240 || img.Pix[off+2] < 240 {
+						ink++
+						dx := float64(x - x0)
+						if y >= midY-1 && y <= midY+1 {
+							midSum += dx
+							midCnt++
+						} else {
+							wingSum += dx
+							wingCnt++
+						}
+					}
+				}
+			}
+			if midCnt > 0 {
+				midX = midSum / float64(midCnt)
+			}
+			if wingCnt > 0 {
+				wingX = wingSum / float64(wingCnt)
+			}
+			return midX, wingX, ink
+		}
+		ltrMidX, ltrWingX, ltrInk := chevronTipVsWingsX(hLTR, "tree-disclosure-root")
+		rtlMidX, rtlWingX, rtlInk := chevronTipVsWingsX(h, "tree-disclosure-root")
+		if ltrInk == 0 || rtlInk == 0 {
+			t.Fatalf("collapsed disclosure chevron rendered no ink: ltr=%d rtl=%d", ltrInk, rtlInk)
+		}
+		if !(ltrMidX > ltrWingX) {
+			t.Fatalf("LTR collapsed chevron should point right (midX=%v > wingX=%v)", ltrMidX, ltrWingX)
+		}
+		if !(rtlMidX < rtlWingX) {
+			t.Fatalf("RTL collapsed chevron should point left (midX=%v < wingX=%v)", rtlMidX, rtlWingX)
+		}
+
 		focusTree(t, h)
 		// In RTL, Left expands and moves to child; Right collapses/moves to parent.
 		h.Press(core.KeyLeft)
@@ -821,47 +930,62 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 
 	t.Run("uncontrolled_collapse_grandparent_scroll_and_retention", func(t *testing.T) {
 		t.Parallel()
-		// Build enough siblings under A so grandparent A scrolls out of a 90px viewport.
-		kids := make([]*treeItem, 10)
+		// Place 4 top roots above grandparent "a" (row 4, y=120) and 10 bottom roots below so that
+		// even after collapsing "a", total height (15*30=450) exceeds viewport (90) and maxY (360)
+		// cannot clamp offset back to "a". Overscan(12) keeps "a" mounted offscreen for direct collapse.
+		roots := make([]*treeItem, 0, 15)
+		for i := range 4 {
+			roots = append(roots, itemNode(fmt.Sprintf("top-%d", i)))
+		}
+		kids := make([]*treeItem, 8)
 		for i := range kids {
 			kids[i] = itemNode(fmt.Sprintf("a-%d", i))
 		}
-		kids[9] = itemNode("a-9", itemNode("grandchild"))
-		m := newCountingModel(itemNode("a", kids...), itemNode("z"))
+		kids[7] = itemNode("a-7", itemNode("grandchild"))
+		roots = append(roots, itemNode("a", kids...))
+		for i := range 10 {
+			roots = append(roots, itemNode(fmt.Sprintf("bot-%d", i)))
+		}
+		m := newCountingModel(roots...)
 		ctrl := core.NewScrollController()
 		var lastSel widgets.Selection
 
 		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(30).
+			Overscan(12).
 			Controller(ctrl).
-			DefaultExpanded("a", "a-9").
+			DefaultExpanded("a", "a-7").
 			SelectionMode(widgets.SelectionModeMultiple).
 			OnSelectionChange(func(_ *core.Cx, sel widgets.Selection) { lastSel = sel }).
 			Element(), 90)
 		focusTree(t, h)
 
-		// Jump to grandchild (second to last row) and select it; viewport scrolls down past row 0 (a).
-		h.Press(core.KeyEnd)
-		h.Press(core.KeyUp)
+		// Navigate to grandchild (row 13, y=390); viewport scrolls down past "a" (row 4, y=120).
+		for range 13 {
+			h.Press(core.KeyDown)
+		}
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("grandchild") {
 			t.Fatalf("active=%q want grandchild", got)
 		}
-		if ctrl.Info().Offset.Y <= 0 {
-			t.Fatalf("expected viewport scrolled down to grandchild, offset=%v", ctrl.Info().Offset.Y)
+		offsetBefore := ctrl.Info().Offset.Y
+		if offsetBefore < 300 {
+			t.Fatalf("expected viewport scrolled past row a (y=120), offset=%v", offsetBefore)
 		}
 		if !lastSel.Contains("grandchild") {
 			t.Fatal("grandchild not selected before collapse")
 		}
 
-		// Collapse grandparent "a" while grandchild is active and a is scrolled above viewport:
-		// scroll back to expose a's disclosure, collapse a, verify fallback + selection retention.
+		// Collapse grandparent "a" directly while scrolled away; ScrollToIndex must actively scroll back to "a".
 		if !h.PerformAction(treeRowSemID("a"), "collapse", "") {
-			h.Window().Run(func(cx *core.Cx) { ctrl.ScrollToY(cx, 0, core.ScrollOptions{}) })
-			h.Settle()
-			treeClickID(t, h, "tree-disclosure-a", 0)
+			t.Fatal("PerformAction collapse on overscanned ancestor a failed")
 		}
 		h.Settle()
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a") {
 			t.Fatalf("after collapsing grandparent, active=%q want a", got)
+		}
+		offsetAfter := ctrl.Info().Offset.Y
+		// Post-collapse maxScrollY = 15*30 - 90 = 360 >= offsetBefore, so only ScrollToIndex moves offset back to y=120.
+		if offsetAfter >= offsetBefore || offsetAfter > 120 || offsetAfter < 60 {
+			t.Fatalf("ScrollToIndex did not bring row a (y=120) into view: offset %v -> %v", offsetBefore, offsetAfter)
 		}
 		if !lastSel.Contains("grandchild") {
 			t.Fatal("collapse cleared hidden grandchild selection")
@@ -872,8 +996,9 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a") {
 			t.Fatalf("re-expand resurrected active=%q want a", got)
 		}
-		h.Press(core.KeyEnd)
-		h.Press(core.KeyUp)
+		for range 9 {
+			h.Press(core.KeyDown)
+		}
 		gc, ok := h.Find(treeRowSemID("grandchild"))
 		if !ok || !gc.Selected() {
 			t.Fatalf("re-expanded grandchild ok=%v selected=%v want true,true", ok, gc.Selected())
@@ -882,13 +1007,22 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 
 	t.Run("controlled_collapse_first_frame_direct_to_ancestor_not_selected_sibling", func(t *testing.T) {
 		t.Parallel()
-		// Active is A/A1, while S is also selected and visible.
-		// On single h.Frame() after controlled collapse of A, ActiveDescendant must point directly to A (never S).
+		// Active is A/a6 (row 10, y=300), while S (row 11) is selected and visible.
+		// 4 top roots + A + S + 9 bottom roots keep post-collapse height (15*30=450, maxY=360)
+		// strictly above pre-collapse scroll offset so only ScrollToIndex moves offset back to A (y=120).
+		roots := make([]*treeItem, 0, 15)
+		for i := range 4 {
+			roots = append(roots, itemNode(fmt.Sprintf("top-%d", i)))
+		}
 		kids := make([]*treeItem, 6)
 		for i := range kids {
 			kids[i] = itemNode(fmt.Sprintf("a%d", i+1))
 		}
-		m := newCountingModel(itemNode("A", kids...), itemNode("S"))
+		roots = append(roots, itemNode("A", kids...), itemNode("S"))
+		for i := range 9 {
+			roots = append(roots, itemNode(fmt.Sprintf("bot-%d", i)))
+		}
+		m := newCountingModel(roots...)
 		ctrl := core.NewScrollController()
 		openA := core.NewState(true)
 		sel := widgets.SelectionOf("S")
@@ -896,6 +1030,7 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 		h := treeHost(t, core.Func(func(cx *core.Cx) core.Element {
 			isOpen := openA.Get(cx)
 			return widgets.Tree(m, treeRowText).ID("tree").RowHeight(30).
+				Overscan(10).
 				Controller(ctrl).
 				SelectionMode(widgets.SelectionModeMultiple).
 				Selection(sel).
@@ -907,16 +1042,17 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 				}).Element()
 		}), 90)
 		focusTree(t, h)
-		// Move active down to A/a6 (scrolls A out of view).
+		// Move active down to A/a6 (row 10, y=300; scrolls A at y=120 offscreen).
 		h.Press(core.KeyHome)
-		for range 6 {
+		for range 10 {
 			h.Press(core.KeyDown)
 		}
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("a6") {
 			t.Fatalf("setup active=%q want a6", got)
 		}
-		if ctrl.Info().Offset.Y <= 0 {
-			t.Fatalf("setup expected A scrolled offscreen, offset=%v", ctrl.Info().Offset.Y)
+		offsetBefore := ctrl.Info().Offset.Y
+		if offsetBefore < 210 {
+			t.Fatalf("setup expected A (y=120) scrolled offscreen, offset=%v", offsetBefore)
 		}
 
 		// Controlled collapse of A: inspect immediately after single Frame().
@@ -929,8 +1065,9 @@ func TestTreeCollapseFocusFallbackAndSelectionRetention(t *testing.T) {
 		if got := treeRootNode(t, h).ActiveDescendantID(); got != treeRowSemID("A") {
 			t.Fatalf("settled active=%q want A", got)
 		}
-		if ctrl.Info().Offset.Y != 0 {
-			t.Fatalf("expected ScrollToIndex to bring A back to top, offset=%v", ctrl.Info().Offset.Y)
+		offsetAfter := ctrl.Info().Offset.Y
+		if offsetAfter >= offsetBefore || offsetAfter > 120 || offsetAfter < 60 {
+			t.Fatalf("controlled collapse ScrollToIndex did not bring A (y=120) into view: offset %v -> %v", offsetBefore, offsetAfter)
 		}
 		// Re-expanding A keeps active on A.
 		openA.Set(true)
@@ -1179,32 +1316,64 @@ func TestTreePointerDisclosureAndDoubleClick(t *testing.T) {
 
 	t.Run("pointer_cancel_clears_mods", func(t *testing.T) {
 		t.Parallel()
-		m := newCountingModel(itemNode("a"), itemNode("b"), itemNode("c"))
+		m := newCountingModel(itemNode("a", itemNode("a1")), itemNode("b"), itemNode("c"))
 		var lastSel widgets.Selection
-		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).
+		swallowUp := false
+		el := core.Div(widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).
 			SelectionMode(widgets.SelectionModeMultiple).
-			OnSelectionChange(func(_ *core.Cx, sel widgets.Selection) { lastSel = sel }).Element(), 200)
+			OnSelectionChange(func(_ *core.Cx, sel widgets.Selection) { lastSel = sel }).Element()).
+			OnPointer(func(_ *core.Cx, ev core.PointerEvent) bool {
+				return swallowUp && ev.Phase == core.PointerUp
+			}).
+			Style(core.NewStyle().SizeFull().Build())
+		h := treeHost(t, el, 200)
+
+		// Establish anchor on row "a".
 		treeClickID(t, h, "cell-a", 0)
-		info, err := dev.Inspect(h, "cell-c")
+		if !lastSel.Equal(widgets.SelectionOf("a")) {
+			t.Fatalf("initial selection=%v want [a]", slices.Collect(lastSel.Keys()))
+		}
+		infoC, err := dev.Inspect(h, "cell-c")
 		if err != nil {
 			t.Fatal(err)
 		}
+
+		// Dirty lastPointerMods with Shift via a swallowed PointerUp on row "c" (OnClick does not fire).
+		swallowUp = true
 		h.SendPointer(core.PointerEvent{
 			Type: core.PointerMouse, PointerID: core.MousePointerID,
-			Phase: core.PointerDown, Position: info.Bounds.Center(),
+			Phase: core.PointerDown, Position: infoC.Bounds.Center(),
 			Button: core.PointerButtonPrimary, Modifiers: core.ModifierShift,
 		})
 		h.SendPointer(core.PointerEvent{
 			Type: core.PointerMouse, PointerID: core.MousePointerID,
-			Phase: core.PointerCancel, Position: info.Bounds.Center(),
+			Phase: core.PointerUp, Position: infoC.Bounds.Center(),
 			Button: core.PointerButtonPrimary, Modifiers: core.ModifierShift,
 		})
 		h.Settle()
-		// Subsequent semantic activate on c must select only c (not Shift range a..c).
-		if !h.PerformAction(treeRowSemID("c"), "activate", "") {
-			t.Fatal("semantic activate failed")
+		if !lastSel.Equal(widgets.SelectionOf("a")) {
+			t.Fatalf("swallowed PointerUp altered selection: %v", slices.Collect(lastSel.Keys()))
 		}
+
+		// Explicit PointerCancel on row "c" clears lastPointerMods without altering selection.
+		swallowUp = false
+		h.SendPointer(core.PointerEvent{
+			Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Phase: core.PointerDown, Position: infoC.Bounds.Center(),
+			Button: core.PointerButtonPrimary, Modifiers: core.ModifierShift,
+		})
+		h.SendPointer(core.PointerEvent{
+			Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Phase: core.PointerCancel, Position: infoC.Bounds.Center(),
+			Button: core.PointerButtonPrimary, Modifiers: core.ModifierShift,
+		})
 		h.Settle()
+		if !lastSel.Equal(widgets.SelectionOf("a")) {
+			t.Fatalf("PointerCancel altered selection: %v", slices.Collect(lastSel.Keys()))
+		}
+
+		// Subsequent plain pointer click on "c" selects only "c" (no stale Shift range a..c).
+		treeClickID(t, h, "cell-c", 0)
 		if !lastSel.Equal(widgets.SelectionOf("c")) {
 			t.Fatalf("stale Shift leaked after PointerCancel: sel=%v want [c]", slices.Collect(lastSel.Keys()))
 		}
@@ -1265,7 +1434,12 @@ func TestTreePointerDisclosureAndDoubleClick(t *testing.T) {
 		m := newCountingModel(itemNode("a"), itemNode("b"))
 		var events []string
 		selChanges := 0
-		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).
+		h := treeHost(t, widgets.Tree(m, func(_ *core.Cx, it *treeItem) core.Element {
+			if it.key == "b" {
+				return core.Div(core.Text(it.label).ID("cell-" + it.key)).ID("row-child-b").Focusable(true)
+			}
+			return core.Text(it.label).ID("cell-" + it.key)
+		}).ID("tree").RowHeight(28).
 			SelectionMode(widgets.SelectionModeSingle).
 			OnSelectionChange(func(*core.Cx, widgets.Selection) { selChanges++ }).
 			OnItemContextMenu(func(_ *core.Cx, key string, _ *treeItem, ev core.ContextMenuEvent) bool {
@@ -1306,18 +1480,37 @@ func TestTreePointerDisclosureAndDoubleClick(t *testing.T) {
 		})
 		h.Settle()
 
-		// Keyboard Shift+F10 on focused tree dispatches on active row ("a") via root handler.
-		focusTree(t, h)
+		// Keyboard Shift+F10 on focused child inside row "b" bubbles through row "b"'s
+		// OnContextMenu (which returns false for ContextMenuKeyboard) to root, which
+		// dispatches on active row ("a").
+		childB, err := dev.Inspect(h, "row-child-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.Focus(childB.NodeID)
+		h.Settle()
 		h.Press(core.KeyF10, core.ModifierShift)
 
-		if selChanges != 0 {
-			t.Fatalf("context menu changed selection: %d", selChanges)
+		// Move active cursor to "b" (without selecting via keyboard), then focus child inside "b"
+		// and press Shift+F10: row "b" bubbles keyboard source to root, itemMenu("b") declines,
+		// and root falls back to OnContextMenu.
+		focusTree(t, h)
+		h.Press(core.KeyDown)
+		selChangesBeforeKbd := selChanges
+		h.Focus(childB.NodeID)
+		h.Settle()
+		h.Press(core.KeyF10, core.ModifierShift)
+
+		if selChanges != selChangesBeforeKbd {
+			t.Fatalf("keyboard context menu changed selection: %d -> %d", selChangesBeforeKbd, selChanges)
 		}
 		want := []string{
 			fmt.Sprintf("item:a:%d", core.ContextMenuPointer),
 			fmt.Sprintf("item:b:%d", core.ContextMenuPointer),
 			fmt.Sprintf("root:%d", core.ContextMenuPointer),
 			fmt.Sprintf("item:a:%d", core.ContextMenuKeyboard),
+			fmt.Sprintf("item:b:%d", core.ContextMenuKeyboard),
+			fmt.Sprintf("root:%d", core.ContextMenuKeyboard),
 		}
 		if !slices.Equal(events, want) {
 			t.Fatalf("context menu events=%v want %v", events, want)
@@ -1535,6 +1728,10 @@ func TestTreeDisabledNodesCycleAndDuplicateKeys(t *testing.T) {
 			Disabled(true).
 			SelectionMode(widgets.SelectionModeSingle).
 			OnSelectionChange(func(*core.Cx, widgets.Selection) { changes++ }).Element(), 160)
+		rootDis := treeRootNode(t, hDis)
+		if !rootDis.Disabled() || rootDis.ActiveDescendantID() != "" {
+			t.Fatalf("disabled tree root: disabled=%v active=%q want true,\"\"", rootDis.Disabled(), rootDis.ActiveDescendantID())
+		}
 		treeClickID(t, hDis, "tree-disclosure-a", 0)
 		treeClickID(t, hDis, "cell-b", 0)
 		if changes != 0 {
@@ -1544,11 +1741,54 @@ func TestTreeDisabledNodesCycleAndDuplicateKeys(t *testing.T) {
 			t.Fatal("disabled tree expanded branch")
 		}
 
+		// Dynamic disable clears active cursor while preserving selection, then re-enabling restores active.
+		treeDisabled := core.NewState(false)
+		hDyn := treeHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).
+				Disabled(treeDisabled.Get(cx)).
+				SelectionMode(widgets.SelectionModeSingle).
+				DefaultSelection(widgets.SelectionOf("b")).
+				Element()
+		}), 160)
+		if got := treeRootNode(t, hDyn).ActiveDescendantID(); got != treeRowSemID("b") {
+			t.Fatalf("enabled initial active=%q want b", got)
+		}
+		treeDisabled.Set(true)
+		hDyn.Settle()
+		if got := treeRootNode(t, hDyn).ActiveDescendantID(); got != "" {
+			t.Fatalf("dynamically disabled tree kept active=%q want empty", got)
+		}
+		bDis, ok := hDyn.Find(treeRowSemID("b"))
+		if !ok || !bDis.Selected() {
+			t.Fatalf("dynamically disabled tree lost selection on b: ok=%v selected=%v", ok, bDis.Selected())
+		}
+		treeDisabled.Set(false)
+		hDyn.Settle()
+		if got := treeRootNode(t, hDyn).ActiveDescendantID(); got != treeRowSemID("b") {
+			t.Fatalf("re-enabled tree did not restore active=%q want b", got)
+		}
+		bRestored, ok := hDyn.Find(treeRowSemID("b"))
+		if !ok || !bRestored.Selected() {
+			t.Fatalf("re-enabled tree lost selection on b: ok=%v selected=%v", ok, bRestored.Selected())
+		}
+
 		// Enabled child under expanded disabled parent can navigate; Left skips disabled parent to grandparent.
+		// Disabled row exposes Disabled()==true and rejects expand/select/activate semantic actions.
 		m2 := newCountingModel(itemNode("gp", itemNode("p_off", itemNode("child"))))
 		h2 := treeHost(t, widgets.Tree(m2, treeRowText).ID("tree").RowHeight(28).
 			DefaultExpanded("gp", "p_off").
+			SelectionMode(widgets.SelectionModeMultiple).
 			ItemDisabled(func(it *treeItem) bool { return it.key == "p_off" }).Element(), 160)
+		pOffID := treeRowSemID("p_off")
+		pOffSem, ok := h2.Find(pOffID)
+		if !ok || !pOffSem.Disabled() {
+			t.Fatalf("disabled item sem: ok=%v disabled=%v want true,true", ok, pOffSem.Disabled())
+		}
+		for _, act := range []string{"expand", "collapse", "select", "activate"} {
+			if pOffSem.HasAction(act) || h2.PerformAction(pOffID, act, "") {
+				t.Fatalf("disabled item accepted semantic action %q", act)
+			}
+		}
 		focusTree(t, h2)
 		h2.Press(core.KeyDown)
 		if got := treeRootNode(t, h2).ActiveDescendantID(); got != treeRowSemID("child") {
@@ -1619,18 +1859,45 @@ func TestTreeDisabledNodesCycleAndDuplicateKeys(t *testing.T) {
 			t.Fatalf("depth 256 called Children() %d times, want 0 (must exit before Children)", calls)
 		}
 
-		// Empty-key self cycle also stops cleanly at depth 256 without invoking Children on depth 256.
+		// Empty-key self cycle stops cleanly at depth 256 with incremental verification enabled
+		// and only expected duplicate-key diagnostics.
 		emptySelf := itemLabeled("", "empty-self")
 		emptySelf.children = []*treeItem{emptySelf}
 		mEmpty := newCountingModel(emptySelf)
-		hEmpty := treeHost(t, widgets.Tree(mEmpty, treeRowText).ID("tree").RowHeight(20).
+		hEmpty := treeHost(t, widgets.Tree(mEmpty, func(_ *core.Cx, it *treeItem) core.Element {
+			return core.Text(it.label)
+		}).ID("tree").RowHeight(20).
 			Expanded(func(string) bool { return true }).Element(),
-			160, allowHeadlessErrors(), withHeadlessOpt(dev.WithVerifyIncremental(false)))
+			160, allowHeadlessErrors())
 		if cnt, _ := treeRootNode(t, hEmpty).Count(); cnt != 256 {
 			t.Fatalf("empty-key cycle count=%d want 256", cnt)
 		}
-		if mEmpty.childrenCalls != 255 {
-			t.Fatalf("empty-key cycle Children calls=%d want 255", mEmpty.childrenCalls)
+		foundEmptyDup := false
+		for _, err := range hEmpty.Errors() {
+			if strings.Contains(err.Error(), "duplicate key") {
+				foundEmptyDup = true
+			} else {
+				t.Errorf("unexpected headless error in empty-key cycle: %v", err)
+			}
+		}
+		if !foundEmptyDup {
+			t.Fatalf("expected duplicate key diagnostic in empty-key cycle, got %v", hEmpty.Errors())
+		}
+
+		// Verify exact single-pass Children call count (255, zero calls at depth 256) without oracle replay.
+		mEmptyExact := newCountingModel(emptySelf)
+		hEmptyExact := treeHost(t, widgets.Tree(mEmptyExact, func(_ *core.Cx, it *treeItem) core.Element {
+			return core.Text(it.label)
+		}).ID("tree").RowHeight(20).
+			Expanded(func(string) bool { return true }).Element(),
+			160, allowHeadlessErrors(), withHeadlessOpt(dev.WithVerifyIncremental(false)))
+		if mEmptyExact.childrenCalls != 255 {
+			t.Fatalf("empty-key cycle Children calls=%d want 255", mEmptyExact.childrenCalls)
+		}
+		for _, err := range hEmptyExact.Errors() {
+			if !strings.Contains(err.Error(), "duplicate key") {
+				t.Errorf("unexpected headless error in exact empty-key cycle: %v", err)
+			}
 		}
 	})
 
@@ -1676,16 +1943,18 @@ func TestTreeDisabledNodesCycleAndDuplicateKeys(t *testing.T) {
 
 	t.Run("duplicate_keys_safe_navigation", func(t *testing.T) {
 		t.Parallel()
+		// Cover both sibling duplicate keys ("dup") and cross-branch duplicate keys ("shared").
 		m := newCountingModel(
-			itemLabeled("dup", "first", itemLabeled("sub", "sub-1")),
-			itemLabeled("dup", "second"),
+			itemLabeled("dup", "first", itemLabeled("shared", "shared-from-first")),
+			itemLabeled("dup", "second", itemLabeled("shared", "shared-from-second")),
 		)
 		var activated []string
 		h := treeHost(t, widgets.Tree(m, func(_ *core.Cx, it *treeItem) core.Element {
 			return core.Text(it.label)
 		}).ID("tree").RowHeight(28).
+			DefaultExpanded("dup").
 			OnActivate(func(_ *core.Cx, _ string, it *treeItem) { activated = append(activated, it.label) }).
-			Element(), 180, allowHeadlessErrors())
+			Element(), 240, allowHeadlessErrors())
 
 		if err := h.VerifyIncremental(); err != nil {
 			t.Fatalf("duplicate key VerifyIncremental: %v", err)
@@ -1703,11 +1972,15 @@ func TestTreeDisabledNodesCycleAndDuplicateKeys(t *testing.T) {
 			t.Fatalf("expected duplicate key diagnostic, got %v", errs)
 		}
 
+		// Visible rows: [0]=first(dup), [1]=shared-from-first(shared), [2]=second(dup), [3]=shared-from-second(shared).
 		focusTree(t, h)
 		h.Press(core.KeyDown)
+		h.Press(core.KeyDown)
 		h.Press(core.KeyEnter)
-		if !slices.Equal(activated, []string{"second"}) {
-			t.Fatalf("duplicate key activation=%v want [second]", activated)
+		h.Press(core.KeyDown)
+		h.Press(core.KeyEnter)
+		if !slices.Equal(activated, []string{"second", "shared-from-second"}) {
+			t.Fatalf("duplicate key activations=%v want [second shared-from-second]", activated)
 		}
 	})
 }
@@ -1809,8 +2082,14 @@ func TestTreeVariableHeightDataVersionAndRowStyle(t *testing.T) {
 		if heightCalls <= before {
 			t.Fatal("Gap change failed to invalidate variable-height cache")
 		}
-		aInfo, _ := dev.Inspect(h, "tree-row-a")
-		bInfo, _ := dev.Inspect(h, "tree-row-b")
+		aInfo, err := dev.Inspect(h, "tree-row-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		bInfo, err := dev.Inspect(h, "tree-row-b")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if bInfo.Bounds.Y-aInfo.Bounds.Y != 36 {
 			t.Fatalf("row pitch with Gap=6 is %v, want 36", bInfo.Bounds.Y-aInfo.Bounds.Y)
 		}
@@ -1822,19 +2101,34 @@ func TestTreeVariableHeightDataVersionAndRowStyle(t *testing.T) {
 		if heightCalls <= before {
 			t.Fatal("RowHeight change failed to invalidate variable-height cache")
 		}
-		fbInfo, _ := dev.Inspect(h, "tree-row-fallback")
+		fbInfo, err := dev.Inspect(h, "tree-row-fallback")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if fbInfo.Bounds.Height != 48 { // 42 + gap 6
 			t.Fatalf("fallback row height=%v want 48", fbInfo.Bounds.Height)
 		}
 
-		// 6. Changing ControlSize when RowHeight<=0 triggers rescan via resolved rowHeight.
+		// 6. Changing ControlSize when RowHeight<=0 triggers rescan and updates fallback height.
 		baseRowH.Set(0)
 		h.Settle()
+		regFallback, err := dev.Inspect(h, "tree-row-fallback")
+		if err != nil {
+			t.Fatal(err)
+		}
 		before = heightCalls
 		ctrlSize.Set(core.ControlSizeLarge)
 		h.Settle()
 		if heightCalls <= before {
 			t.Fatal("ControlSize change failed to invalidate variable-height cache")
+		}
+		largeFallback, err := dev.Inspect(h, "tree-row-fallback")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if largeFallback.Bounds.Height <= regFallback.Bounds.Height {
+			t.Fatalf("ControlSizeLarge fallback height=%v did not exceed Regular height=%v",
+				largeFallback.Bounds.Height, regFallback.Bounds.Height)
 		}
 
 		// 7. Incrementing DataVersion on identical projection triggers rescan.
@@ -1860,40 +2154,109 @@ func TestTreeVariableHeightDataVersionAndRowStyle(t *testing.T) {
 		m := newCountingModel(
 			itemNode("branch", itemNode("child")),
 			itemNode("leaf"),
+			itemNode("normal"),
 			itemNode("off"),
 		)
 		baseBg := core.RGB(0x112233)
+		hoverBg := core.RGB(0x445566)
 		selBg := core.RGB(0x224466)
 		hiBg := core.RGB(0x336699)
 		part := core.PartStyle{
-			Base:        core.NewStyle().Background(baseBg).Build(),
+			Base: core.NewStyle().Background(baseBg).HoverFunc(func(s *core.StyleBuilder) {
+				s.Background(hoverBg)
+			}).Build(),
 			Selected:    core.NewStyle().Background(selBg).Build(),
 			Highlighted: core.NewStyle().Background(hiBg).Build(),
 		}
 		h := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(30).
-			SelectionMode(widgets.SelectionModeSingle).
-			DefaultSelection(widgets.SelectionOf("leaf")).
+			SelectionMode(widgets.SelectionModeMultiple).
+			DefaultSelection(widgets.SelectionOf("branch", "leaf")).
 			ItemDisabled(func(it *treeItem) bool { return it.key == "off" }).
 			Dividers(true).Gap(4).RowStyle(part).Element(), 200)
 
-		// Active cursor starts on selected row "leaf": Highlighted overrides Selected (applied after Selected).
-		focusTree(t, h)
-		h.Press(core.KeyUp) // moves active & selection to "branch"
-		brInfo, _ := dev.Inspect(h, "tree-row-branch")
-		leafInfo, _ := dev.Inspect(h, "tree-row-leaf")
 		th := core.LightTheme()
-		if brInfo.Style.Background != hiBg.Resolve(th) {
-			t.Fatalf("active row bg=%+v want Highlighted %+v", brInfo.Style.Background, hiBg.Resolve(th))
+		// Active selected row "branch" gets Highlighted; inactive selected row "leaf" gets Selected;
+		// unselected row "normal" gets Base.
+		brInfo, err := dev.Inspect(h, "tree-row-branch")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if leafInfo.Style.Background != baseBg.Resolve(th) {
-			t.Fatalf("inactive row bg=%+v want Base %+v", leafInfo.Style.Background, baseBg.Resolve(th))
+		leafInfo, err := dev.Inspect(h, "tree-row-leaf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		normInfo, err := dev.Inspect(h, "tree-row-normal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if brInfo.Style.Background != hiBg.Resolve(th) {
+			t.Fatalf("active selected row bg=%+v want Highlighted %+v", brInfo.Style.Background, hiBg.Resolve(th))
+		}
+		if leafInfo.Style.Background != selBg.Resolve(th) {
+			t.Fatalf("inactive selected row bg=%+v want Selected %+v", leafInfo.Style.Background, selBg.Resolve(th))
+		}
+		if normInfo.Style.Background != baseBg.Resolve(th) {
+			t.Fatalf("unselected row bg=%+v want Base %+v", normInfo.Style.Background, baseBg.Resolve(th))
 		}
 		if brInfo.Style.BorderWidths[2] != 1 {
 			t.Fatalf("divider bottom border=%v want 1", brInfo.Style.BorderWidths[2])
 		}
+
+		// Hovering inactive selected row "leaf" suppresses Base.Hover (PartNoSelectedBaseHover).
+		h.SendPointer(core.PointerEvent{
+			Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Phase: core.PointerMove, Position: leafInfo.Bounds.Center(),
+		})
+		h.Settle()
+		leafHovered, err := dev.Inspect(h, "tree-row-leaf")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if leafHovered.Style.Background != selBg.Resolve(th) {
+			t.Fatalf("hovered selected row bg=%+v want Selected %+v (Base.Hover must be suppressed)", leafHovered.Style.Background, selBg.Resolve(th))
+		}
+
+		// Hovering unselected enabled row "normal" activates Base.Hover.
+		h.SendPointer(core.PointerEvent{
+			Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Phase: core.PointerMove, Position: normInfo.Bounds.Center(),
+		})
+		h.Settle()
+		normHovered, err := dev.Inspect(h, "tree-row-normal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if normHovered.Style.Background != hoverBg.Resolve(th) {
+			t.Fatalf("hovered normal row bg=%+v want Hover %+v", normHovered.Style.Background, hoverBg.Resolve(th))
+		}
+
+		// Hovering disabled row "off" skips hover (PartSkipHoverActive).
+		offInfo, err := dev.Inspect(h, "tree-row-off")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.SendPointer(core.PointerEvent{
+			Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Phase: core.PointerMove, Position: offInfo.Bounds.Center(),
+		})
+		h.Settle()
+		offHovered, err := dev.Inspect(h, "tree-row-off")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offHovered.Style.Background != baseBg.Resolve(th) {
+			t.Fatalf("hovered disabled row bg=%+v want Base %+v", offHovered.Style.Background, baseBg.Resolve(th))
+		}
+
 		// Branch and leaf content left edges must align pixel-identically at the same level.
-		brCell, _ := dev.Inspect(h, "cell-branch")
-		leafCell, _ := dev.Inspect(h, "cell-leaf")
+		brCell, err := dev.Inspect(h, "cell-branch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		leafCell, err := dev.Inspect(h, "cell-leaf")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if brCell.Bounds.X != leafCell.Bounds.X {
 			t.Fatalf("same-level alignment mismatch: branch cell X=%v leaf cell X=%v", brCell.Bounds.X, leafCell.Bounds.X)
 		}
@@ -1901,8 +2264,14 @@ func TestTreeVariableHeightDataVersionAndRowStyle(t *testing.T) {
 		// Explicit Indent(0) yields zero horizontal offset for child rows.
 		hZero := treeHost(t, widgets.Tree(m, treeRowText).ID("tree").RowHeight(28).
 			DefaultExpanded("branch").Indent(0).Element(), 200)
-		pCell, _ := dev.Inspect(hZero, "cell-branch")
-		cCell, _ := dev.Inspect(hZero, "cell-child")
+		pCell, err := dev.Inspect(hZero, "cell-branch")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cCell, err := dev.Inspect(hZero, "cell-child")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if pCell.Bounds.X != cCell.Bounds.X {
 			t.Fatalf("Indent(0) shifted child X: parent=%v child=%v", pCell.Bounds.X, cCell.Bounds.X)
 		}
@@ -2037,9 +2406,12 @@ func TestTreeNilBuilderInvalidParamsAndUnmount(t *testing.T) {
 		}
 
 		// Exercise remaining builder identity/scroll/visual options on a live tree.
+		var scrolledY float32
 		scrolled := false
 		gk := core.NewGlobalKey()
-		live := widgets.Tree(newCountingModel(itemNode("x"), itemNode("y")), treeRowText).
+		live := widgets.Tree(newCountingModel(
+			itemNode("x0"), itemNode("x1"), itemNode("x2"), itemNode("x3"), itemNode("x4"),
+		), treeRowText).
 			ID("tree").
 			ScopeID("sc").
 			Key("tree-k").
@@ -2048,7 +2420,10 @@ func TestTreeNilBuilderInvalidParamsAndUnmount(t *testing.T) {
 			Overscan(3).
 			ScrollbarVisibility(core.ScrollbarVisibilityAutomatic).
 			ScrollChain(core.ScrollChainContain).
-			OnScroll(func(*core.Cx, core.ScrollInfo) { scrolled = true }).
+			OnScroll(func(_ *core.Cx, info core.ScrollInfo) {
+				scrolled = true
+				scrolledY = info.Offset.Y
+			}).
 			Paint(core.PaintBindings{}).
 			Private().
 			Focusable(false).
@@ -2060,7 +2435,9 @@ func TestTreeNilBuilderInvalidParamsAndUnmount(t *testing.T) {
 		if !ok || rootLive.HasAction("focus") {
 			t.Fatalf("scoped non-focusable tree ok=%v focusable=%v", ok, rootLive.HasAction("focus"))
 		}
-		_ = scrolled
+		if !scrolled || scrolledY <= 0 {
+			t.Fatalf("OnScroll not invoked with positive offset: scrolled=%v y=%v", scrolled, scrolledY)
+		}
 	})
 
 	t.Run("unmount_cleans_typeahead_timer", func(t *testing.T) {

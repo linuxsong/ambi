@@ -510,7 +510,7 @@ func (e *TreeElement[T]) navigable() bool {
 }
 
 func (e *TreeElement[T]) tracksActive() bool {
-	return e.navigable() || e.itemMenu != nil
+	return !e.disabled && (e.navigable() || e.itemMenu != nil)
 }
 
 func (e *TreeElement[T]) effectiveSelection(v collectionView, local Selection) Selection {
@@ -1105,6 +1105,7 @@ func (f *treeFrame[T]) buildDisclosure(i int, key string, meta treeRowMeta, rowE
 	if !meta.branch {
 		return core.WithSemantics(hiddenSem, core.Div().Style(treeLeafSpacerStyle))
 	}
+	// Use prebuilt rotated-border styles instead of core.Canvas/NewPath to preserve 0 allocs/op on steady scroll.
 	var chevronStyle core.Style
 	switch {
 	case meta.open:

@@ -26,8 +26,8 @@ struct GlyphOut {
     metal::float2 uv;
     char _pad2[8];
     metal::float4 color;
-    float clip_idx;
-    char _pad4[12];
+    metal::float2 params;
+    char _pad4[8];
 };
 struct GradMaskOut {
     metal::float4 pos;
@@ -661,7 +661,7 @@ struct vs_glyphOutput {
     metal::float4 pos [[position]];
     metal::float2 uv [[user(loc0), center_perspective]];
     metal::float4 color [[user(loc1), flat]];
-    float clip_idx [[user(loc2), flat]];
+    metal::float2 params [[user(loc2), flat]];
 };
 vertex vs_glyphOutput vs_glyph(
   vs_glyphInput varyings_2 [[stage_in]]
@@ -677,10 +677,10 @@ vertex vs_glyphOutput vs_glyph(
     o_1.pos = _e11;
     o_1.uv = uv.xy + (_e4 * rect_1.zw);
     o_1.color = color;
-    o_1.clip_idx = uv.z;
+    o_1.params = uv.zw;
     GlyphOut _e20 = o_1;
     const auto _tmp = _e20;
-    return vs_glyphOutput { _tmp.pos, _tmp.uv, _tmp.color, _tmp.clip_idx };
+    return vs_glyphOutput { _tmp.pos, _tmp.uv, _tmp.color, _tmp.params };
 }
 
 metal::int2 naga_f2i32(metal::float2 value) {
@@ -691,7 +691,7 @@ metal::int2 naga_f2i32(metal::float2 value) {
 struct fs_glyphInput {
     metal::float2 uv [[user(loc0), center_perspective]];
     metal::float4 color [[user(loc1), flat]];
-    float clip_idx [[user(loc2), flat]];
+    metal::float2 params [[user(loc2), flat]];
 };
 struct fs_glyphOutput {
     metal::float4 member_3 [[color(0)]];
@@ -702,18 +702,20 @@ fragment fs_glyphOutput fs_glyph(
 , metal::texture2d<float, metal::access::sample> mask_tex [[texture(0)]]
 , metal::texture2d<float, metal::access::sample> tex [[texture(1)]]
 ) {
-    const GlyphOut in_1 = { pos_1, varyings_3.uv, {}, varyings_3.color, varyings_3.clip_idx };
+    const GlyphOut in_1 = { pos_1, varyings_3.uv, {}, varyings_3.color, varyings_3.params };
     metal::float4 _e6 = tex.read(metal::uint2(naga_f2i32(metal::floor(in_1.uv))), 0);
-    float coverage = _e6.x;
-    float _e16 = clip_mask_chain(in_1.pos.xy, in_1.clip_idx, mask_tex);
-    return fs_glyphOutput { metal::float4(in_1.color.xyz, (in_1.color.w * coverage) * _e16) };
+    float raw_coverage = _e6.x;
+    float k = in_1.params.y;
+    float coverage = (raw_coverage * (k + 1.0)) / ((raw_coverage * k) + 1.0);
+    float _e26 = clip_mask_chain(in_1.pos.xy, in_1.params.x, mask_tex);
+    return fs_glyphOutput { metal::float4(in_1.color.xyz, (in_1.color.w * coverage) * _e26) };
 }
 
 
 struct fs_atlasInput {
     metal::float2 uv [[user(loc0), center_perspective]];
     metal::float4 color [[user(loc1), flat]];
-    float clip_idx [[user(loc2), flat]];
+    metal::float2 params [[user(loc2), flat]];
 };
 struct fs_atlasOutput {
     metal::float4 member_4 [[color(0)]];
@@ -723,7 +725,7 @@ fragment fs_atlasOutput fs_atlas(
 , metal::float4 pos_2 [[position]]
 , metal::texture2d<float, metal::access::sample> tex [[texture(1)]]
 ) {
-    const GlyphOut in_2 = { pos_2, varyings_4.uv, {}, varyings_4.color, varyings_4.clip_idx };
+    const GlyphOut in_2 = { pos_2, varyings_4.uv, {}, varyings_4.color, varyings_4.params };
     metal::float4 _e6 = tex.read(metal::uint2(naga_f2i32(metal::floor(in_2.uv))), 0);
     return fs_atlasOutput { metal::float4(_e6.x, 0.0, 0.0, 1.0) };
 }

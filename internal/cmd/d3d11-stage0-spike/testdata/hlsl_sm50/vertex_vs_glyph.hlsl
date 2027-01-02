@@ -9,11 +9,11 @@ struct _11
     float4 _m0;
     float2 _m1;
     float4 _m2;
-    float _m3;
+    float2 _m3;
 };
 
 static const float2 _27[6] = { 0.0f.xx, float2(1.0f, 0.0f), float2(0.0f, 1.0f), float2(0.0f, 1.0f), float2(1.0f, 0.0f), 1.0f.xx };
-static const _11 _84 = { 0.0f.xxxx, 0.0f.xx, 0.0f.xxxx, 0.0f };
+static const _11 _83 = { 0.0f.xxxx, 0.0f.xx, 0.0f.xxxx, 0.0f.xx };
 
 cbuffer _15_14 : register(b0)
 {
@@ -28,7 +28,7 @@ static float4 _68;
 static float4 _70;
 static float2 _74;
 static float4 _76;
-static float _77;
+static float2 _77;
 
 struct SPIRV_Cross_Input
 {
@@ -42,7 +42,7 @@ struct SPIRV_Cross_Output
 {
     float2 _74 : TEXCOORD0;
     nointerpolation float4 _76 : TEXCOORD1;
-    nointerpolation float _77 : TEXCOORD2;
+    nointerpolation float2 _77 : TEXCOORD2;
     float4 gl_Position : SV_Position;
 };
 
@@ -58,16 +58,16 @@ float4 _38(float2 _37)
 
 void vert_main()
 {
-    _11 _82 = _84;
-    float2 _86 = _19(uint(gl_VertexIndex));
-    _82._m0 = _38(_65.xy + (_86 * _65.zw));
-    _82._m1 = _68.xy + (_86 * _65.zw);
-    _82._m2 = _70;
-    _82._m3 = _68.z;
-    gl_Position = _82._m0;
-    _74 = _82._m1;
-    _76 = _82._m2;
-    _77 = _82._m3;
+    _11 _81 = _83;
+    float2 _85 = _19(uint(gl_VertexIndex));
+    _81._m0 = _38(_65.xy + (_85 * _65.zw));
+    _81._m1 = _68.xy + (_85 * _65.zw);
+    _81._m2 = _70;
+    _81._m3 = _68.zw;
+    gl_Position = _81._m0;
+    _74 = _81._m1;
+    _76 = _81._m2;
+    _77 = _81._m3;
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)

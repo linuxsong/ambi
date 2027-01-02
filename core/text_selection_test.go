@@ -912,7 +912,7 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			phase := NewState(0) // 0=normal, 1=empty, 2=rebuilt (shifts mainID != refID), 3=unmount scopeA
-			hc := newROSelHC(Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				p := phase.Get(cx)
 				if p == 1 {
 					return nil
@@ -931,8 +931,9 @@ func TestReadOnlySelectionOracleFourPathsAndBrokenCandidate(t *testing.T) {
 						Text("Oracle line two").ID("o2"),
 					).ID("o_scope")),
 				)
-			}), 320, 200, 1, true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			defer hc.Close()
+			assertInFrameVerifyClean(t, hc)
 
 			if axOn {
 				_ = hc.win.pipeline.tree.ensureAXExported()
@@ -3078,15 +3079,16 @@ func TestReadOnlySelectionR1Regressions(t *testing.T) {
 
 		// 2. End-to-end skipPaint unmount + remount + re-select identical text with VerifyIncremental=true.
 		gen := NewState(0)
-		hc := newROSelHC(Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			g := gen.Get(cx)
 			return Div(
 				SelectionScope(Column(
 					Text("Identical").ID("r1_p6_t"),
 				).ID("r1_p6_s").Key(fmt.Sprintf("k%d", g))),
 			)
-		}), 240, 100, 1, true)
+		}), withSize(240, 100), withVerifyIncremental(true))
 		defer hc.Close()
+		assertInFrameVerifyClean(t, hc)
 
 		s0 := roLookupNode(t, hc, "r1_p6_s")
 		hc.Run(func(any) {
@@ -4533,7 +4535,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Auto-sized text (no fixed Width/Height) with incremental oracle verification enabled:
 		// proves restoreRolledBackDynEntry's p.tree.layout.MarkDirty(n.layoutID) actually recomputes
 		// plaintext intrinsic bounds on the subsequent clean frame (deleting MarkDirty fails width/oracle).
-		hc := newROSelHC(
+		hc := newTestCore(t,
 			ErrorBoundary(
 				func(*Cx) Element {
 					panic("enter-fallback-for-redaction-tx")
@@ -4549,9 +4551,11 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 					})
 				},
 			),
-			240, 100, 1, true,
+			withSize(240, 100),
+			withVerifyIncremental(true),
 		)
 		defer hc.Close()
+		assertInFrameVerifyClean(t, hc)
 
 		redTxt := roLookupNode(t, hc, "f25d_red_txt")
 		redScope := roLookupNode(t, hc, "f25d_red_scope")

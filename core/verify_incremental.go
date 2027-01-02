@@ -3790,10 +3790,7 @@ func compareNormalizedRowSub(
 	if mSub.state != rSub.state {
 		return mismatchf("%s mountedRows[%d].rowSub state main=%v ref=%v", path, idx, mSub.state, rSub.state)
 	}
-	if len(mSub.deps) != len(rSub.deps) {
-		return mismatchf("%s mountedRows[%d].rowSub deps len main=%d ref=%d", path, idx, len(mSub.deps), len(rSub.deps))
-	}
-	if len(mSub.deps) == 0 {
+	if len(mSub.deps) == 0 && len(rSub.deps) == 0 {
 		return nil
 	}
 	mDeps := buildNormalizedRowDeps(mSub, mainHost, mainToRef)

@@ -1985,6 +1985,10 @@ func (p *framePipeline) committedRingVisible(tx *presentRestartState) bool {
 	return p.windowActive() && p.focusVisible() && (tx == nil || !tx.resolvedFocusRing.handoff)
 }
 
+func (p *framePipeline) suppressesLegacyFocusRing(ring frameFocusRing) bool {
+	return ring.handoff && p.focusVisible() && p.windowActive()
+}
+
 func isStrictSameLayerDescendant(target, host *RenderNode) bool {
 	return isSameLayerScrollDescendant(host, target)
 }

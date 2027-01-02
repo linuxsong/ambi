@@ -385,6 +385,15 @@ func TestFocusRingActiveDescendantHandoffSuppressesLegacyRing(t *testing.T) {
 	expectFocusNode(t, hc, hostRef, "active descendant handoff")
 	requireNoPaintedFocusRing(t, p)
 	assertInFrameVerifyClean(t, hc)
+
+	// Returning focus to the legacy Auto target restores the legacy focus ring cleanly.
+	hc.Focus(uint64(autoRef.NodeID()))
+	hc.Settle()
+	expectFocusNode(t, hc, autoRef, "return to legacy Auto focus")
+	if len(paintedFocusRingQuadsForTest(p)) != 1 {
+		t.Fatal("legacy Auto focus ring was not restored after returning from ActiveDescendant")
+	}
+	assertInFrameVerifyClean(t, hc)
 }
 
 func TestCommittedRingVisibleAcrossLegacyModes(t *testing.T) {
@@ -764,9 +773,9 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 			func(error, func()) Element { return row() },
 		)),
 	)
-	hc := activeDescendantTestHeadless(t, root)
+	hc := newTestCore(t, root, withSize(400, 400), withVerifyIncremental(true))
 	p := hc.win.pipeline
-	assertLastVerifyClean(t, hc)
+	assertInFrameVerifyClean(t, hc)
 	originalID := rowRef.NodeID()
 	armed := true
 	p.tree.beforePaintNode = func(_ *scene.Scene, n *RenderNode) {
@@ -777,12 +786,13 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 	}
 	defer func() { p.tree.beforePaintNode = nil }()
 	// The one-shot white-box beforePaintNode hook only runs on the main tree,
-	// so the fault-injection frame cannot match a cold oracle rebuild by
-	// construction; verify full oracle parity once settled.
-	prevVerify := p.verifyIncremental
+	// so disable in-frame oracle strictly for the single fault-injection frame,
+	// then re-enable it across all subsequent settlement frames.
+	hc.win.sendKey(KeyEvent{Key: KeyTab})
 	p.verifyIncremental = false
-	sendKeyAndSettle(hc, KeyEvent{Key: KeyTab})
-	p.verifyIncremental = prevVerify
+	hc.Frame()
+	p.verifyIncremental = true
+	hc.Settle()
 	if armed {
 		t.Fatal("paint fault did not hit the original active descendant")
 	}
@@ -791,6 +801,7 @@ func TestFocusRingActiveDescendantErrorBoundaryRestart(t *testing.T) {
 	}
 	rowNode := p.tree.arena.resolve(rowRef.NodeID())
 	requireOnlyInsetFocusRing(t, p, rowNode, false)
+	assertInFrameVerifyClean(t, hc)
 	assertVerifyClean(t, hc)
 }
 

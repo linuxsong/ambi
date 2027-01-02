@@ -1799,6 +1799,11 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 									if sel.Is(vc, 1) {
 										v++
 									}
+									// Duplicate same-key Selector.Is within one uncommitted row build must
+									// normalize cleanly against the cold oracle without false len mismatch.
+									if sel.Is(vc, 1) {
+										v += 0
+									}
 									_ = tracker.Version(vc)
 									_ = c.Theme()
 									_ = c.LayoutDirection()

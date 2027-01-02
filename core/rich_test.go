@@ -1699,7 +1699,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	// 1. Cover scroll + active overlay + clipped link hit projections under Oracle.
 	scCtrl := NewScrollController()
 	ovVisible := NewState(true)
-	hc := newTestHeadlessRich(t,
+	hc := newTestCore(t,
 		Func(func(cx *Cx) Element {
 			var ov Element
 			if ovVisible.Get(cx) {
@@ -1727,11 +1727,15 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 				ov,
 			)
 		}),
-		320, 200, 1,
+		withSize(320, 200),
+		withScale(1),
+		withVerifyIncremental(true),
 	)
 	defer hc.Close()
+	assertInFrameVerifyClean(t, hc)
 	hc.win.sendWheel(WheelEvent{Position: Point{X: 60, Y: 35}, Delta: Point{Y: 15}})
 	runRichFrame(t, hc)
+	assertInFrameVerifyClean(t, hc)
 	// Verify rectToWindowCoords edge cases.
 	if r := rectToWindowCoords(nil, nil, Rect{Width: 10, Height: 10}); !r.Empty() {
 		t.Fatalf("rectToWindowCoords(nil) = %+v, want empty", r)

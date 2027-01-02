@@ -872,10 +872,10 @@ func clonePreFrameTree(mainTree *treeStore) *treeStore {
 		dst.parentPtr = parent
 		dst.kind = src.kind
 		if src.kind == kindOverlay {
-			refTree.overlayHostCount++
+			refTree.overlayHostIDs = append(refTree.overlayHostIDs, dst.id)
 		}
 		if src.kind == kindVirtualScroll {
-			refTree.virtualScrollCount++
+			refTree.virtualScrollIDs = append(refTree.virtualScrollIDs, dst.id)
 		}
 		if src.kind == kindEditableText {
 			refTree.editableNodeCount++
@@ -1356,6 +1356,7 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				pinnedTargetIdx:   sv.pinnedTargetIdx,
 				pinnedFocusIdx:    sv.pinnedFocusIdx,
 				specDirty:         sv.specDirty,
+				vsDirty:           sv.vsDirty,
 				inheritedCtx:      sv.inheritedCtx,
 				hasInheritedCtx:   sv.hasInheritedCtx,
 				pendingInhMask:    sv.pendingInhMask,
@@ -1862,11 +1863,11 @@ func compareTreesAndScenesFull(
 	if len(truncatedPaths) > 0 {
 		return nil
 	}
-	if mainTree.overlayHostCount != refTree.overlayHostCount {
-		return mismatchf("overlayHostCount mismatch: main=%d ref=%d", mainTree.overlayHostCount, refTree.overlayHostCount)
+	if err := compareOverlayHostIDs(mainTree, refTree, mv, mainToRef); err != nil {
+		return err
 	}
-	if mainTree.virtualScrollCount != refTree.virtualScrollCount {
-		return mismatchf("virtualScrollCount mismatch: main=%d ref=%d", mainTree.virtualScrollCount, refTree.virtualScrollCount)
+	if err := compareVirtualScrollIDs(mainTree, refTree, mv, mainToRef); err != nil {
+		return err
 	}
 	if mainTree.nextOverlayOpenSeq != refTree.nextOverlayOpenSeq {
 		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
@@ -1910,7 +1911,7 @@ func compareTreesAndScenesFull(
 		return err
 	}
 	var mainRowSubToRef map[*nodeSubscriber]*nodeSubscriber
-	if mainTree.virtualScrollCount > 0 {
+	if len(mainTree.virtualScrollIDs) > 0 {
 		mainRowSubToRef = buildMainToRefVirtualRowSubMap(mv, rv)
 	}
 	if err := compareAnimClockState(&mainTree.anim, &refTree.anim, mainToRef, mainRowSubToRef); err != nil {
@@ -2375,7 +2376,7 @@ func compareNodePairWithMode(
 	if err := compareNodeScroll(path, mn, rn); err != nil {
 		return err
 	}
-	if err := compareNodeVirtualScroll(path, mn, rn, mainToRef); err != nil {
+	if err := compareNodeVirtualScrollWithBarrier(path, mn, rn, mainToRef, me.ancestorOfTrunc || re.ancestorOfTrunc); err != nil {
 		return err
 	}
 	if err := compareNodeOverlayWithBarrier(path, mainTree, refTree, mn, rn, mainToRef, mainLayoutPaths, refLayoutPaths, skipPaint, me.ancestorOfTrunc || re.ancestorOfTrunc); err != nil {
@@ -2391,6 +2392,59 @@ func compareNodePairWithMode(
 		return err
 	}
 	return compareNodeBoundary(path, mn, rn)
+}
+
+func compareTrackedKindNodeIDs(label string, kind nodeKind, mainIDs, refIDs []NodeID, mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	if len(mainIDs) != len(refIDs) {
+		return mismatchf("%s len main=%d ref=%d", label, len(mainIDs), len(refIDs))
+	}
+	mainMapped := make(map[NodeID]struct{}, len(mainIDs))
+	for i, mid := range mainIDs {
+		mn := mainTree.arena.resolve(mid)
+		if !isLiveNode(mn) || mn.kind != kind {
+			return mismatchf("%s[%d] main=%d invalid live node", label, i, mid)
+		}
+		rid, ok := mainToRef[mid]
+		if !ok {
+			return mismatchf("%s[%d] main=%d not present in live tree", label, i, mid)
+		}
+		if _, dup := mainMapped[rid]; dup {
+			return mismatchf("%s[%d] duplicate main=%d mapped=%d", label, i, mid, rid)
+		}
+		mainMapped[rid] = struct{}{}
+	}
+	refSeen := make(map[NodeID]struct{}, len(refIDs))
+	for i, rid := range refIDs {
+		rn := refTree.arena.resolve(rid)
+		if !isLiveNode(rn) || rn.kind != kind {
+			return mismatchf("%s[%d] ref=%d invalid live node", label, i, rid)
+		}
+		if _, dup := refSeen[rid]; dup {
+			return mismatchf("%s[%d] duplicate ref=%d", label, i, rid)
+		}
+		refSeen[rid] = struct{}{}
+		if _, ok := mainMapped[rid]; !ok {
+			return mismatchf("%s[%d] ref=%d missing from main mapping", label, i, rid)
+		}
+	}
+	liveCount := 0
+	for _, path := range mv.order {
+		if mv.entries[path].node.kind == kind {
+			liveCount++
+		}
+	}
+	if len(mainMapped) != liveCount {
+		return mismatchf("%s live completeness mismatch: tracked=%d liveTree=%d", label, len(mainMapped), liveCount)
+	}
+	return nil
+}
+
+func compareOverlayHostIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	return compareTrackedKindNodeIDs("overlayHostIDs", kindOverlay, mainTree.overlayHostIDs, refTree.overlayHostIDs, mainTree, refTree, mv, mainToRef)
+}
+
+func compareVirtualScrollIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
+	return compareTrackedKindNodeIDs("virtualScrollIDs", kindVirtualScroll, mainTree.virtualScrollIDs, refTree.virtualScrollIDs, mainTree, refTree, mv, mainToRef)
 }
 
 func compareOverflowRowIDs(mainTree, refTree *treeStore, mv oracleTreeView, mainToRef map[NodeID]NodeID) error {
@@ -3529,7 +3583,29 @@ func scrollbarReleaseEqual(a, b scrollbarReleasePending) bool {
 	return a.hasReleasedAt == b.hasReleasedAt && a.at.Equal(b.at)
 }
 
+func verifyVirtualScrollDirtyInvariants(path string, n *RenderNode, vc *virtualScrollCold) error {
+	if n == nil || vc == nil {
+		return nil
+	}
+	hasSelf := n.dirty&dirtyPostLayout != 0
+	hasSub := n.dirty&subDirtyPostLayout != 0
+	if !hasSelf && !hasSub && vc.vsDirty != 0 {
+		return mismatchf("%s virtualScroll vsDirty invariant violated: postLayout dirty=0 but vsDirty=%#x", path, vc.vsDirty)
+	}
+	if hasSelf && vc.vsDirty == 0 {
+		return mismatchf("%s virtualScroll vsDirty invariant violated: dirtyPostLayout set but vsDirty=0", path)
+	}
+	if hasSub && vc.vsDirty == 0 {
+		return mismatchf("%s virtualScroll vsDirty invariant violated: subDirtyPostLayout set but vsDirty=0", path)
+	}
+	return nil
+}
+
 func compareNodeVirtualScroll(path string, mn, rn *RenderNode, mainToRef map[NodeID]NodeID) error {
+	return compareNodeVirtualScrollWithBarrier(path, mn, rn, mainToRef, false)
+}
+
+func compareNodeVirtualScrollWithBarrier(path string, mn, rn *RenderNode, mainToRef map[NodeID]NodeID, ancestorOfTrunc bool) error {
 	mv, rv := mn.virtualCold(), rn.virtualCold()
 	if (mv == nil) != (rv == nil) {
 		return mismatchf("%s virtualCold presence main=%v ref=%v", path, mv != nil, rv != nil)
@@ -3537,13 +3613,19 @@ func compareNodeVirtualScroll(path string, mn, rn *RenderNode, mainToRef map[Nod
 	if mv == nil {
 		return nil
 	}
+	if err := verifyVirtualScrollDirtyInvariants(path+"(main)", mn, mv); err != nil {
+		return err
+	}
+	if err := verifyVirtualScrollDirtyInvariants(path+"(ref)", rn, rv); err != nil {
+		return err
+	}
 	if err := compareVirtualScrollSpecAndSync(path, mv, rv); err != nil {
 		return err
 	}
 	if err := compareBlockedExtentIndex(path, &mv.extents, &rv.extents); err != nil {
 		return err
 	}
-	if err := compareVirtualScrollStateAndPlacement(path, mv, rv); err != nil {
+	if err := compareVirtualScrollStateAndPlacementWithBarrier(path, mv, rv, ancestorOfTrunc); err != nil {
 		return err
 	}
 	return compareVirtualMountedRows(path, mn, rn, mv.mountedRows, rv.mountedRows, mainToRef)
@@ -3606,21 +3688,33 @@ func compareTruncatedVSHost(
 	if mv == nil {
 		return nil
 	}
+	if err := verifyVirtualScrollDirtyInvariants(path+"(main)", mn, mv); err != nil {
+		return err
+	}
+	if err := verifyVirtualScrollDirtyInvariants(path+"(ref)", rn, rv); err != nil {
+		return err
+	}
 	return compareVirtualScrollSpecOnly(path, mv, rv)
 }
 
-func compareVirtualScrollStateAndPlacement(path string, mv, rv *virtualScrollCold) error {
+func compareVirtualScrollStateAndPlacementWithBarrier(path string, mv, rv *virtualScrollCold, ancestorOfTrunc bool) error {
+	vsDirtyMask := ^virtualDirtyFlags(0)
+	if ancestorOfTrunc {
+		// Mirror compareNodeHotWithBarrier ignoring subDirtyPostLayout on ancestors of truncated VS hosts.
+		vsDirtyMask &^= vsDirtyStyleLayout
+	}
 	if mv.windowStart != rv.windowStart ||
 		mv.windowEnd != rv.windowEnd ||
 		mv.pinnedTargetIdx != rv.pinnedTargetIdx ||
 		mv.pinnedFocusIdx != rv.pinnedFocusIdx ||
 		mv.specDirty != rv.specDirty ||
+		(mv.vsDirty&vsDirtyMask) != (rv.vsDirty&vsDirtyMask) ||
 		mv.hasInheritedCtx != rv.hasInheritedCtx ||
 		mv.pendingInhMask != rv.pendingInhMask ||
 		mv.hasPlacedWindow != rv.hasPlacedWindow {
-		return mismatchf("%s virtualCold window/state mismatch: main=(win=%d..%d pin=%d/%d spec=%v inh=%v/%x placed=%v) ref=(win=%d..%d pin=%d/%d spec=%v inh=%v/%x placed=%v)",
-			path, mv.windowStart, mv.windowEnd, mv.pinnedTargetIdx, mv.pinnedFocusIdx, mv.specDirty, mv.hasInheritedCtx, mv.pendingInhMask, mv.hasPlacedWindow,
-			rv.windowStart, rv.windowEnd, rv.pinnedTargetIdx, rv.pinnedFocusIdx, rv.specDirty, rv.hasInheritedCtx, rv.pendingInhMask, rv.hasPlacedWindow)
+		return mismatchf("%s virtualCold window/state mismatch: main=(win=%d..%d pin=%d/%d spec=%v vsDirty=%#x inh=%v/%x placed=%v) ref=(win=%d..%d pin=%d/%d spec=%v vsDirty=%#x inh=%v/%x placed=%v)",
+			path, mv.windowStart, mv.windowEnd, mv.pinnedTargetIdx, mv.pinnedFocusIdx, mv.specDirty, mv.vsDirty, mv.hasInheritedCtx, mv.pendingInhMask, mv.hasPlacedWindow,
+			rv.windowStart, rv.windowEnd, rv.pinnedTargetIdx, rv.pinnedFocusIdx, rv.specDirty, rv.vsDirty, rv.hasInheritedCtx, rv.pendingInhMask, rv.hasPlacedWindow)
 	}
 	if mv.hasInheritedCtx && !inheritedStyleCtxEqual(mv.inheritedCtx, rv.inheritedCtx) {
 		return mismatchf("%s virtualCold inheritedCtx mismatch", path)

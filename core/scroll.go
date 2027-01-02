@@ -1157,14 +1157,14 @@ func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets 
 	}
 	if slices.Contains(skipOffsets, o.nodeID) || n.flags&flagScrollable == 0 {
 		if pinRestored {
-			p.tree.markDirty(n, dirtyPostLayout)
+			p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 		}
 		return
 	}
 	sc := n.scrollCold()
 	if sc == nil {
 		if pinRestored {
-			p.tree.markDirty(n, dirtyPostLayout)
+			p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 		}
 		return
 	}
@@ -1177,7 +1177,7 @@ func (p *framePipeline) restoreScrollOffsetUndo(o scrollOffsetUndo, skipOffsets 
 	}
 	if sc.offset == restored {
 		if pinRestored {
-			p.tree.markDirty(n, dirtyPostLayout)
+			p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 		}
 		return
 	}
@@ -2424,7 +2424,7 @@ func (p *framePipeline) commitScrollCommandMutation(
 		p.markScrollPrevDirty(n)
 		return true
 	}
-	p.tree.markDirty(n, dirtyPostLayout)
+	p.tree.markVirtualScrollDirty(n, 0, vsDirtyStyleLayout)
 	return true
 }
 

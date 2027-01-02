@@ -393,7 +393,7 @@ func (t *treeStore) markAnimationConsumersDirty() {
 			continue
 		}
 		sub.state = computedDirty
-		t.markDirty(n, dirtyPostLayout)
+		t.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 	}
 }
 
@@ -428,7 +428,7 @@ func (t *treeStore) markAllAnimAndDelayConsumersDirty() {
 			continue
 		}
 		sub.state = computedDirty
-		t.markDirty(n, dirtyPostLayout)
+		t.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 	}
 }
 
@@ -544,7 +544,7 @@ func (t *treeStore) flushDueDelayWakes(now time.Time, includeHidden bool) bool {
 		if !at.IsZero() && !at.After(now) {
 			delete(a.virtualRowDelayWakes, sub)
 			sub.state = computedDirty
-			t.markDirty(n, dirtyPostLayout)
+			t.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 			fired = true
 		}
 	}

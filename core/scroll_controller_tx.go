@@ -84,7 +84,7 @@ func (t *treeStore) commitScrollControllers(next map[*ScrollController]NodeID) {
 }
 
 func (t *treeStore) commitPhase1ScrollControllers(st *phase1State) {
-	if len(t.overlays) == 0 && t.virtualScrollCount == 0 {
+	if len(t.overlays) == 0 && len(t.virtualScrollIDs) == 0 {
 		t.commitScrollControllers(st.seenScrollControllers)
 		return
 	}

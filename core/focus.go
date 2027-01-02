@@ -1949,7 +1949,7 @@ func markFocusVirtualScrollAncestorsDirty(tree *treeStore, focusID NodeID) {
 	for cur := oldNode.parentPtr; cur != nil; cur = cur.parentPtr {
 		if cur.flags&flagDead == 0 && cur.kind == kindVirtualScroll {
 			if vc := cur.virtualCold(); vc != nil && vc.pinnedFocusIdx >= 0 {
-				tree.markDirty(cur, dirtyPostLayout)
+				tree.markVirtualScrollDirty(cur, 0, vsDirtyStyleLayout)
 			}
 		}
 		if cur.isOverlayHost() {

@@ -322,8 +322,8 @@ func TestVirtualScrollSeamDeferredBoundariesHostIDAndPhases(t *testing.T) {
 	hc.Frame()
 
 	tree := hc.win.pipeline.tree
-	if tree.virtualScrollCount != 1 {
-		t.Fatalf("virtualScrollCount = %d, want 1", tree.virtualScrollCount)
+	if len(tree.virtualScrollIDs) != 1 {
+		t.Fatalf("len(virtualScrollIDs) = %d, want 1", len(tree.virtualScrollIDs))
 	}
 	vsNode := tree.rootNode().children[0]
 	if vsNode == nil || vsNode.kind != kindVirtualScroll || !vsNode.isDeferredReconcileHost() {
@@ -446,14 +446,14 @@ func TestVirtualScrollSeamDeferredBoundariesHostIDAndPhases(t *testing.T) {
 		t.Fatalf("subVirtualRow hard dirty = %#x", vsNode.dirty)
 	}
 
-	// Clean up synthetic test nodes and verify unmount decrements virtualScrollCount to 0.
+	// Clean up synthetic test nodes and verify unmount shrinks len(virtualScrollIDs) to 0.
 	markNodeDead(tree, shellNode)
 	vsNode.children = nil
 	markNodeDead(tree, rowNode)
 	showVS.Set(false)
 	hc.Frame()
-	if tree.virtualScrollCount != 0 {
-		t.Fatalf("virtualScrollCount after unmount = %d, want 0", tree.virtualScrollCount)
+	if len(tree.virtualScrollIDs) != 0 {
+		t.Fatalf("len(virtualScrollIDs) after unmount = %d, want 0", len(tree.virtualScrollIDs))
 	}
 }
 

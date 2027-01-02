@@ -517,7 +517,7 @@ func TestOnErrorReentrantPopAndPhaseDrainingAndUnwindGuard(t *testing.T) {
 			scope:     &componentSlot{},
 			state:     computedDirty,
 			activated: true,
-			queued:    true,
+			queueKind: effQueueApp,
 			fn: func(*Cx) func() {
 				effRan++
 				return nil
@@ -686,7 +686,7 @@ func TestR2PostTicketAndDeferralScopeModelA(t *testing.T) {
 					scope:     slot,
 					state:     computedDirty,
 					activated: true,
-					queued:    true,
+					queueKind: effQueueApp,
 					fn:        func(*Cx) func() { effRan++; return nil },
 				}
 				pass := newNotifyPass(app)

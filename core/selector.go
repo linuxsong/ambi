@@ -12,7 +12,36 @@ type selectorCore struct {
 	reconcileFn func(pass *notifyPass, markSeen map[subscriber]struct{})
 }
 
+type selectorValueSnap[K comparable] struct {
+	activeKey    K
+	broadcastKey K
+	hasBroadcast bool
+	hasValue     bool
+	version      uint64
+	state        computedState
+	queued       bool
+}
+
 func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
+	if pass != nil && pass.unwindRollback {
+		if s.core.state == computedClean {
+			s.core.state = computedCheck
+		}
+		if pass.id != 0 && s.core.lastNotifyPass == pass.id {
+			return
+		}
+		if s.reconcileFn != nil {
+			s.reconcileFn(pass, nil)
+		}
+		return
+	}
+	txApp := s.core.ownerApp
+	if txApp == nil && pass != nil {
+		txApp = pass.app
+	}
+	if tx := txApp.activeTx(); tx != nil {
+		tx.recordSelectorCore(s)
+	}
 	prev := s.core.state
 	if dirty {
 		s.core.state = computedDirty
@@ -165,12 +194,67 @@ func NewSelector[K comparable](source func(rc ReadContext) K) *Selector[K] {
 			s.markBucketsCheckOnly(markSeen)
 			return
 		}
+		if pass.unwindRollback {
+			s.notifyAllBucketsRollback(pass)
+			return
+		}
 		if s.sel.activeSubs == 0 {
 			return
 		}
 		_ = s.pull(pass, "", s.sel.core.ownerApp, nil)
 	}
 	return s
+}
+
+func (s *Selector[K]) notifyAllBucketsRollback(pass *notifyPass) {
+	if pass == nil {
+		return
+	}
+	if pass.id != 0 && s.sel.core.lastNotifyPass == pass.id {
+		return
+	}
+	s.sel.core.lastNotifyPass = pass.id
+	if s.sel.activeSubs == 0 {
+		return
+	}
+	for _, head := range s.buckets {
+		for b := head; b != nil; b = b.next {
+			b.subs.notify(pass, true)
+		}
+	}
+	for b := s.nanBucket; b != nil; b = b.next {
+		b.subs.notify(pass, true)
+	}
+	for _, b := range s.specialBuckets {
+		if b != nil {
+			b.subs.notify(pass, true)
+		}
+	}
+}
+
+func (s *Selector[K]) captureValueSnap() selectorValueSnap[K] {
+	return selectorValueSnap[K]{
+		activeKey:    s.activeKey,
+		broadcastKey: s.broadcastKey,
+		hasBroadcast: s.hasBroadcast,
+		hasValue:     s.sel.core.hasValue,
+		version:      s.sel.core.version,
+		state:        s.sel.core.state,
+		queued:       s.sel.queued,
+	}
+}
+
+func (s *Selector[K]) recordSelectorValueTx(tx *frameReactiveTx, pre selectorValueSnap[K]) {
+	if !tx.needsSelectorValSnap(&s.sel) {
+		return
+	}
+	tx.addSelectorValSnap(&s.sel, pre.state, pre.queued, func() {
+		s.activeKey = pre.activeKey
+		s.broadcastKey = pre.broadcastKey
+		s.hasBroadcast = pre.hasBroadcast
+		s.sel.core.hasValue = pre.hasValue
+		s.sel.core.version = pre.version
+	})
 }
 
 func (s *Selector[K]) markBucketsCheckOnly(seen map[subscriber]struct{}) {
@@ -324,9 +408,22 @@ func (s *Selector[K]) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 		expectedApp = resolved
 		peekOp = nextPeekOp
 	}
+	// Stack-capture pre-mutation snapshot before any evaluation or ownerApp binding.
+	pre := s.captureValueSnap()
+	txApp := s.sel.core.ownerApp
+	if txApp == nil {
+		txApp = expectedApp
+	}
+	recordedValTx := false
+	mutated := false
 	var val K
 	switch {
 	case !s.sel.core.hasValue || s.sel.core.state == computedDirty:
+		mutated = true
+		if tx := activeTxForApp(txApp); tx != nil {
+			s.recordSelectorValueTx(tx, pre)
+			recordedValTx = true
+		}
 		val = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp, parent)
 	case s.sel.core.ownerApp != nil && s.sel.core.state == computedClean && s.sel.core.active && !hasPendingSelectors(s.sel.core.ownerApp, sink):
 		val = s.activeKey
@@ -334,13 +431,38 @@ func (s *Selector[K]) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 		changed, resolvedApp := s.sel.core.depsChanged(sink, peekOp, expectedApp, parent)
 		if resolvedApp != nil {
 			expectedApp = resolvedApp
+			if txApp == nil {
+				txApp = resolvedApp
+			}
 			peekOp = ""
 		}
 		if changed {
+			mutated = true
+			if tx := activeTxForApp(txApp); tx != nil {
+				s.recordSelectorValueTx(tx, pre)
+				recordedValTx = true
+			}
 			val = evalComputed(&s.sel.core, &s.activeKey, s.equal, s.normFn, sink, peekOp, expectedApp, parent)
 		} else {
-			s.sel.core.state = computedClean
+			if s.sel.core.state != computedClean {
+				mutated = true
+				if tx := activeTxForApp(txApp); tx != nil {
+					s.recordSelectorValueTx(tx, pre)
+					recordedValTx = true
+				}
+				s.sel.core.state = computedClean
+			}
 			val = s.activeKey
+		}
+	}
+	willPublishMutate := !s.hasBroadcast || !equalWithKind(s.cmp, s.broadcastKey, s.activeKey)
+	if !recordedValTx && (mutated || willPublishMutate) {
+		postApp := s.sel.core.ownerApp
+		if postApp == nil {
+			postApp = txApp
+		}
+		if tx := activeTxForApp(postApp); tx != nil {
+			s.recordSelectorValueTx(tx, pre)
 		}
 	}
 	s.publishActiveKey(sink)
@@ -465,12 +587,20 @@ func (s *Selector[K]) attachBucket(b *selectorKeyNode[K]) {
 	if wasZero {
 		s.sel.core.active = true
 		if s.sel.core.hasValue {
+			if !s.hasBroadcast || !equalWithKind(s.cmp, s.broadcastKey, s.activeKey) {
+				if tx := activeTxForApp(s.sel.core.ownerApp); tx != nil {
+					s.recordSelectorValueTx(tx, s.captureValueSnap())
+				}
+			}
 			s.broadcastKey = s.activeKey
 			s.hasBroadcast = true
 		}
 		for _, rec := range s.sel.core.deps {
 			rec.dep.depSubscribe(&s.sel)
 			if (rec.dep.depVersion() != rec.version || rec.dep.depIsStale()) && s.sel.core.state == computedClean {
+				if tx := activeTxForApp(s.sel.core.ownerApp); tx != nil {
+					tx.recordSelectorCore(&s.sel)
+				}
 				s.sel.core.state = computedCheck
 			}
 		}

@@ -106,7 +106,7 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 		}
 		fonts = fs
 	}
-	return &framePipeline{
+	p := &framePipeline{
 		tree:   tree,
 		fonts:  fonts,
 		render: newRenderBridge(),
@@ -115,6 +115,8 @@ func newFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
 			nextDrawableAxes: make(map[NodeID]uint8),
 		},
 	}
+	tree.pipeline = p
+	return p
 }
 
 func newVerifyFramePipeline(tree *treeStore, fonts *text.FontSystem) *framePipeline {
@@ -249,6 +251,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.now = time.Now()
 	}
 	scale = normalizeScale(scale)
+	if !p.verifyOnly && p.win == nil {
+		p.viewWidth = width
+		p.viewHeight = height
+		p.viewScale = scale
+	}
 	app := p.tree.app
 	batched := p.shouldTrackPhase()
 	completed := false
@@ -284,7 +291,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.oracle = oracle
 		defer func() { p.oracle = nil }()
 	}
-	normalReturn := false
 	hiddenDismissEnqueued := false
 	th := app.Theme()
 	dir := p.tree.effectiveLayoutDir()
@@ -300,7 +306,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		baseDir:       dir,
 	}
 	defer func() {
-		if !normalReturn {
+		if !presentSt.ponrReached {
 			p.unwindPresentFailure(&presentSt)
 			return
 		}
@@ -311,6 +317,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}()
 	p.beginStyleAnimTx()
 	p.beginOverlayPublishTx()
+	p.tree.beginFrameReactiveTx()
 	root := p.tree.rootNode()
 	if root == nil || p.tree.rootSub.needsRun(app) || root.dirty&(dirtyReconcile|subDirtyReconcile) != 0 {
 		if !p.verifyOnly && p.win != nil {
@@ -352,7 +359,6 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	prevSem, semSaved = p.beginFrameSemantics(gen)
 	// --- PONR ---
 	p.commitFramePublish(root, &presentSt, true)
-	normalReturn = true
 	if verify {
 		scrollbarNow := p.now
 		if p.scrollbar.hasLastPaintNow {
@@ -422,10 +428,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	l := &p.lifecycle
-	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())
+	hasCommitEffects := p.tree != nil && p.tree.hasPendingCommitEffects()
+	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || hasCommitEffects || (canDrainPost && l.hasPostEvents())
 	if !p.verifyOnly && hasDrainWork {
 		var baseCx *Cx
-		if len(l.pendingMount) > 0 {
+		if len(l.pendingMount) > 0 || hasCommitEffects {
 			baseCx = p.tree.baseCx()
 			baseCx.now = p.now
 		}
@@ -1645,7 +1652,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 	hadHandles := subtreeHasAnyHandle(n.children)
 	// Overlays, VirtualScroll rows, PinnedRows, queued scroll commands and
 	// ActiveDescendant focus rings resolve handles before Paint, so a handle change needs another pass.
-	hasHandleConsumers := tx != nil && (p.tree.overlayHostCount > 0 || p.tree.virtualScrollCount > 0 ||
+	hasHandleConsumers := tx != nil && (len(p.tree.overlayHostIDs) > 0 || len(p.tree.virtualScrollIDs) > 0 ||
 		len(p.tree.pinnedRowIDs) > 0 || tx.scrollBatch.hasUnconsumed() || tx.resolvedFocusRing.watchesHandles)
 	if hadDeferredHost || (hasHandleConsumers && hadHandles) {
 		p.overlayUnmountedInPaint = true

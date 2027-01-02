@@ -2729,6 +2729,7 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"virtualScrollCold.pinnedTargetIdx":   clsCompared,
 		"virtualScrollCold.pinnedFocusIdx":    clsCompared,
 		"virtualScrollCold.specDirty":         clsCompared,
+		"virtualScrollCold.vsDirty":           clsCompared,
 		"virtualScrollCold.diagSig":           clsDiagDedupe,
 		"virtualScrollCold.freeRowSubs":       clsPoolCache,
 		"virtualScrollCold.inheritedCtx":      clsCompared,
@@ -2902,6 +2903,20 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 					orig := refVS.virtualCold().windowStart
 					refVS.virtualCold().windowStart = orig + 1
 					return func() { refVS.virtualCold().windowStart = orig }
+				},
+				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
+			},
+			{
+				name: "vsDirty",
+				mutate: func() func() {
+					origDirty := refVS.dirty
+					origVS := refVS.virtualCold().vsDirty
+					refVS.dirty |= dirtyPostLayout
+					refVS.virtualCold().vsDirty = vsDirtyBuild
+					return func() {
+						refVS.dirty = origDirty
+						refVS.virtualCold().vsDirty = origVS
+					}
 				},
 				check: func() error { return compareNodeVirtualScroll("vs", mainVS, refVS, mainToRef) },
 			},

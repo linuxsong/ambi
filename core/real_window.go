@@ -1004,7 +1004,7 @@ func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 	wh.animBackpressured = false
 	wh.appHost.executor().permitWindow(wh)
 	wh.skipStreak = 0
-	if wh.presentDirty != 0 || wh.win.pipeline.hasUnsettledFrameWork() || wh.win.pipeline.needsAnimationFrame() {
+	if wh.presentDirty != 0 || wh.win.pipeline.hasUnsettledFrameWork() || wh.win.pipeline.needsAnimationFrame() || (wh.win.pipeline.tree != nil && wh.win.pipeline.tree.hasPendingCommitEffects()) {
 		wh.onNeedsFrame()
 	}
 }
@@ -1257,6 +1257,7 @@ func (wh *realWindowHost) finishFrameTx(completed bool) {
 		w.hasDueTimersNow() ||
 		p.hasUnsettledFrameWork() ||
 		p.lifecycle.hasPostEvents() ||
+		(p.tree != nil && p.tree.hasPendingCommitEffects()) ||
 		w.input.hasPendingWork()
 	wh.needsDeferredWake = false
 	if needMore {

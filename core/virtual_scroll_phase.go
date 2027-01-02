@@ -82,7 +82,7 @@ func (p *framePipeline) runLayerPhase(st *presentRestartState, layerID NodeID, s
 	if scopeRoot == nil || scopeRoot.flags&flagDead != 0 {
 		return false
 	}
-	hasContainers := p.tree.virtualScrollCount > 0
+	hasContainers := len(p.tree.virtualScrollIDs) > 0
 	if !hasContainers {
 		p.clearStalePostLayoutDirtyWhenEmpty(layerID)
 	}
@@ -226,7 +226,7 @@ func (p *framePipeline) reportPostLayoutRoundsExceeded(st *presentRestartState, 
 	clearAllPostLayoutDirtyInScope(scopeRoot, layerID != 0)
 	for id := range st.truncatedVSIDs {
 		if n := p.tree.arena.resolve(id); n != nil && n.flags&flagDead == 0 && enclosingOverlayID(n) == layerID {
-			p.tree.markDirty(n, dirtyPostLayout)
+			p.tree.markVirtualScrollDirty(n, 0, vsDirtyBuild)
 		}
 	}
 	p.reportOverlayError(errPostLayoutRoundsExceeded)
@@ -241,7 +241,7 @@ func clearAllPostLayoutDirtyInScope(n *RenderNode, isOverlayRoot bool) {
 		return
 	}
 	if !isOverlayRoot {
-		n.dirty &^= dirtyPostLayout | subDirtyPostLayout
+		clearVirtualScrollPostLayoutBits(n, dirtyPostLayout|subDirtyPostLayout)
 	}
 	children := n.children
 	if isOverlayRoot {
@@ -276,7 +276,7 @@ func clearPostLayoutSubDirty(n *RenderNode, isOverlayRoot bool) bool {
 		}
 	}
 	if !isOverlayRoot && !anyDirty {
-		n.dirty &^= subDirtyPostLayout
+		clearVirtualScrollPostLayoutBits(n, subDirtyPostLayout)
 	}
 	return !isOverlayRoot && (anyDirty || n.dirty&dirtyPostLayout != 0)
 }
@@ -285,10 +285,20 @@ func markPostLayoutSubDirtyPath(n, scopeRoot *RenderNode) {
 	if n == nil || n.flags&flagDead != 0 {
 		return
 	}
+	if n.kind == kindVirtualScroll {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty |= vsDirtyBuild
+		}
+	}
 	n.dirty |= dirtyPostLayout
 	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
 		if cur.isOverlayHost() {
 			break
+		}
+		if cur.kind == kindVirtualScroll {
+			if vc := cur.virtualCold(); vc != nil {
+				vc.vsDirty |= vsDirtyStyleLayout
+			}
 		}
 		cur.dirty |= subDirtyPostLayout
 		if cur == scopeRoot {
@@ -389,7 +399,7 @@ func (p *framePipeline) recordTruncatedVirtualScroll(st *presentRestartState, vs
 		next.nestBudgetExceeded = true
 		p.queueVirtualDiagChanges(vsNode, vc, next)
 	}
-	p.tree.markDirty(vsNode, dirtyPostLayout)
+	p.tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 }
 
 func (p *framePipeline) handleVirtualScrollDepthLimit(vsNode *RenderNode) {
@@ -419,7 +429,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	// 1. Zero-callback, zero-allocation preflight short-circuit on existing placed/window state.
 	if !p.hasPullableScrollCmd(st, vsNode) && p.tryShortCircuitFromExistingState(vsNode, pass.scale) {
 		p.clearTruncatedVSRecord(st, vsNode.id)
-		vsNode.dirty &^= dirtyPostLayout
+		clearVirtualScrollSelfDirty(p.tree, vsNode)
 		return
 	}
 
@@ -441,7 +451,7 @@ func (p *framePipeline) executeSingleVirtualScrollContainer(st *presentRestartSt
 	if plan.shortCircuit {
 		p.clearTruncatedVSRecord(st, vsNode.id)
 		sc.clearActivePlan()
-		vsNode.dirty &^= dirtyPostLayout
+		clearVirtualScrollSelfDirty(p.tree, vsNode)
 		return
 	}
 

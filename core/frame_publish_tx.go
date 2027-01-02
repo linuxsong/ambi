@@ -637,6 +637,15 @@ func (tx *styleFrameTx) recordOverlayTextHost(ovNode *RenderNode) {
 // --- PONR Atomic Publish (Steps B.1 through B.6) & Symmetric Unwind ---
 
 func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartState, commitIDAndSem bool) {
+	// PONR gate line 1 (strictly before B.1 render.swap / empty clear):
+	// commit frame reactive tx and latch ponrReached so post-PONR panics
+	// never roll back reactive state that matches the published scene.
+	if p.tree != nil {
+		p.tree.commitFrameReactiveTx()
+	}
+	if st != nil {
+		st.ponrReached = true
+	}
 	sc := &p.publishScratch
 
 	// B.1: Scene & Canvas commit.
@@ -667,6 +676,9 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 			}
 		}
 	}
+
+	// Post-PONR boundary between B.1 (scene swap) and B.2 (ID/semantics swap).
+	p.beforePublishStep(5)
 
 	// B.2: ID index & Semantics atomic swap.
 	if commitIDAndSem {
@@ -714,7 +726,7 @@ func (p *framePipeline) commitEmptyRootPublish(st *presentRestartState) {
 }
 
 func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
-	if p == nil {
+	if p == nil || (st != nil && st.ponrReached) {
 		return
 	}
 	if p.canvasPaintTxActive {
@@ -728,6 +740,9 @@ func (p *framePipeline) unwindPresentFailure(st *presentRestartState) {
 	snapRestored := p.rollbackStyleAnimTx(snapBuf[:0])
 	p.rollbackScrollFrameMutations(st, snapRestored)
 	p.rollbackOverlayPublishTx()
+	if p.tree != nil {
+		p.tree.rollbackFrameReactiveTx()
+	}
 	p.handleIndex.closeFrame()
 	if p.tree != nil {
 		p.handleIndex.layers = append(p.handleIndex.layers[:0], p.tree.overlayPlacedOrder...)

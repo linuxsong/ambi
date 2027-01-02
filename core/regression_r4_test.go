@@ -326,8 +326,8 @@ func TestR4LocalSinkPanicAndUnwindSurvival(t *testing.T) {
 			}
 			shouldPanic = false
 			app.drainPost()
-			if peerRuns != 2 || effH.node.queued {
-				t.Fatalf("%s: peer Effect did not run after localSink panic: runs=%d queued=%v", tc.name, peerRuns, effH.node.queued)
+			if peerRuns != 2 || effH.node.queueKind != effQueueNone {
+				t.Fatalf("%s: peer Effect did not run after localSink panic: runs=%d queueKind=%v", tc.name, peerRuns, effH.node.queueKind)
 			}
 			// Verify subsequent transitions still propagate cleanly.
 			peerSrc.Set(0)
@@ -450,8 +450,8 @@ func TestR4LocalSinkPanicAndUnwindSurvival(t *testing.T) {
 		if len(effOrder) != 1 || effOrder[0] != 1 {
 			t.Fatalf("remaining effects = %v, want [1] (disposed effect skipped)", effOrder)
 		}
-		if hDisposed.node.queued {
-			t.Fatalf("disposed effect must keep queued=false after panic recovery")
+		if hDisposed.node.queueKind != effQueueNone {
+			t.Fatalf("disposed effect must keep queueKind=effQueueNone after panic recovery")
 		}
 	})
 }

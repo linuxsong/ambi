@@ -2054,7 +2054,7 @@ func TestVirtualScrollD4724ConvergenceMatrix(t *testing.T) {
 		})
 
 		// (3) Legitimate conflict-free failed EB fallback mounting ScrollView(ctrl) + Ref(r)
-		//     works both when virtualScrollCount == 0 and when virtualScrollCount > 0.
+		//     works both when len(virtualScrollIDs) == 0 and when len(virtualScrollIDs) > 0.
 		for _, withVS := range []bool{false, true} {
 			sub := "legit_fallback_no_vs"
 			if withVS {

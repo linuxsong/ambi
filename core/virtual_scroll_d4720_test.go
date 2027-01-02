@@ -858,12 +858,12 @@ func TestVirtualScrollD4720ZeroCallbackBudgetPrecheckAndOracleBarrier(t *testing
 	if hcD16.win.pipeline.lastVerifyErr != nil {
 		t.Fatalf("B-P1-7 depth-16 symmetric Oracle failed: %v", hcD16.win.pipeline.lastVerifyErr)
 	}
-	// Mutate tree-wide virtualScrollCount to prove depth-16 did NOT short-circuit global aggregate checks.
-	hcD16.liveTree().virtualScrollCount++
-	if aggErr := hcD16.VerifyIncremental(); aggErr == nil || !strings.Contains(aggErr.Error(), "virtualScrollCount") {
-		t.Fatalf("B-P1-7: depth-16 tree must NOT skip global virtualScrollCount check, got %v", aggErr)
+	// Mutate tree-wide virtualScrollIDs to prove depth-16 did NOT short-circuit global aggregate checks.
+	hcD16.liveTree().virtualScrollIDs = append(hcD16.liveTree().virtualScrollIDs, NodeID(0))
+	if aggErr := hcD16.VerifyIncremental(); aggErr == nil || !strings.Contains(aggErr.Error(), "virtualScrollIDs") {
+		t.Fatalf("B-P1-7: depth-16 tree must NOT skip global virtualScrollIDs check, got %v", aggErr)
 	}
-	hcD16.liveTree().virtualScrollCount--
+	hcD16.liveTree().virtualScrollIDs = hcD16.liveTree().virtualScrollIDs[:len(hcD16.liveTree().virtualScrollIDs)-1]
 
 	// 6. Overlay-hosted truncated VS barrier: ancestor overlay skips propagated ovDirtyPostLayout cleanly.
 	hcOv := newHeadlessCore(corebridge.HeadlessConfig{

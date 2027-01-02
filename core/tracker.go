@@ -57,6 +57,9 @@ func (t *ReadTracker) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	}
 	seen[t] = struct{}{}
 	if t.ownerApp == nil {
+		if tx := app.activeTx(); tx != nil {
+			tx.recordTrackerState(t)
+		}
 		t.ownerApp = app
 	}
 	for _, rec := range t.deps {
@@ -184,6 +187,21 @@ func (t *ReadTracker) deactivate() {
 }
 
 func (t *ReadTracker) onInvalidate(pass *notifyPass, dirty bool) {
+	if pass != nil && pass.unwindRollback {
+		prev := t.state
+		if prev == computedClean {
+			t.state = computedCheck
+		}
+		if pass.id != 0 && t.lastNotifyPass == pass.id && prev != computedClean {
+			return
+		}
+		t.lastNotifyPass = pass.id
+		t.subs.notify(pass, false)
+		return
+	}
+	if tx := t.ownerApp.activeTx(); tx != nil {
+		tx.recordTrackerState(t)
+	}
 	prev := t.state
 	if dirty {
 		t.state = computedDirty
@@ -237,16 +255,27 @@ func (t *ReadTracker) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 	}
 	changed := false
 	for i := range t.deps {
-		curVer := t.deps[i].dep.depVersion()
-		if curVer != t.deps[i].version {
-			t.deps[i].version = curVer
+		if t.deps[i].dep.depVersion() != t.deps[i].version {
 			changed = true
+			break
 		}
 	}
-	if changed {
-		t.version++
+	if changed || t.state != computedClean {
+		txApp := t.ownerApp
+		if txApp == nil {
+			txApp = expectedApp
+		}
+		if tx := activeTxForApp(txApp); tx != nil {
+			tx.recordTrackerPull(t)
+		}
+		if changed {
+			for i := range t.deps {
+				t.deps[i].version = t.deps[i].dep.depVersion()
+			}
+			t.version++
+		}
+		t.state = computedClean
 	}
-	t.state = computedClean
 }
 
 func (t *ReadTracker) pullWithLocalSink(peekOp string) {
@@ -441,6 +470,9 @@ func (t *ReadTracker) commitReplace(plan trackerCallPlan, ctx *computedContext, 
 			checkOwnerMatch(sink.app, bindApp, "notifyPass")
 		}
 	}
+	if tx := activeTxForApp(checkApp); tx != nil {
+		tx.recordTrackerWrite(t)
+	}
 	if oldChanged {
 		t.version++
 	}
@@ -483,6 +515,11 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	}
 	plan := t.prepareCall(parent, "ReadTracker.Track", true)
 	if !plan.deferredBind && !plan.readOnly && plan.track && plan.app != nil {
+		if t.ownerApp == nil {
+			if tx := activeTxForApp(plan.app); tx != nil {
+				tx.recordTrackerWrite(t)
+			}
+		}
 		t.depBind(plan.app, "ReadTracker.Track")
 	}
 	useLocalSink := !plan.hasParentCC || plan.parentCC.sink == nil
@@ -542,9 +579,14 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	}
 	resolvedApp := resolveTrackerBindApp(nil, plan, &ctx)
 	if resolvedApp != nil {
+		if t.ownerApp == nil {
+			if tx := activeTxForApp(resolvedApp); tx != nil {
+				tx.recordTrackerWrite(t)
+			}
+		}
 		validateAndBindWithDeps(t, ctx.recorder.reads, resolvedApp, "ReadTracker.Track")
 	}
-	t.mergeDeps(ctx.recorder.reads)
+	t.mergeDeps(ctx.recorder.reads, resolvedApp)
 	completed = true
 }
 
@@ -615,10 +657,21 @@ func (t *ReadTracker) Replace(parent ReadContext, fn func(rc ReadContext)) {
 	completed = true
 }
 
-func (t *ReadTracker) mergeDeps(observed []depRecord) {
+func (t *ReadTracker) mergeDeps(observed []depRecord, txApp *App) {
+	recordedTx := false
 	for _, rec := range observed {
 		if t.hasDep(rec.dep) {
 			continue
+		}
+		if !recordedTx {
+			app := txApp
+			if app == nil {
+				app = t.ownerApp
+			}
+			if tx := activeTxForApp(app); tx != nil {
+				tx.recordTrackerWrite(t)
+			}
+			recordedTx = true
 		}
 		if t.depIndex == nil && len(t.deps) >= linearDepCap {
 			t.depIndex = make(map[depNode]int, linearDepCap*2)
@@ -669,6 +722,11 @@ func (t *ReadTracker) Reset() {
 		checkNotDisposing(owner, "ReadTracker.Reset")
 		if owner.isVerifyReadOnly() {
 			panic(lifecyclePhaseError{op: "ReadTracker.Reset", phase: phaseVerifyReadOnly.String()})
+		}
+	}
+	if len(t.deps) > 0 || t.state != computedClean {
+		if tx := activeTxForApp(owner); tx != nil {
+			tx.recordTrackerWrite(t)
 		}
 	}
 	if t.active {
@@ -739,6 +797,14 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	if cc, ok := rc.(*computedContext); ok {
 		t.pull(cc.sink, "", cc.constraintApp(), cc)
 		cc.recordRead(t)
+		return t.version
+	}
+	if t.ownerApp != nil && t.state == computedClean && t.active && !t.evaluating &&
+		!t.ownerApp.isVerifyReadOnly() && !hasPendingSelectors(t.ownerApp, nil) {
+		t.ownerApp.checkUIThread("ReadTracker")
+		if track {
+			rc.recordRead(t)
+		}
 		return t.version
 	}
 	t.pullWithLocalSink("")

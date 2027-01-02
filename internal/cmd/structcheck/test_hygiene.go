@@ -498,30 +498,88 @@ func isGoTestFunc(fn *ast.FuncDecl) bool {
 	return strings.HasPrefix(fn.Name.Name, "Test")
 }
 
-func testingFieldListNames(fl *ast.FieldList, out map[string]bool) {
+type symKind uint8
+
+const (
+	symOther symKind = iota
+	symTesting
+	symTestingSeq  // []*testing.T, [N]*testing.T, map[K]*testing.T
+	symTestingChan // chan *testing.T
+)
+
+func classifyTypeExpr(expr ast.Expr) symKind {
+	if expr == nil {
+		return symOther
+	}
+	expr = ast.Unparen(expr)
+	if isTestingRunReceiverType(expr) {
+		return symTesting
+	}
+	switch t := expr.(type) {
+	case *ast.ArrayType:
+		if isTestingRunReceiverType(t.Elt) {
+			return symTestingSeq
+		}
+	case *ast.MapType:
+		if isTestingRunReceiverType(t.Value) {
+			return symTestingSeq
+		}
+	case *ast.ChanType:
+		if isTestingRunReceiverType(t.Value) {
+			return symTestingChan
+		}
+	}
+	return symOther
+}
+
+func classifyValueExpr(expr ast.Expr, vars map[string]symKind) symKind {
+	if expr == nil {
+		return symOther
+	}
+	switch e := ast.Unparen(expr).(type) {
+	case *ast.Ident:
+		return vars[e.Name]
+	case *ast.CompositeLit:
+		return classifyTypeExpr(e.Type)
+	case *ast.SliceExpr:
+		return classifyValueExpr(e.X, vars)
+	case *ast.IndexExpr:
+		if classifyValueExpr(e.X, vars) == symTestingSeq {
+			return symTesting
+		}
+	case *ast.UnaryExpr:
+		if e.Op == token.ARROW && classifyValueExpr(e.X, vars) == symTestingChan {
+			return symTesting
+		}
+	}
+	return symOther
+}
+
+func testingFieldListKinds(fl *ast.FieldList, out map[string]symKind) {
 	if fl == nil {
 		return
 	}
 	for _, field := range fl.List {
-		if !isTestingRunReceiverType(field.Type) {
+		kind := classifyTypeExpr(field.Type)
+		if kind == symOther {
 			continue
 		}
 		for _, id := range field.Names {
 			if id != nil && id.Name != "_" {
-				out[id.Name] = true
+				out[id.Name] = kind
 			}
 		}
 	}
 }
 
-func testingScopeNames(ft *ast.FuncType) map[string]bool {
-	names := make(map[string]bool)
+func testingScopeKinds(ft *ast.FuncType) map[string]symKind {
+	kinds := make(map[string]symKind)
 	if ft == nil {
-		return names
+		return kinds
 	}
-	testingFieldListNames(ft.Params, names)
-	testingFieldListNames(ft.Results, names)
-	return names
+	testingFieldListKinds(ft.Params, kinds)
+	testingFieldListKinds(ft.Results, kinds)
+	return kinds
 }
 
 func fieldListNames(fl *ast.FieldList) []string {
@@ -549,71 +607,58 @@ func allFuncScopeNames(recv *ast.FieldList, ft *ast.FuncType) []string {
 }
 
 type lexicalScope struct {
-	vars  map[string]bool
+	vars  map[string]symKind
 	frame map[string]bool
 }
 
-func cloneBoolMap(in map[string]bool) map[string]bool {
+func cloneKindMap(in map[string]symKind) map[string]symKind {
 	if in == nil {
-		return make(map[string]bool)
+		return make(map[string]symKind)
 	}
 	return maps.Clone(in)
 }
 
 func newBlockScope(outer lexicalScope) lexicalScope {
 	return lexicalScope{
-		vars:  cloneBoolMap(outer.vars),
+		vars:  cloneKindMap(outer.vars),
 		frame: make(map[string]bool),
 	}
 }
 
-func newFuncRootScope(recv *ast.FieldList, ft *ast.FuncType, vars map[string]bool) lexicalScope {
+func newFuncRootScope(recv *ast.FieldList, ft *ast.FuncType, vars map[string]symKind) lexicalScope {
 	frame := make(map[string]bool)
 	for _, name := range allFuncScopeNames(recv, ft) {
 		frame[name] = true
 	}
 	return lexicalScope{
-		vars:  cloneBoolMap(vars),
+		vars:  cloneKindMap(vars),
 		frame: frame,
 	}
 }
 
 func nextClosureTestingScope(outer lexicalScope, ft *ast.FuncType) lexicalScope {
-	nestedVars := cloneBoolMap(outer.vars)
+	nestedVars := cloneKindMap(outer.vars)
 	for _, name := range allFuncScopeNames(nil, ft) {
 		delete(nestedVars, name)
 	}
-	maps.Copy(nestedVars, testingScopeNames(ft))
+	maps.Copy(nestedVars, testingScopeKinds(ft))
 	return newFuncRootScope(nil, ft, nestedVars)
 }
 
-func isTestingSliceExpr(expr ast.Expr) bool {
-	lit, ok := expr.(*ast.CompositeLit)
-	if !ok {
-		return false
-	}
-	arr, ok := lit.Type.(*ast.ArrayType)
-	return ok && isTestingRunReceiverType(arr.Elt)
-}
-
-func isTrackedIdent(expr ast.Expr, vars map[string]bool) bool {
-	id, ok := expr.(*ast.Ident)
-	return ok && vars[id.Name]
-}
-
 // lexicalScopeWalker traverses a Go function body in lexical declaration order
-// with block-scoped symbol shadowing and Go same-block redeclaration semantics.
+// with block-scoped symbol shadowing, RHS-before-LHS snapshot evaluation, and
+// Go same-block redeclaration semantics.
 type lexicalScopeWalker struct {
 	enterFuncLit bool
 	onCall       func(call *ast.CallExpr, scope lexicalScope) bool
 	onClosure    func(outer lexicalScope, ft *ast.FuncType) lexicalScope
-	bindIdent    func(scope lexicalScope, name string, isTesting bool, redeclAllowed bool)
+	bindIdent    func(scope lexicalScope, name string, kind symKind, redeclAllowed bool)
 	stopped      bool
 }
 
-func (w *lexicalScopeWalker) bindExpr(scope lexicalScope, expr ast.Expr, isTesting, redeclAllowed bool) {
+func (w *lexicalScopeWalker) bindExpr(scope lexicalScope, expr ast.Expr, kind symKind, redeclAllowed bool) {
 	if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
-		w.bindIdent(scope, id.Name, isTesting, redeclAllowed)
+		w.bindIdent(scope, id.Name, kind, redeclAllowed)
 	}
 }
 
@@ -688,10 +733,19 @@ func (w *lexicalScopeWalker) walkAssignStmt(n *ast.AssignStmt, scope lexicalScop
 		w.walkExprs(n.Lhs, scope)
 		return
 	}
-	sameLen := len(n.Lhs) == len(n.Rhs)
+	// Evaluate all RHS binding kinds against the pre-declaration scope snapshot
+	// before applying any LHS bindings (Go parallel short-var-decl semantics).
+	rhsKinds := make([]symKind, len(n.Lhs))
+	if len(n.Lhs) == len(n.Rhs) {
+		for i, rhs := range n.Rhs {
+			rhsKinds[i] = classifyValueExpr(rhs, scope.vars)
+		}
+	} else if len(n.Rhs) == 1 && len(n.Lhs) == 2 {
+		// Comma-ok forms like sub, ok := m[k] or sub, ok := <-ch.
+		rhsKinds[0] = classifyValueExpr(n.Rhs[0], scope.vars)
+	}
 	for i, lhs := range n.Lhs {
-		isTesting := sameLen && isTrackedIdent(n.Rhs[i], scope.vars)
-		w.bindExpr(scope, lhs, isTesting, true)
+		w.bindExpr(scope, lhs, rhsKinds[i], true)
 	}
 }
 
@@ -704,14 +758,20 @@ func (w *lexicalScopeWalker) walkDeclStmt(n *ast.DeclStmt, scope lexicalScope) {
 		switch sp := spec.(type) {
 		case *ast.ValueSpec:
 			w.walkExprs(sp.Values, scope)
-			explicitTesting := sp.Type != nil && isTestingRunReceiverType(sp.Type)
-			sameLen := sp.Type == nil && len(sp.Names) == len(sp.Values)
+			explicitKind := classifyTypeExpr(sp.Type)
+			rhsKinds := make([]symKind, len(sp.Names))
+			for i := range sp.Names {
+				if sp.Type != nil {
+					rhsKinds[i] = explicitKind
+				} else if len(sp.Names) == len(sp.Values) {
+					rhsKinds[i] = classifyValueExpr(sp.Values[i], scope.vars)
+				}
+			}
 			for i, id := range sp.Names {
-				isTesting := explicitTesting || (sameLen && isTrackedIdent(sp.Values[i], scope.vars))
-				w.bindExpr(scope, id, isTesting, false)
+				w.bindExpr(scope, id, rhsKinds[i], false)
 			}
 		case *ast.TypeSpec:
-			w.bindExpr(scope, sp.Name, false, false)
+			w.bindExpr(scope, sp.Name, symOther, false)
 			w.walkNode(sp.Type, scope)
 		}
 	}
@@ -737,8 +797,17 @@ func (w *lexicalScopeWalker) walkRangeStmt(n *ast.RangeStmt, scope lexicalScope)
 	rangeScope := newBlockScope(scope)
 	w.walkNode(n.X, rangeScope)
 	if n.Tok == token.DEFINE {
-		w.bindExpr(rangeScope, n.Key, false, true)
-		w.bindExpr(rangeScope, n.Value, isTestingSliceExpr(n.X), true)
+		xKind := classifyValueExpr(n.X, rangeScope.vars)
+		keyKind, valKind := symOther, symOther
+		switch xKind {
+		case symTestingChan:
+			keyKind = symTesting
+		case symTestingSeq:
+			valKind = symTesting
+		case symOther, symTesting:
+		}
+		w.bindExpr(rangeScope, n.Key, keyKind, true)
+		w.bindExpr(rangeScope, n.Value, valKind, true)
 	} else {
 		w.walkNode(n.Key, rangeScope)
 		w.walkNode(n.Value, rangeScope)
@@ -776,8 +845,11 @@ func (w *lexicalScopeWalker) walkTypeSwitchStmt(n *ast.TypeSwitchStmt, scope lex
 		}
 		caseScope := newBlockScope(swScope)
 		w.walkExprs(cc.List, caseScope)
-		caseIsTesting := len(cc.List) == 1 && isTestingRunReceiverType(cc.List[0])
-		w.bindExpr(caseScope, boundLHS, caseIsTesting, false)
+		caseKind := symOther
+		if len(cc.List) == 1 {
+			caseKind = classifyTypeExpr(cc.List[0])
+		}
+		w.bindExpr(caseScope, boundLHS, caseKind, false)
 		w.walkStmts(cc.Body, caseScope)
 	}
 }
@@ -802,13 +874,13 @@ func collectSubtestLiterals(fset *token.FileSet, enclosing string, recv *ast.Fie
 	w := &lexicalScopeWalker{
 		enterFuncLit: true,
 		onClosure:    nextClosureTestingScope,
-		bindIdent: func(scope lexicalScope, name string, isTesting, redeclAllowed bool) {
+		bindIdent: func(scope lexicalScope, name string, kind symKind, redeclAllowed bool) {
 			if redeclAllowed && scope.frame[name] {
 				return
 			}
 			scope.frame[name] = true
-			if isTesting {
-				scope.vars[name] = true
+			if kind != symOther {
+				scope.vars[name] = kind
 			} else {
 				delete(scope.vars, name)
 			}
@@ -831,35 +903,35 @@ func collectSubtestLiterals(fset *token.FileSet, enclosing string, recv *ast.Fie
 			return true
 		},
 	}
-	w.walkStmts(body.List, newFuncRootScope(recv, ft, testingScopeNames(ft)))
+	w.walkStmts(body.List, newFuncRootScope(recv, ft, testingScopeKinds(ft)))
 }
 
-func isTestingRunCall(fun ast.Expr, testingIdents map[string]bool) bool {
+func isTestingRunCall(fun ast.Expr, testingIdents map[string]symKind) bool {
 	sel, ok := fun.(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != "Run" {
 		return false
 	}
 	recv, ok := sel.X.(*ast.Ident)
-	return ok && testingIdents[recv.Name]
+	return ok && testingIdents[recv.Name] == symTesting
 }
 
 func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 	if fn.Recv != nil || fn.Body == nil || ast.IsExported(fn.Name.Name) || !hasTestingParam(fn.Type) {
 		return false
 	}
-	shadowed := make(map[string]bool)
+	shadowed := make(map[string]symKind)
 	for _, name := range allFuncScopeNames(nil, fn.Type) {
-		shadowed[name] = true
+		shadowed[name] = symTesting
 	}
 	callsHeadless := false
 	w := &lexicalScopeWalker{
 		enterFuncLit: false,
-		bindIdent: func(scope lexicalScope, name string, _, redeclAllowed bool) {
+		bindIdent: func(scope lexicalScope, name string, _ symKind, redeclAllowed bool) {
 			if redeclAllowed && scope.frame[name] {
 				return
 			}
 			scope.frame[name] = true
-			scope.vars[name] = true
+			scope.vars[name] = symTesting
 		},
 		onCall: func(call *ast.CallExpr, scope lexicalScope) bool {
 			if isDirectHeadlessCall(call.Fun, cbAliases, scope.vars) {
@@ -873,13 +945,13 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 	return callsHeadless
 }
 
-func isDirectHeadlessCall(fun ast.Expr, cbAliases, shadowed map[string]bool) bool {
+func isDirectHeadlessCall(fun ast.Expr, cbAliases map[string]bool, shadowed map[string]symKind) bool {
 	switch f := fun.(type) {
 	case *ast.Ident:
-		return f.Name == "newHeadlessCore" && !shadowed[f.Name]
+		return f.Name == "newHeadlessCore" && shadowed[f.Name] == symOther
 	case *ast.SelectorExpr:
 		pkg, ok := f.X.(*ast.Ident)
-		return ok && f.Sel.Name == "NewHeadless" && cbAliases[pkg.Name] && !shadowed[pkg.Name]
+		return ok && f.Sel.Name == "NewHeadless" && cbAliases[pkg.Name] && shadowed[pkg.Name] == symOther
 	default:
 		return false
 	}

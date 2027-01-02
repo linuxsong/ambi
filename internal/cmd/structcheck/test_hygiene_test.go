@@ -448,7 +448,7 @@ func (*suiteHelper) runSuite(t *testing.T) {
 	t.Run("R1_method_helper", func(sub *testing.T) {})
 }
 
-func helperMatrix(t *testing.T) {
+func helperMatrix(t *testing.T, subs []*testing.T, subMap map[string]*testing.T, subCh chan *testing.T) {
 	t.Run("U_P1_overflow", func(sub *testing.T) {
 		sub.Run("r2_nested_bug", func(inner *testing.T) {})
 	})
@@ -505,6 +505,36 @@ func helperMatrix(t *testing.T) {
 		nt.Run("R1_named_result_testing", func(sub *testing.T) {})
 		return nt
 	}
+	// Typed testing containers (slice/map/chan params & local vars, index, recv).
+	for _, s := range subs {
+		s.Run("R1_range_param_slice", func(sub *testing.T) {})
+	}
+	for _, s := range subMap {
+		s.Run("R1_range_param_map", func(sub *testing.T) {})
+	}
+	for s := range subCh {
+		s.Run("R1_range_param_chan", func(sub *testing.T) {})
+	}
+	localSubs := subs[:1]
+	firstSub := localSubs[0]
+	firstSub.Run("R1_index_testing_slice", func(sub *testing.T) {})
+	if fromCh, ok := <-subCh; ok {
+		fromCh.Run("R1_recv_testing_chan", func(sub *testing.T) {})
+	}
+	// Parallel short-var-decl evaluates all RHS against pre-declaration scope.
+	{
+		t, sub := fakeRunner{}, t
+		t.Run("R1_parallel_shadowed_fake", func() {})
+		sub.Run("R1_parallel_rhs_testing", func(inner *testing.T) {})
+	}
+	{
+		other := fakeRunner{}
+		{
+			other, t := t, other
+			t.Run("R1_swapped_fake", func() {})
+			other.Run("R1_swapped_testing", func(inner *testing.T) {})
+		}
+	}
 }
 
 func callbackFactory() func(*testing.T) {
@@ -516,7 +546,7 @@ func callbackFactory() func(*testing.T) {
 func TestScrollBase(t *testing.T) {
 	var r fakeRunner
 	r.Run("D4720_not_subtest", func() {})
-	helperMatrix(t)
+	helperMatrix(t, []*testing.T{t}, map[string]*testing.T{"a": t}, make(chan *testing.T))
 	(&suiteHelper{}).runSuite(t)
 	callbackFactory()(t)
 }
@@ -535,6 +565,8 @@ func TestScrollBase(t *testing.T) {
 			"R1_switch_shadowed",
 			"R1_range_shadowed",
 			"R1_typeswitch_shadowed",
+			"R1_parallel_shadowed_fake",
+			"R1_swapped_fake",
 		} {
 			if strings.Contains(stdout, ignored) {
 				t.Errorf("non-testing or shadowed Run receiver should not be flagged (%s):\n%s", ignored, stdout)
@@ -550,6 +582,13 @@ func TestScrollBase(t *testing.T) {
 			"helperMatrix/R1_typeswitch_testing",
 			"helperMatrix/R1_var_testing",
 			"helperMatrix/R1_named_result_testing",
+			"helperMatrix/R1_range_param_slice",
+			"helperMatrix/R1_range_param_map",
+			"helperMatrix/R1_range_param_chan",
+			"helperMatrix/R1_index_testing_slice",
+			"helperMatrix/R1_recv_testing_chan",
+			"helperMatrix/R1_parallel_rhs_testing",
+			"helperMatrix/R1_swapped_testing",
 			"suiteHelper.runSuite/R1_method_helper",
 			"callbackFactory/R1_missed_closure",
 		} {

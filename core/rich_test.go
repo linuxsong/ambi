@@ -14,9 +14,12 @@ import (
 	"github.com/linuxsong/ambi/internal/text"
 )
 
-func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32) *headlessCore {
+func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	hc := newTestCore(t, root, withSize(w, h), withScale(scale))
+	allOpts := make([]testCoreOption, 0, len(opts)+2)
+	allOpts = append(allOpts, withSize(w, h), withScale(scale))
+	allOpts = append(allOpts, opts...)
+	hc := newTestCore(t, root, allOpts...)
 	assertLastVerifyClean(t, hc)
 	return hc
 }
@@ -24,9 +27,7 @@ func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32) *headl
 func runRichFrame(t *testing.T, hc *headlessCore) {
 	t.Helper()
 	hc.win.pipeline.runFrame()
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		t.Fatalf("VerifyIncremental failed after runFrame: %v", err)
-	}
+	assertLastVerifyClean(t, hc)
 }
 
 func findRichNodeByPath(tree *treeStore, idPath string) *RenderNode {
@@ -1743,6 +1744,7 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	// Close overlay to exercise inactive overlay skipping in walkLiveTextLinks.
 	ovVisible.Set(false)
 	runRichFrame(t, hc)
+	assertInFrameVerifyClean(t, hc)
 
 	// 2. White-box coverage for Oracle mismatch branches and defensive edge guards.
 	tMain := newTreeStore(NewApp())
@@ -1979,8 +1981,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	hcMany := newTestHeadlessRich(t,
 		Rich(manyLinks...).Style(NewStyle().Width(600).Build()).ID("many"),
 		640, 120, 1,
+		withVerifyIncremental(true),
 	)
 	defer hcMany.Close()
+	assertInFrameVerifyClean(t, hcMany)
 	manyNode := findRichNodeByPath(hcMany.win.pipeline.tree, "many")
 	if len(manyNode.children) != 18 || hcMany.win.pipeline.tree.textLinkCount != 18 {
 		t.Fatalf("expected 18 placed links, got children=%d count=%d", len(manyNode.children), hcMany.win.pipeline.tree.textLinkCount)
@@ -2006,8 +2010,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 			},
 		}),
 		200, 100, 1,
+		withVerifyIncremental(true),
 	)
 	defer ovEmpty.Close()
+	assertInFrameVerifyClean(t, ovEmpty)
 	if ovEmpty.win.pipeline.tree.textLinkCount != 1 {
 		t.Fatalf("expected 1 hidden overlay link tracked, got %d", ovEmpty.win.pipeline.tree.textLinkCount)
 	}
@@ -2016,8 +2022,10 @@ func TestRichOracleAndEdgeBranchCoverage(t *testing.T) {
 	hcFlag := newTestHeadlessRich(t,
 		Rich(Span("clickme").Link(func(*Cx) {})).Style(NewStyle().Width(200).Build()).ID("fl"),
 		240, 80, 1,
+		withVerifyIncremental(true),
 	)
 	defer hcFlag.Close()
+	assertInFrameVerifyClean(t, hcFlag)
 	flNode := findRichNodeByPath(hcFlag.win.pipeline.tree, "fl/link0")
 	flNode.cold.explicitID = "stale"
 	hcFlag.win.pipeline.tree.applyDerivedLinkCommon(&phase1State{tree: hcFlag.win.pipeline.tree, activeNodes: map[NodeID]struct{}{}}, flNode, flNode.parentPtr, 0, 0, Span("clickme").Link(func(*Cx) {}), false)

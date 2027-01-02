@@ -71,9 +71,12 @@ func (h imePlanHandler) TextRectRangeFor(session uint64, start, end int) (platfo
 	return h.w.imeTextRectRangeFor(session, start, end)
 }
 
-func newIMEHeadless(t *testing.T, root Element, w, h float32) *headlessCore {
+func newIMEHeadless(t *testing.T, root Element, w, h float32, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	return newTestCore(t, root, withSize(w, h))
+	allOpts := make([]testCoreOption, 0, len(opts)+1)
+	allOpts = append(allOpts, withSize(w, h))
+	allOpts = append(allOpts, opts...)
+	return newTestCore(t, root, allOpts...)
 }
 
 func focusEditableByID(t *testing.T, hc *headlessCore, id string) NodeID {

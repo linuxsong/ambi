@@ -28,9 +28,12 @@ func wrapLayerDomain(domain int, content func(*Cx) Element) Element {
 	return Func(content)
 }
 
-func newLayerCore(t *testing.T, root Element) *headlessCore {
+func newLayerCore(t *testing.T, root Element, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	return newTestCore(t, root, withSize(240, 240), withManualClock(false))
+	allOpts := make([]testCoreOption, 0, len(opts)+2)
+	allOpts = append(allOpts, withSize(240, 240), withManualClock(false))
+	allOpts = append(allOpts, opts...)
+	return newTestCore(t, root, allOpts...)
 }
 
 func layerVS(n int, h float32, ctrl *ScrollController, build func(*VirtualScrollContext, int) Element) *VirtualScrollElement {
@@ -83,7 +86,13 @@ func layerGuard(id string, child Element) Element {
 
 func assertLayerFrameOK(t *testing.T, hc *headlessCore, label string) {
 	t.Helper()
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
+	if hc == nil || hc.win == nil || hc.win.pipeline == nil {
+		t.Fatalf("%s: nil headlessCore/pipeline", label)
+	}
+	if !hc.win.pipeline.verifyIncremental {
+		t.Fatalf("%s: assertLayerFrameOK requires withVerifyIncremental(true)", label)
+	}
+	if err := lastVerifyErrOf(hc); err != nil {
 		t.Fatalf("%s: VerifyIncremental failed: %v", label, err)
 	}
 	assertLiveTreeSingleParent(t, hc.liveTree(), label)
@@ -207,7 +216,7 @@ func TestLayerIndexDoubleFailedBoundaries(t *testing.T) {
 						if vsPlace == vsMainOnly {
 							root = append(root, layerPlainVS("a-main-vs"))
 						}
-						hc := newLayerCore(t, Column(root...))
+						hc := newLayerCore(t, Column(root...), withVerifyIncremental(true))
 						hc.Run(func(any) { trip.Set(true) })
 						hc.Settle()
 						assertLayerFrameOK(t, hc, name)
@@ -244,7 +253,7 @@ func TestLayerIndexSameVirtualScrollRowGlobalKey(t *testing.T) {
 							return ScrollView(ScrollViewSpec{Child: Div()}).GlobalKey(gk).ID("g-fb")
 						}))
 					})
-				}))
+				}), withVerifyIncremental(true))
 				before := mustLayerNode(t, hc, "g-row0").id
 				hc.Run(func(any) { trip.Set(true) })
 				hc.Settle()
@@ -294,7 +303,7 @@ func TestLayerIndexPinnedRowInsideFallback(t *testing.T) {
 				if vsInMain {
 					root = append(root, layerPlainVS("b-main-vs"))
 				}
-				hc := newLayerCore(t, Column(root...))
+				hc := newLayerCore(t, Column(root...), withVerifyIncremental(true))
 				assertBound := func(label string) {
 					t.Helper()
 					assertLayerFrameOK(t, hc, label)
@@ -338,7 +347,7 @@ func TestLayerIndexShellBeatsRowForScrollCommand(t *testing.T) {
 					})),
 					layerPanicBuildEB(trip, "c-shell", func() Element { return mkSV("c-shell-sv") }),
 				)
-			}))
+			}), withVerifyIncremental(true))
 			settled := 0
 			settledOK := false
 			hc.win.Run(func(cx *Cx) {
@@ -385,7 +394,7 @@ func TestLayerIndexPreviousFrameOwnerCannotSteal(t *testing.T) {
 						return Div().ID("d-empty")
 					}),
 				)
-			}))
+			}), withVerifyIncremental(true))
 			hc.Run(func(any) { trip.Set(true) })
 			assertLayerFrameOK(t, hc, name+" thief committed")
 			assertLayerMounted(t, hc, name, "d-thief-0", true)
@@ -429,7 +438,7 @@ func TestLayerIndexFallbackVirtualScrollPullsInPlace(t *testing.T) {
 					}),
 					layerPlainVS("p-vs"),
 				)
-			}))
+			}), withVerifyIncremental(true))
 			settledOK := false
 			hc.win.Run(func(cx *Cx) {
 				trip.Set(true)
@@ -486,7 +495,7 @@ func TestLayerIndexTruncatedCommandKeepsDirty(t *testing.T) {
 			hc := newLayerCore(t, Column(
 				wrapLayerDomain(domain, func(*Cx) Element { return chain(0) }),
 				Func(func(cx *Cx) Element { return Text(strconv.Itoa(tick.Get(cx))) }),
-			))
+			), withVerifyIncremental(true))
 			before := len(hc.Errors())
 			hc.win.Run(func(cx *Cx) {
 				never.ScrollIntoView(cx, ScrollOptions{})
@@ -531,7 +540,7 @@ func TestLayerIndexCleanOverlayConflictRecoversInside(t *testing.T) {
 						layerGuard("o-inner-fb", mk("o-owner")),
 					)
 				}})),
-			))
+			), withVerifyIncremental(true))
 			assertLayerMounted(t, hc, handle.name, "o-owner", true)
 			hc.Run(func(any) { claimMain.Set(true) })
 			hc.Settle()
@@ -572,7 +581,7 @@ func TestLayerIndexReusedOverlayConflictMatchesRebuild(t *testing.T) {
 				return el
 			}),
 			overlay(Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element { return content }})),
-		))
+		), withVerifyIncremental(true))
 	}
 
 	t.Run("rolled_back_key_is_tombstoned_for_outer_fallback", func(t *testing.T) {
@@ -630,7 +639,7 @@ func TestLayerIndexOverlayRollbackKeepsEarlierKeyOwner(t *testing.T) {
 			}
 			return Div().GlobalKey(gk).ID("k-giver").Style(vsBoxStyle(20, 10))
 		})),
-	))
+	), withVerifyIncremental(true))
 	assertLayerMounted(t, hc, "mount", "k-giver", true)
 	hc.Run(func(any) { moved.Set(true) })
 	assertLayerFrameOK(t, hc, "moved")
@@ -657,7 +666,7 @@ func TestLayerIndexPaintCascadeKeepsKeyOwner(t *testing.T) {
 				Func(func(*Cx) Element { panic("w-fallback-boom") }),
 			)
 		})),
-	))
+	), withVerifyIncremental(true))
 	before := mustLayerNode(t, hc, "w-owner").id
 	hc.Run(func(any) { trip.Set(true) })
 	assertLayerFrameOK(t, hc, "cascade")
@@ -682,7 +691,7 @@ func TestLayerIndexMainPaintFallbackBeatsSealedOverlay(t *testing.T) {
 				layerGuard("m-host-outer", Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element {
 					return layerGuard("m-overlay-fb", mk("m-overlay"))
 				}})),
-			))
+			), withVerifyIncremental(true))
 			assertLayerMounted(t, hc, handle.name, "m-overlay", true)
 			hc.Run(func(any) { trip.Set(true) })
 			assertLayerFrameOK(t, hc, handle.name)
@@ -778,7 +787,7 @@ func TestLayerIndexNestedDomainsSwitchHealth(t *testing.T) {
 						})
 					})
 				}),
-			))
+			), withVerifyIncremental(true))
 			assertLayerMounted(t, hc, "mount", "n-healthy", true)
 			for _, step := range []struct {
 				label           string
@@ -945,7 +954,7 @@ func TestLayerIndexContainerExecutesOncePerPass(t *testing.T) {
 						return Div()
 					}
 				})
-			}))
+			}), withVerifyIncremental(true))
 			hc.win.Run(func(cx *Cx) {
 				trip.Set(true)
 				ctrl.ScrollToY(cx, 30, ScrollOptions{})
@@ -977,7 +986,7 @@ func TestLayerIndexOverlayPaintFallbackYieldsToEarlierLayers(t *testing.T) {
 					Overlay(OverlaySpec{Position: &Point{}, Content: func(*Cx) Element {
 						return layerGuard("s-late-outer", layerPanicPaintEB(trip, "s-eb", func() Element { return mk("s-late") }))
 					}}),
-				))
+				), withVerifyIncremental(true))
 				before := mustLayerNode(t, hc, "s-owner").id
 				hc.Run(func(any) { trip.Set(true) })
 				assertLayerFrameOK(t, hc, name)
@@ -1044,7 +1053,7 @@ func TestLayerIndexPaintFallbackReachesHandleConsumers(t *testing.T) {
 			return ScrollView(ScrollViewSpec{
 				Axis: ScrollAxisVertical, Controller: ctrl, Child: Div().Style(vsBoxStyle(40, 100)),
 			}).ID("h-sv").Style(vsBoxStyle(60, 20))
-		})))
+		})), withVerifyIncremental(true))
 		var settled []bool
 		hc.win.Run(func(cx *Cx) {
 			trip.Set(true)
@@ -1067,7 +1076,7 @@ func TestLayerIndexPaintFallbackReachesHandleConsumers(t *testing.T) {
 			Overlay(OverlaySpec{AnchorRef: ref, Placement: OverlayBelow, Content: func(*Cx) Element {
 				return Div().ID("h-popup").Style(vsBoxStyle(20, 10))
 			}}),
-		))
+		), withVerifyIncremental(true))
 		assertLayerMounted(t, hc, "before", "h-popup", false)
 		hc.Run(func(any) { trip.Set(true) })
 		assertLayerFrameOK(t, hc, "overlay anchor")
@@ -1096,7 +1105,7 @@ func TestLayerIndexPaintFallbackReachesHandleConsumers(t *testing.T) {
 					Ref(ref).ID("h-source").Style(vsBoxStyle(80, 20))
 			}),
 			mkRow("h-sibling"),
-		))
+		), withVerifyIncremental(true))
 		syncs := hc.win.pipeline.pinnedRowSyncCalls
 		hc.Run(func(any) { trip.Set(true) })
 		assertLayerFrameOK(t, hc, "pinned row")
@@ -1127,7 +1136,7 @@ func TestLayerIndexPaintFallbackConflictWithoutConsumers(t *testing.T) {
 					layerGuard("n-owner-outer", layerPanicBuildEB(always, "n-owner-eb", func() Element { return mk("n-owner") })),
 					Func(func(cx *Cx) Element { return Text(strconv.Itoa(tick.Get(cx))) }),
 					layerGuard("n-late-outer", layerPanicPaintEB(trip, "n-eb", func() Element { return mk("n-late") })),
-				))
+				), withVerifyIncremental(true))
 				before := mustLayerNode(t, hc, "n-owner").id
 				hc.Run(func(any) {
 					trip.Set(true)
@@ -1165,7 +1174,7 @@ func TestLayerIndexCascadeOutsideFrameKeepsOverlayHandles(t *testing.T) {
 				}).ID("x-ctrl2").Style(vsBoxStyle(20, 20)),
 			)
 		}}),
-	))
+	), withVerifyIncremental(true))
 	p, tree := hc.win.pipeline, hc.liveTree()
 	layers := slices.Clone(p.handleIndex.layers)
 	if len(layers) != 1 {
@@ -1232,7 +1241,7 @@ func TestLayerIndexAbortedFallbackKeepsOutsideKeyOwner(t *testing.T) {
 				)
 			})
 		}),
-	))
+	), withVerifyIncremental(true))
 	before := mustLayerNode(t, hc, "y-owner").id
 	layerPanickingFrame(t, hc, func() { trip.Set(true) })
 	hc.Run(func(any) { tick.Set(1) })
@@ -1261,7 +1270,7 @@ func TestLayerIndexAbortedFrameClosesIndex(t *testing.T) {
 					return Div().ID("z-second").Style(vsBoxStyle(20, 10))
 				}}),
 				Func(func(cx *Cx) Element { return Text(strconv.FormatBool(trip.Get(cx))) }),
-			))
+			), withVerifyIncremental(true))
 			p, tree := hc.win.pipeline, hc.liveTree()
 			openAtPanic := false
 			if late {

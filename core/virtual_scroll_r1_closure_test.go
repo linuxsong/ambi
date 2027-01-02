@@ -518,6 +518,8 @@ func TestVirtualScrollR1P0BudgetTruncationFullHandleAudit(t *testing.T) {
 		defer hc.Close()
 
 		hc.Run(func(any) { dupInShell.Set(true) })
+		// Flush any verified pre-mutation frame error under AMBI_VERIFY_INCREMENTAL=1
+		// before disabling oracle checks for the white-box tree mutation below.
 		assertLastVerifyClean(t, hc)
 		if deepCaught != nil {
 			t.Fatalf("depth 16 unmounted container should not collide, got %v", deepCaught)
@@ -683,11 +685,12 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 			}).ID("vs-dup-back").Style(vsBoxStyle(100, 60)),
 			Width:  120,
 			Height: 80,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		hc.Run(func(any) { ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 40, ScrollOptions{}) })
 		hc.Run(func(any) { ctrl.ScrollToY(hc.win.pipeline.tree.baseCx(), 0, ScrollOptions{}) })
+		assertInFrameVerifyClean(t, hc)
 		vs := findFirstVirtualScrollNode(hc.liveTree().rootNode())
 		rows := vs.virtualCold().mountedRows
 		if rows[0].rowKind != vRowKey || rows[2].rowKind != vRowTempIdx {
@@ -719,7 +722,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 			}).ID("vs-dup-fwd").Style(vsBoxStyle(100, 40)),
 			Width:  120,
 			Height: 80,
-		})
+		}, withVerifyIncremental(true))
 		defer hcFwd.Close()
 
 		// Window [0, 1] -> [1, 2]: row 0 leaves with "reuse-leaving", row 2 enters and reuses it.
@@ -727,6 +730,7 @@ func TestVirtualScrollR1P1SteadyWindowItemKeyAndMultiScrollCmds(t *testing.T) {
 		// Window [1, 2] -> [2, 3] -> [3, 4]: row 3 kept with "dup-fwd", row 4 enters with duplicate "dup-fwd".
 		hcFwd.Run(func(any) { ctrlFwd.ScrollToY(hcFwd.win.pipeline.tree.baseCx(), 40, ScrollOptions{}) })
 		hcFwd.Run(func(any) { ctrlFwd.ScrollToY(hcFwd.win.pipeline.tree.baseCx(), 60, ScrollOptions{}) })
+		assertInFrameVerifyClean(t, hcFwd)
 		vsFwd := findFirstVirtualScrollNode(hcFwd.liveTree().rootNode())
 		fwdRows := vsFwd.virtualCold().mountedRows
 		if len(fwdRows) != 2 || fwdRows[0].rowKind != vRowKey || fwdRows[1].rowKind != vRowTempIdx {
@@ -1979,6 +1983,49 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 		}
 		rSub.deps = saved
 	}
+
+	// Single-sided empty deps must fail in both directions.
+	savedMain := append([]depRecord(nil), mSub.deps...)
+	mSub.deps = nil
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
+		t.Fatal("expected error when main deps are empty and ref deps are non-empty")
+	}
+	mSub.deps = savedMain
+	rSub.deps = nil
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
+		t.Fatal("expected error when ref deps are empty and main deps are non-empty")
+	}
+	rSub.deps = saved
+
+	// Unattached selectorKeyNode must not normalize onto another attached head bucket.
+	var selBucket *selectorKeyNode[int]
+	var selBucketVer uint64
+	for _, rec := range savedMain {
+		if kn, ok := rec.dep.(*selectorKeyNode[int]); ok {
+			selBucket = kn
+			selBucketVer = rec.version
+			break
+		}
+	}
+	if selBucket == nil {
+		t.Fatal("expected selectorKeyNode dep in rowSub.deps")
+	}
+	unattached := &selectorKeyNode[int]{parent: selBucket.parent, key: selBucket.key, special: selBucket.special, attached: false}
+	if got := unattached.canonicalVerifyDep(); got != unattached {
+		t.Fatalf("unattached selectorKeyNode normalized to %p, want self %p", got, unattached)
+	}
+	mSub.deps = append(append([]depRecord(nil), savedMain...), depRecord{dep: unattached, version: 0})
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
+		t.Fatal("expected error when unattached selectorKeyNode is present in main deps")
+	}
+	mSub.deps = savedMain
+
+	// Conflicting versions for the same canonicalized selector key must fail instead of silently overwriting.
+	mSub.deps = append(append([]depRecord(nil), savedMain...), depRecord{dep: selBucket, version: selBucketVer + 77})
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
+		t.Fatal("expected error for duplicate canonicalized dep with conflicting version")
+	}
+	mSub.deps = savedMain
 }
 
 func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {

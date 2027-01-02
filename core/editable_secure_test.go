@@ -455,7 +455,7 @@ func checkSecureDowngradeUnwind(t *testing.T, source string, reveal, epoch, focu
 			el = WithSemantics(NewSemantics().Secure(!weak).Build(), field)
 		}
 		return Column(el).Style(NewStyle().AlignItems(Start).Build())
-	}), 260, 100)
+	}), 260, 100, withVerifyIncremental(true))
 	hc.app.SetAgentCapability(Sensitive)
 	if focused {
 		focusEditableByID(t, hc, "pw")
@@ -531,7 +531,7 @@ func checkSecureDowngradeUnwind(t *testing.T, source string, reveal, epoch, focu
 		t.Fatalf("required capability after retry = %d", got)
 	}
 	plain := newIMEHeadless(t, Column(EditableText(EditableTextSpec{State: NewTextFieldState(doc)}).ID("pw")).
-		Style(NewStyle().AlignItems(Start).Build()), 260, 100)
+		Style(NewStyle().AlignItems(Start).Build()), 260, 100, withVerifyIncremental(true))
 	if want := mustLayerNode(t, plain, "pw").bounds.Width; n.bounds.Width != want || want == obscuredWidth {
 		t.Fatalf("automatic width = %v, want %v (obscured %v)", n.bounds.Width, want, obscuredWidth)
 	}
@@ -752,7 +752,7 @@ func TestSecureToggleWithStrictControlledText(t *testing.T) {
 			State: state, Secure: cfg.secure, RevealText: cfg.reveal,
 			Controlled: ControlledText{Mode: ControlledTextStrict, Text: cfg.text},
 		}
-	}, nil, imeFieldStyle()), 260, 100)
+	}, nil, imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 	focusEditableByID(t, hc, "pw")
 	ec := mustLayerNode(t, hc, "pw").editableCold()
 	apply := func(where string, cfg config, edit func()) {

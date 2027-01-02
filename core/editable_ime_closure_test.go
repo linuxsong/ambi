@@ -825,7 +825,7 @@ func TestIMEIneligibleInputHasNoSideEffects(t *testing.T) {
 // next frame, straight from the laid out paragraph.
 func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 	st := NewTextFieldState(strings.Repeat("w", 60))
-	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+	hc := newIMEHeadless(t, EditableText(EditableTextSpec{State: st, LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 	edID := focusEditableByID(t, hc, "ed")
 	field := imeFieldGeometryForTest(hc, edID)
 	for _, offset := range []int{0, 60, 30} {
@@ -869,7 +869,7 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 						during = append(during, anchor)
 					}
 				}).Style(NewStyle().Width(10).Height(10).Build()),
-			), 260, 100)
+			), 260, 100, withVerifyIncremental(true))
 			edID := focusEditableByID(t, hc, "ed")
 			if preedit == "" {
 				st.SetSelection(CollapsedSelection(0))
@@ -900,7 +900,7 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 	}
 
 	// The frame that grants focus resolved the field before it was focused.
-	first := newIMEHeadless(t, EditableText(EditableTextSpec{State: NewTextFieldState(strings.Repeat("w", 60)), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
+	first := newIMEHeadless(t, EditableText(EditableTextSpec{State: NewTextFieldState(strings.Repeat("w", 60)), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
 	sink := &spyIMESink{}
 	first.win.setIMECaptureHook(sink)
 	firstID, err := first.win.pipeline.tree.lookupByID("ed")

@@ -389,10 +389,11 @@ func TestVirtualScrollRoute3BoundaryAttributionTypesABC(t *testing.T) {
 			).OnError(func(err error) { outerErr = err }),
 			Width:  140,
 			Height: 80,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		hc.Run(func(any) { collide.Set(true) })
+		assertInFrameVerifyClean(t, hc)
 		if ebSelfErr != nil {
 			t.Fatalf("EB_row must NOT catch its own GlobalKey conflict: ebSelfErr=%v", ebSelfErr)
 		}
@@ -1040,7 +1041,7 @@ func TestVirtualScrollRoute3IncrementalCrossContainerAndLeavingMigration(t *test
 			}).Style(vsBoxStyle(100, 60)),
 			Width:  120,
 			Height: 80,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		// Scroll down so row 0 becomes a leavingRow while row 2 enters and claims gkLeave!
@@ -1051,6 +1052,7 @@ func TestVirtualScrollRoute3IncrementalCrossContainerAndLeavingMigration(t *test
 				migrated.Set(true)
 			})
 		})
+		assertInFrameVerifyClean(t, hc)
 		if _, err := hc.Inspect("gk-migrated-row2"); err != nil {
 			t.Fatalf("expected GlobalKey migrated cleanly from leavingRow 0 to entering row 2: %v", err)
 		}
@@ -1881,11 +1883,12 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 			Width:  140,
 			Height: 120,
 			Scale:  1.5,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		// Prime.
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 		tr := hc.liveTree()
 		vsID, err := tr.lookupByID("vs-hidpi")
 		if err != nil {
@@ -1912,6 +1915,7 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 		beforeLayouts := hc.Counters().Layouts
 		hc.SendWheel(corebridge.WheelInput{PositionX: 50, PositionY: 50, DeltaY: 3})
 		hc.Frame()
+		assertInFrameVerifyClean(t, hc)
 		if hc.Counters().Layouts != beforeLayouts {
 			t.Fatalf("HiDPI fractional sub-row scroll triggered Layouts: %d -> %d", beforeLayouts, hc.Counters().Layouts)
 		}
@@ -1939,11 +1943,12 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 			Width:  120,
 			Height: 120,
 			Scale:  1.5,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		// Hide row 1 -> hasLayoutBox=false and all 4 float32s == 0 (verified against Cold Oracle).
 		hc.Run(func(any) { hideRow1.Set(true) })
+		assertInFrameVerifyClean(t, hc)
 		tr := hc.liveTree()
 		vsID, _ := tr.lookupByID("vs-hidden-rows")
 		e1 := tr.arena.resolve(vsID).virtualCold().mountedRows[1]
@@ -1953,6 +1958,7 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 
 		// Update row 0 while row 1 remains hidden (vBuildReuse on hidden row!) -> stays zeroed, Oracle parity.
 		hc.Run(func(any) { row0Tick.Set(1) })
+		assertInFrameVerifyClean(t, hc)
 		e1 = tr.arena.resolve(vsID).virtualCold().mountedRows[1]
 		if e1.hasLayoutBox || e1.lastLayoutW != 0 || e1.lastLayoutH != 0 || e1.lastPlacedX != 0 || e1.lastPlacedY != 0 {
 			t.Fatalf("steady reused hidden row must keep zeroed layoutBox, got %+v", e1)
@@ -1960,6 +1966,7 @@ func TestVirtualScrollRoute3Perf4HiDPIAndHiddenRows(t *testing.T) {
 
 		// Show row 1 again -> restores hasLayoutBox=true and logical dims.
 		hc.Run(func(any) { hideRow1.Set(false) })
+		assertInFrameVerifyClean(t, hc)
 		e1 = tr.arena.resolve(vsID).virtualCold().mountedRows[1]
 		if !e1.hasLayoutBox || e1.lastLayoutH != 33.3 {
 			t.Fatalf("re-shown row expected hasLayoutBox=true lastLayoutH=33.3, got %+v", e1)
@@ -2198,7 +2205,7 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 			),
 			Width:  140,
 			Height: 120,
-		})
+		}, withVerifyIncremental(true))
 		defer hc.Close()
 
 		tr := hc.liveTree()
@@ -2235,6 +2242,7 @@ func TestVirtualScrollR4FinalClosureP1AndP2(t *testing.T) {
 		if _, err := tr.lookupByID("inner-row-0"); err == nil {
 			t.Fatal("expected previously pinned outer row 0 (inner-row-0) to unmount after live blur")
 		}
+		assertInFrameVerifyClean(t, hc)
 		if err := hc.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental after nested PinFocused live blur failed: %v", err)
 		}

@@ -155,6 +155,8 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 			))
 			hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 			hc.Frame()
+			// Flush any verified pre-mutation frame error under AMBI_VERIFY_INCREMENTAL=1
+			// before disabling oracle checks for the white-box mutation below.
 			assertLastVerifyClean(t, hc)
 			if tc.initial != tc.final || tc.deadFinal {
 				// Subsequent OnPointer white-box mutates overlayCold.spec.preserveFocus
@@ -288,6 +290,8 @@ func TestOverlayPreserveFocusExternalEditableDoesNotStart(t *testing.T) {
 	))
 	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 	hc.Frame()
+	// Flush any verified pre-mutation frame error under AMBI_VERIFY_INCREMENTAL=1
+	// before disabling oracle checks for the white-box mutation below.
 	assertLastVerifyClean(t, hc)
 	// Subsequent OnPointer white-box mutates overlayCold.spec.preserveFocus and
 	// flagFocusExcluded in place to exercise mid-dispatch divergence.
@@ -359,6 +363,8 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 	if hc.win.focus.nodeID != backgroundRef.NodeID() {
 		t.Fatal("rejected preserve selection gesture redirected focus")
 	}
+	// Flush any verified pre-mutation frame error under AMBI_VERIFY_INCREMENTAL=1
+	// before disabling oracle checks for the white-box mutation below.
 	assertLastVerifyClean(t, hc)
 	// Remaining steps white-box mutate overlayCold.spec.preserveFocus and
 	// scope.flags in place without updating Element declarations.

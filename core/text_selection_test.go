@@ -4594,7 +4594,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// from restoreRolledBackDynEntry triggers re-measurement back to origWidth.
 		privState.Set(false)
 		hc.Frame()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if math.Abs(float64(redTxt.bounds.Width-origWidth)) > 0.5 {
 			t.Fatalf("layout after false->true rollback did not restore plaintext width: got %v, want %v", redTxt.bounds.Width, origWidth)
 		}
@@ -4606,7 +4606,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Commit Private=true cleanly.
 		privState.Set(true)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if redTxt.flags&flagRedacted == 0 || !redTxt.cold.text.redacted {
 			t.Fatalf("expected committed redacted=true: flag=%v tc=%v", redTxt.flags&flagRedacted != 0, redTxt.cold.text.redacted)
 		}
@@ -4645,7 +4645,7 @@ func TestReadOnlySelectionM14f25DSeamRegressions(t *testing.T) {
 		// Keep Private=true and run a clean frame to confirm incremental oracle stays 0 mismatch after direction-2 rollback.
 		privState.Set(true)
 		hc.Frame()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 	})
 
 	t.Run("P1_2_OverflowHiddenVisibleClipClampsHitAndIndexAtX", func(t *testing.T) {
@@ -7596,7 +7596,7 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		// Theme.Focus.A between 0 and >0; resolveHostNodeStyle marks dirtyPaint|dirtySummary so
 		// inkBounds and focus ring quads strictly match Cold Oracle with zero clip/verify error.
 		showFocusRing := NewState(false)
-		hc := newROSelHC(Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			th := *LightTheme()
 			if showFocusRing.Get(cx) {
 				th.Focus = RGBA(0x3366ff, 1)
@@ -7610,14 +7610,14 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 					)
 				}))),
 			).Style(NewStyle().Padding(10).Build()))
-		}), 240, 80, 1, true)
+		}), withSize(240, 80), withVerifyIncremental(true))
 		defer hc.Close()
 
 		host := roLookupNode(t, hc, "r3_theme_host")
 		body := roLookupNode(t, hc, "r3_theme_body")
 		hc.Focus(uint64(host.id))
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 
 		hasFocusRingQuad := func() bool {
 			for _, q := range hc.win.pipeline.render.presentedScene().Quads {
@@ -7633,14 +7633,14 @@ func TestReadOnlySelectionR1DualReviewRegressions(t *testing.T) {
 		// 0 -> >0: transparent host must repaint and expand inkBounds cleanly.
 		showFocusRing.Set(true)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if !hasFocusRingQuad() {
 			t.Fatal("expected focus ring quad after Theme.Focus.A toggled 0 -> 1")
 		}
 		// >0 -> 0: transparent host must shrink inkBounds and remove ring cleanly.
 		showFocusRing.Set(false)
 		hc.Settle()
-		assertNoVerifyErr(t, hc)
+		assertInFrameVerifyClean(t, hc)
 		if hasFocusRingQuad() {
 			t.Fatal("expected focus ring quad removed after Theme.Focus.A toggled 1 -> 0")
 		}

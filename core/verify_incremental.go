@@ -3793,8 +3793,14 @@ func compareNormalizedRowSub(
 	if len(mSub.deps) == 0 && len(rSub.deps) == 0 {
 		return nil
 	}
-	mDeps := buildNormalizedRowDeps(mSub, mainHost, mainToRef)
-	rDeps := buildNormalizedRowDeps(rSub, refHost, nil)
+	mDeps, err := buildNormalizedRowDeps(mSub, mainHost, mainToRef, path, idx, "main")
+	if err != nil {
+		return err
+	}
+	rDeps, err := buildNormalizedRowDeps(rSub, refHost, nil, path, idx, "ref")
+	if err != nil {
+		return err
+	}
 	if len(mDeps) != len(rDeps) {
 		return mismatchf("%s mountedRows[%d].rowSub normalized deps len main=%d ref=%d", path, idx, len(mDeps), len(rDeps))
 	}
@@ -3860,21 +3866,32 @@ type canonicalVerifyDepNode interface {
 	canonicalVerifyDep() depNode
 }
 
-func buildNormalizedRowDeps(sub *nodeSubscriber, host *RenderNode, idMap map[NodeID]NodeID) map[normalizedRowDepKey]normalizedRowDepVal {
+func buildNormalizedRowDeps(
+	sub *nodeSubscriber, host *RenderNode, idMap map[NodeID]NodeID, path string, idx int, side string,
+) (map[normalizedRowDepKey]normalizedRowDepVal, error) {
 	perTree := collectPerTreeRowDeps(sub.tree, host, idMap)
 	out := make(map[normalizedRowDepKey]normalizedRowDepVal, len(sub.deps))
 	for _, rec := range sub.deps {
+		var key normalizedRowDepKey
+		var val normalizedRowDepVal
 		if pt, ok := perTree[rec.dep]; ok {
-			out[pt.key] = normalizedRowDepVal{fresh: rec.version == pt.curVer, perTree: true}
-			continue
+			key = pt.key
+			val = normalizedRowDepVal{fresh: rec.version == pt.curVer, perTree: true}
+		} else {
+			dep := rec.dep
+			if canon, ok := dep.(canonicalVerifyDepNode); ok {
+				dep = canon.canonicalVerifyDep()
+			}
+			key = normalizedRowDepKey{kind: normDepShared, dep: dep}
+			val = normalizedRowDepVal{version: rec.version}
 		}
-		dep := rec.dep
-		if canon, ok := dep.(canonicalVerifyDepNode); ok {
-			dep = canon.canonicalVerifyDep()
+		if prev, exists := out[key]; exists && prev != val {
+			return nil, mismatchf("%s mountedRows[%d].rowSub %s duplicate normalized dep conflict (kind=%d): prev=%+v cur=%+v",
+				path, idx, side, key.kind, prev, val)
 		}
-		out[normalizedRowDepKey{kind: normDepShared, dep: dep}] = normalizedRowDepVal{version: rec.version}
+		out[key] = val
 	}
-	return out
+	return out, nil
 }
 
 func compareScrollbarAnimIDs(mainIDs, refIDs map[NodeID]struct{}, mainToRef map[NodeID]NodeID) error {

@@ -124,6 +124,13 @@ func (s *surfaceRes) detachAcquiredLocked() {
 	s.acquired = nil
 }
 
+func (s *surfaceRes) clearActiveBundleLocked() {
+	s.activeBundle = nil
+	if s.state == surfaceReady {
+		s.state = surfaceNeedRecreate
+	}
+}
+
 func (s *surfaceRes) orphanGoStateLocked() {
 	s.detachAcquiredLocked()
 	if s.activeBundle != nil {
@@ -132,7 +139,7 @@ func (s *surfaceRes) orphanGoStateLocked() {
 			tv.swapchainBundle = nil
 		}
 		clear(s.activeBundle.views)
-		s.activeBundle = nil
+		s.clearActiveBundleLocked()
 	}
 }
 
@@ -635,10 +642,9 @@ func (s *surfaceRes) sameConfigShape(cfg webgpu.SurfaceConfiguration) bool {
 		cfg.AlphaMode == s.cfgAlpha
 }
 
-func (d *Device) degradeSameShapeSurfaceLostLocked(s *surfaceRes) error {
-	// Reconfiguring with the same (format, colorSpace, usage, alpha) shape
-	// (for example deferred reconfigurePending in gpu.Surface) degrades only
-	// this surface to surfaceLost on capability loss instead of faulting the whole device.
+func (d *Device) retireAndMarkSurfaceLostLocked(s *surfaceRes) error {
+	// Retires any active swapchain bundle before marking only this surface lost
+	// without faulting the shared device (used on capability loss or VK_ERROR_SURFACE_LOST_KHR).
 	d.retireActiveBundleLocked(s)
 	if d.unusableLocked() {
 		return webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
@@ -694,18 +700,28 @@ func (d *Device) configureSurfaceColorLocked(surface webgpu.Surface, cfg webgpu.
 	if rejErr != nil {
 		return s, rejErr
 	}
+	hadPrev := s.configured
+	prevCfg := s.configSnapshot()
+	switching := hadPrev && (cfg.Format != s.cfgFormat || cfg.ColorSpace != s.cfgColorSpace)
+
 	q, res, err := d.querySurfaceCapsLocked(s)
 	if err != nil {
-		d.handleSurfaceQueryResultLocked(s, "ConfigureSurface(caps)", res)
 		if res == vkErrorSurfaceLostKHR {
-			return s, webgpu.WrapStage(webgpu.StageSurface, err)
+			if retireErr := d.retireAndMarkSurfaceLostLocked(s); retireErr != nil {
+				return s, retireErr
+			}
+			if switching {
+				return s, fmt.Errorf("%w: %w", webgpu.ErrSurfaceConfigRecoveryFailed, err)
+			}
+			return s, nil
 		}
+		d.recordVKResult("ConfigureSurface(caps)", res)
 		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
 	sameShape := s.sameConfigShape(cfg)
 	if !surfaceFormatSupportsPair(q.formats, cfg.Format, vkCS) {
 		if sameShape {
-			return s, d.degradeSameShapeSurfaceLostLocked(s)
+			return s, d.retireAndMarkSurfaceLostLocked(s)
 		}
 		return s, fmt.Errorf("%w: vulkannative: surface does not support format %v with color space %v",
 			webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
@@ -713,15 +729,11 @@ func (d *Device) configureSurfaceColorLocked(surface webgpu.Surface, cfg webgpu.
 	compAlpha, reason, compatOK := validateSurfaceNonColorCaps(q, cfg.Usage, cfg.AlphaMode)
 	if !compatOK {
 		if sameShape {
-			return s, d.degradeSameShapeSurfaceLostLocked(s)
+			return s, d.retireAndMarkSurfaceLostLocked(s)
 		}
 		d.failValidation("ConfigureSurface %s", reason)
 		return s, webgpu.WrapStage(webgpu.StageSurface, d.unusableSurfaceErr())
 	}
-
-	hadPrev := s.configured
-	prevCfg := s.configSnapshot()
-	switching := hadPrev && (cfg.Format != s.cfgFormat || cfg.ColorSpace != s.cfgColorSpace)
 
 	d.retireActiveBundleLocked(s)
 	if d.unusableLocked() {
@@ -1066,7 +1078,7 @@ func (d *Device) retireActiveBundleLocked(s *surfaceRes) {
 
 	// Step 6: Destroy binary semaphores and acquire fences.
 	d.destroyBundleSyncObjectsLocked(bundle)
-	s.activeBundle = nil
+	s.clearActiveBundleLocked()
 }
 
 // UnconfigureSurface retires the active swapchain even on faulted/lost devices

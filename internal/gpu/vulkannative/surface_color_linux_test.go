@@ -100,7 +100,8 @@ func TestSwapchainColorspaceExtensionNegotiation(t *testing.T) {
 }
 
 func TestSurfaceCapabilitiesExactPairsAndX11Gate(t *testing.T) {
-	t.Run("wayland_filters_non_stage3c_and_enforces_exact_pairs", func(t *testing.T) {
+	// ADR-137 Stage 3C restricts Wayland surface capabilities to sRGB and Display P3 exact pairs.
+	t.Run("wayland_filters_unsupported_color_spaces_and_enforces_exact_pairs", func(t *testing.T) {
 		fake := newFakeWaylandP3Vulkan()
 		// BGRA8 supports both SRGB and Display P3; RGBA8 supports ONLY SRGB;
 		// non-Stage-3C enums and RGBA16F must be ignored.
@@ -296,7 +297,8 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 			{"bgra8_extended_linear", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
 			{"rgba16f_srgb", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB},
 			{"rgba16f_p3", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3},
-			{"rgba16f_extended_linear_stage4d", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
+			// Stage-4D RGBA16Float/ExtendedLinearSRGB is not supported in Stage 3C.
+			{"rgba16f_extended_linear_unsupported", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
 			{"r8_srgb", webgpu.TextureFormatR8Unorm, webgpu.SurfaceColorSpaceSRGB},
 			{"unknown_cs", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpace(77)},
 		} {
@@ -627,16 +629,233 @@ func TestConfigureSurfaceColorThreeDefensesAndRollback(t *testing.T) {
 			if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
 				t.Fatal(err)
 			}
+			s := dev.handles[uint64(surf)].(*surfaceRes)
 			fake.surfaceFormats = []vkSurfaceFormatKHR{
 				{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
 			}
 			fake.failQueueWaitIdle = vkErrorOutOfDeviceMemory
 			err = dev.ConfigureSurfaceColor(surf, cfg)
 			fake.failQueueWaitIdle = vkSuccess
-			if err == nil || dev.Fault() == nil {
-				t.Fatalf("retire fault = (%v, fault=%v), want surface fault error", err, dev.Fault())
+			if err == nil || dev.Fault() == nil || dev.DeviceLost() {
+				t.Fatalf("retire fault = (%v, fault=%v, lost=%v), want non-lost surface fault error", err, dev.Fault(), dev.DeviceLost())
+			}
+			if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+				t.Fatalf("retire fault stage = (%v, %v), want StageDevice (err=%v)", st, ok, err)
+			}
+			if s.state != surfaceNeedRecreate || s.activeBundle != nil || !s.configured {
+				t.Fatalf("retire fault state mismatch: state=%d bundle=%v configured=%v (want surfaceNeedRecreate, nil, true)",
+					s.state, s.activeBundle, s.configured)
 			}
 		})
+
+		// Non-DeviceLost retire fault on a regular (!sameShape) reconfigure must also clear
+		// activeBundle and transition away from surfaceReady into surfaceNeedRecreate.
+		t.Run("retire_fault_reconfigure_leaves_surface_ready", func(t *testing.T) {
+			fake := newFakeWaylandP3Vulkan()
+			dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dev.Close()
+			surf, err := dev.CreateSurface(testWaylandTarget())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dev.ReleaseSurface(surf)
+			srgbCfg := webgpu.SurfaceConfiguration{
+				Format:     webgpu.TextureFormatBGRA8Unorm,
+				Usage:      webgpu.TextureUsageRenderAttachment,
+				Width:      64,
+				Height:     48,
+				AlphaMode:  webgpu.AlphaModeOpaque,
+				ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+			}
+			p3Cfg := srgbCfg
+			p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+			p3Cfg.Width = 80
+			p3Cfg.Height = 60
+
+			if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
+				t.Fatal(err)
+			}
+			s := dev.handles[uint64(surf)].(*surfaceRes)
+			if s.state != surfaceReady || s.activeBundle == nil {
+				t.Fatalf("seed state mismatch: state=%d bundle=%v", s.state, s.activeBundle)
+			}
+			fake.failQueueWaitIdle = vkErrorOutOfDeviceMemory
+			err = dev.ConfigureSurfaceColor(surf, p3Cfg)
+			fake.failQueueWaitIdle = vkSuccess
+			if err == nil || dev.Fault() == nil || dev.DeviceLost() {
+				t.Fatalf("reconfigure retire fault = (%v, fault=%v, lost=%v), want non-lost surface fault error",
+					err, dev.Fault(), dev.DeviceLost())
+			}
+			if st, ok := webgpu.StageOf(err); !ok || st != webgpu.StageDevice {
+				t.Fatalf("reconfigure retire fault stage = (%v, %v), want StageDevice (err=%v)", st, ok, err)
+			}
+			if s.state != surfaceNeedRecreate || s.activeBundle != nil || !s.configured ||
+				s.cfgColorSpace != webgpu.SurfaceColorSpaceSRGB || s.cfgWidth != 64 || s.cfgHeight != 48 {
+				t.Fatalf("reconfigure retire fault state mismatch: state=%d bundle=%v configured=%v cfg=(%dx%d,%v)",
+					s.state, s.activeBundle, s.configured, s.cfgWidth, s.cfgHeight, s.cfgColorSpace)
+			}
+		})
+	})
+
+	t.Run("caps_query_surface_lost_and_faults", func(t *testing.T) {
+		srgbCfg := webgpu.SurfaceConfiguration{
+			Format:     webgpu.TextureFormatBGRA8Unorm,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     48,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+		}
+		p3Cfg := srgbCfg
+		p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+		p3Cfg.Width = 80
+		p3Cfg.Height = 60
+
+		cases := []struct {
+			name              string
+			seedSRGB          bool
+			reqCfg            webgpu.SurfaceConfiguration
+			failCaps          int32
+			failQueueWaitIdle int32
+			wantErrIs         error
+			wantStage         webgpu.Stage
+			wantDeviceLost    bool
+			wantFault         bool
+			wantState         surfaceState
+			wantBundleNil     bool
+			wantExtraDestroys int
+			wantKeptSRGB      bool
+		}{
+			{
+				name:              "initial_surface_lost_returns_nil",
+				seedSRGB:          false,
+				reqCfg:            srgbCfg,
+				failCaps:          vkErrorSurfaceLostKHR,
+				wantState:         surfaceLost,
+				wantBundleNil:     true,
+				wantExtraDestroys: 0,
+			},
+			{
+				name:              "configured_same_color_surface_lost_retires_and_returns_nil",
+				seedSRGB:          true,
+				reqCfg:            webgpu.SurfaceConfiguration{Format: webgpu.TextureFormatBGRA8Unorm, Usage: webgpu.TextureUsageRenderAttachment, Width: 96, Height: 72, AlphaMode: webgpu.AlphaModeOpaque, ColorSpace: webgpu.SurfaceColorSpaceSRGB},
+				failCaps:          vkErrorSurfaceLostKHR,
+				wantState:         surfaceLost,
+				wantBundleNil:     true,
+				wantExtraDestroys: 1,
+				wantKeptSRGB:      true,
+			},
+			{
+				name:              "switching_surface_lost_retires_and_returns_recovery_failed",
+				seedSRGB:          true,
+				reqCfg:            p3Cfg,
+				failCaps:          vkErrorSurfaceLostKHR,
+				wantErrIs:         webgpu.ErrSurfaceConfigRecoveryFailed,
+				wantState:         surfaceLost,
+				wantBundleNil:     true,
+				wantExtraDestroys: 1,
+				wantKeptSRGB:      true,
+			},
+			{
+				name:              "surface_lost_retire_device_lost_preserves_need_recreate",
+				seedSRGB:          true,
+				reqCfg:            p3Cfg,
+				failCaps:          vkErrorSurfaceLostKHR,
+				failQueueWaitIdle: vkErrorDeviceLost,
+				wantStage:         webgpu.StageDeviceLost,
+				wantDeviceLost:    true,
+				wantFault:         true,
+				wantState:         surfaceNeedRecreate,
+				wantBundleNil:     true,
+				wantExtraDestroys: 1,
+				wantKeptSRGB:      true,
+			},
+			{
+				name:              "non_surface_lost_caps_error_records_fault",
+				seedSRGB:          true,
+				reqCfg:            p3Cfg,
+				failCaps:          vkErrorOutOfDeviceMemory,
+				wantStage:         webgpu.StageDevice,
+				wantFault:         true,
+				wantState:         surfaceReady,
+				wantBundleNil:     false,
+				wantExtraDestroys: 0,
+				wantKeptSRGB:      true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandP3Vulkan()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+
+				if tc.seedSRGB {
+					if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
+						t.Fatalf("seed sRGB failed: %v", err)
+					}
+					if s.state != surfaceReady || s.activeBundle == nil {
+						t.Fatalf("seed state mismatch: state=%d bundle=%v", s.state, s.activeBundle)
+					}
+				}
+
+				destroyBefore := fake.destroySwapchainCalls
+				fake.failSurfaceCaps = tc.failCaps
+				fake.failQueueWaitIdle = tc.failQueueWaitIdle
+				err = dev.ConfigureSurfaceColor(surf, tc.reqCfg)
+				fake.failSurfaceCaps = vkSuccess
+				fake.failQueueWaitIdle = vkSuccess
+
+				switch {
+				case tc.wantErrIs != nil:
+					if !errors.Is(err, tc.wantErrIs) {
+						t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.wantErrIs)
+					}
+				case tc.wantStage != webgpu.StageUnknown:
+					if err == nil {
+						t.Fatalf("err = nil, want stage %v", tc.wantStage)
+					}
+					if st, ok := webgpu.StageOf(err); !ok || st != tc.wantStage {
+						t.Fatalf("stage = (%v, %v), want %v (err=%v)", st, ok, tc.wantStage, err)
+					}
+				default:
+					if err != nil {
+						t.Fatalf("err = %v, want nil", err)
+					}
+				}
+
+				if (dev.Fault() != nil) != tc.wantFault || dev.DeviceLost() != tc.wantDeviceLost {
+					t.Fatalf("device health = (fault=%v, lost=%v), want (fault=%v, lost=%v)",
+						dev.Fault(), dev.DeviceLost(), tc.wantFault, tc.wantDeviceLost)
+				}
+				if s.configured != tc.seedSRGB || s.state != tc.wantState || (s.activeBundle == nil) != tc.wantBundleNil {
+					t.Fatalf("surface state = (configured=%v, state=%d, bundleNil=%v), want (configured=%v, state=%d, bundleNil=%v)",
+						s.configured, s.state, s.activeBundle == nil, tc.seedSRGB, tc.wantState, tc.wantBundleNil)
+				}
+				if fake.destroySwapchainCalls != destroyBefore+tc.wantExtraDestroys {
+					t.Fatalf("destroySwapchainCalls = %d, want %d",
+						fake.destroySwapchainCalls, destroyBefore+tc.wantExtraDestroys)
+				}
+				if tc.wantKeptSRGB {
+					if !s.configured || s.cfgFormat != webgpu.TextureFormatBGRA8Unorm || s.cfgColorSpace != webgpu.SurfaceColorSpaceSRGB {
+						t.Fatalf("prior sRGB config lost: configured=%v fmt=%v cs=%v",
+							s.configured, s.cfgFormat, s.cfgColorSpace)
+					}
+				}
+			})
+		}
 	})
 
 	t.Run("initial_display_p3_transient_surface_errors_match_srgb", func(t *testing.T) {

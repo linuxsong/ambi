@@ -2211,3 +2211,778 @@ func TestHTTPRangeReaderAtRetryCountsAgainstBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
+	makeTarGzPkgAndClient := func(t *testing.T, soBytes, noticeBytes []byte) (nativedeps.Package, []byte, *http.Client) {
+		t.Helper()
+		tarBytes := buildTestTarGz(t, map[string][]byte{"demo.so": soBytes})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/dl/demo.tar.gz", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(tarBytes)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(tarBytes)
+		})
+		files := []nativedeps.File{
+			{Path: "demo.so", ArchivePath: "demo.so", SHA256: sha256Hex(soBytes), Size: int64(len(soBytes)), Executable: true},
+		}
+		if len(noticeBytes) > 0 {
+			mux.HandleFunc("/dl/NOTICE.txt", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(noticeBytes)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(noticeBytes)
+			})
+			files = append(files, nativedeps.File{
+				Path:        "NOTICE.txt",
+				DownloadURL: "https://heal.test/dl/NOTICE.txt",
+				SHA256:      sha256Hex(noticeBytes),
+				Size:        int64(len(noticeBytes)),
+			})
+		}
+		pkg := nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(soBytes),
+			Archive: nativedeps.Source{
+				URL:    "https://heal.test/dl/demo.tar.gz",
+				SHA256: sha256Hex(tarBytes),
+				Size:   int64(len(tarBytes)),
+				Format: nativedeps.FormatTarGz,
+			},
+			Files: files,
+		}
+		return pkg, tarBytes, newTestHTTPClient(mux)
+	}
+
+	t.Run("install_http_range_removes_corrupt_zip_cache", func(t *testing.T) {
+		otherPayload := makeLargeDummyBytes(1024*1024, 19)
+		libBytes := []byte("range-healed-dylib")
+		licBytes := []byte("MIT-range-license")
+		zipBytes := buildTestZip(t, map[string][]byte{
+			"pkg/other/unused.dll": otherPayload,
+			"pkg/lib/demo.dylib":   libBytes,
+			"pkg/LICENSE":          licBytes,
+		})
+
+		spy := &rangeServerSpy{data: zipBytes, etag: `"v-range"`, rangeMode: "normal"}
+		pkg := nativedeps.Package{
+			Component:     "accesskit",
+			Target:        "darwin/arm64",
+			Version:       "0.23.2",
+			InstallSubdir: "accesskit/darwin-arm64",
+			PrimaryFile:   "demo.dylib",
+			PrimarySHA256: sha256Hex(libBytes),
+			Archive: nativedeps.Source{
+				URL:    "https://range.test/accesskit.zip",
+				SHA256: sha256Hex(zipBytes),
+				Size:   int64(len(zipBytes)),
+				Format: nativedeps.FormatZip,
+			},
+			Files: []nativedeps.File{
+				{Path: "demo.dylib", ArchivePath: "pkg/lib/demo.dylib", SHA256: sha256Hex(libBytes), Size: int64(len(libBytes)), Executable: true},
+				{Path: "LICENSE", ArchivePath: "pkg/LICENSE", SHA256: sha256Hex(licBytes), Size: int64(len(licBytes))},
+			},
+		}
+
+		cacheDir := t.TempDir()
+		cacheSubdir := filepath.Join(cacheDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(cacheSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corruptCachePath := filepath.Join(cacheSubdir, "accesskit.zip")
+		if err := os.WriteFile(corruptCachePath, []byte("corrupt-cached-zip"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+
+		fromDir := t.TempDir()
+		corruptFromPath := filepath.Join(fromDir, "accesskit.zip")
+		corruptFromBytes := []byte("corrupt-from-source-zip")
+		if err := os.WriteFile(corruptFromPath, corruptFromBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rootDir := t.TempDir()
+		var stderr bytes.Buffer
+		cfg := managerConfig{
+			RootDir:    rootDir,
+			CacheDir:   cacheDir,
+			FromPath:   fromDir,
+			Stdout:     io.Discard,
+			Stderr:     &stderr,
+			HTTPClient: newTestHTTPClient(spy),
+		}
+		if err := cfg.installPackage(context.Background(), pkg); err != nil {
+			t.Fatalf("installPackage via HTTP Range failed after corrupt cache: %v", err)
+		}
+		if len(spy.rangeHeaders) == 0 {
+			t.Fatal("expected HTTP Range requests after removing corrupt cache")
+		}
+		if !strings.Contains(stderr.String(), "ambi-dependencies: removing corrupt cache") {
+			t.Fatalf("expected corrupt cache warning on stderr, got: %q", stderr.String())
+		}
+		if _, err := os.Stat(corruptCachePath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("corrupt cache file still present after HTTP Range install: err=%v", err)
+		}
+		gotFrom, err := os.ReadFile(corruptFromPath)
+		if err != nil || !bytes.Equal(gotFrom, corruptFromBytes) {
+			t.Fatalf("-from file was mutated or deleted: err=%v data=%q", err, gotFrom)
+		}
+		if err := nativedeps.VerifyInstalled(rootDir, pkg); err != nil {
+			t.Fatalf("VerifyInstalled failed: %v", err)
+		}
+	})
+
+	t.Run("install_full_download_heals_corrupt_archive_and_single_file", func(t *testing.T) {
+		soBytes := []byte("elf-healed-payload")
+		noticeBytes := []byte("exact-notice-bytes")
+		pkg, tarBytes, client := makeTarGzPkgAndClient(t, soBytes, noticeBytes)
+
+		cacheDir := t.TempDir()
+		cacheSubdir := filepath.Join(cacheDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(cacheSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corruptArchive := filepath.Join(cacheSubdir, "demo.tar.gz")
+		corruptNotice := filepath.Join(cacheSubdir, "NOTICE.txt")
+		t.Cleanup(func() {
+			_ = os.Chmod(cacheSubdir, 0o755)
+			_ = os.Chmod(corruptArchive, 0o644)
+			_ = os.Chmod(corruptNotice, 0o644)
+		})
+		// Truncated archive triggers size mismatch.
+		if err := os.WriteFile(corruptArchive, tarBytes[:len(tarBytes)/2], 0o444); err != nil {
+			t.Fatal(err)
+		}
+		// Same-size tampered file triggers SHA-256 mismatch.
+		badNotice := bytes.Repeat([]byte("X"), len(noticeBytes))
+		if err := os.WriteFile(corruptNotice, badNotice, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			if err := os.Chmod(cacheSubdir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Also pass a corrupt single-file -from source to verify it is never deleted.
+		fromFile := filepath.Join(t.TempDir(), "user-corrupt.tar.gz")
+		fromFileData := []byte("user-owned-bad-file")
+		if err := os.WriteFile(fromFile, fromFileData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rootDir := t.TempDir()
+		var stderr bytes.Buffer
+		cfg := managerConfig{
+			RootDir:    rootDir,
+			CacheDir:   cacheDir,
+			FromPath:   fromFile,
+			Stdout:     io.Discard,
+			Stderr:     &stderr,
+			HTTPClient: client,
+		}
+		if err := cfg.installPackage(context.Background(), pkg); err != nil {
+			t.Fatalf("installPackage full download heal failed: %v", err)
+		}
+		if err := nativedeps.VerifyInstalled(rootDir, pkg); err != nil {
+			t.Fatalf("VerifyInstalled failed: %v", err)
+		}
+		warnText := stderr.String()
+		if !strings.Contains(warnText, "ambi-dependencies: removing corrupt cache") ||
+			!strings.Contains(warnText, "demo.tar.gz") ||
+			!strings.Contains(warnText, "NOTICE.txt") {
+			t.Fatalf("expected warnings for both corrupt archive and single file, got: %q", warnText)
+		}
+
+		gotFromFile, err := os.ReadFile(fromFile)
+		if err != nil || !bytes.Equal(gotFromFile, fromFileData) {
+			t.Fatalf("single-file -from source was altered or deleted: err=%v data=%q", err, gotFromFile)
+		}
+
+		// The refreshed cache must now satisfy a strictly offline install cleanly.
+		offlineRoot := t.TempDir()
+		var offlineStderr bytes.Buffer
+		offlineCfg := managerConfig{
+			RootDir:    offlineRoot,
+			CacheDir:   cacheDir,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     &offlineStderr,
+		}
+		if err := offlineCfg.installPackage(context.Background(), pkg); err != nil {
+			t.Fatalf("offline install from healed cache failed: %v", err)
+		}
+		if offlineStderr.Len() != 0 {
+			t.Fatalf("unexpected warnings on healed cache hit: %q", offlineStderr.String())
+		}
+		if err := nativedeps.VerifyInstalled(offlineRoot, pkg); err != nil {
+			t.Fatalf("VerifyInstalled on offline healed install failed: %v", err)
+		}
+	})
+
+	t.Run("download_heals_corrupt_cache_and_preserves_from_source", func(t *testing.T) {
+		soBytes := []byte("dl-healed-payload")
+		noticeBytes := []byte("dl-notice-payload")
+		pkg, tarBytes, client := makeTarGzPkgAndClient(t, soBytes, noticeBytes)
+
+		cacheDir := t.TempDir()
+		cacheSubdir := filepath.Join(cacheDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(cacheSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cachedArchive := filepath.Join(cacheSubdir, "demo.tar.gz")
+		cachedNotice := filepath.Join(cacheSubdir, "NOTICE.txt")
+		if err := os.WriteFile(cachedArchive, []byte("bad-archive"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cachedNotice, []byte("bad-notice"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+
+		fromDir := t.TempDir()
+		fromArchive := filepath.Join(fromDir, "demo.tar.gz")
+		fromNotice := filepath.Join(fromDir, "NOTICE.txt")
+		if err := os.WriteFile(fromArchive, []byte("readonly-from-archive"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(fromNotice, []byte("readonly-from-notice"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// Dry-run must not mutate or delete corrupt cache files.
+		var dryStderr bytes.Buffer
+		dryCfg := managerConfig{
+			CacheDir:   cacheDir,
+			FromPath:   fromDir,
+			DryRun:     true,
+			Stdout:     io.Discard,
+			Stderr:     &dryStderr,
+			HTTPClient: client,
+		}
+		if err := dryCfg.downloadPackage(context.Background(), pkg, cacheDir); err != nil {
+			t.Fatalf("downloadPackage -dry-run failed: %v", err)
+		}
+		if dryStderr.Len() != 0 {
+			t.Fatalf("dry-run unexpectedly emitted warnings: %q", dryStderr.String())
+		}
+		if _, err := os.Stat(cachedArchive); err != nil {
+			t.Fatalf("dry-run deleted corrupt cache file: %v", err)
+		}
+
+		var stderr bytes.Buffer
+		cfg := managerConfig{
+			CacheDir:   cacheDir,
+			FromPath:   fromDir,
+			Stdout:     io.Discard,
+			Stderr:     &stderr,
+			HTTPClient: client,
+		}
+		if err := cfg.downloadPackage(context.Background(), pkg, cacheDir); err != nil {
+			t.Fatalf("downloadPackage heal failed: %v", err)
+		}
+		warnText := stderr.String()
+		if !strings.Contains(warnText, "ambi-dependencies: removing corrupt cache") ||
+			!strings.Contains(warnText, "demo.tar.gz") ||
+			!strings.Contains(warnText, "NOTICE.txt") {
+			t.Fatalf("expected corrupt cache warnings for archive and notice, got: %q", warnText)
+		}
+		if err := nativedeps.VerifyFileExact(cachedArchive, sha256Hex(tarBytes), int64(len(tarBytes))); err != nil {
+			t.Fatalf("healed archive failed verification: %v", err)
+		}
+		if err := nativedeps.VerifyFileExact(cachedNotice, sha256Hex(noticeBytes), int64(len(noticeBytes))); err != nil {
+			t.Fatalf("healed notice failed verification: %v", err)
+		}
+		if got, err := os.ReadFile(fromArchive); err != nil || string(got) != "readonly-from-archive" {
+			t.Fatalf("-from archive was mutated or deleted: err=%v data=%q", err, got)
+		}
+		if got, err := os.ReadFile(fromNotice); err != nil || string(got) != "readonly-from-notice" {
+			t.Fatalf("-from notice was mutated or deleted: err=%v data=%q", err, got)
+		}
+	})
+
+	t.Run("same_from_and_cache_dir_protects_from_source", func(t *testing.T) {
+		pkg, _, _ := makeTarGzPkgAndClient(t, []byte("shared-dir-payload"), nil)
+
+		sharedDir := t.TempDir()
+		subDir := filepath.Join(sharedDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corruptShared := filepath.Join(subDir, "demo.tar.gz")
+		if err := os.WriteFile(corruptShared, []byte("shared-from-bad"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		snapDir := t.TempDir()
+		snapRoot, err := os.OpenRoot(snapDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer snapRoot.Close()
+
+		var stderr bytes.Buffer
+		cfg := managerConfig{
+			CacheDir: sharedDir,
+			FromPath: sharedDir,
+			Stderr:   &stderr,
+		}
+		if _, _, _, found, err := cfg.resolveLocalOrCachedSnapshot(pkg, pkg.Archive, snapRoot, "shared"); err != nil || found {
+			t.Fatalf("resolveLocalOrCachedSnapshot = (%v, %v), want (false, nil)", found, err)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected removal warning when -from aliases CacheDir: %q", stderr.String())
+		}
+		if got, err := os.ReadFile(corruptShared); err != nil || string(got) != "shared-from-bad" {
+			t.Fatalf("-from aliased file was modified or deleted: err=%v data=%q", err, got)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink_in_cache_dir_skipped_and_never_deleted", func(t *testing.T) {
+			pkg, _, client := makeTarGzPkgAndClient(t, []byte("symlink-cache-skip-payload"), nil)
+
+			outsideDir := t.TempDir()
+			outsideFile := filepath.Join(outsideDir, "outside.tar.gz")
+			if err := os.WriteFile(outsideFile, []byte("outside-secret"), 0o444); err != nil {
+				t.Fatal(err)
+			}
+
+			cacheDir := t.TempDir()
+			cacheSubdir := filepath.Join(cacheDir, pkg.Component, pkg.Version)
+			if err := os.MkdirAll(cacheSubdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cacheLink := filepath.Join(cacheSubdir, "demo.tar.gz")
+			if err := os.Symlink(outsideFile, cacheLink); err != nil {
+				t.Fatal(err)
+			}
+
+			rootDir := t.TempDir()
+			var stderr bytes.Buffer
+			cfg := managerConfig{
+				RootDir:    rootDir,
+				CacheDir:   cacheDir,
+				Stdout:     io.Discard,
+				Stderr:     &stderr,
+				HTTPClient: client,
+			}
+			if err := cfg.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("installPackage with symlink in CacheDir failed: %v", err)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("unexpected corrupt cache warning for symlink: %q", stderr.String())
+			}
+			fi, err := os.Lstat(cacheLink)
+			if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("cache symlink was removed or replaced: err=%v fi=%v", err, fi)
+			}
+			gotOutside, err := os.ReadFile(outsideFile)
+			if err != nil || string(gotOutside) != "outside-secret" {
+				t.Fatalf("outside symlink target was modified: err=%v data=%q", err, gotOutside)
+			}
+			outFI, err := os.Stat(outsideFile)
+			if err != nil || outFI.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed: err=%v perm=%o", err, outFI.Mode().Perm())
+			}
+		})
+	}
+}
+
+func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
+	oldBin := []byte("readonly-old-lib-v1")
+	newBin := []byte("readonly-new-lib-v2")
+	lic := []byte("MIT-readonly-license")
+
+	makePkg := func(lib []byte) (nativedeps.Package, []byte) {
+		zipBytes := buildTestZip(t, map[string][]byte{
+			"lib/demo.so": lib,
+			"LICENSE":     lic,
+		})
+		return nativedeps.Package{
+			Component:     "wgpu",
+			Target:        "linux/amd64",
+			Version:       "v29.0.1.1",
+			InstallSubdir: "wgpu/linux-amd64",
+			PrimaryFile:   "demo.so",
+			PrimarySHA256: sha256Hex(lib),
+			Archive: nativedeps.Source{
+				URL:    "https://pkg.test/wgpu.zip",
+				SHA256: sha256Hex(zipBytes),
+				Size:   int64(len(zipBytes)),
+				Format: nativedeps.FormatZip,
+			},
+			Files: []nativedeps.File{
+				{Path: "demo.so", ArchivePath: "lib/demo.so", SHA256: sha256Hex(lib), Size: int64(len(lib)), Executable: true},
+				{Path: "include/LICENSE", ArchivePath: "LICENSE", SHA256: sha256Hex(lic), Size: int64(len(lic))},
+			},
+		}, zipBytes
+	}
+
+	oldPkg, oldZip := makePkg(oldBin)
+	newPkg, newZip := makePkg(newBin)
+
+	fromOld := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fromOld, "wgpu.zip"), oldZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fromNew := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fromNew, "wgpu.zip"), newZip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	lockDownInstallTree := func(t *testing.T, root string) {
+		t.Helper()
+		installDir := nativedeps.InstallDir(root, oldPkg)
+		includeDir := filepath.Join(installDir, "include")
+		t.Cleanup(func() {
+			_ = os.Chmod(installDir, 0o755)
+			_ = os.Chmod(includeDir, 0o755)
+			_ = os.Chmod(filepath.Join(installDir, "demo.so"), 0o644)
+			_ = os.Chmod(filepath.Join(includeDir, "LICENSE"), 0o644)
+		})
+		if err := os.Chmod(filepath.Join(installDir, "demo.so"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(includeDir, "LICENSE"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(includeDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(installDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	assertCleanComponentDir := func(t *testing.T, root string) {
+		t.Helper()
+		entries, err := os.ReadDir(filepath.Join(root, "third_party", "wgpu"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "linux-amd64" {
+			names := make([]string, len(entries))
+			for i, e := range entries {
+				names[i] = e.Name()
+			}
+			t.Fatalf("unexpected residue under component dir: %v", names)
+		}
+	}
+
+	t.Run("two_step_fallback_replaces_readonly_tree_without_residue", func(t *testing.T) {
+		origSwap := swapDirsFn
+		swapDirsFn = func(_ *os.Root, _, _ string) (bool, error) {
+			return false, errAtomicSwapUnsupported
+		}
+		t.Cleanup(func() { swapDirsFn = origSwap })
+
+		root := t.TempDir()
+		seedCfg := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+		if err := seedCfg.installPackage(context.Background(), oldPkg); err != nil {
+			t.Fatalf("seed install failed: %v", err)
+		}
+		lockDownInstallTree(t, root)
+
+		reinstallCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+		if err := reinstallCfg.installPackage(context.Background(), newPkg); err != nil {
+			t.Fatalf("force reinstall over read-only tree (two-step fallback) failed: %v", err)
+		}
+		if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
+			t.Fatalf("VerifyInstalled after two-step reinstall failed: %v", err)
+		}
+		assertCleanComponentDir(t, root)
+	})
+
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
+		t.Run("atomic_swap_replaces_readonly_tree_without_residue", func(t *testing.T) {
+			root := t.TempDir()
+			seedCfg := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := seedCfg.installPackage(context.Background(), oldPkg); err != nil {
+				t.Fatalf("seed install failed: %v", err)
+			}
+			lockDownInstallTree(t, root)
+
+			reinstallCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+			if err := reinstallCfg.installPackage(context.Background(), newPkg); err != nil {
+				t.Fatalf("force reinstall over read-only tree (atomic swap) failed: %v", err)
+			}
+			if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
+				t.Fatalf("VerifyInstalled after atomic swap reinstall failed: %v", err)
+			}
+			assertCleanComponentDir(t, root)
+		})
+	}
+
+	t.Run("remove_all_writable_in_root_skips_symlinks_and_rejects_invalid_names", func(t *testing.T) {
+		parentDir := t.TempDir()
+		parentRoot, err := os.OpenRoot(parentDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer parentRoot.Close()
+
+		for _, bad := range []string{"", "../escape", "nested/path"} {
+			if err := removeAllWritableInRoot(parentRoot, bad); err == nil {
+				t.Fatalf("removeAllWritableInRoot(%q) = nil, want error", bad)
+			}
+		}
+		if err := removeAllWritableInRoot(parentRoot, "nonexistent"); err != nil {
+			t.Fatalf("removeAllWritableInRoot(nonexistent) = %v, want nil", err)
+		}
+
+		victimDir := filepath.Join(parentDir, "victim")
+		nestedDir := filepath.Join(victimDir, "nested")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFile := filepath.Join(nestedDir, "readonly.dat")
+		if err := os.WriteFile(nestedFile, []byte("locked-bytes"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "protected.dat")
+		outsideSubdir := filepath.Join(outsideDir, "protected-dir")
+		if err := os.MkdirAll(outsideSubdir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(outsideFile, []byte("outside-intact"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			t.Cleanup(func() {
+				_ = os.Chmod(outsideSubdir, 0o755)
+				_ = os.Chmod(outsideFile, 0o644)
+				_ = os.Chmod(victimDir, 0o755)
+				_ = os.Chmod(nestedDir, 0o755)
+			})
+			if err := os.Chmod(outsideSubdir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideFile, filepath.Join(nestedDir, "file-link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(outsideSubdir, filepath.Join(nestedDir, "dir-link")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(nestedDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(victimDir, 0o555); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		if err := removeAllWritableInRoot(parentRoot, "victim"); err != nil {
+			t.Fatalf("removeAllWritableInRoot(victim) failed: %v", err)
+		}
+		if _, err := os.Lstat(victimDir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("victim directory still exists: err=%v", err)
+		}
+		if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "outside-intact" {
+			t.Fatalf("outside symlink target altered or deleted: err=%v data=%q", err, got)
+		}
+		if runtime.GOOS != "windows" {
+			if fi, err := os.Stat(outsideFile); err != nil || fi.Mode().Perm() != 0o444 {
+				t.Fatalf("outside file permissions altered via symlink: err=%v perm=%o", err, fi.Mode().Perm())
+			}
+			if fi, err := os.Stat(outsideSubdir); err != nil || fi.Mode().Perm() != 0o555 {
+				t.Fatalf("outside directory permissions altered via symlink: err=%v perm=%o", err, fi.Mode().Perm())
+			}
+		}
+	})
+}
+
+func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T) {
+	oldBytes := []byte("old-readonly-content")
+	newBytes := []byte("new-verified-content")
+
+	t.Run("overwrites_existing_readonly_regular_file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "cache.bin")
+		if err := os.WriteFile(target, oldBytes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		if err := writeReaderToRootVerified(root, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err != nil {
+			t.Fatalf("writeReaderToRootVerified over read-only file failed: %v", err)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || !bytes.Equal(got, newBytes) {
+			t.Fatalf("overwritten content = (%q, %v), want %q", got, err, newBytes)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "cache.bin" {
+			t.Fatalf("unexpected residue after overwrite: %v (err=%v)", entries, err)
+		}
+	})
+
+	t.Run("retries_after_permission_error_unlocks_readonly_file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "cache.bin")
+		if err := os.WriteFile(target, oldBytes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		origRename := renameWithinRootFn
+		t.Cleanup(func() { renameWithinRootFn = origRename })
+		attempts := 0
+		renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
+			attempts++
+			fi, serr := r.Lstat(newname)
+			if serr != nil {
+				return serr
+			}
+			if attempts == 1 {
+				if fi.Mode().Perm()&0o200 != 0 {
+					t.Errorf("first rename saw writable mode %o before fallback chmod", fi.Mode().Perm())
+				}
+				return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: os.ErrPermission}
+			}
+			if fi.Mode().Perm()&0o200 == 0 {
+				t.Errorf("retry rename saw non-writable mode %o after fallback chmod", fi.Mode().Perm())
+			}
+			return r.Rename(oldname, newname)
+		}
+
+		if err := writeReaderToRootVerified(root, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err != nil {
+			t.Fatalf("writeReaderToRootVerified permission retry failed: %v", err)
+		}
+		if attempts != 2 {
+			t.Fatalf("rename attempts = %d, want 2", attempts)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || !bytes.Equal(got, newBytes) {
+			t.Fatalf("overwritten content after retry = (%q, %v), want %q", got, err, newBytes)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 || entries[0].Name() != "cache.bin" {
+			t.Fatalf("unexpected residue after permission retry: %v (err=%v)", entries, err)
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("refuses_existing_symlink_and_symlink_swap_on_retry", func(t *testing.T) {
+			outsideDir := t.TempDir()
+			outsideFile := filepath.Join(outsideDir, "outside.bin")
+			if err := os.WriteFile(outsideFile, oldBytes, 0o444); err != nil {
+				t.Fatal(err)
+			}
+
+			// 1. Pre-existing symlink target must be rejected immediately without chmod or rename.
+			dir := t.TempDir()
+			linkPath := filepath.Join(dir, "cache.bin")
+			if err := os.Symlink(outsideFile, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+
+			err = writeReaderToRootVerified(root, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644)
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected symlink refusal, got %v", err)
+			}
+			if got, rerr := os.ReadFile(outsideFile); rerr != nil || !bytes.Equal(got, oldBytes) {
+				t.Fatalf("outside symlink target was modified: (%q, %v)", got, rerr)
+			}
+			if fi, serr := os.Stat(outsideFile); serr != nil || fi.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed: err=%v perm=%o", serr, fi.Mode().Perm())
+			}
+			if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "cache.bin" {
+				t.Fatalf("tmp residue left after symlink refusal: %v", entries)
+			}
+
+			// 2. Concurrent swap to symlink before retry must also be rejected without chmod or retry rename.
+			raceDir := t.TempDir()
+			raceTarget := filepath.Join(raceDir, "cache.bin")
+			if err := os.WriteFile(raceTarget, oldBytes, 0o444); err != nil {
+				t.Fatal(err)
+			}
+			raceRoot, err := os.OpenRoot(raceDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raceRoot.Close()
+
+			origRename := renameWithinRootFn
+			t.Cleanup(func() { renameWithinRootFn = origRename })
+			attempts := 0
+			renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
+				attempts++
+				if attempts == 1 {
+					if err := os.Remove(raceTarget); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(outsideFile, raceTarget); err != nil {
+						t.Fatal(err)
+					}
+					return os.ErrPermission
+				}
+				return r.Rename(oldname, newname)
+			}
+
+			err = writeReaderToRootVerified(raceRoot, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644)
+			if err == nil || !strings.Contains(err.Error(), "symlink") {
+				t.Fatalf("expected retry symlink refusal, got %v", err)
+			}
+			if attempts != 1 {
+				t.Fatalf("rename attempts after symlink swap = %d, want 1", attempts)
+			}
+			if fi, serr := os.Stat(outsideFile); serr != nil || fi.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed on retry race: err=%v perm=%o", serr, fi.Mode().Perm())
+			}
+		})
+	}
+
+	t.Run("does_not_chmod_non_regular_or_non_permission_failure", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, "existing-dir"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		if err := writeReaderToRootVerified(root, "existing-dir", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err == nil {
+			t.Fatal("expected error when overwriting directory")
+		}
+
+		writableTarget := filepath.Join(dir, "writable.bin")
+		if err := os.WriteFile(writableTarget, oldBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		origRename := renameWithinRootFn
+		t.Cleanup(func() { renameWithinRootFn = origRename })
+		attempts := 0
+		simErr := errors.New("simulated io failure")
+		renameWithinRootFn = func(_ *os.Root, _, _ string) error {
+			attempts++
+			return simErr
+		}
+		if err := writeReaderToRootVerified(root, "writable.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); !errors.Is(err, simErr) {
+			t.Fatalf("err = %v, want %v", err, simErr)
+		}
+		if attempts != 1 {
+			t.Fatalf("rename attempts on non-permission error = %d, want 1", attempts)
+		}
+	})
+}

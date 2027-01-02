@@ -596,6 +596,7 @@ esac
 				"weston --backend=headless",
 				"TestSurfaceXlibLavapipeValidationAndPixels",
 				"TestSurfaceWaylandLavapipeValidationAndPixels",
+				"TestSurfaceWaylandColorManagementCoexistenceAndP3",
 				"scripts/check-no-gpu-skip.sh",
 				"./internal/gpu/vulkannative/...",
 			} {

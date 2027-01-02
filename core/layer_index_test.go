@@ -7,8 +7,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 const (
@@ -32,15 +30,7 @@ func wrapLayerDomain(domain int, content func(*Cx) Element) Element {
 
 func newLayerCore(t *testing.T, root Element) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                240,
-		Height:               240,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(240, 240), withManualClock(false))
 }
 
 func layerVS(n int, h float32, ctrl *ScrollController, build func(*VirtualScrollContext, int) Element) *VirtualScrollElement {

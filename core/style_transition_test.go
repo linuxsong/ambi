@@ -41,13 +41,6 @@ func resolveNodeByRef(hc *headlessCore, ref *Ref) *RenderNode {
 	return t.arena.resolve(t.refs[ref])
 }
 
-func assertVerifyClean(t *testing.T, hc *headlessCore) {
-	t.Helper()
-	if err := hc.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental failed: %v", err)
-	}
-}
-
 // #1: TestStyleTxZeroDeltaCommit covers publishScratch.reset, PONR commitFramePublish,
 // commitSemanticsExport 3-arm write set, finalizePresentedStyleTx, stageEmptyFrameClear/
 // publishEmptyFrameClear (incl. p.paths != nil), and direct white-box clearEmptyFrame.
@@ -175,7 +168,7 @@ func TestStyleTxZeroDeltaCommit(t *testing.T) {
 	t.Run("nil_root_paths_endFrame_theme_sync_and_direct_clearEmptyFrame", func(t *testing.T) {
 		t.Parallel()
 		showRoot := NewState(true)
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			if !showRoot.Get(cx) {
 				return nil
 			}
@@ -187,7 +180,7 @@ func TestStyleTxZeroDeltaCommit(t *testing.T) {
 				pb.Close()
 				p.FillPath(pb, testRGB(0.3, 0.5, 0.7))
 			}).Style(NewStyle().Width(40).Height(40).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2525,7 +2518,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 		blue := testRGB(0.1, 0.2, 0.9)
 		red := testRGB(0.9, 0.1, 0.1)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			gpColor := blue
 			if targetRed.Get(cx) {
 				gpColor = red
@@ -2552,7 +2545,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 					NewStyle().Width(80).Height(30).Transition(200 * time.Millisecond).Ease(Linear).Build(),
 				),
 			).Style(NewStyle().Width(100).Height(40).TextColor(gpColor).Build())
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -2588,7 +2581,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 		red := testRGB(0.9, 0.1, 0.1)
 		blue := testRGB(0.1, 0.2, 0.9)
 
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			c := red
 			if targetBlue.Get(cx) {
 				c = blue
@@ -2613,7 +2606,7 @@ func TestInheritFromCleanNodeRespectsStagedTextAnimOnFallbackRestart(t *testing.
 					Delay(100 * time.Millisecond).
 					Transition(200 * time.Millisecond).Ease(Linear).Build(),
 			)
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 
@@ -5259,7 +5252,7 @@ func TestCommitOverlayTxDoesNotResurrectDeadOverlayAnimAfterPaintRecovery(t *tes
 			tick := NewState(0)
 			var ovAnim Animated[float32]
 
-			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				return ErrorBoundary(
 					func(ecx *Cx) Element {
 						shouldPanic := boom.Get(ecx)
@@ -5290,7 +5283,7 @@ func TestCommitOverlayTxDoesNotResurrectDeadOverlayAnimAfterPaintRecovery(t *tes
 						return Div().ID("fb-body").Style(NewStyle().Width(60).Height(30).Background(red).Build())
 					},
 				)
-			}), true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			hc.Settle()
 			assertVerifyClean(t, hc)
 
@@ -5501,7 +5494,7 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 			boom := NewState(false)
 			var colAnim Animated[Color]
 
-			hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				return ErrorBoundary(
 					func(ecx *Cx) Element {
 						shouldPanic := boom.Get(ecx)
@@ -5524,7 +5517,7 @@ func TestSameFrameRecoveryGlobalKeyRemovesPaintBindingsClearsPaintAnim(t *testin
 						return Div().GlobalKey(gk).Ref(gkRef).Style(st.Build())
 					},
 				)
-			}), true)
+			}), withSize(320, 200), withVerifyIncremental(true))
 			hc.win.Run(func(*Cx) {
 				colAnim.Set(blue)
 			})

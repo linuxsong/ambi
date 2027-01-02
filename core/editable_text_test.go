@@ -77,13 +77,15 @@ func TestEditableTextSingleLineControlAndNavigation(t *testing.T) {
 
 func newEditableTestHC(root Element, app *App, w, h, scale float32, dir LayoutDirection, verify bool) *headlessCore {
 	cfg := corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		Direction:            uint8(dir),
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
+		Root:      root,
+		Width:     w,
+		Height:    h,
+		Scale:     scale,
+		Direction: uint8(dir),
+	}
+	if !verify {
+		cfg.VerifyIncremental = false
+		cfg.VerifyIncrementalSet = true
 	}
 	if app != nil {
 		cfg.App = app

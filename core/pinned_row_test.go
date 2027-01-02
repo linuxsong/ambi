@@ -12,18 +12,7 @@ import (
 
 func newPinnedHeadless(t *testing.T, root Element, w, h, scale float32) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		Direction:            corebridge.LayoutDirectionLeftToRight,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(w, h), withScale(scale), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)))
 }
 
 func assertPinnedVerifyOK(t *testing.T, hc *headlessCore, label string) {
@@ -1001,7 +990,7 @@ func TestPinnedRowErrorBoundaryFallbackAndNestedSameSource(t *testing.T) {
 			).ID("row").Style(NewStyle().Width(560).Height(40).Build()),
 		}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-		hc := newPinnedHeadless(t, root, 360, 80, 1)
+		hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 		assertPinnedVerifyOK(t, hc, "paint-panic-fallback")
 		if mustFindPinnedNode(t, hc.win.pipeline.tree, "pin-fallback") == nil {
 			t.Fatal("expected fallback node after pinned child paint panic")
@@ -1042,7 +1031,7 @@ func TestPinnedRowErrorBoundaryFallbackAndNestedSameSource(t *testing.T) {
 			).ID("outer-row").Style(NewStyle().Width(540).Height(40).Build()),
 		}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-		hc := newPinnedHeadless(t, root, 360, 80, 1)
+		hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 		assertPinnedVerifyOK(t, hc, "nested-same-source")
 		tree := hc.win.pipeline.tree
 		if !isPinnedRowActive(mustFindPinnedNode(t, tree, "outer-row")) {
@@ -1192,7 +1181,7 @@ func TestPinnedRowCanvasCheckAndEmptyCenterViewport(t *testing.T) {
 		).ID("row").Style(NewStyle().Width(760).Height(40).Build()),
 	}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-	hc := newPinnedHeadless(t, root, 360, 80, 1)
+	hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 	assertPinnedVerifyOK(t, hc, "canvas-init")
 	if pinnedCanvasDraws == 0 || centerCanvasDraws == 0 {
 		t.Fatalf("expected initial canvas draws, got pinned=%d center=%d", pinnedCanvasDraws, centerCanvasDraws)
@@ -1700,7 +1689,7 @@ func TestPinnedRowHitPriorityCenterClipAndOverflowHidden(t *testing.T) {
 			).ID("row").Style(NewStyle().Width(760).Height(50).OverflowHidden().Build()),
 		}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-		hc := newPinnedHeadless(t, root, 360, 80, 1)
+		hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 		hc.SendWheel(corebridge.WheelInput{PositionX: 180, PositionY: 25, DeltaX: 180})
 		hc.Frame()
 		assertPinnedVerifyOK(t, hc, "hit-scrolled")
@@ -5294,7 +5283,7 @@ func TestPinnedRowInvalidCountsOverflowAndNilSlots(t *testing.T) {
 					).ID("cnt-row").Style(NewStyle().Width(560).Height(40).Build()),
 				}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-				hc := newPinnedHeadless(t, root, 360, 80, 1)
+				hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 				assertPinnedVerifyOK(t, hc, tc.name)
 				row := mustFindPinnedNode(t, hc.win.pipeline.tree, "cnt-row")
 				pr := row.pinnedRowCold()
@@ -5334,7 +5323,7 @@ func TestPinnedRowInvalidCountsOverflowAndNilSlots(t *testing.T) {
 			).ID("slot-row").Style(NewStyle().Width(560).Height(40).Build()),
 		}).Ref(scrollRef).Style(NewStyle().Width(360).Height(80).Build())
 
-		hc := newPinnedHeadless(t, root, 360, 80, 1)
+		hc := newTestCore(t, root, withSize(360, 80), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 		hc.SendWheel(corebridge.WheelInput{PositionX: 180, PositionY: 20, DeltaX: 100})
 		hc.Frame()
 		assertPinnedVerifyOK(t, hc, "nil-empty-slots")
@@ -5817,7 +5806,7 @@ func TestPinnedRowDeepClosure_P0_2_P0_4_Embedded25DSubtreeScrollbarEditableCanva
 		}).Ref(endCvsRef).Style(NewStyle().Width(320).Height(30).Build()),
 	)
 
-	hc := newPinnedHeadless(t, root, 400, 170, 1)
+	hc := newTestCore(t, root, withSize(400, 170), withDirection(LayoutDirection(corebridge.LayoutDirectionLeftToRight)), withVerifyIncremental(true))
 	assertPinnedVerifyOK(t, hc, "p0-2-4-init")
 
 	// Scroll right so Start/End tracks both have active displacement (zoneNextXF != baseXFX).

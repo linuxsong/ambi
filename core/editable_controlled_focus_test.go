@@ -1212,7 +1212,7 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 	stateA := NewTextFieldState("a")
 	ctrl := NewScrollController()
 	refB := NewRef()
-	armed := false
+	armed := NewState(false)
 	var editEnds []EditEndEvent
 	hc := newIMEHeadless(t, Column(
 		ScrollView(ScrollViewSpec{
@@ -1228,8 +1228,8 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 				Div().Ref(refB).Focusable(true).Style(NewStyle().Width(180).Height(30).Build()),
 			),
 		}).Style(NewStyle().Width(200).Height(100).Build()),
-		Func(func(*Cx) Element {
-			if armed {
+		Func(func(cx *Cx) Element {
+			if armed.Get(cx) {
 				panic("strict focus unwind")
 			}
 			return nil
@@ -1245,9 +1245,8 @@ func TestControlledStrictDeferredFocusSurvivesRenderUnwind(t *testing.T) {
 		t.Fatalf("unwind setup lost scroll facts: deferred=%+v offset=%v", hc.win.focus.deferred, ctrl.Offset().Y)
 	}
 	assertFrameOracle(t, hc, "render unwind frame N")
-	armed = true
-	layerPanickingFrame(t, hc, func() {})
-	armed = false
+	layerPanickingFrame(t, hc, func() { armed.Set(true) })
+	armed.Set(false)
 	if hc.FocusedNode() != uint64(idA) || !hc.win.focus.deferred.active || !hc.win.focus.deferred.hadExplicitScroll || len(editEnds) != 0 {
 		t.Fatalf("unwind consumed deferred focus: focus=%d deferred=%+v editEnds=%v", hc.FocusedNode(), hc.win.focus.deferred, editEnds)
 	}

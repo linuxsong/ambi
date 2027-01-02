@@ -13,16 +13,11 @@ import (
 
 func newAnimManualHeadless(t *testing.T, root Element, verify bool) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                320,
-		Height:               200,
-		ManualClock:          true,
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	opts := []testCoreOption{withSize(320, 200)}
+	if !verify {
+		opts = append(opts, withVerifyIncremental(false))
+	}
+	return newTestCore(t, root, opts...)
 }
 
 func TestBuildCrossSiblingReadAfterWriteAndFinishCommitDeps(t *testing.T) {

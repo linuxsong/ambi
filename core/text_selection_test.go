@@ -17,15 +17,18 @@ import (
 )
 
 func newROSelHC(root Element, w, h, scale float32, verify bool) *headlessCore {
-	return newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
-	})
+	cfg := corebridge.HeadlessConfig{
+		Root:        root,
+		Width:       w,
+		Height:      h,
+		Scale:       scale,
+		ManualClock: true,
+	}
+	if !verify {
+		cfg.VerifyIncremental = false
+		cfg.VerifyIncrementalSet = true
+	}
+	return newHeadlessCore(cfg)
 }
 
 func roLookupNode(t *testing.T, hc *headlessCore, id string) *RenderNode {

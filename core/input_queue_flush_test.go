@@ -14,20 +14,7 @@ import (
 
 func newQueueFlushTestHeadless(t *testing.T, root Element, w, h float32, wakeCount *int) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	if wakeCount != nil {
-		hc.win.setOnNeedsFrame(func() { *wakeCount++ })
-	}
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCore(t, root, withSize(w, h), withWakeCounter(wakeCount))
 }
 
 func mouseEv(phase PointerPhase, btn PointerButton, x, y float32) PointerEvent {

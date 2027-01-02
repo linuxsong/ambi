@@ -15,12 +15,10 @@ import (
 
 func newOverflowHeadless(app *App, root Element, w, h float32) *headlessCore {
 	cfg := corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
+		Root:   root,
+		Width:  w,
+		Height: h,
+		Scale:  1,
 	}
 	if app != nil {
 		cfg.App = app

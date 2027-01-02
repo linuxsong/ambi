@@ -14,16 +14,7 @@ func newCorePre2BHeadless(t *testing.T, app *App, root Element) *headlessCore {
 	if app == nil {
 		app = NewApp()
 	}
-	return newTestHeadless(t, corebridge.HeadlessConfig{
-		App:                  app,
-		Root:                 root,
-		Width:                400,
-		Height:               300,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
+	return newTestCore(t, root, withApp(app))
 }
 
 func corePre2BClick(hc *headlessCore, at Point) {

@@ -155,6 +155,12 @@ func TestOverlayPreserveFocusPointerDownTwoPhaseAndDynamic(t *testing.T) {
 			))
 			hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 			hc.Frame()
+			assertLastVerifyClean(t, hc)
+			if tc.initial != tc.final || tc.deadFinal {
+				// Subsequent OnPointer white-box mutates overlayCold.spec.preserveFocus
+				// (and optionally flagDead) in place without changing Element declarations.
+				hc.win.pipeline.verifyIncremental = false
+			}
 			seq := hc.win.focus.pendingSeq
 			at := corePre2BCenter(hc.win.pipeline.tree.arena.resolve(targetRef.NodeID()))
 			hc.win.sendPointer(PointerEvent{Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID, Primary: true, Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary, Position: at})
@@ -282,6 +288,10 @@ func TestOverlayPreserveFocusExternalEditableDoesNotStart(t *testing.T) {
 	))
 	hc.win.setPendingFocus(pendingFocusIntent{kind: focusIntentNode, source: focusSourceProgrammatic, nodeID: backgroundRef.NodeID()})
 	hc.Frame()
+	assertLastVerifyClean(t, hc)
+	// Subsequent OnPointer white-box mutates overlayCold.spec.preserveFocus and
+	// flagFocusExcluded in place to exercise mid-dispatch divergence.
+	hc.win.pipeline.verifyIncremental = false
 	editNode := hc.win.pipeline.tree.arena.resolve(editRef.NodeID())
 	at := corePre2BCenter(editNode)
 	seq := hc.win.focus.pendingSeq
@@ -349,6 +359,10 @@ func TestOverlayPreserveFocusReadOnlySelectionAndLinkPromotion(t *testing.T) {
 	if hc.win.focus.nodeID != backgroundRef.NodeID() {
 		t.Fatal("rejected preserve selection gesture redirected focus")
 	}
+	assertLastVerifyClean(t, hc)
+	// Remaining steps white-box mutate overlayCold.spec.preserveFocus and
+	// scope.flags in place without updating Element declarations.
+	hc.win.pipeline.verifyIncremental = false
 	enclosingOverlay(scope).overlayCold().spec.preserveFocus = false
 	scope.flags &^= flagFocusExcluded
 	seq = hc.win.focus.pendingSeq

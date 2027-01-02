@@ -14,21 +14,8 @@ import (
 
 func newOverlayOracleHeadless(t *testing.T, cfg corebridge.HeadlessConfig) *headlessCore {
 	t.Helper()
-	if cfg.Width == 0 {
-		cfg.Width = 400
-	}
-	if cfg.Height == 0 {
-		cfg.Height = 300
-	}
-	if cfg.Scale == 0 {
-		cfg.Scale = 1
-	}
 	cfg.ManualClock = true
-	cfg.VerifyIncremental = true
-	cfg.VerifyIncrementalSet = true
-	hc := newHeadlessCore(cfg)
-	t.Cleanup(hc.Close)
-	return hc
+	return newTestCoreWithConfig(t, cfg)
 }
 
 func assertNoVerifyErr(t *testing.T, hc *headlessCore) {

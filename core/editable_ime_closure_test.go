@@ -222,7 +222,7 @@ func TestOverlayModalHidesOverlayPreeditSettlesInOneFrame(t *testing.T) {
 			st := NewTextFieldState("one\ntwo\nthree\nfour")
 			modal := NewState(false)
 			var probe func()
-			hc := newIMEHeadless(t, Func(func(cx *Cx) Element {
+			hc := newTestCore(t, Func(func(cx *Cx) Element {
 				layer := Element(EditableText(EditableTextSpec{State: st, LineLimits: MultiLine(2, 2)}).ID("ed").Style(fieldStyle))
 				if nested {
 					inner := layer
@@ -237,7 +237,7 @@ func TestOverlayModalHidesOverlayPreeditSettlesInOneFrame(t *testing.T) {
 					}))
 				}
 				return Column(children...)
-			}), 260, 200)
+			}), withSize(260, 200), withVerifyIncremental(true))
 			edID := focusEditableByID(t, hc, "ed")
 			tree := hc.win.pipeline.tree
 			preedit := strings.Repeat("line\n", 6)

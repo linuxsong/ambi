@@ -2654,8 +2654,10 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 			dismissCalls := 0
 
 			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-				Width:  400,
-				Height: 300,
+				Width:                400,
+				Height:               300,
+				VerifyIncremental:    true,
+				VerifyIncrementalSet: true,
 				Root: makeCaseRoot(
 					showModal, crash, tick, triggerRef, bgScrollCtrl,
 					func() { bgClicks++ },
@@ -3048,8 +3050,10 @@ func TestEnclosingErrorBoundaryUnmountsInnerModalRestoresFocusAndRendersFallback
 		anchorRef := NewRef()
 
 		hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
+			Width:                400,
+			Height:               300,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Func(func(cx *Cx) Element {
 				_ = tick.Get(cx)
 				return Column(
@@ -3404,8 +3408,10 @@ func TestTopologyARetainedFaultSeams(t *testing.T) {
 		crashPaintInner := NewState(false)
 		m4Pt := Point{X: 20, Y: 20}
 		hcPaintDefer := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
-			Width:  400,
-			Height: 300,
+			Width:                400,
+			Height:               300,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
 			Root: Column(
 				Overlay(OverlaySpec{
 					Modal: true,

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
@@ -17,19 +16,8 @@ import (
 
 func newTestHeadlessRich(t *testing.T, root Element, w, h, scale float32) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                scale,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		hc.Close()
-		t.Fatalf("initial frame VerifyIncremental failed: %v", err)
-	}
+	hc := newTestCore(t, root, withSize(w, h), withScale(scale))
+	assertLastVerifyClean(t, hc)
 	return hc
 }
 

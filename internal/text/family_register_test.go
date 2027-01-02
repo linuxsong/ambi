@@ -3,7 +3,9 @@ package text
 import (
 	"bytes"
 	"compress/zlib"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"image"
@@ -28,7 +30,9 @@ import (
 	"golang.org/x/image/font/gofont/goitalic"
 	"golang.org/x/image/font/gofont/gomedium"
 	"golang.org/x/image/font/gofont/goregular"
+	"golang.org/x/image/vector"
 
+	"github.com/linuxsong/ambi/internal/paint"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/testexcl"
 )
@@ -1531,6 +1535,420 @@ func TestSyntheticBold(t *testing.T) {
 	t.Run("CPU_PaintStroke", func(t *testing.T) { checkOutlinePath(t, false) })
 	if runtime.GOOS == "darwin" {
 		t.Run("macOS_CoreText", func(t *testing.T) { checkOutlinePath(t, true) })
+	}
+}
+
+func newSyntheticBoldCPUFS(tb testing.TB, family string) (*FontSystem, *GlyphRasterizer) {
+	tb.Helper()
+	fs, err := NewFontSystem(Options{})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	tb.Cleanup(fs.Close)
+	regOnly := cloneSFNTWithOverrides(tb, goregular.TTF, fontOverride{name16: family, weight: 400})
+	if _, err := fs.RegisterFont(regOnly); err != nil {
+		tb.Fatal(err)
+	}
+	rast := fs.NewGlyphRasterizer()
+	return fs, rast
+}
+
+func requireCPUSyntheticBoldFace(tb testing.TB, fs *FontSystem, faceID uint32) *faceRec {
+	tb.Helper()
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if faceID == 0 || int(faceID) > len(fs.faces) {
+		tb.Fatalf("invalid face ID %d", faceID)
+	}
+	rec := fs.faces[faceID-1]
+	if rec == nil || !rec.syntheticBold || rec.ct != nil || rec.dw != nil || rec.ft != nil {
+		tb.Fatalf("expected pure CPU syntheticBold face, got %+v", rec)
+	}
+	return rec
+}
+
+func writeMaskFingerprint(h io.Writer, ox, oy int, m *image.Alpha) {
+	var hdr [16]byte
+	binary.BigEndian.PutUint32(hdr[0:4], uint32(int32(ox)))
+	binary.BigEndian.PutUint32(hdr[4:8], uint32(int32(oy)))
+	binary.BigEndian.PutUint32(hdr[8:12], uint32(int32(m.Rect.Dx())))
+	binary.BigEndian.PutUint32(hdr[12:16], uint32(int32(m.Rect.Dy())))
+	_, _ = h.Write(hdr[:])
+	_, _ = h.Write(m.Pix)
+}
+
+func rasterizeOutlineFill(w, h int, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32)) *image.Alpha {
+	z := vector.NewRasterizer(w, h)
+	open := false
+	for _, seg := range segs {
+		switch seg.Op {
+		case ot.SegmentOpMoveTo:
+			if open {
+				z.ClosePath()
+			}
+			z.MoveTo(pt(seg.Args[0]))
+			open = true
+		case ot.SegmentOpLineTo:
+			z.LineTo(pt(seg.Args[0]))
+		case ot.SegmentOpQuadTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			z.QuadTo(x1, y1, x2, y2)
+		case ot.SegmentOpCubeTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			x3, y3 := pt(seg.Args[2])
+			z.CubeTo(x1, y1, x2, y2, x3, y3)
+		}
+	}
+	if open {
+		z.ClosePath()
+	}
+	mask := image.NewAlpha(image.Rect(0, 0, w, h))
+	z.Draw(mask, mask.Bounds(), image.Opaque, image.Point{})
+	return mask
+}
+
+func referenceSyntheticBoldStrokeMask(bounds image.Rectangle, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32), size float64) *image.Alpha {
+	var p paint.Path
+	open := false
+	for _, seg := range segs {
+		switch seg.Op {
+		case ot.SegmentOpMoveTo:
+			if open {
+				p.Close()
+			}
+			p.MoveTo(pt(seg.Args[0]))
+			open = true
+		case ot.SegmentOpLineTo:
+			p.LineTo(pt(seg.Args[0]))
+		case ot.SegmentOpQuadTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			p.QuadTo(x1, y1, x2, y2)
+		case ot.SegmentOpCubeTo:
+			x1, y1 := pt(seg.Args[0])
+			x2, y2 := pt(seg.Args[1])
+			x3, y3 := pt(seg.Args[2])
+			p.CubicTo(x1, y1, x2, y2, x3, y3)
+		}
+	}
+	if open {
+		p.Close()
+	}
+	cs, ok := paint.Flatten(&p, paint.Transform{Scale: 1}, 0.15)
+	if !ok || len(cs) == 0 {
+		return nil
+	}
+	st := paint.Stroke(cs, paint.StrokeStyle{
+		Width: size / 24,
+		Cap:   paint.CapRound,
+		Join:  paint.JoinRound,
+	}, 0.15)
+	return paint.Coverage(st, bounds)
+}
+
+func expectedSrcOverAlpha(dst, src uint8) uint8 {
+	if src == 0 {
+		return dst
+	}
+	if src == 255 || dst == 0 {
+		return src
+	}
+	m, d := uint32(src), uint32(dst)
+	return uint8(m + (d*(255-m)+127)/255)
+}
+
+// TestSyntheticBoldFingerprints locks exact SHA-256 digests of representative
+// CPU synthetic-bold glyph masks (sharp and self-intersecting outlines across
+// multiple pixel sizes, subpixel phases, and oblique+bold composition) so
+// arm64, amd64, and js/wasm produce bit-identical output and stroke/union
+// rasterization cannot drift silently.
+func TestSyntheticBoldFingerprints(t *testing.T) {
+	fs, rast := newSyntheticBoldCPUFS(t, "SynthBoldFingerprints")
+	sizes := []float32{16, 24, 32}
+	phases := []uint8{0, 2}
+	cases := []struct {
+		name    string
+		glyph   string
+		oblique bool
+		hash    string
+	}{
+		{"A", "A", false, "079701d0aebadd8c55b0ceb0b05b6cf2dda4d51272f944dacbfa9469e5a6d9e3"},
+		{"W", "W", false, "6ac7d2b9ef580908257fec167f1db74b3a9ca1fec13f25f6ae19e86a29eafa84"},
+		{"M", "M", false, "1861668638cf559e2f5bb5a5f1220e86975d9bf5d356f3d136397516419ec814"},
+		{"8", "8", false, "5f4ebdbcc6cea71e6102966759d1c45fd6cf0017446148fe528f0c125805e13b"},
+		{"@", "@", false, "600211e3b27899fe5bdfe43dae562ce0612bd2222547683cd203b1c596f93ce6"},
+		{"A_oblique", "A", true, "9fcf4fd69dc261ad6ad3459d5cfb3c570947623d56c95976ae1f2582883b328f"},
+		{"W_oblique", "W", true, "8b631eb518517d7e4e011d1a0de2f49159211e5ab29b19bbf60121f13f39099b"},
+	}
+	for _, tc := range cases {
+		h := sha256.New()
+		for _, sz := range sizes {
+			st := Style{Size: sz, Family: "SynthBoldFingerprints", Weight: WeightBold, Italic: tc.oblique}
+			p := fs.Layout(tc.glyph, st, LayoutOptions{})
+			if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 1 {
+				t.Fatalf("%s size %v: unexpected layout %+v", tc.name, sz, p.Lines)
+			}
+			g := p.Lines[0].Glyphs[0]
+			rec := requireCPUSyntheticBoldFace(t, fs, g.Face)
+			if rec.oblique != tc.oblique {
+				t.Fatalf("%s size %v: oblique = %v, want %v", tc.name, sz, rec.oblique, tc.oblique)
+			}
+			for _, phase := range phases {
+				key := sceneKey(g, sz)
+				key.SubX = phase
+				m, ox, oy, ok := fs.RasterizeGlyph(key)
+				mLF, oxLF, oyLF, okLF := rast.RasterizeGlyph(key)
+				if !ok || !okLF || m == nil || m.Rect.Empty() {
+					t.Fatalf("%s size %v phase %d: rasterize failed ok=%v okLF=%v", tc.name, sz, phase, ok, okLF)
+				}
+				if ox != oxLF || oy != oyLF || m.Rect != mLF.Rect || !bytes.Equal(m.Pix, mLF.Pix) {
+					t.Fatalf("%s size %v phase %d: GlyphRasterizer diverged from FontSystem", tc.name, sz, phase)
+				}
+				writeMaskFingerprint(h, ox, oy, m)
+			}
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if got != tc.hash {
+			t.Errorf("%s fingerprint (%s/%s) = %s, want %s", tc.name, runtime.GOOS, runtime.GOARCH, got, tc.hash)
+		}
+	}
+}
+
+// TestSyntheticBoldOverlapCoverage verifies that SVG-semantics stroke union
+// compositing over glyph fills is pixelwise monotonic, matches explicit
+// paint.Stroke+paint.Coverage SrcOver compositing, leaves no interior hollows
+// or out-of-box ink bleed, and safely ignores degenerate or non-finite inputs.
+func TestSyntheticBoldOverlapCoverage(t *testing.T) {
+	t.Run("MonotonicUnionAndBounds", func(t *testing.T) {
+		fs, _ := newSyntheticBoldCPUFS(t, "SynthBoldOverlap")
+		const pad = 4
+		for _, sz := range []float32{12, 16, 24, 32, 48} {
+			p := fs.Layout("AWM8@", Style{Size: sz, Family: "SynthBoldOverlap", Weight: WeightBold}, LayoutOptions{})
+			if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) != 5 {
+				t.Fatalf("size %v: unexpected glyph count %+v", sz, p.Lines)
+			}
+			for gi, g := range p.Lines[0].Glyphs {
+				rec := requireCPUSyntheticBoldFace(t, fs, g.Face)
+				face := fs.load(rec)
+				if face == nil {
+					t.Fatalf("size %v glyph %d: nil face", sz, gi)
+				}
+				gid := font.GID(g.ID)
+				ext, ok := face.GlyphExtents(gid)
+				if !ok {
+					t.Fatalf("size %v glyph %d: missing extents", sz, gi)
+				}
+				b, ok := glyphBoxFromExtents(ext, rec.upem, false, true, float64(sz), 0)
+				w, h := b.x1-b.x0, b.y1-b.y0
+				if !ok || w <= 0 || h <= 0 {
+					t.Fatalf("size %v glyph %d: invalid box %+v ok=%v", sz, gi, b, ok)
+				}
+				outline, ok := face.GlyphDataOutline(gid)
+				if !ok || len(outline.Segments) == 0 {
+					t.Fatalf("size %v glyph %d: missing outline", sz, gi)
+				}
+
+				scale := float32(float64(sz) / rec.upem)
+				ox, dy := -float32(b.x0), float32(b.y0)
+				pt := func(p ot.SegmentPoint) (float32, float32) { return p.X*scale + ox, -p.Y*scale - dy }
+
+				mask := rasterizeOutlineFill(w, h, outline.Segments, pt)
+				before := slices.Clone(mask.Pix)
+				blendSyntheticBoldStroke(mask, outline.Segments, pt, float64(sz))
+				strokeRef := referenceSyntheticBoldStrokeMask(mask.Bounds(), outline.Segments, pt, float64(sz))
+				if strokeRef == nil {
+					t.Fatalf("size %v glyph %d: nil reference stroke mask", sz, gi)
+				}
+				assertMonotonicSrcOver(t, fmt.Sprintf("size=%v glyph=%d", sz, gi), before, mask.Pix, strokeRef.Pix)
+
+				// Render on a padded canvas to prove no stroke ink bleeds past glyphBoxFromExtents.
+				ptPad := func(p ot.SegmentPoint) (float32, float32) {
+					return p.X*scale + ox + pad, -p.Y*scale - dy + pad
+				}
+				padded := rasterizeOutlineFill(w+2*pad, h+2*pad, outline.Segments, ptPad)
+				blendSyntheticBoldStroke(padded, outline.Segments, ptPad, float64(sz))
+				assertNoPaddingBleed(t, fmt.Sprintf("size=%v glyph=%d", sz, gi), padded, w, h, pad)
+			}
+		}
+	})
+
+	t.Run("CubicAndMultiSubpathOverlap", func(t *testing.T) {
+		const w, h = 48, 48
+		segs := []ot.Segment{
+			// Sharp acute wedge with self-adjacent corner.
+			{Op: ot.SegmentOpMoveTo, Args: [3]ot.SegmentPoint{{X: 8, Y: 40}}},
+			{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: 24, Y: 8}}},
+			{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: 40, Y: 40}}},
+			{Op: ot.SegmentOpQuadTo, Args: [3]ot.SegmentPoint{{X: 24, Y: 28}, {X: 8, Y: 40}}},
+			// Overlapping cubic loop crossing the apex.
+			{Op: ot.SegmentOpMoveTo, Args: [3]ot.SegmentPoint{{X: 12, Y: 18}}},
+			{Op: ot.SegmentOpCubeTo, Args: [3]ot.SegmentPoint{{X: 18, Y: 4}, {X: 30, Y: 4}, {X: 36, Y: 18}}},
+			{Op: ot.SegmentOpCubeTo, Args: [3]ot.SegmentPoint{{X: 30, Y: 32}, {X: 18, Y: 32}, {X: 12, Y: 18}}},
+		}
+		pt := func(p ot.SegmentPoint) (float32, float32) { return p.X, p.Y }
+		mask := rasterizeOutlineFill(w, h, segs, pt)
+		before := slices.Clone(mask.Pix)
+		blendSyntheticBoldStroke(mask, segs, pt, 36)
+		strokeRef := referenceSyntheticBoldStrokeMask(mask.Bounds(), segs, pt, 36)
+		if strokeRef == nil {
+			t.Fatal("nil reference stroke mask for cubic/multi-subpath outline")
+		}
+		assertMonotonicSrcOver(t, "cubic-overlap", before, mask.Pix, strokeRef.Pix)
+
+		// Union semantics must count overlapping strokes once: duplicating the
+		// exact outline onto an empty mask must match a single copy pixel-for-pixel
+		// instead of darkening antialiased edges by additive coverage accumulation.
+		single := image.NewAlpha(image.Rect(0, 0, w, h))
+		blendSyntheticBoldStroke(single, segs, pt, 36)
+		doubleSegs := append(slices.Clone(segs), segs...)
+		doubled := image.NewAlpha(image.Rect(0, 0, w, h))
+		blendSyntheticBoldStroke(doubled, doubleSegs, pt, 36)
+		if !bytes.Equal(single.Pix, doubled.Pix) {
+			t.Fatal("overlapping duplicate stroke outline altered coverage (expected union idempotence)")
+		}
+	})
+
+	t.Run("DegenerateAndNonFiniteInputs", func(t *testing.T) {
+		seed := image.NewAlpha(image.Rect(0, 0, 16, 16))
+		for i := range seed.Pix {
+			seed.Pix[i] = uint8((i*37 + 13) & 0xff)
+		}
+		validSegs := []ot.Segment{
+			{Op: ot.SegmentOpMoveTo, Args: [3]ot.SegmentPoint{{X: 2, Y: 2}}},
+			{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: 12, Y: 12}}},
+			{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: 2, Y: 12}}},
+		}
+		pt := func(p ot.SegmentPoint) (float32, float32) { return p.X, p.Y }
+		nan32 := float32(math.NaN())
+		inf32 := float32(math.Inf(1))
+
+		noOpCases := []struct {
+			name string
+			segs []ot.Segment
+			size float64
+		}{
+			{"empty-segs", nil, 24},
+			{"zero-size", validSegs, 0},
+			{"neg-size", validSegs, -24},
+			{"nan-size", validSegs, math.NaN()},
+			{"pos-inf-size", validSegs, math.Inf(1)},
+			{"neg-inf-size", validSegs, math.Inf(-1)},
+			{"nan-coord", []ot.Segment{
+				{Op: ot.SegmentOpMoveTo, Args: [3]ot.SegmentPoint{{X: nan32, Y: 4}}},
+				{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: 10, Y: 10}}},
+			}, 24},
+			{"inf-coord", []ot.Segment{
+				{Op: ot.SegmentOpMoveTo, Args: [3]ot.SegmentPoint{{X: 4, Y: 4}}},
+				{Op: ot.SegmentOpLineTo, Args: [3]ot.SegmentPoint{{X: inf32, Y: 10}}},
+			}, 24},
+		}
+		for _, tc := range noOpCases {
+			m := image.NewAlpha(seed.Rect)
+			copy(m.Pix, seed.Pix)
+			blendSyntheticBoldStroke(m, tc.segs, pt, tc.size)
+			if !bytes.Equal(m.Pix, seed.Pix) {
+				t.Errorf("%s: mask mutated unexpectedly on degenerate/non-finite input", tc.name)
+			}
+		}
+
+		// Public rasterization entry points must reject non-positive / NaN / -Inf
+		// sizes cleanly and clamp +Inf within maxMask without panicking or diverging
+		// between FontSystem and GlyphRasterizer.
+		fs, rast := newSyntheticBoldCPUFS(t, "SynthBoldBadSizes")
+		p := fs.Layout("A", Style{Size: 24, Family: "SynthBoldBadSizes", Weight: WeightBold}, LayoutOptions{})
+		g := p.Lines[0].Glyphs[0]
+		requireCPUSyntheticBoldFace(t, fs, g.Face)
+		for _, badSize := range []float32{0, -16, float32(math.NaN()), float32(math.Inf(-1))} {
+			key := scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: badSize}
+			m1, _, _, ok1 := fs.RasterizeGlyph(key)
+			m2, _, _, ok2 := rast.RasterizeGlyph(key)
+			if ok1 || ok2 || m1 != nil || m2 != nil {
+				t.Errorf("size %v: want (nil, false), got ok=(%v,%v)", badSize, ok1, ok2)
+			}
+		}
+		infKey := scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: float32(math.Inf(1))}
+		m1, ox1, oy1, ok1 := fs.RasterizeGlyph(infKey)
+		m2, ox2, oy2, ok2 := rast.RasterizeGlyph(infKey)
+		if !ok1 || !ok2 || m1 == nil || m2 == nil || ox1 != ox2 || oy1 != oy2 || m1.Rect != m2.Rect ||
+			m1.Rect.Dx() > maxMask || m1.Rect.Dy() > maxMask || !bytes.Equal(m1.Pix, m2.Pix) {
+			t.Errorf("size +Inf: unexpected clamped rasterization result ok=(%v,%v)", ok1, ok2)
+		}
+	})
+}
+
+func assertMonotonicSrcOver(t *testing.T, label string, before, after, stroke []uint8) {
+	t.Helper()
+	var sumBefore, sumAfter uint64
+	for i := range before {
+		sumBefore += uint64(before[i])
+		sumAfter += uint64(after[i])
+		if after[i] < before[i] {
+			t.Fatalf("%s pixel %d decreased: before=%d after=%d", label, i, before[i], after[i])
+		}
+		if want := expectedSrcOverAlpha(before[i], stroke[i]); after[i] != want {
+			t.Fatalf("%s pixel %d = %d, want SrcOver(%d, %d)=%d", label, i, after[i], before[i], stroke[i], want)
+		}
+		if before[i] >= 200 && after[i] < 200 {
+			t.Fatalf("%s pixel %d hollowed out: before=%d after=%d", label, i, before[i], after[i])
+		}
+	}
+	if sumAfter <= sumBefore {
+		t.Fatalf("%s total coverage did not grow: before=%d after=%d", label, sumBefore, sumAfter)
+	}
+}
+
+func assertNoPaddingBleed(t *testing.T, label string, padded *image.Alpha, w, h, pad int) {
+	t.Helper()
+	for y := range h + 2*pad {
+		for x := range w + 2*pad {
+			outside := x < pad || x >= pad+w || y < pad || y >= pad+h
+			if outside && padded.AlphaAt(x, y).A > 0 {
+				t.Fatalf("%s: ink leaked outside glyphBoxFromExtents at padded (%d,%d) alpha=%d",
+					label, x, y, padded.AlphaAt(x, y).A)
+			}
+		}
+	}
+}
+
+func BenchmarkSyntheticBoldRasterize(b *testing.B) {
+	fs, rast := newSyntheticBoldCPUFS(b, "BenchSynthBold")
+	const sample = "AWM8@Heg"
+	for _, tc := range []struct {
+		name string
+		size float32
+	}{
+		{"16px", 16},
+		{"24px", 24},
+		{"32px", 32},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			p := fs.Layout(sample, Style{Size: tc.size, Family: "BenchSynthBold", Weight: WeightBold}, LayoutOptions{})
+			if len(p.Lines) != 1 || len(p.Lines[0].Glyphs) == 0 {
+				b.Fatalf("empty layout for %q", sample)
+			}
+			keys := make([]scene.GlyphKey, len(p.Lines[0].Glyphs))
+			for i, g := range p.Lines[0].Glyphs {
+				requireCPUSyntheticBoldFace(b, fs, g.Face)
+				keys[i] = sceneKey(g, tc.size)
+			}
+			// Warm face/spec once so the timed loop measures steady-state CPU synthetic-bold rasterization.
+			for _, k := range keys {
+				if _, _, _, ok := rast.RasterizeGlyph(k); !ok {
+					b.Fatalf("warmup rasterize failed for %+v", k)
+				}
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				for _, k := range keys {
+					if _, _, _, ok := rast.RasterizeGlyph(k); !ok {
+						b.Fatalf("rasterize failed for %+v", k)
+					}
+				}
+			}
+		})
 	}
 }
 

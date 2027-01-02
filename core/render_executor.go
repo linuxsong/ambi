@@ -421,7 +421,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	wh.presentGen++
 	wh.submittedGen = wh.presentGen
 	wh.lastAckedGen = wh.presentGen
-	_ = wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false, nil)
+	wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false)
 }
 
 func isFatalRenderErr(err error, fromConfigure bool) bool {

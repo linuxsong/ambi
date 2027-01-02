@@ -609,18 +609,29 @@ func (h *realAppHost) resetOpenWindowsForInlineFallback() any {
 	if h == nil || h.app == nil {
 		return nil
 	}
-	var firstPanic any
-	for _, w := range h.app.windows {
+	wins := slices.Clone(h.app.windows)
+	// Phase 1: reset pure-memory render state on every pre-existing open window
+	// before any external SetOffThreadSurface(false) callback can reenter.
+	for _, w := range wins {
 		if !isOpenRealWindow(w) {
 			continue
 		}
 		wh := w.host
-		firstPanic = mergePanic(firstPanic, callRecover(wh.clearOffThreadSurfaceOwner))
 		wh.surfaceGen++
 		wh.surfaceState = realSurfaceNone
 		wh.surface = nil
 		wh.animBackpressured = false
 		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+	}
+	// Phase 2: clear off-thread surface ownership only for snapshotted windows
+	// that still own an off-thread surface (never touching newly opened inline
+	// windows or skipping siblings if a callback closes a window).
+	var firstPanic any
+	for _, w := range wins {
+		if !isOpenRealWindow(w) || !w.host.offThreadSurface {
+			continue
+		}
+		firstPanic = mergePanic(firstPanic, callRecover(w.host.clearOffThreadSurfaceOwner))
 	}
 	return firstPanic
 }
@@ -634,9 +645,15 @@ func (h *realAppHost) wakeVisibleOpenWindows() any {
 		if !isOpenRealWindow(w) {
 			continue
 		}
-		if w.host.platVisible && !w.host.isOccluded() {
-			firstPanic = mergePanic(firstPanic, callRecover(w.host.onNeedsFrame))
+		wh := w.host
+		if !wh.platVisible {
+			continue
 		}
+		firstPanic = mergePanic(firstPanic, callRecover(func() {
+			if !wh.isOccluded() {
+				wh.onNeedsFrame()
+			}
+		}))
 	}
 	return firstPanic
 }
@@ -846,13 +863,22 @@ func (h *realAppHost) beginSyncWait() {
 }
 
 func (h *realAppHost) endSyncWait() {
+	h.endSyncWaitWithStatus(true)
+}
+
+func (h *realAppHost) endSyncWaitWithStatus(completed bool) {
 	if h == nil {
 		return
 	}
 	h.syncWaitDepth--
-	if h.syncWaitDepth == 0 {
-		h.maybeEnqueueUIPumpAtSafepoint()
+	if h.syncWaitDepth != 0 {
+		return
 	}
+	if completed {
+		h.maybeEnqueueUIPumpAtSafepoint()
+		return
+	}
+	h.maybeEnqueueUIPumpAtSafepointSafe()
 }
 
 func (h *realAppHost) canDispatchUIPumpAtSafepoint() bool {
@@ -1412,17 +1438,14 @@ func (h *realAppHost) drainReceiptBatchPhaseA(
 	receipts []renderReceipt,
 	exec *threadedRenderExecutor,
 	terminal bool,
-	inSyncWait bool,
 ) any {
 	var platCallbacksBuf [8]platCallbackItem
 	platCallbacks := platCallbacksBuf[:0]
-	var wakeBuf [8]*realWindowHost
-	wakes := wakeBuf[:0]
 
 	// Step A1: infallible UI-thread memory settlement and effect staging.
 	for i := range receipts {
 		r := &receipts[i]
-		platCallbacks, wakes = h.settleReceiptPhaseA1(r, exec, terminal, inSyncWait, platCallbacks, wakes)
+		platCallbacks = h.settleReceiptPhaseA1(r, exec, terminal, platCallbacks)
 	}
 
 	// Step A2: stack-local external platform callbacks isolated per item.
@@ -1448,13 +1471,6 @@ func (h *realAppHost) drainReceiptBatchPhaseA(
 		}
 		panic(firstPanic)
 	}
-	if !terminal && !inSyncWait && !h.fatalBarrier {
-		for _, wh := range wakes {
-			if wh != nil && wh.isOpen() && wh.platVisible && !wh.isOccluded() {
-				wh.onNeedsFrame()
-			}
-		}
-	}
 	return nil
 }
 
@@ -1462,10 +1478,8 @@ func (h *realAppHost) settleReceiptPhaseA1(
 	r *renderReceipt,
 	exec *threadedRenderExecutor,
 	terminal bool,
-	inSyncWait bool,
 	platCallbacks []platCallbackItem,
-	wakes []*realWindowHost,
-) ([]platCallbackItem, []*realWindowHost) {
+) []platCallbackItem {
 	abandoned := exec != nil && exec.isDestroyAbandoned()
 	unpinReceiptScene(r)
 	if r.wh != nil && r.submitGen > r.wh.lastAckedGen {
@@ -1488,12 +1502,13 @@ func (h *realAppHost) settleReceiptPhaseA1(
 
 	if r.kind == receiptScreenshotDone {
 		h.stageScreenshotReceipt(r, terminal)
-		return platCallbacks, wakes
+		return platCallbacks
 	}
 	if terminal || r.kind == receiptWindowClosed {
-		return platCallbacks, wakes
+		return platCallbacks
 	}
-	return platCallbacks, h.settleBusinessReceipt(r, inSyncWait, wakes)
+	h.settleBusinessReceipt(r)
+	return platCallbacks
 }
 
 func (h *realAppHost) stageScreenshotReceipt(r *renderReceipt, terminal bool) {
@@ -1549,13 +1564,13 @@ func (h *realAppHost) hasPendingFatalEffect() bool {
 	return false
 }
 
-func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
+func (h *realAppHost) settleBusinessReceipt(r *renderReceipt) {
 	if r.deviceEpoch != 0 && r.deviceEpoch != h.currentDeviceEpoch() {
-		return wakes
+		return
 	}
 	if r.kind == receiptSurfaceCreateFailed {
 		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err) {
-			return wakes
+			return
 		}
 		h.fatalBarrier = true
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
@@ -1565,11 +1580,11 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, w
 			deviceEpoch: r.deviceEpoch,
 			err:         r.err,
 		})
-		return wakes
+		return
 	}
 	if r.err != nil && isFatalRenderErr(r.err, r.fromConfigure) {
 		if h.shouldIgnoreStaleFatal(r.wh, r.surfaceGen, r.deviceEpoch, r.err) {
-			return wakes
+			return
 		}
 		h.fatalBarrier = true
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
@@ -1579,16 +1594,17 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, w
 			deviceEpoch: r.deviceEpoch,
 			err:         r.err,
 		})
-		return wakes
+		return
 	}
 	wh := r.wh
 	if wh == nil || !wh.isOpen() || r.surfaceGen != wh.surfaceGen || r.deviceEpoch != h.currentDeviceEpoch() {
-		return wakes
+		return
 	}
 	if r.kind == receiptFramePresented && r.presented && r.err == nil {
 		wh.skipStreak = 0
 	} else if r.kind == receiptFramePresented && !r.presented {
-		return h.settleUnpresentedFrameReceipt(r, wh, inSyncWait, wakes)
+		h.settleUnpresentedFrameReceipt(r, wh)
+		return
 	}
 	if h.fatalBarrier || wh.pendingErrorBarrier > 0 {
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
@@ -1600,12 +1616,12 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, w
 			deviceEpoch:    r.deviceEpoch,
 			acquireStalled: r.acquireStalled,
 		})
-		return wakes
+		return
 	}
-	return wh.applyPresentedVisualState(r.kind, r.submitGen, r.acquireStalled, inSyncWait, wakes)
+	wh.applyPresentedVisualState(r.kind, r.submitGen, r.acquireStalled, true)
 }
 
-func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWindowHost, inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
+func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWindowHost) {
 	if r.submitGen == wh.submittedGen {
 		if errors.Is(r.err, gpu.ErrOccluded) || errors.Is(r.err, gpu.ErrRevoked) || errors.Is(r.err, gpu.ErrSkipped) {
 			wh.presentDirty |= presentDirtyFrame
@@ -1616,21 +1632,22 @@ func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWi
 	}
 	if errors.Is(r.err, gpu.ErrOccluded) {
 		wh.skipStreak = 0
-		return wakes
+		return
 	}
 	if errors.Is(r.err, gpu.ErrRevoked) {
 		wh.skipStreak = 0
-		return h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch, inSyncWait, wakes)
+		h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch)
+		return
 	}
 	if errors.Is(r.err, gpu.ErrSkipped) {
 		wh.skipStreak++
 		if wh.skipStreak <= maxConsecutiveSkipWake {
-			return h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch, inSyncWait, wakes)
+			h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch)
 		}
-		return wakes
+		return
 	}
 	if r.err == nil {
-		return wakes
+		return
 	}
 	wh.pendingErrorBarrier++
 	h.pendingEffects = append(h.pendingEffects, renderEffect{
@@ -1641,23 +1658,18 @@ func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWi
 		deviceEpoch: r.deviceEpoch,
 		hasBarrier:  true,
 	})
-	return wakes
 }
 
-func (h *realAppHost) recordReceiptWake(wh *realWindowHost, surfaceGen, deviceEpoch uint64, inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
+func (h *realAppHost) recordReceiptWake(wh *realWindowHost, surfaceGen, deviceEpoch uint64) {
 	if !wh.platVisible || wh.isOccluded() {
-		return wakes
+		return
 	}
-	if h.fatalBarrier || inSyncWait || wh.pendingErrorBarrier > 0 {
-		h.pendingEffects = append(h.pendingEffects, renderEffect{
-			kind:        effectWindowWake,
-			wh:          wh,
-			surfaceGen:  surfaceGen,
-			deviceEpoch: deviceEpoch,
-		})
-		return wakes
-	}
-	return append(wakes, wh)
+	h.pendingEffects = append(h.pendingEffects, renderEffect{
+		kind:        effectWindowWake,
+		wh:          wh,
+		surfaceGen:  surfaceGen,
+		deviceEpoch: deviceEpoch,
+	})
 }
 
 func (h *realAppHost) drainPendingEffects() {
@@ -1718,7 +1730,7 @@ func (h *realAppHost) dispatchNonFatalEffect(eff renderEffect) {
 			wh.onNeedsFrame()
 		}
 	case effectWindowVisual:
-		_ = wh.applyPresentedVisualState(eff.visualKind, eff.submitGen, eff.acquireStalled, false, nil)
+		wh.applyPresentedVisualState(eff.visualKind, eff.submitGen, eff.acquireStalled, false)
 	case effectSurfaceCreateFailed, effectFatalGPUError, effectScreenshotDone:
 	}
 }

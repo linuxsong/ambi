@@ -1038,6 +1038,10 @@ func (wh *realWindowHost) runFrameBody(h *realAppHost, info platform.FrameInfo) 
 		return
 	}
 
+	// Re-read the active executor after p.runFrame() because build or mount
+	// callbacks may have opened an inline-only window and switched to inline.
+	exec = h.executor()
+
 	if wh.presentDirty == 0 {
 		if info.SyncResize && exec.isThreadedActive() && wh.submittedGen > wh.lastAckedGen && exec.hasFrameActive(wh) {
 			exec.promoteSyncResize(h, wh)
@@ -1181,37 +1185,32 @@ func (wh *realWindowHost) scheduleRetryWake() {
 	wh.onNeedsFrame()
 }
 
-func (wh *realWindowHost) clearAnimBackpressureAndWake(inSyncWait bool, wakes []*realWindowHost) []*realWindowHost {
+func (wh *realWindowHost) clearAnimBackpressureAndWake(stageWake bool) {
 	wasBackpressured := wh.animBackpressured
 	wh.animBackpressured = false
 	if !wasBackpressured || !wh.isOpen() || !wh.platVisible || wh.isOccluded() || !wh.win.pipeline.needsAnimationFrame() {
-		return wakes
+		return
 	}
-	if inSyncWait {
+	if stageWake {
 		wh.appHost.pendingEffects = append(wh.appHost.pendingEffects, renderEffect{
 			kind:        effectWindowWake,
 			wh:          wh,
 			surfaceGen:  wh.surfaceGen,
 			deviceEpoch: wh.appHost.currentDeviceEpoch(),
 		})
-		return wakes
-	}
-	if wakes != nil {
-		return append(wakes, wh)
+		return
 	}
 	wh.onNeedsFrame()
-	return wakes
 }
 
 func (wh *realWindowHost) applyPresentedVisualState(
 	kind receiptKind,
 	submitGen uint64,
 	acquireStalled bool,
-	inSyncWait bool,
-	wakes []*realWindowHost,
-) []*realWindowHost {
+	stageWake bool,
+) {
 	if wh == nil || wh.appHost == nil {
-		return wakes
+		return
 	}
 	switch kind {
 	case receiptSurfaceReady:
@@ -1219,7 +1218,7 @@ func (wh *realWindowHost) applyPresentedVisualState(
 			wh.surfaceState = realSurfaceReady
 		}
 	case receiptSlotFreed:
-		return wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
+		wh.clearAnimBackpressureAndWake(stageWake)
 	case receiptFramePresented:
 		if submitGen > wh.visualGen {
 			wh.visualGen = submitGen
@@ -1228,10 +1227,9 @@ func (wh *realWindowHost) applyPresentedVisualState(
 		if acquireStalled && wh.win != nil {
 			slog.Debug("core: render acquire stalled", "window_id", wh.win.id)
 		}
-		return wh.clearAnimBackpressureAndWake(inSyncWait, wakes)
+		wh.clearAnimBackpressureAndWake(stageWake)
 	case receiptSurfaceCreateFailed, receiptWindowClosed, receiptScreenshotDone:
 	}
-	return wakes
 }
 
 func (wh *realWindowHost) handleRenderError(err error, fromConfigure bool) {

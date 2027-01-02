@@ -591,7 +591,7 @@ func (exec *threadedRenderExecutor) beginExecWait(h *realAppHost) {
 	}
 }
 
-func (exec *threadedRenderExecutor) endExecWait(h *realAppHost) {
+func (exec *threadedRenderExecutor) endExecWait(h *realAppHost, completed bool) {
 	exec.uiWaitDepth--
 	if exec.uiWaitDepth > 0 {
 		exec.signalWake()
@@ -610,12 +610,12 @@ func (exec *threadedRenderExecutor) endExecWait(h *realAppHost) {
 		exec.closeSignalOnce()
 	}
 	if h != nil {
-		h.endSyncWait()
+		h.endSyncWaitWithStatus(completed)
 	}
 }
 
 func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindowHost, targetGen uint64) {
-	if exec == nil || h == nil || wh == nil || exec.wakeSig == nil || exec.isAbandonedOrTimedOut() {
+	if exec == nil || h == nil || wh == nil || exec.wakeSig == nil || exec.isAbandonedOrTimedOut() || exec.isShutdownStopped() {
 		return
 	}
 	budget := wh.displayInterval
@@ -624,23 +624,24 @@ func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindo
 	}
 	deadline := time.Now().Add(budget)
 	exec.beginExecWait(h)
-	defer exec.endExecWait(h)
+	completed := false
+	defer func() {
+		exec.endExecWait(h, completed)
+	}()
 
-	for {
-		if exec.isAbandonedOrTimedOut() {
-			return
-		}
+	for !exec.isAbandonedOrTimedOut() && !exec.isShutdownStopped() {
 		exec.wakeSig.Reset()
 		exec.drainReceipts(h, true)
 		if exec.isAbandonedOrTimedOut() || wh.lastAckedGen >= targetGen || wh.shouldAbortFrame() || h.fatalBarrier || exec.isShutdownStopped() {
-			return
+			break
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return
+			break
 		}
 		exec.wakeSig.WaitOnUIThread(rem)
 	}
+	completed = true
 }
 
 func takePendingSubmissionLocked(slot *renderWindowSlot) (renderSubmission, bool) {
@@ -775,19 +776,30 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	if !needWait {
 		return true
 	}
+	if exec.isAbandonedOrTimedOut() {
+		return false
+	}
+	if exec.isShutdownStopped() {
+		return true
+	}
 
 	deadline := time.Now().Add(timeout)
 	exec.beginExecWait(h)
-	defer exec.endExecWait(h)
+	completed := false
+	defer func() {
+		exec.endExecWait(h, completed)
+	}()
 
-	for {
-		if exec.isAbandonedOrTimedOut() {
-			return false
+	stopped := false
+	for !exec.isAbandonedOrTimedOut() {
+		if exec.isShutdownStopped() {
+			stopped = true
+			break
 		}
 		exec.wakeSig.Reset()
 		exec.drainReceipts(h, true)
 		if exec.destroyAbandoned {
-			return false
+			break
 		}
 		exec.mu.Lock()
 		timedOut := exec.waitTimedOut
@@ -795,18 +807,21 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		done := cur == nil || cur.state == slotStateClosed || exec.runState == rtStopped
 		exec.mu.Unlock()
 		if timedOut {
-			return false
+			break
 		}
 		if done {
-			return true
+			stopped = true
+			break
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
 			h.orphanThreadedExecutor(exec, "window surface close timed out")
-			return false
+			break
 		}
 		exec.wakeSig.WaitOnUIThread(rem)
 	}
+	completed = true
+	return stopped
 }
 
 func (exec *threadedRenderExecutor) resetDevice(_ *realAppHost, epoch uint64) {
@@ -986,7 +1001,7 @@ func (exec *threadedRenderExecutor) drainReceipts(h *realAppHost, inSyncWait boo
 			clear(batch)
 			exec.drainBuf = batch[:0]
 		}()
-		_ = h.drainReceiptBatchPhaseA(batch, exec, false, inSyncWait)
+		_ = h.drainReceiptBatchPhaseA(batch, exec, false)
 	}
 	if !inSyncWait {
 		h.drainPendingEffects()
@@ -1008,7 +1023,7 @@ func (exec *threadedRenderExecutor) drainTerminalPhaseA(h *realAppHost) any {
 		return nil
 	}
 	defer clear(batch)
-	return h.drainReceiptBatchPhaseA(batch, exec, true, true)
+	return h.drainReceiptBatchPhaseA(batch, exec, true)
 }
 
 func (exec *threadedRenderExecutor) finalizeStopped(h *realAppHost, cancelReason string) any {
@@ -1056,12 +1071,13 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	exec.mu.Unlock()
 
 	exec.beginExecWait(h)
-	defer exec.endExecWait(h)
+	completed := false
+	defer func() {
+		exec.endExecWait(h, completed)
+	}()
 	deadline := time.Now().Add(timeout)
-	for {
-		if exec.isAbandonedOrTimedOut() {
-			return false
-		}
+	stoppedOK := false
+	for !exec.isAbandonedOrTimedOut() {
 		if exec.wakeSig != nil {
 			exec.wakeSig.Reset()
 		}
@@ -1070,22 +1086,25 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 		stopped := exec.runState == rtStopped
 		exec.mu.Unlock()
 		if timedOut || exec.destroyAbandoned {
-			return false
+			break
 		}
 		if stopped {
 			if done != nil {
 				<-done
 			}
-			return true
+			stoppedOK = true
+			break
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			return false
+			break
 		}
 		if exec.wakeSig != nil {
 			exec.wakeSig.WaitOnUIThread(rem)
 		}
 	}
+	completed = true
+	return stoppedOK
 }
 
 // ---------------------------------------------------------------------------

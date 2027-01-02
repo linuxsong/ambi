@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -39,25 +40,36 @@ func (c *barrierProbeComp) OnUnmount() {
 	}
 }
 
-// Covers steady-state 0 allocs/op invariant with mounted Effect, sameDepSet, unchanged
-// propsSlot/WithEnvironment/WithTheme/Selector/ReadTracker/Animated, and live Overlay & VirtualScroll.
+// Covers steady-state 0 allocs/op invariant across:
+//  1. Idle clean frame;
+//  2. Real dirty paint-style frame genuinely traversing executeFramePipeline, frameReactiveTx,
+//     Phase 2/4, commitFramePublish, commitFrameReactiveTx, and drainCommitLifecycle alongside
+//     mounted Effect, reactive primitives, live Overlay, and live VirtualScroll;
+//  3. Active frameReactiveTx clean commit with sameDepSet reconcile/virtual-row nodeSubLog,
+//     all reactive primitive clean reads, 3-layer commit barrier check, and commitEffectDrain reuse.
 func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
 	if unsafe.Sizeof(threadGuard{}) != 0 {
 		t.Skip("steady-state 0-alloc guard runs under !ambi_dev && !race builds")
 	}
 	envKey := NewEnvironmentKey("steady")
+	bgColorA := RGB(0x202020)
+	bgColorB := RGB(0x304050)
+	bgState := NewState(bgColorA)
 	tick := NewState(0)
 	selSrc := NewState(1)
 	sel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+	comp := NewComputed(func(rc ReadContext) int { return selSrc.Get(rc) * 2 })
 	tracker := NewReadTracker()
 	anim := &Animated[float32]{}
 	var effRuns int
 	ovOpen := NewState(true)
+	var propsRef ReadSource[int]
 
 	root := WithTheme(LightTheme(),
 		WithEnvironment(envKey, "steady-v",
 			Column(
 				MountWith(42, func(ic *InitContext, props ReadSource[int]) *barrierProbeComp {
+					propsRef = props
 					Effect(ic, func(cx *Cx) func() {
 						_ = props.Get(cx)
 						_ = ReadEnvironment(cx, envKey)
@@ -69,11 +81,15 @@ func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
 						build: func(cx *Cx) Element {
 							_ = props.Get(cx)
 							_ = ReadEnvironment(cx, envKey)
+							_ = cx.Theme()
 							_ = sel.Is(cx, 1)
+							_ = comp.Get(cx)
 							_ = tracker.Version(cx)
-							anim.AnimateTo(cx, 1, Timing{})
+							anim.AnimateTo(cx, 1, Timing{duration: -1})
 							_ = tick.Get(cx)
-							return Div().Style(NewStyle().Width(60).Height(20).Build())
+							return Div().
+								Style(NewStyle().Width(60).Height(20).Build()).
+								Paint(PaintBindings{Background: bgState})
 						},
 					}
 				}),
@@ -93,7 +109,7 @@ func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
 					BuildItem: func(_ *VirtualScrollContext, i int) Element {
 						return Div().ID("steady-vs-" + strconv.Itoa(i)).Style(NewStyle().Width(80).Height(20).Build())
 					},
-				}).Style(vsBoxStyle(100, 60)),
+				}).ID("steady-vs").Style(vsBoxStyle(100, 60)),
 			),
 		),
 	)
@@ -110,21 +126,151 @@ func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
 	tracker.Replace(newCx(hc.app), func(rc ReadContext) { _ = selSrc.Get(rc) })
 	hc.Settle()
 
-	// Warm steady frames so scene double-buffers and scratch slices are primed.
-	for range 3 {
+	// Warm both dirty paint frames and idle frames so scene double-buffers, reactiveTx logs,
+	// dynamicStyleCold, and scratch slices are primed.
+	for i := range 4 {
+		if i%2 == 0 {
+			bgState.Set(bgColorB)
+		} else {
+			bgState.Set(bgColorA)
+		}
 		hc.Frame()
 	}
+	hc.Frame()
 
 	runsBefore := effRuns
-	allocs := testing.AllocsPerRun(20, func() {
+	idleAllocs := testing.AllocsPerRun(20, func() {
 		hc.Frame()
 	})
 	if effRuns != runsBefore {
-		t.Fatalf("steady frame unexpectedly re-ran Effect: %d -> %d", runsBefore, effRuns)
+		t.Fatalf("idle steady frame unexpectedly re-ran Effect: %d -> %d", runsBefore, effRuns)
 	}
-	if allocs != 0 {
-		t.Fatalf("steady frame with Effect/reactive primitives/Overlay/VirtualScroll allocs/op = %v, want 0", allocs)
+	if idleAllocs != 0 {
+		t.Fatalf("idle steady frame allocs/op = %v, want 0", idleAllocs)
 	}
+
+	// Stage 2: Dirty steady frame genuinely traversing executeFramePipeline, beginFrameReactiveTx,
+	// Phase 2 PaintBindings (sameDepSet), Phase 4 Paint, commitFramePublish, commitFrameReactiveTx,
+	// and drainCommitLifecycle while live Overlay & VirtualScroll are mounted.
+	const dirtyRuns = 20
+	toggle := false
+	paintsBefore := hc.win.pipeline.counters.Paints
+	dirtyFrameAllocs := testing.AllocsPerRun(dirtyRuns, func() {
+		toggle = !toggle
+		if toggle {
+			bgState.Set(bgColorB)
+		} else {
+			bgState.Set(bgColorA)
+		}
+		hc.Frame()
+	})
+	if effRuns != runsBefore {
+		t.Fatalf("dirty paint steady frame unexpectedly re-ran Effect: %d -> %d", runsBefore, effRuns)
+	}
+	if hc.win.pipeline.counters.Paints-paintsBefore < dirtyRuns {
+		t.Fatalf("dirty steady frame short-circuited: paints=+%d, want >= %d",
+			hc.win.pipeline.counters.Paints-paintsBefore, dirtyRuns)
+	}
+	if dirtyFrameAllocs != 0 {
+		t.Fatalf("dirty steady frame through executeFramePipeline/reactiveTx allocs/op = %v, want 0", dirtyFrameAllocs)
+	}
+
+	// Stage 3: Active frameReactiveTx + sameDepSet reconcile/virtual-row nodeSubLog +
+	// clean reads across all reactive primitives + 3-layer commit barrier + commitEffectDrain reuse.
+	tree := hc.win.pipeline.tree
+	var compNode *RenderNode
+	var findComp func(n *RenderNode)
+	findComp = func(n *RenderNode) {
+		if n == nil || compNode != nil {
+			return
+		}
+		if n.kind == kindComponent && n.cold != nil && n.cold.buildSub != nil {
+			compNode = n
+			return
+		}
+		for _, ch := range n.children {
+			findComp(ch)
+		}
+	}
+	findComp(tree.rootNode())
+	if compNode == nil {
+		t.Fatal("steady component node not found")
+	}
+	vsID, err := tree.lookupByID("steady-vs")
+	if err != nil {
+		t.Fatalf("steady-vs not found: %v", err)
+	}
+	vsNode := tree.arena.resolve(vsID)
+	compSub := compNode.cold.buildSub
+	rowSub := vsNode.virtualCold().mountedRows[0].rowSub
+	nodeCx := tree.buildNodeCx(compNode, tree.baseCx())
+	nodeCx.now = hc.win.currentNow()
+	if nodeCx.theme == nil {
+		nodeCx.theme = hc.app.Theme()
+	}
+	readCx := *nodeCx
+
+	// Stage 3a: Clean read-only sameDepSet commit must NOT record entries in nodeSubLog
+	// (preserving Plan A recovery invariants) and must stay strictly 0 allocs/op.
+	runCleanTxStep := func() int {
+		tree.beginFrameReactiveTx()
+		readCx.readTarget = compSub.beginRecord()
+		_ = propsRef.Get(&readCx)
+		_ = ReadEnvironment(&readCx, envKey)
+		_ = readCx.Theme()
+		_ = sel.Is(&readCx, 1)
+		_ = comp.Get(&readCx)
+		_ = tracker.Version(&readCx)
+		anim.AnimateTo(&readCx, 1, Timing{duration: -1})
+		_ = tick.Get(&readCx)
+		compSub.commitRecord()
+
+		rowSub.beginRecord()
+		rowSub.commitRecord()
+
+		logged := len(tree.reactiveTx.nodeSubLog.entries)
+		_ = tree.hasPendingCommitBarrier()
+		tree.commitFrameReactiveTx()
+		return logged
+	}
+	// Stage 3b: Declarative write caller tracking (pushBuildSub + recordDeclarativeWriteCaller)
+	// must also stay strictly 0 allocs/op on steady commits.
+	runWriteCallerTxStep := func() int {
+		tree.beginFrameReactiveTx()
+		tx1, prev1 := tree.pushBuildSub(compSub)
+		tx1.recordDeclarativeWriteCaller()
+		popBuildSub(tx1, prev1)
+		tx2, prev2 := tree.pushBuildSub(rowSub)
+		tx2.recordDeclarativeWriteCaller()
+		popBuildSub(tx2, prev2)
+		logged := len(tree.reactiveTx.nodeSubLog.entries)
+		tree.commitFrameReactiveTx()
+		return logged
+	}
+	hc.app.withBuildPhase(tree, func() {
+		if got := runCleanTxStep(); got != 0 {
+			t.Fatalf("clean read-only sameDepSet polluted nodeSubLog with %d entries, want 0", got)
+		}
+		cleanTxAllocs := testing.AllocsPerRun(50, func() {
+			if runCleanTxStep() != 0 {
+				panic("unexpected nodeSubLog entry on clean read-only step")
+			}
+		})
+		if cleanTxAllocs != 0 {
+			t.Fatalf("clean reactiveTx + sameDepSet + barrier check allocs/op = %v, want 0", cleanTxAllocs)
+		}
+		if got := runWriteCallerTxStep(); got != 2 {
+			t.Fatalf("declarative write caller tracking recorded %d entries, want 2", got)
+		}
+		callerTxAllocs := testing.AllocsPerRun(50, func() {
+			if runWriteCallerTxStep() != 2 {
+				panic("unexpected declarative write caller entry count")
+			}
+		})
+		if callerTxAllocs != 0 {
+			t.Fatalf("declarative write caller reactiveTx allocs/op = %v, want 0", callerTxAllocs)
+		}
+	})
 }
 
 // Covers PONR gate: pre-PONR panic rolls back all reactive state, while post-PONR panic
@@ -967,6 +1113,86 @@ func TestVirtualScrollDirtyInvariantRoundsExceededAndFIFOFailure(t *testing.T) {
 		}
 		hc.Settle()
 	})
+
+	t.Run("resolve_post_layout_child_needs_run_panic_preserves_vs_dirty_invariants", func(t *testing.T) {
+		t.Parallel()
+		boomSrc := NewState(0)
+		shouldPanic := false
+		boomComp := NewComputed(func(rc ReadContext) int {
+			v := boomSrc.Get(rc)
+			if shouldPanic {
+				panic("inner-vs-needs-run-boom")
+			}
+			return v
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               160,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 120,
+				BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+					return VirtualScroll(VirtualScrollSpec{
+						Axis:       ScrollAxisVertical,
+						ItemCount:  1,
+						ItemExtent: 20,
+						BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+							return Text(strconv.Itoa(boomComp.Get(vc)))
+						},
+					}).ID("panic-inner-vs").Style(vsBoxStyle(120, 60))
+				},
+			}).ID("panic-outer-vs").Style(vsBoxStyle(200, 140)),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		outerID, _ := tree.lookupByID("panic-outer-vs")
+		innerID, _ := tree.lookupByID("panic-inner-vs")
+		outerNode := tree.arena.resolve(outerID)
+		innerNode := tree.arena.resolve(innerID)
+
+		// Dirty boomComp without running a frame so inner rowSub is in computedCheck and
+		// calling rowSub.needsRun evaluates boomComp and panics inside child traversal.
+		shouldPanic = true
+		boomSrc.Set(1)
+
+		// Leave outerNode with only subDirtyPostLayout + vsDirtyBuild (no dirtyPostLayout,
+		// no vsDirtyStyleLayout) so premature clearing of vsDirtyBuild before child traversal
+		// would leave subDirtyPostLayout != 0 with vsDirty == 0 on panic.
+		outerNode.dirty &^= dirtyPostLayout
+		outerNode.dirty |= subDirtyPostLayout
+		outerNode.virtualCold().vsDirty = vsDirtyBuild
+		innerNode.dirty &^= dirtyPostLayout
+		innerNode.dirty |= subDirtyPostLayout
+		innerNode.virtualCold().vsDirty = vsDirtyBuild
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			_ = resolvePostLayoutLogicalWork(tree, outerNode)
+		}()
+		if caught != "inner-vs-needs-run-boom" {
+			t.Fatalf("caught = %v, want inner-vs-needs-run-boom", caught)
+		}
+		if outerNode.virtualCold().vsDirty&vsDirtyBuild == 0 {
+			t.Fatalf("outer vsDirtyBuild was prematurely cleared before child panic: vsDirty=%#x",
+				outerNode.virtualCold().vsDirty)
+		}
+		if err := verifyVirtualScrollDirtyInvariants("outer-after-panic", outerNode, outerNode.virtualCold()); err != nil {
+			t.Fatalf("outer VS invariant violated after child needsRun panic: %v", err)
+		}
+		if err := verifyVirtualScrollDirtyInvariants("inner-after-panic", innerNode, innerNode.virtualCold()); err != nil {
+			t.Fatalf("inner VS invariant violated after child needsRun panic: %v", err)
+		}
+
+		shouldPanic = false
+		hc.Settle()
+	})
 }
 
 // Covers end-to-end Zero-Tear controlled ColorPicker-style component updating State + Theme +
@@ -1436,6 +1662,70 @@ func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
 			t.Fatalf("ReadTracker leaked after present-stage rollback: owner=%v deps=%d", rt.ownerApp, len(rt.deps))
 		}
 	})
+
+	t.Run("cold_animated_invalid_target_early_return_rolls_back_owner_app", func(t *testing.T) {
+		t.Parallel()
+		trigger := NewState(false)
+		animToNaN := &Animated[float32]{}
+		animKeyframesInf := &Animated[float32]{}
+		animLoopNaN := &Animated[float32]{}
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  140,
+			Height: 80,
+			Root: Func(func(cx *Cx) Element {
+				if trigger.Get(cx) {
+					animToNaN.AnimateTo(cx, float32(math.NaN()), Timing{})
+					animKeyframesInf.Keyframes(cx, Timing{}, 1, float32(math.Inf(1)))
+					animLoopNaN.Loop(cx, Timing{}, 0, float32(math.NaN()))
+				}
+				return Div()
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		pipe := hc.win.pipeline
+		trigger.Set(true)
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("animated-invalid-target-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "animated-invalid-target-boom" {
+			t.Fatalf("caught = %v, want animated-invalid-target-boom", caught)
+		}
+		if animToNaN.src.ownerApp != nil {
+			t.Fatalf("AnimateTo(NaN) leaked ownerApp on pre-PONR rollback: %v", animToNaN.src.ownerApp)
+		}
+		if animKeyframesInf.src.ownerApp != nil {
+			t.Fatalf("Keyframes(Inf) leaked ownerApp on pre-PONR rollback: %v", animKeyframesInf.src.ownerApp)
+		}
+		if animLoopNaN.src.ownerApp != nil {
+			t.Fatalf("Loop(NaN) leaked ownerApp on pre-PONR rollback: %v", animLoopNaN.src.ownerApp)
+		}
+
+		// Verify rolled-back cold Animated instances can cleanly bind to another App.
+		otherApp := NewApp()
+		defer otherApp.closeApp()
+		otherCx := newCx(otherApp)
+		otherApp.withPhase(phaseBuild, func() {
+			animToNaN.AnimateTo(otherCx, 5, Timing{})
+			animKeyframesInf.Keyframes(otherCx, Timing{}, 1, 2)
+			animLoopNaN.Loop(otherCx, Timing{}, 1, 2)
+		})
+		if animToNaN.src.ownerApp != otherApp || animKeyframesInf.src.ownerApp != otherApp || animLoopNaN.src.ownerApp != otherApp {
+			t.Fatal("rolled-back cold Animated instances failed to bind to another App")
+		}
+		trigger.Set(false)
+		hc.Settle()
+	})
 }
 
 // Covers nodeSubLog dependency set and Selector bucket topology rollback:
@@ -1695,6 +1985,456 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		}
 		trigger.Set(false)
 		hc.Settle()
+	})
+
+	t.Run("zero_dep_virtual_scroll_row_props_env_theme_rollback_recovers_on_next_frame", func(t *testing.T) {
+		t.Parallel()
+		envKey := NewEnvironmentKey("vs-zero-dep-env")
+		gen := 1
+		buildItemCalls := 0
+		var observedProp int
+		var observedEnv string
+		var observedDark bool
+		var childPropsSlot *propsSlot[int]
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: VirtualScroll(VirtualScrollSpec{
+				Axis:       ScrollAxisVertical,
+				ItemCount:  1,
+				ItemExtent: 40,
+				BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+					// Zero reactive dependencies: reads only external Go state.
+					buildItemCalls++
+					th := LightTheme()
+					envVal := "v1"
+					if gen == 2 {
+						th = DarkTheme()
+						envVal = "v2"
+					}
+					return WithTheme(th,
+						WithEnvironment(envKey, envVal,
+							MountWith(gen, func(_ *InitContext, props ReadSource[int]) *barrierProbeComp {
+								if ps, ok := props.(*propsSlot[int]); ok {
+									childPropsSlot = ps
+								}
+								return &barrierProbeComp{
+									build: func(cx *Cx) Element {
+										p := props.Get(cx)
+										e := ReadEnvironment(cx, envKey)
+										dark := *cx.Theme() == *DarkTheme()
+										if !cx.app.isVerifyReadOnly() {
+											observedProp = p
+											observedEnv = e
+											observedDark = dark
+										}
+										return Text(strconv.Itoa(p) + ":" + e)
+									},
+								}
+							}),
+						),
+					)
+				},
+			}).ID("zero-dep-vs").Style(vsBoxStyle(200, 80)),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		vsID, err := tree.lookupByID("zero-dep-vs")
+		if err != nil {
+			t.Fatalf("zero-dep-vs node not found: %v", err)
+		}
+		vsNode := tree.arena.resolve(vsID)
+		vc := vsNode.virtualCold()
+		if len(vc.mountedRows) != 1 || vc.mountedRows[0].rowSub == nil {
+			t.Fatalf("expected 1 mounted row with rowSub, got %+v", vc.mountedRows)
+		}
+		if len(vc.mountedRows[0].rowSub.deps) != 0 {
+			t.Fatalf("expected 0-dep virtual scroll row, got %d deps", len(vc.mountedRows[0].rowSub.deps))
+		}
+		if observedProp != 1 || observedEnv != "v1" || observedDark {
+			t.Fatalf("initial row observation = (%d, %q, dark=%v), want (1, v1, false)",
+				observedProp, observedEnv, observedDark)
+		}
+
+		// Mutate external gen=2 and dirty the VS container so commitVirtualScrollStep1 rebuilds
+		// the 0-dep row (hitting sameDepSet==true) and updates propsSlot/WithEnvironment/WithTheme,
+		// then panic pre-PONR after commitVirtualScrollStep1 has already cleared specDirty.
+		gen = 2
+		vc.specDirty = true
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
+
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("vs-zero-dep-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "vs-zero-dep-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want vs-zero-dep-pre-ponr-boom", caught)
+		}
+		if childPropsSlot == nil || childPropsSlot.Peek() != 1 {
+			t.Fatalf("propsSlot was not rolled back to 1: %v", childPropsSlot)
+		}
+		if vc.mountedRows[0].rowSub.state != computedDirty {
+			t.Fatalf("0-dep rowSub was not marked computedDirty on rollback: state=%v", vc.mountedRows[0].rowSub.state)
+		}
+		if vc.vsDirty&vsDirtyBuild == 0 || vsNode.dirty&dirtyPostLayout == 0 {
+			t.Fatalf("VS container not dirty for recovery rebuild: vsDirty=%#x dirty=%#x", vc.vsDirty, vsNode.dirty)
+		}
+
+		// Recovery frame without touching specDirty or DataVersion: BuildItem must re-run
+		// and refresh propsSlot, WithEnvironment, and WithTheme cleanly.
+		callsBeforeRecovery := buildItemCalls
+		hc.Settle()
+		if buildItemCalls <= callsBeforeRecovery {
+			t.Fatalf("recovery frame did not re-run 0-dep BuildItem: calls %d -> %d", callsBeforeRecovery, buildItemCalls)
+		}
+		if observedProp != 2 || observedEnv != "v2" || !observedDark {
+			t.Fatalf("recovery row observation = (%d, %q, dark=%v), want (2, v2, true)",
+				observedProp, observedEnv, observedDark)
+		}
+
+		// Also verify markVirtualScrollRowOwnerDirty fallback when rowNodeID is not in mountedRows.
+		vc.specDirty = false
+		vsNode.dirty &^= dirtyPostLayout | subDirtyPostLayout
+		vc.vsDirty = 0
+		tree.markVirtualScrollRowOwnerDirty(vsNode, NodeID(999999))
+		if !vc.specDirty || vc.vsDirty&vsDirtyBuild == 0 || vsNode.dirty&dirtyPostLayout == 0 {
+			t.Fatalf("markVirtualScrollRowOwnerDirty fallback failed: specDirty=%v vsDirty=%#x dirty=%#x",
+				vc.specDirty, vc.vsDirty, vsNode.dirty)
+		}
+		hc.Settle()
+	})
+
+	t.Run("same_dep_caller_declarative_animated_and_tracker_rollback_recovers_on_next_frame", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		depA := NewState(1)
+		depB := NewState(2)
+		anim := &Animated[float32]{}
+		rt := NewReadTracker()
+
+		callerBuilds := 0
+		var observedAnim float32
+		var observedTrackerVer uint64
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                180,
+			Height:               100,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				// Caller reads only phase (sameDepSet==true across phase 0->1) and declaratively
+				// writes anim and rt without ever reading anim or rt itself.
+				Func(func(cx *Cx) Element {
+					p := phase.Get(cx)
+					if !cx.app.isVerifyReadOnly() {
+						callerBuilds++
+					}
+					if p == 0 {
+						anim.AnimateTo(cx, 10, Timing{duration: -1})
+						rt.Replace(cx, func(rc ReadContext) { _ = depA.Get(rc) })
+					} else {
+						anim.AnimateTo(cx, 90, Timing{duration: -1})
+						rt.Replace(cx, func(rc ReadContext) { _ = depB.Get(rc) })
+					}
+					return Div()
+				}),
+				// Separate Observer reads anim and rt.
+				Func(func(cx *Cx) Element {
+					v := anim.Value(cx)
+					ver := rt.Version(cx)
+					if !cx.app.isVerifyReadOnly() {
+						observedAnim = v
+						observedTrackerVer = ver
+					}
+					return Text(strconv.Itoa(int(v)) + ":" + strconv.FormatUint(ver, 10))
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		if observedAnim != 10 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("initial state mismatch: anim=%v depASubs=%d depBSubs=%d",
+				observedAnim, depA.src.subs.len(), depB.src.subs.len())
+		}
+		verBefore := observedTrackerVer
+		callerNode := hc.win.pipeline.tree.rootNode().children[0]
+
+		// Trigger phase=1 so Caller runs with identical dep set [phase], mutates anim and rt,
+		// and then hits pre-PONR panic.
+		phase.Set(1)
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("same-dep-caller-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "same-dep-caller-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want same-dep-caller-pre-ponr-boom", caught)
+		}
+		if anim.targetRaw != 10 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("rollback failed to restore anim/rt: target=%v depASubs=%d depBSubs=%d",
+				anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		if callerNode.cold == nil || callerNode.cold.buildSub == nil || callerNode.cold.buildSub.state != computedDirty {
+			t.Fatal("sameDepSet caller buildSub was not marked computedDirty on rollback")
+		}
+
+		// Recovery frame without touching phase: Caller must re-run and drive anim=90 & rt->depB.
+		buildsBefore := callerBuilds
+		hc.Settle()
+		if callerBuilds <= buildsBefore {
+			t.Fatalf("recovery frame did not re-run sameDepSet caller: builds %d -> %d", buildsBefore, callerBuilds)
+		}
+		if observedAnim != 90 || anim.targetRaw != 90 || depA.src.subs.len() != 0 || depB.src.subs.len() != 1 {
+			t.Fatalf("recovery failed to restore target state: observed=%v target=%v depA=%d depB=%d",
+				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		// Mutating depB must now advance rt.Version and notify Observer, confirming rt re-tracked depB.
+		depB.Set(20)
+		hc.Settle()
+		if observedTrackerVer <= verBefore {
+			t.Fatalf("ReadTracker did not advance version on depB write after recovery: %d -> %d",
+				verBefore, observedTrackerVer)
+		}
+
+		// Also cover same-frame upgrade from recordNodeSubSameDeps -> recordNodeSub (depsChanged=true).
+		tree := hc.win.pipeline.tree
+		tree.beginFrameReactiveTx()
+		tx := tree.activeReactiveTx()
+		sub := callerNode.cold.buildSub
+		tx.recordNodeSubSameDeps(sub)
+		tx.recordNodeSub(sub)
+		idx, found := tx.nodeSubLog.find(sub)
+		if !found || !tx.nodeSubLog.entries[idx].depsChanged || len(tx.nodeSubLog.entries[idx].prevDeps) != len(sub.deps) {
+			t.Fatalf("sameDepSet -> depsChanged upgrade failed: found=%v entry=%+v", found, tx.nodeSubLog.entries[idx])
+		}
+		tree.commitFrameReactiveTx()
+	})
+
+	t.Run("zero_dep_virtual_scroll_row_declarative_animated_and_tracker_rollback_recovers", func(t *testing.T) {
+		t.Parallel()
+		depA := NewState(1)
+		depB := NewState(2)
+		anim := &Animated[float32]{}
+		rt := NewReadTracker()
+		gen := 1
+		buildItemCalls := 0
+		var observedAnim float32
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 30,
+					BuildItem: func(vc *VirtualScrollContext, _ int) Element {
+						// Zero reactive dependencies: declaratively writes anim & rt without reading them.
+						buildItemCalls++
+						if gen == 1 {
+							anim.AnimateTo(vc.cx, 10, Timing{duration: -1})
+							rt.Replace(vc, func(rc ReadContext) { _ = depA.Get(rc) })
+						} else {
+							anim.AnimateTo(vc.cx, 80, Timing{duration: -1})
+							rt.Replace(vc, func(rc ReadContext) { _ = depB.Get(rc) })
+						}
+						return Div().Style(NewStyle().Width(80).Height(30).Build())
+					},
+				}).ID("vs-decl-write").Style(vsBoxStyle(180, 60)),
+				Func(func(cx *Cx) Element {
+					v := anim.Value(cx)
+					_ = rt.Version(cx)
+					if !cx.app.isVerifyReadOnly() {
+						observedAnim = v
+					}
+					return Text(strconv.Itoa(int(v)))
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		vsID, err := tree.lookupByID("vs-decl-write")
+		if err != nil {
+			t.Fatalf("vs-decl-write not found: %v", err)
+		}
+		vsNode := tree.arena.resolve(vsID)
+		vc := vsNode.virtualCold()
+		if observedAnim != 10 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("initial VS declarative write state mismatch: anim=%v depA=%d depB=%d",
+				observedAnim, depA.src.subs.len(), depB.src.subs.len())
+		}
+
+		// Rebuild the 0-dep row with gen=2, then panic pre-PONR after commitVirtualScrollStep1.
+		gen = 2
+		vc.specDirty = true
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("vs-decl-write-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "vs-decl-write-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want vs-decl-write-pre-ponr-boom", caught)
+		}
+		if anim.targetRaw != 10 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("VS declarative write rollback failed: target=%v depA=%d depB=%d",
+				anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		if vc.mountedRows[0].rowSub.state != computedDirty {
+			t.Fatalf("VS rowSub was not marked computedDirty on rollback: state=%v", vc.mountedRows[0].rowSub.state)
+		}
+
+		callsBefore := buildItemCalls
+		hc.Settle()
+		if buildItemCalls <= callsBefore {
+			t.Fatalf("recovery frame did not re-run 0-dep VS BuildItem: calls %d -> %d", callsBefore, buildItemCalls)
+		}
+		if observedAnim != 80 || anim.targetRaw != 80 || depA.src.subs.len() != 0 || depB.src.subs.len() != 1 {
+			t.Fatalf("recovery frame failed to restore VS declarative targets: anim=%v target=%v depA=%d depB=%d",
+				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+	})
+
+	t.Run("each_row_declarative_write_recovers_root_and_tracker_pull_never_dirties_clean_caller", func(t *testing.T) {
+		t.Parallel()
+		list := NewList(1)
+		depA := NewState(1)
+		depB := NewState(2)
+		anim := &Animated[float32]{}
+		rt := NewReadTracker()
+		pullSrc := NewState(10)
+		pullRT := NewReadTracker()
+
+		eachRowBuilds := 0
+		cleanReaderBuilds := 0
+		var observedAnim float32
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                180,
+			Height:               100,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				EachList(list, func(v int) string { return "item" }, func(cx *Cx, _ int, v int) Element {
+					if !cx.app.isVerifyReadOnly() {
+						eachRowBuilds++
+					}
+					if v == 1 {
+						anim.AnimateTo(cx, 15, Timing{duration: -1})
+						rt.Replace(cx, func(rc ReadContext) { _ = depA.Get(rc) })
+					} else {
+						anim.AnimateTo(cx, 75, Timing{duration: -1})
+						rt.Replace(cx, func(rc ReadContext) { _ = depB.Get(rc) })
+					}
+					return Div()
+				}),
+				Func(func(cx *Cx) Element {
+					v := anim.Value(cx)
+					_ = rt.Version(cx)
+					if !cx.app.isVerifyReadOnly() {
+						observedAnim = v
+					}
+					return Text(strconv.Itoa(int(v)))
+				}),
+				// Pure reader calling pullRT.Version (which invokes recordTrackerPull, never recordTrackerWrite).
+				Func(func(cx *Cx) Element {
+					if !cx.app.isVerifyReadOnly() {
+						cleanReaderBuilds++
+					}
+					return Text(strconv.FormatUint(pullRT.Version(cx), 10))
+				}),
+			),
+		})
+		defer hc.Close()
+		pullRT.Replace(newCx(hc.app), func(rc ReadContext) { _ = pullSrc.Get(rc) })
+		hc.Settle()
+
+		// Confirm recordTrackerPull never enlists currentBuildSub in nodeSubLog.
+		tree := hc.win.pipeline.tree
+		cleanNode := tree.rootNode().children[2]
+		pullSrc.Set(11)
+		tree.beginFrameReactiveTx()
+		tx, prev := tree.pushBuildSub(cleanNode.cold.buildSub)
+		_ = pullRT.Version(newCx(hc.app))
+		popBuildSub(tx, prev)
+		if len(tree.reactiveTx.nodeSubLog.entries) != 0 {
+			t.Fatalf("recordTrackerPull unexpectedly enlisted buildSub in nodeSubLog: len=%d",
+				len(tree.reactiveTx.nodeSubLog.entries))
+		}
+		tree.commitFrameReactiveTx()
+		hc.Settle()
+
+		// Now mutate list -> 2 so root-scoped EachList row declaratively writes anim & rt, then panic pre-PONR.
+		list.Set(0, 2)
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("each-row-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "each-row-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want each-row-pre-ponr-boom", caught)
+		}
+		if anim.targetRaw != 15 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("EachList declarative write rollback failed: target=%v depA=%d depB=%d",
+				anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		if tree.rootSub.state != computedDirty {
+			t.Fatalf("rootSub owning EachList was not marked computedDirty on rollback: state=%v", tree.rootSub.state)
+		}
+
+		eachBefore := eachRowBuilds
+		cleanBefore := cleanReaderBuilds
+		hc.Settle()
+		if eachRowBuilds <= eachBefore {
+			t.Fatalf("recovery frame did not re-run EachList row: builds %d -> %d", eachBefore, eachRowBuilds)
+		}
+		if observedAnim != 75 || anim.targetRaw != 75 || depA.src.subs.len() != 0 || depB.src.subs.len() != 1 {
+			t.Fatalf("recovery frame failed to restore EachList declarative targets: anim=%v target=%v depA=%d depB=%d",
+				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		_ = cleanBefore
 	})
 }
 
@@ -1979,6 +2719,213 @@ func TestEffectCommitBarrierPeerDeferIndirectSelectorAndDepthLimit(t *testing.T)
 		app.withPhase(phaseDraining, func() { tree.drainTreeCommitEffects(tree.baseCx()) })
 		if parkedRuns != 1 {
 			t.Fatalf("parked tree effect failed to run after depth limit recovery: runs=%d", parkedRuns)
+		}
+	})
+
+	t.Run("commit_batch_selector_write_erects_real_ui_barrier_and_never_starves_background_peer", func(t *testing.T) {
+		t.Parallel()
+		trigger := NewState(0)
+		selState := NewState(0)
+		uiSel := NewSelector(func(rc ReadContext) int { return selState.Get(rc) })
+
+		bgTrigger := NewState(0)
+		bgState := NewState(0)
+		bgSel := NewSelector(func(rc ReadContext) int { return bgState.Get(rc) })
+
+		var trace []string
+		var bgPeerVals []bool
+		var detachedBgVals []bool
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  180,
+			Height: 100,
+			Root: Column(
+				// UI reads ONLY uiSel.Is (never selState directly), so selState.Set inside a commit
+				// Effect batch initially parks uiSel in pendingSel without yet dirtying the UI.
+				Func(func(cx *Cx) Element {
+					matched := uiSel.Is(cx, 1)
+					if !cx.app.isVerifyReadOnly() {
+						trace = append(trace, "ui:"+strconv.FormatBool(matched))
+					}
+					return Text(strconv.FormatBool(matched))
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					// E1: mutates selState inside the commit Effect batch.
+					Effect(ic, func(cx *Cx) func() {
+						if trigger.Get(cx) == 1 {
+							trace = append(trace, "E1-write")
+							selState.Set(1)
+						}
+						return nil
+					})
+					// E2: reads selState directly; must be blocked until UI publishes uiSel.Is(1)==true.
+					Effect(ic, func(cx *Cx) func() {
+						v := selState.Get(cx)
+						trace = append(trace, "E2:"+strconv.Itoa(v))
+						return nil
+					})
+					// E3: reads uiSel.Is(1); must also be blocked until next frame commit.
+					Effect(ic, func(cx *Cx) func() {
+						m := uiSel.Is(cx, 1)
+						trace = append(trace, "E3:"+strconv.FormatBool(m))
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					// Background E1: writes bgState whose Selector has zero UI subscribers.
+					Effect(ic, func(cx *Cx) func() {
+						if bgTrigger.Get(cx) == 1 {
+							bgState.Set(1)
+						}
+						return nil
+					})
+					// Background E2: reads bgSel; must NOT be starved because bgSel dirties no UI.
+					Effect(ic, func(cx *Cx) func() {
+						bgPeerVals = append(bgPeerVals, bgSel.Is(cx, 1))
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+			),
+		})
+		defer hc.Close()
+
+		// Pure detached App-level background Effect subscribing to bgSel.
+		bgSlot := &componentSlot{}
+		bgH := Effect(newCx(hc.app).withScope(bgSlot), func(cx *Cx) func() {
+			detachedBgVals = append(detachedBgVals, bgSel.Is(cx, 1))
+			return nil
+		})
+		bgSlot.commitMount(newCx(hc.app))
+		defer bgH.Dispose()
+
+		hc.Settle()
+		trace = nil
+		bgPeerVals = nil
+		detachedBgVals = nil
+
+		// Part 1: Selector with UI subscriber erects real Layer 1 barrier before E2/E3 decide.
+		tree := hc.win.pipeline.tree
+		uiMountEffs := tree.rootNode().children[1].cold.comp.effects
+		hc.app.Batch(func() {
+			trigger.Set(1)
+		})
+		for _, eff := range uiMountEffs {
+			eff.state = computedDirty
+			tree.parkCommitEffect(eff)
+		}
+		// Frame 1 commits trigger=1; E1 writes selState=1; flushPendingSelectorsOnly dirties UI;
+		// E2 and E3 MUST NOT run in Frame 1 (never observe unpublished selState=1 / uiSel=true).
+		hc.Frame()
+		if !slices.Equal(trace, []string{"E1-write"}) {
+			t.Fatalf("E2/E3 tore before Frame 2 published Selector UI: trace=%v", trace)
+		}
+		// Frame 2 commits ui:true first, then drains deferred E2 and E3 (both strictly after ui:true).
+		hc.Frame()
+		if len(trace) != 4 || trace[0] != "E1-write" || trace[1] != "ui:true" ||
+			!slices.Contains(trace[2:], "E2:1") || !slices.Contains(trace[2:], "E3:true") {
+			t.Fatalf("post-commit trace = %v, want [E1-write ui:true {E2:1, E3:true}]", trace)
+		}
+
+		// Part 2: Selector with zero UI subscribers must NOT stall sibling or detached background Effects.
+		bgMountEffs := tree.rootNode().children[2].cold.comp.effects
+		hc.app.Batch(func() {
+			bgTrigger.Set(1)
+		})
+		for _, eff := range bgMountEffs {
+			eff.state = computedDirty
+			tree.parkCommitEffect(eff)
+		}
+		hc.Frame()
+		hc.app.drainPost()
+		if !slices.Equal(bgPeerVals, []bool{true}) {
+			t.Fatalf("background sibling Effect was starved by UI-less pendingSel: got %v, want [true]", bgPeerVals)
+		}
+		if !slices.Equal(detachedBgVals, []bool{true}) {
+			t.Fatalf("detached background Effect did not observe bgSel=true: got %v, want [true]", detachedBgVals)
+		}
+	})
+
+	t.Run("commit_batch_selector_flush_panic_preserves_current_batch_item", func(t *testing.T) {
+		t.Parallel()
+		boomVal := NewState(0)
+		boomSel := NewSelector(func(rc ReadContext) int {
+			v := boomVal.Get(rc)
+			if v == 1 {
+				panic("selector-flush-boom")
+			}
+			return v
+		})
+		var order []string
+		armed := false
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  140,
+			Height: 80,
+			Root: Column(
+				Func(func(cx *Cx) Element {
+					_ = boomSel.Is(cx, 2)
+					return Div()
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						if armed && boomVal.Peek() == 0 {
+							order = append(order, "E1")
+							boomVal.Set(1)
+						}
+						return nil
+					})
+					Effect(ic, func(cx *Cx) func() {
+						if armed {
+							order = append(order, "E2")
+						}
+						return nil
+					})
+					Effect(ic, func(cx *Cx) func() {
+						if armed {
+							order = append(order, "E3")
+						}
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+		order = nil
+		armed = true
+
+		tree := hc.win.pipeline.tree
+		effs := tree.rootNode().children[1].cold.comp.effects
+		for _, eff := range effs {
+			eff.state = computedDirty
+			tree.parkCommitEffect(eff)
+		}
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.app.withPhase(phaseDraining, func() {
+				tree.drainTreeCommitEffects(tree.baseCx())
+			})
+		}()
+		if caught != "selector-flush-boom" {
+			t.Fatalf("caught = %v, want selector-flush-boom", caught)
+		}
+		if !slices.Equal(order, []string{"E1"}) {
+			t.Fatalf("unexpected execution before selector flush panic: order=%v", order)
+		}
+		// E2 (batch[i]) and E3 (batch[i+1]) must both be preserved in order on pendingCommitEffects.
+		if len(tree.pendingCommitEffects) != 2 || tree.pendingCommitEffects[0] != effs[1] || tree.pendingCommitEffects[1] != effs[2] {
+			t.Fatalf("pendingCommitEffects after selector flush panic = %v, want [E2, E3]", tree.pendingCommitEffects)
+		}
+
+		// Recover selector source and drain again: E2 and E3 must run in order.
+		boomVal.Set(0)
+		hc.Settle()
+		if !slices.Equal(order, []string{"E1", "E2", "E3"}) {
+			t.Fatalf("recovered batch order = %v, want [E1, E2, E3]", order)
 		}
 	})
 }

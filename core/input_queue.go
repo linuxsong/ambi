@@ -816,6 +816,14 @@ func ensureVirtualScrollSubDirtyFloor(n *RenderNode) {
 	}
 }
 
+func clearVirtualScrollBuildDirty(n *RenderNode) {
+	if n != nil && n.kind == kindVirtualScroll && n.dirty&dirtyPostLayout == 0 {
+		if vc := n.virtualCold(); vc != nil {
+			vc.vsDirty &^= vsDirtyBuild
+		}
+	}
+}
+
 func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n == nil || n.flags&flagDead != 0 || n.isOverlayHost() {
 		return false
@@ -823,15 +831,12 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 	if n.kind == kindErrorBoundary || n.dirty&dirtyPostLayout != 0 {
 		return true
 	}
+	clearedVSBuild := false
 	if n.kind == kindVirtualScroll {
 		if resolveVirtualScrollRowsLogicalWork(t, n) {
 			return true
 		}
-		if n.dirty&dirtyPostLayout == 0 {
-			if vc := n.virtualCold(); vc != nil {
-				vc.vsDirty &^= vsDirtyBuild
-			}
-		}
+		clearedVSBuild = true
 	}
 	anyChildStillDirty := false
 	for _, ch := range n.children {
@@ -842,6 +847,9 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 			continue
 		}
 		if resolvePostLayoutLogicalWork(t, ch) {
+			if clearedVSBuild {
+				clearVirtualScrollBuildDirty(n)
+			}
 			ensureVirtualScrollSubDirtyFloor(n)
 			return true
 		}
@@ -850,8 +858,14 @@ func resolvePostLayoutLogicalWork(t *treeStore, n *RenderNode) bool {
 		}
 	}
 	if anyChildStillDirty {
+		if clearedVSBuild {
+			clearVirtualScrollBuildDirty(n)
+		}
 		ensureVirtualScrollSubDirtyFloor(n)
 		return false
+	}
+	if clearedVSBuild {
+		clearVirtualScrollBuildDirty(n)
 	}
 	clearVirtualScrollPostLayoutBits(n, subDirtyPostLayout)
 	return false

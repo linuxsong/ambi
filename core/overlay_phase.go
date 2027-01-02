@@ -1530,7 +1530,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 		}()
 		bodyCx := t.buildNodeCx(ovNode, baseCx)
 		bodyCx.readTarget = rec
-		el := ov.spec.content(bodyCx)
+		el := t.invokeFuncBuild(sub, ov.spec.content, bodyCx)
 		parentMigrated := ov.pendingParentMigrated
 		ov.pendingParentMigrated = false
 		ovPrevText := ColorText

@@ -1202,6 +1202,23 @@ func (a *App) flushAfterBatch() {
 	completed = true
 }
 
+// flushPendingSelectorsOnly reconciles and notifies pending Selectors without
+// triggering drainEffects or scheduling post work. Used inside commit Effect
+// batches to materialize real Layer 1 UI barriers before deciding subsequent
+// Effects without stalling background Effects that have no UI subscribers.
+func (a *App) flushPendingSelectorsOnly() {
+	if a == nil || len(a.pendingSel) == 0 {
+		return
+	}
+	pass := newNotifyPass(a)
+	pass.selectors = a.pendingSel
+	a.pendingSel = nil
+	defer func() {
+		pass.finalizeWithoutSchedule()
+	}()
+	pass.flushSelectors()
+}
+
 func (a *App) enqueueReaction(r pendingReaction) {
 	if r == nil || r.reactionDisposed() {
 		return

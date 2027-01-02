@@ -451,11 +451,12 @@ func (a *Animated[T]) checkDeclarativeWrite(cx *Cx, op string) (app *App, win *W
 	} else if cx != nil && cx.tree != nil && cx.tree.arena.isVerifyArena {
 		return nil, win, nil, time.Time{}, true
 	}
-	th = LightTheme()
 	if cx != nil && cx.theme != nil {
 		th = cx.theme
 	} else if app != nil {
 		th = app.Theme()
+	} else {
+		th = LightTheme()
 	}
 	if cx != nil && !cx.now.IsZero() {
 		now = cx.now
@@ -507,7 +508,11 @@ func (a *Animated[T]) Set(v T) {
 
 func (a *Animated[T]) recordAnimatedTx(app *App, prevOwnerApp *App) {
 	tx := activeTxForApp(app)
-	if tx == nil || tx.hasAnimatedKey(a) {
+	if tx == nil {
+		return
+	}
+	tx.recordDeclarativeWriteCaller()
+	if tx.hasAnimatedKey(a) {
 		return
 	}
 	prevVer := a.src.version
@@ -599,6 +604,15 @@ func (a *Animated[T]) recordAnimatedTx(app *App, prevOwnerApp *App) {
 	)
 }
 
+func allValidAnimatedValues[T animatedValue](values []T) bool {
+	for _, v := range values {
+		if !isValidAnimatedValue(v) {
+			return false
+		}
+	}
+	return true
+}
+
 // AnimateTo animates a toward target with timing t.
 // Calling AnimateTo declaratively with the same non-loop target is a no-op.
 func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
@@ -607,7 +621,13 @@ func (a *Animated[T]) AnimateTo(cx *Cx, target T, t Timing) *Animated[T] {
 	}
 	prevOwnerApp := a.src.ownerApp
 	app, win, th, now, skip := a.checkDeclarativeWrite(cx, "Animated.AnimateTo")
-	if skip || !isValidAnimatedValue(target) {
+	if skip {
+		return a
+	}
+	if !isValidAnimatedValue(target) {
+		if prevOwnerApp != a.src.ownerApp {
+			a.recordAnimatedTx(app, prevOwnerApp)
+		}
 		return a
 	}
 	isColor := isColorAnimated[T]()
@@ -685,10 +705,11 @@ func (a *Animated[T]) Keyframes(cx *Cx, t Timing, values ...T) *Animated[T] {
 	if skip {
 		return a
 	}
-	for _, v := range values {
-		if !isValidAnimatedValue(v) {
-			return a
+	if !allValidAnimatedValues(values) {
+		if prevOwnerApp != a.src.ownerApp {
+			a.recordAnimatedTx(app, prevOwnerApp)
 		}
+		return a
 	}
 	isColor := isColorAnimated[T]()
 	axis := motionAxisMovement
@@ -753,10 +774,11 @@ func (a *Animated[T]) Loop(cx *Cx, t Timing, values ...T) *Animated[T] {
 	if skip {
 		return a
 	}
-	for _, v := range values {
-		if !isValidAnimatedValue(v) {
-			return a
+	if !allValidAnimatedValues(values) {
+		if prevOwnerApp != a.src.ownerApp {
+			a.recordAnimatedTx(app, prevOwnerApp)
 		}
+		return a
 	}
 	mode := effectiveMotionMode(app, win)
 	curEpoch := effectiveMotionEpoch(app).versionFor(motionAxisMovement)

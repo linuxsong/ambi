@@ -1430,7 +1430,7 @@ func (t *treeStore) reconcileEach(st *phase1State, target eachReconcileTarget, r
 	for i := range count {
 		ek := effectiveKeys[i]
 		rowFlow := mixFlowKey(eachFlow, ek)
-		rowEl := target.eachBuildAt(rc.cx, i)
+		rowEl := t.invokeEachBuild(t.reconcileOwnerSubForEach(rc.parent, rc.cx), target, rc.cx, i)
 		rowCands, rowUsed := lookupEachRowCandidate(t, rc.parent, oldRows, ek)
 		rowRC := reconcileContext{
 			cx:                     rc.cx,
@@ -2915,7 +2915,7 @@ func (t *treeStore) rebuildComponentBody(st *phase1State, n *RenderNode, childCx
 	compCx := *childCx
 	compCx.readTarget = rec
 	compCx.scope = c.comp
-	el := c.comp.comp.Build(&compCx)
+	el := t.invokeComponentBuild(sub, c.comp.comp, &compCx)
 	t.replaceSingleChild(st, n, &compCx, el, parentMigrated, nodePath, prevText, prevTheme)
 	sub.commitRecord()
 	if t.canRecordAnimState() {
@@ -2969,7 +2969,7 @@ func (t *treeStore) rebuildFuncBody(st *phase1State, n *RenderNode, childCx *Cx,
 	}()
 	fnCx := *childCx
 	fnCx.readTarget = rec
-	el := c.buildFn(&fnCx)
+	el := t.invokeFuncBuild(sub, c.buildFn, &fnCx)
 	t.replaceSingleChild(st, n, &fnCx, el, parentMigrated, nodePath, prevText, prevTheme)
 	sub.commitRecord()
 	if t.canRecordAnimState() {
@@ -3117,7 +3117,7 @@ func (t *treeStore) rebuildBoundaryBodyInner(st *phase1State, n *RenderNode, chi
 	bodyCx.readTarget = rec
 	var el Element
 	if b.build != nil {
-		el = b.build(&bodyCx)
+		el = t.invokeFuncBuild(sub, b.build, &bodyCx)
 	}
 	t.replaceSingleChild(st, n, &bodyCx, el, parentMigrated, nodePath, prevText, prevTheme)
 	sub.commitRecord()
@@ -3175,7 +3175,7 @@ func (t *treeStore) reconcileBoundaryFallback(st *phase1State, bn *RenderNode, c
 	fbCx.readTarget = rec
 	var el Element
 	if b.fallback != nil {
-		el = b.fallback(err, bn.ensureRetryFn(t))
+		el = t.invokeBoundaryFallback(sub, b.fallback, err, bn.ensureRetryFn(t))
 	}
 	t.replaceSingleChild(st, bn, &fbCx, el, parentMigrated, nodePath, prevText, prevTheme)
 	sub.commitRecord()

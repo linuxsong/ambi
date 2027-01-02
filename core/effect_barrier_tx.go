@@ -339,29 +339,32 @@ type effectStateTxEntry struct {
 }
 
 type nodeSubTxEntry struct {
-	sub       *nodeSubscriber
-	prevDeps  []depRecord
-	prevState computedState
-	live      bool
+	sub         *nodeSubscriber
+	prevDeps    []depRecord
+	prevState   computedState
+	depsChanged bool
+	live        bool
 }
 
 type frameReactiveTx struct {
-	active         bool
-	prevActiveTx   *frameReactiveTx
-	propsLog       txLog[any, propsTxEntry]
-	envLog         txLog[NodeID, envTxEntry]
-	envParentLog   txLog[*envScope, envParentTxEntry]
-	themeLog       txLog[NodeID, themeTxEntry]
-	computedLog    txLog[*computedCore, computedTxEntry]
-	selectorLog    txLog[*selectorCore, selectorTxEntry]
-	trackerLog     txLog[*ReadTracker, trackerTxEntry]
-	animatedLog    txLog[any, animatedTxEntry]
-	resourceLog    txLog[*resourceSourceSub, resourceSubTxEntry]
-	effectStateLog txLog[*effectNode, effectStateTxEntry]
-	nodeSubLog     txLog[*nodeSubscriber, nodeSubTxEntry]
+	active          bool
+	prevActiveTx    *frameReactiveTx
+	currentBuildSub *nodeSubscriber
+	propsLog        txLog[any, propsTxEntry]
+	envLog          txLog[NodeID, envTxEntry]
+	envParentLog    txLog[*envScope, envParentTxEntry]
+	themeLog        txLog[NodeID, themeTxEntry]
+	computedLog     txLog[*computedCore, computedTxEntry]
+	selectorLog     txLog[*selectorCore, selectorTxEntry]
+	trackerLog      txLog[*ReadTracker, trackerTxEntry]
+	animatedLog     txLog[any, animatedTxEntry]
+	resourceLog     txLog[*resourceSourceSub, resourceSubTxEntry]
+	effectStateLog  txLog[*effectNode, effectStateTxEntry]
+	nodeSubLog      txLog[*nodeSubscriber, nodeSubTxEntry]
 }
 
 func (tx *frameReactiveTx) resetKeepCap() {
+	tx.currentBuildSub = nil
 	tx.propsLog.resetKeepCap()
 	tx.envLog.resetKeepCap()
 	tx.envParentLog.resetKeepCap()
@@ -378,6 +381,7 @@ func (tx *frameReactiveTx) resetKeepCap() {
 func (tx *frameReactiveTx) release() {
 	tx.active = false
 	tx.prevActiveTx = nil
+	tx.currentBuildSub = nil
 	tx.propsLog.release()
 	tx.envLog.release()
 	tx.envParentLog.release()
@@ -389,6 +393,69 @@ func (tx *frameReactiveTx) release() {
 	tx.resourceLog.release()
 	tx.effectStateLog.release()
 	tx.nodeSubLog.release()
+}
+
+func (t *treeStore) pushBuildSub(sub *nodeSubscriber) (tx *frameReactiveTx, prev *nodeSubscriber) {
+	tx = t.activeReactiveTx()
+	if !tx.isActive() || sub == nil {
+		return nil, nil
+	}
+	prev = tx.currentBuildSub
+	tx.currentBuildSub = sub
+	return tx, prev
+}
+
+func popBuildSub(tx *frameReactiveTx, prev *nodeSubscriber) {
+	if tx != nil {
+		tx.currentBuildSub = prev
+	}
+}
+
+func (t *treeStore) invokeComponentBuild(sub *nodeSubscriber, comp Component, cx *Cx) Element {
+	tx, prev := t.pushBuildSub(sub)
+	if tx != nil {
+		defer popBuildSub(tx, prev)
+	}
+	return comp.Build(cx)
+}
+
+func (t *treeStore) invokeFuncBuild(sub *nodeSubscriber, fn func(*Cx) Element, cx *Cx) Element {
+	tx, prev := t.pushBuildSub(sub)
+	if tx != nil {
+		defer popBuildSub(tx, prev)
+	}
+	return fn(cx)
+}
+
+func (t *treeStore) invokeBoundaryFallback(sub *nodeSubscriber, fallback func(error, func()) Element, err error, retry func()) Element {
+	tx, prev := t.pushBuildSub(sub)
+	if tx != nil {
+		defer popBuildSub(tx, prev)
+	}
+	return fallback(err, retry)
+}
+
+func (t *treeStore) reconcileOwnerSubForEach(parent *RenderNode, cx *Cx) *nodeSubscriber {
+	if t == nil || cx == nil || cx.readTarget == nil {
+		return nil
+	}
+	for cur := parent; cur != nil; cur = cur.parentPtr {
+		if cur.cold != nil && cur.cold.buildSub != nil && &cur.cold.buildSub.nextReads == cx.readTarget {
+			return cur.cold.buildSub
+		}
+	}
+	if t.rootSub != nil && &t.rootSub.nextReads == cx.readTarget {
+		return t.rootSub
+	}
+	return nil
+}
+
+func (t *treeStore) invokeEachBuild(sub *nodeSubscriber, target eachReconcileTarget, cx *Cx, index int) Element {
+	tx, prev := t.pushBuildSub(sub)
+	if tx != nil {
+		defer popBuildSub(tx, prev)
+	}
+	return target.eachBuildAt(cx, index)
 }
 
 func (tx *frameReactiveTx) isActive() bool {
@@ -610,7 +677,19 @@ func (tx *frameReactiveTx) recordTrackerState(t *ReadTracker) {
 	})
 }
 
-func (tx *frameReactiveTx) recordTracker(t *ReadTracker) {
+func (tx *frameReactiveTx) recordTrackerPull(t *ReadTracker) {
+	tx.recordTrackerSnapshot(t)
+}
+
+func (tx *frameReactiveTx) recordTrackerWrite(t *ReadTracker) {
+	if !tx.isActive() || t == nil {
+		return
+	}
+	tx.recordDeclarativeWriteCaller()
+	tx.recordTrackerSnapshot(t)
+}
+
+func (tx *frameReactiveTx) recordTrackerSnapshot(t *ReadTracker) {
 	if !tx.isActive() || t == nil {
 		return
 	}
@@ -637,6 +716,22 @@ func (tx *frameReactiveTx) recordTracker(t *ReadTracker) {
 		hasDepsSnap:  true,
 		prevDeps:     clonedDeps,
 	})
+}
+
+// recordDeclarativeWriteCaller records the enclosing build subscriber as a same-dep
+// invalidation target when a declarative reactive write (Animated or ReadTracker) is
+// logged inside an active frame transaction. Liveness is validated uniformly in
+// rollbackPhaseANodeSubscribers so staged virtual scroll rows are never dropped early
+// and discarded/unmounted nodes are never resurrected.
+func (tx *frameReactiveTx) recordDeclarativeWriteCaller() {
+	if !tx.isActive() || tx.currentBuildSub == nil {
+		return
+	}
+	sub := tx.currentBuildSub
+	if !sub.isRoot && sub.kind != subReconcile && sub.kind != subVirtualRow {
+		return
+	}
+	tx.recordNodeSubSameDeps(sub)
 }
 
 func (tx *frameReactiveTx) hasAnimatedKey(key any) bool {
@@ -693,7 +788,15 @@ func (tx *frameReactiveTx) recordNodeSub(s *nodeSubscriber) {
 	if !tx.isActive() || s == nil {
 		return
 	}
-	if _, ok := tx.nodeSubLog.find(s); ok {
+	if idx, ok := tx.nodeSubLog.find(s); ok {
+		e := &tx.nodeSubLog.entries[idx]
+		if e.depsChanged {
+			return
+		}
+		if len(s.deps) > 0 {
+			e.prevDeps = slices.Clone(s.deps)
+		}
+		e.depsChanged = true
 		return
 	}
 	var prevDeps []depRecord
@@ -701,9 +804,24 @@ func (tx *frameReactiveTx) recordNodeSub(s *nodeSubscriber) {
 		prevDeps = slices.Clone(s.deps)
 	}
 	tx.nodeSubLog.add(s, nodeSubTxEntry{
-		sub:       s,
-		prevDeps:  prevDeps,
-		prevState: s.state,
+		sub:         s,
+		prevDeps:    prevDeps,
+		prevState:   s.state,
+		depsChanged: true,
+	})
+}
+
+func (tx *frameReactiveTx) recordNodeSubSameDeps(s *nodeSubscriber) {
+	if !tx.isActive() || s == nil {
+		return
+	}
+	if _, ok := tx.nodeSubLog.find(s); ok {
+		return
+	}
+	tx.nodeSubLog.add(s, nodeSubTxEntry{
+		sub:         s,
+		prevState:   s.state,
+		depsChanged: false,
 	})
 }
 
@@ -1013,6 +1131,24 @@ func isLiveTrackedNodeSub(t *treeStore, s *nodeSubscriber) bool {
 	}
 }
 
+func restoreNodeSubDeps(s *nodeSubscriber, prevDeps []depRecord) {
+	curDeps := s.deps
+	// Subscribe previous deps BEFORE unsubscribing current deps so hot Selector bucket
+	// swaps keep activeSubs >= 1 (zero wasZero thrash) while cold buckets cleanly detach.
+	for _, prevRec := range prevDeps {
+		if !containsDep(curDeps, prevRec.dep) {
+			prevRec.dep.depSubscribe(s)
+		}
+	}
+	for _, curRec := range curDeps {
+		if !containsDep(prevDeps, curRec.dep) {
+			curRec.dep.depUnsubscribe(s)
+		}
+	}
+	clear(curDeps)
+	s.deps = prevDeps
+}
+
 func (tx *frameReactiveTx) rollbackPhaseANodeSubscribers(t *treeStore) {
 	for i := range slices.Backward(tx.nodeSubLog.entries) {
 		e := &tx.nodeSubLog.entries[i]
@@ -1027,21 +1163,9 @@ func (tx *frameReactiveTx) rollbackPhaseANodeSubscribers(t *treeStore) {
 			e.live = false
 			continue
 		}
-		curDeps := s.deps
-		// Subscribe previous deps BEFORE unsubscribing current deps so hot Selector bucket
-		// swaps keep activeSubs >= 1 (zero wasZero thrash) while cold buckets cleanly detach.
-		for _, prevRec := range e.prevDeps {
-			if !containsDep(curDeps, prevRec.dep) {
-				prevRec.dep.depSubscribe(s)
-			}
+		if e.depsChanged {
+			restoreNodeSubDeps(s, e.prevDeps)
 		}
-		for _, curRec := range curDeps {
-			if !containsDep(e.prevDeps, curRec.dep) {
-				curRec.dep.depUnsubscribe(s)
-			}
-		}
-		clear(curDeps)
-		s.deps = e.prevDeps
 		s.state = e.prevState
 		e.live = true
 	}
@@ -1186,7 +1310,8 @@ func (t *treeStore) markNodeReconcileOwnerDirty(n *RenderNode) {
 	if t == nil || n == nil {
 		return
 	}
-	for cur := n.parentPtr; cur != nil; cur = cur.parentPtr {
+	prev := n
+	for cur := n.parentPtr; cur != nil; prev, cur = cur, cur.parentPtr {
 		switch cur.kind {
 		case kindComponent, kindFunc, kindErrorBoundary:
 			if cur.cold != nil && cur.cold.buildSub != nil {
@@ -1201,7 +1326,7 @@ func (t *treeStore) markNodeReconcileOwnerDirty(n *RenderNode) {
 			t.markOverlaySubDirty(cur)
 			return
 		case kindVirtualScroll:
-			t.markVirtualScrollDirty(cur, 0, vsDirtyBuild)
+			t.markVirtualScrollRowOwnerDirty(cur, prev.id)
 			return
 		default:
 		}
@@ -1210,6 +1335,26 @@ func (t *treeStore) markNodeReconcileOwnerDirty(n *RenderNode) {
 		t.rootSub.state = computedDirty
 	}
 	t.fullDirtySeq++
+}
+
+func (t *treeStore) markVirtualScrollRowOwnerDirty(vsNode *RenderNode, rowNodeID NodeID) {
+	vc := vsNode.virtualCold()
+	if vc != nil && rowNodeID.Valid() {
+		for i := range vc.mountedRows {
+			entry := &vc.mountedRows[i]
+			if entry.nodeID != rowNodeID {
+				continue
+			}
+			if entry.rowSub != nil {
+				entry.rowSub.state = computedDirty
+				t.markVirtualRowSubDirty(vsNode, true)
+				return
+			}
+			break
+		}
+		vc.specDirty = true
+	}
+	t.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
 }
 
 func (tx *frameReactiveTx) notifyEnvRollback(t *treeStore, pass *notifyPass, e *envTxEntry) {
@@ -1579,15 +1724,30 @@ func (t *treeStore) runCommitEffectBatch(d *commitEffectDrain, baseCx *Cx) {
 		return
 	}
 	for i := range d.batch {
-		d.nextIdx = i + 1
 		if t.win != nil && t.win.closed {
+			d.nextIdx = i + 1
 			return
 		}
 		eff := d.batch[i]
 		if eff == nil || eff.disposed {
+			d.nextIdx = i + 1
 			continue
 		}
-		if t.shouldDeferCommitEffect(eff, i < d.takenCount) {
+		isTaken := i < d.takenCount
+		// Flush pending Selectors before advancing d.nextIdx so UI barriers created via
+		// Selector.Is are materialized before deciding batch[i], and any panic inside
+		// Selector reconciliation still returns batch[i] in order on unwind.
+		if isTaken && t.app != nil && len(t.app.pendingSel) > 0 {
+			t.app.flushPendingSelectorsOnly()
+		}
+		d.nextIdx = i + 1
+		if t.win != nil && t.win.closed {
+			return
+		}
+		if eff.disposed {
+			continue
+		}
+		if t.shouldDeferCommitEffect(eff, isTaken) {
 			eff.deferToNextCommit = true
 			t.parkCommitEffect(eff)
 			d.deferredInBatch = append(d.deferredInBatch, eff)

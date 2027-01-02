@@ -266,7 +266,7 @@ func (t *ReadTracker) pull(sink *notifyPass, peekOp string, expectedApp *App, pa
 			txApp = expectedApp
 		}
 		if tx := activeTxForApp(txApp); tx != nil {
-			tx.recordTracker(t)
+			tx.recordTrackerPull(t)
 		}
 		if changed {
 			for i := range t.deps {
@@ -471,7 +471,7 @@ func (t *ReadTracker) commitReplace(plan trackerCallPlan, ctx *computedContext, 
 		}
 	}
 	if tx := activeTxForApp(checkApp); tx != nil {
-		tx.recordTracker(t)
+		tx.recordTrackerWrite(t)
 	}
 	if oldChanged {
 		t.version++
@@ -517,7 +517,7 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	if !plan.deferredBind && !plan.readOnly && plan.track && plan.app != nil {
 		if t.ownerApp == nil {
 			if tx := activeTxForApp(plan.app); tx != nil {
-				tx.recordTracker(t)
+				tx.recordTrackerWrite(t)
 			}
 		}
 		t.depBind(plan.app, "ReadTracker.Track")
@@ -581,7 +581,7 @@ func (t *ReadTracker) Track(parent ReadContext, fn func(rc ReadContext)) {
 	if resolvedApp != nil {
 		if t.ownerApp == nil {
 			if tx := activeTxForApp(resolvedApp); tx != nil {
-				tx.recordTracker(t)
+				tx.recordTrackerWrite(t)
 			}
 		}
 		validateAndBindWithDeps(t, ctx.recorder.reads, resolvedApp, "ReadTracker.Track")
@@ -669,7 +669,7 @@ func (t *ReadTracker) mergeDeps(observed []depRecord, txApp *App) {
 				app = t.ownerApp
 			}
 			if tx := activeTxForApp(app); tx != nil {
-				tx.recordTracker(t)
+				tx.recordTrackerWrite(t)
 			}
 			recordedTx = true
 		}
@@ -726,7 +726,7 @@ func (t *ReadTracker) Reset() {
 	}
 	if len(t.deps) > 0 || t.state != computedClean {
 		if tx := activeTxForApp(owner); tx != nil {
-			tx.recordTracker(t)
+			tx.recordTrackerWrite(t)
 		}
 	}
 	if t.active {
@@ -797,6 +797,14 @@ func (t *ReadTracker) Version(rc ReadContext) uint64 {
 	if cc, ok := rc.(*computedContext); ok {
 		t.pull(cc.sink, "", cc.constraintApp(), cc)
 		cc.recordRead(t)
+		return t.version
+	}
+	if t.ownerApp != nil && t.state == computedClean && t.active && !t.evaluating &&
+		!t.ownerApp.isVerifyReadOnly() && !hasPendingSelectors(t.ownerApp, nil) {
+		t.ownerApp.checkUIThread("ReadTracker")
+		if track {
+			rc.recordRead(t)
+		}
 		return t.version
 	}
 	t.pullWithLocalSink("")

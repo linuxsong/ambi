@@ -1070,5 +1070,9 @@ func invokeVirtualBuildItem(
 		readScrollOffset: readScrollOffset,
 		liveness:         tok,
 	}
+	tx, prev := sub.tree.pushBuildSub(sub)
+	if tx != nil {
+		defer popBuildSub(tx, prev)
+	}
 	return vc.buildItem(vcCtx, index)
 }

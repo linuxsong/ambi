@@ -222,10 +222,9 @@ func (t Transform) Finite() bool {
 // such as MoveTo, LineTo, curve/arc endpoints, command junctions and Close
 // seams are false).
 type Contour struct {
-	Pts      []Pt
-	Smooth   []bool
-	Closed   bool
-	dashSkip float64 // extra dash phase advance from clipped invisible arc spans
+	Pts    []Pt
+	Smooth []bool
+	Closed bool
 }
 
 // maxCurveSegments bounds the segments one curve or arc is flattened to, so
@@ -279,7 +278,8 @@ type flattenOptions struct {
 }
 
 func flatten(p *Path, t Transform, tol, hw float64, trackSmooth bool) (cs []Contour, ok bool) {
-	return flattenClipped(p, t, flattenOptions{tol: tol, hw: hw, trackSmooth: trackSmooth}, nil)
+	cs, _, ok = flattenClipped(p, t, flattenOptions{tol: tol, hw: hw, trackSmooth: trackSmooth}, nil)
+	return cs, ok
 }
 
 type flattener struct {
@@ -290,6 +290,7 @@ type flattener struct {
 	strokeCosH   float64
 	strokeCosS   float64
 	cs           []Contour
+	dashSkips    []float64
 	cur          []Pt
 	curSmooth    []bool
 	start, pen   Pt
@@ -318,11 +319,20 @@ func (fl *flattener) flush(closed bool) {
 			fl.subpathDist += polylineLength(fl.cur)
 		}
 		fl.cs = append(fl.cs, Contour{
-			Pts:      fl.cur,
-			Smooth:   fl.curSmooth,
-			Closed:   closed,
-			dashSkip: fl.curDashSkip,
+			Pts:    fl.cur,
+			Smooth: fl.curSmooth,
+			Closed: closed,
 		})
+		if fl.curDashSkip != 0 || fl.dashSkips != nil {
+			if len(fl.dashSkips) < len(fl.cs)-1 {
+				grown := make([]float64, len(fl.cs))
+				copy(grown, fl.dashSkips)
+				fl.dashSkips = grown
+			} else {
+				fl.dashSkips = append(fl.dashSkips, 0)
+			}
+			fl.dashSkips[len(fl.cs)-1] = fl.curDashSkip
+		}
 	}
 	fl.cur = nil
 	fl.curSmooth = nil
@@ -536,9 +546,9 @@ func (fl *flattener) mergeSplitClose() {
 	fl.curSmooth = nil
 }
 
-func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []Contour, ok bool) {
+func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []Contour, dashSkips []float64, ok bool) {
 	if p == nil || !t.Finite() {
-		return nil, false
+		return nil, nil, false
 	}
 	if !(opts.tol > 0) {
 		opts.tol = 0.25
@@ -566,7 +576,7 @@ func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []
 			q := t.Apply(float64(a[0]), float64(a[1]))
 			a = a[2:]
 			if badPt(q) {
-				return nil, false
+				return nil, nil, false
 			}
 			fl.start, fl.pen, fl.have = q, q, true
 			fl.resetSubpath()
@@ -575,7 +585,7 @@ func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []
 			q := t.Apply(float64(a[0]), float64(a[1]))
 			a = a[2:]
 			if badPt(q) {
-				return nil, false
+				return nil, nil, false
 			}
 			fl.begin(q)
 			fl.cur = append(fl.cur, q)
@@ -584,7 +594,7 @@ func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []
 			c, q := t.Apply(float64(a[0]), float64(a[1])), t.Apply(float64(a[2]), float64(a[3]))
 			a = a[4:]
 			if badPt(c) || badPt(q) {
-				return nil, false
+				return nil, nil, false
 			}
 			fl.begin(c)
 			startLen := len(fl.cur)
@@ -597,7 +607,7 @@ func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []
 			q := t.Apply(float64(a[4]), float64(a[5]))
 			a = a[6:]
 			if badPt(c1) || badPt(c2) || badPt(q) {
-				return nil, false
+				return nil, nil, false
 			}
 			fl.begin(c1)
 			startLen := len(fl.cur)
@@ -608,14 +618,14 @@ func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []
 			ok := fl.addArc(float64(a[0]), float64(a[1]), float64(a[2]), float64(a[3]), float64(a[4]))
 			a = a[5:]
 			if !ok {
-				return nil, false
+				return nil, nil, false
 			}
 		case vClose:
 			fl.closeSubpath()
 		}
 	}
 	fl.flush(false)
-	return fl.cs, true
+	return fl.cs, fl.dashSkips, true
 }
 
 func segments(n float64) int {

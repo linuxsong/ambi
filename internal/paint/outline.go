@@ -70,10 +70,10 @@ var outliners = sync.Pool{New: func() any { return new(outliner) }}
 // ULP far exceeds pixel width or dash periods collapse normal/dash deltas
 // without distorting ordinary finite coordinates).
 func StrokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol float64) {
-	strokeOutline(dst, cs, st, tol, 0)
+	strokeOutline(dst, cs, nil, st, tol, 0)
 }
 
-func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
+func strokeOutline(dst *Shape, cs []Contour, dashSkips []float64, st StrokeStyle, tol, eps float64) {
 	if !(st.Width > 0) || !finite(st.Width) {
 		return
 	}
@@ -82,7 +82,7 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 	var dashInline [inlineDashEntries]float64
 	dash := dashPattern(st.Dash, &dashInline)
 	budget := maxDashes
-	for _, c := range cs {
+	for i, c := range cs {
 		var cSmooth []bool
 		if o.join != JoinRound {
 			cSmooth = c.Smooth
@@ -90,7 +90,11 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 		pts, smooth := o.dedup(c.Pts, cSmooth, c.Closed)
 		if dash != nil && budget > 0 && len(pts) > 0 {
 			np, ne := len(dst.Pts), len(dst.Ends)
-			budget = o.dashed(pts, smooth, c.Closed, dash, st.DashOffset, c.dashSkip, budget)
+			var dashSkip float64
+			if i < len(dashSkips) {
+				dashSkip = dashSkips[i]
+			}
+			budget = o.dashed(pts, smooth, c.Closed, dash, st.DashOffset, dashSkip, budget)
 			if budget >= 0 {
 				continue
 			}

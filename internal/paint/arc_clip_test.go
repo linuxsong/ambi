@@ -319,10 +319,12 @@ func TestOversizedArcClippedFillWindingMatrix(t *testing.T) {
 	fourEdgeCircle.Arc(0, 0, 100000, 0, 2*math.Pi)
 	fourEdgeCircle.Close()
 	clip4 := box{-99900, -99900, 99900, 99900}
-	cs4, ok := flattenClipped(&fourEdgeCircle, Transform{Scale: 1}, flattenOptions{tol: 0.25}, &clip4)
+	cs4, _, ok := flattenClipped(&fourEdgeCircle, Transform{Scale: 1}, flattenOptions{tol: 0.25}, &clip4)
 	if !ok || len(cs4) != 1 {
 		t.Fatalf("four-edge flattenClipped failed: ok=%v contours=%d", ok, len(cs4))
 	}
+	// Verify Contour preserves its 3-field positional layout compatibility.
+	_ = Contour{cs4[0].Pts, cs4[0].Smooth, cs4[0].Closed}
 	sh4 := FillShapeWithRule(cs4, FillNonZero)
 	// Check corner outside the circle (99800, 99800 -> r=141138 > 100000 -> alpha 0)
 	// and edge midpoint inside the circle (99800, 0 -> r=99800 < 100000 -> alpha 255).
@@ -546,12 +548,16 @@ func TestOversizedArcClippedStrokeDashPhaseAndSeam(t *testing.T) {
 		t.Fatalf("enclosing oversized stroke circle should emit 0 polygons, got ok=%v polys=%d", ok, shEmpty.Polygons())
 	}
 
-	// 5. Multi-subpath dashed oversized circles exercise strokePath's multi-contour dashSkip
-	//    preflight, negative DashOffset, and infinite-period dashSkip advancement.
+	// 5. Multi-subpath dashed oversized circles (explicit MoveTo restarts dash phase per subpath)
+	//    exercise strokePath's multi-contour dashSkip preflight, negative DashOffset, infinite-period
+	//    dashSkip advancement, and pixel-level phase agreement across both subpaths.
 	var twoCircles Path
-	twoCircles.Arc(float32(25+radius), 40, float32(radius), 0, 2*math.Pi)
+	c1X, c2X := 25.0+radius, 55.0+radius
+	twoCircles.MoveTo(float32(c1X+radius), 40)
+	twoCircles.Arc(float32(c1X), 40, float32(radius), 0, 2*math.Pi)
 	twoCircles.Close()
-	twoCircles.Arc(float32(55+radius), 40, float32(radius), 0, 2*math.Pi)
+	twoCircles.MoveTo(float32(c2X+radius), 40)
+	twoCircles.Arc(float32(c2X), 40, float32(radius), 0, 2*math.Pi)
 	twoCircles.Close()
 	for _, st := range []StrokeStyle{
 		{Width: 6, Cap: CapButt, Dash: []float64{10, 10}, DashOffset: -3.5},
@@ -568,6 +574,34 @@ func TestOversizedArcClippedStrokeDashPhaseAndSeam(t *testing.T) {
 		shTwo, ok := opTwo.ShapeClipped(viewport)
 		if !ok || shTwo.Polygons() == 0 {
 			t.Fatalf("two oversized dashed circles st=%+v failed: ok=%v polys=%d", st, ok, shTwo.Polygons())
+		}
+		if len(st.Dash) == 2 && st.Dash[0] == 10 {
+			imgTwo := Rasterize(shTwo, viewport, black)
+			// Both circles share identical arc length at the same y, so columns x=25 and x=55 must match.
+			checked := 0
+			for y := 6; y < 74; y++ {
+				py := float64(y) + 0.5
+				theta := math.Pi - math.Asin((py-40)/radius)
+				phase := math.Mod(radius*theta+st.DashOffset, 20.0)
+				if phase < 0 {
+					phase += 20.0
+				}
+				a1, a2 := imgTwo.RGBAAt(25, y).A, imgTwo.RGBAAt(55, y).A
+				if phase > 2.5 && phase < 7.5 {
+					checked++
+					if a1 != 255 || a2 != 255 {
+						t.Fatalf("two-circle dash missing at y=%d phase=%.2f: c1=%d c2=%d", y, phase, a1, a2)
+					}
+				} else if phase > 12.5 && phase < 17.5 {
+					checked++
+					if a1 != 0 || a2 != 0 {
+						t.Fatalf("two-circle gap painted at y=%d phase=%.2f: c1=%d c2=%d", y, phase, a1, a2)
+					}
+				}
+			}
+			if checked < 20 {
+				t.Fatalf("insufficient two-circle dash checks: %d", checked)
+			}
 		}
 	}
 
@@ -641,7 +675,8 @@ func TestEllipseArcLengthAccuracy(t *testing.T) {
 		t.Fatalf("degenerate segment arc length err = %g (got=%g want=%g)", rel, gotFlat, 4*r)
 	}
 
-	// General, sheared, and high-eccentricity (1000:1) ellipses match dense Simpson reference within 1e-12.
+	// General, sheared, and extreme high-eccentricity ellipses (up to 1e15:1) match
+	// exact references within 1e-13 relative error, including narrow cusp sub-intervals.
 	for _, tc := range []struct {
 		name           string
 		ux, uy, vx, vy float64
@@ -657,5 +692,292 @@ func TestEllipseArcLengthAccuracy(t *testing.T) {
 		if rel := math.Abs(got-want) / want; rel > 1e-12 {
 			t.Fatalf("%s arc length rel err = %g (got=%.12f want=%.12f)", tc.name, rel, got, want)
 		}
+	}
+
+	// Asymptotic complete elliptic integral of the second kind for small eps = b/a:
+	// 4*a * E(sqrt(1-eps^2)) = 4*a * (1 + (ln(4/eps) - 1/2)/2 * eps^2 + (3/16)*(ln(4/eps) - 13/12)*eps^4 + O(eps^6 ln eps)).
+	completeAsymp := func(a, b float64) float64 {
+		eps := b / a
+		l := math.Log(4 / eps)
+		e2 := eps * eps
+		e4 := e2 * e2
+		return 4 * a * (1 + 0.5*(l-0.5)*e2 + (3.0/16.0)*(l-13.0/12.0)*e4)
+	}
+	for _, tc := range []struct {
+		name string
+		a, b float64
+	}{
+		{"extreme_1e15_to_1e10", 1e15, 1e10},
+		{"extreme_1e15_to_1", 1e15, 1},
+	} {
+		got := ellipseArcLength(tc.a, 0, 0, tc.b, 0, 1, 0, 2*math.Pi)
+		want := completeAsymp(tc.a, tc.b)
+		if rel := math.Abs(got-want) / want; rel > 1e-13 {
+			t.Fatalf("%s full perimeter rel err = %g (got=%.6f want=%.6f)", tc.name, rel, got, want)
+		}
+	}
+
+	// Narrow cusp sub-interval around the speed minimum (theta=0 where |P'(0)| = b = 1e10):
+	// integrate [-1e-4, +1e-4] against a fine Simpson reference over the narrow window.
+	gotCusp := ellipseArcLength(1e15, 0, 0, 1e10, -1e-4, 1, 0, 2e-4)
+	wantCusp := simpsonRef(1e15, 0, 0, 1e10, -1e-4, 1, 0, 2e-4, 100000)
+	if rel := math.Abs(gotCusp-wantCusp) / wantCusp; rel > 1e-13 {
+		t.Fatalf("narrow cusp sub-interval rel err = %g (got=%.6f want=%.6f)", rel, gotCusp, wantCusp)
+	}
+}
+
+func TestOversizedArcAntipodeWindingExtremeRadiiAndSingularities(t *testing.T) {
+	viewport := image.Rect(0, 0, 80, 80)
+
+	// 1. Eccentric interior observation point Q=(0.99, 0) in ellipse unit-circle space:
+	//    parameter span and polar winding angle around Q decouple across pi.
+	//    Verify both open-arc cases against an exact dense reference polygon (no clipping).
+	const aAxis, bAxis = 1e6, 1e4
+	ellC := Pt{40 - 0.99*aAxis, 40}
+	mkEllSpec := func(a0, sweep float64) arcSpec {
+		sn0, cs0 := math.Sincos(a0)
+		startPt := Pt{ellC.X + aAxis*cs0, ellC.Y + bAxis*sn0}
+		return newAffineArcSpec(ellC, aAxis, 0, 0, bAxis, math.Hypot(aAxis, bAxis), a0, sweep, startPt)
+	}
+	clipBox := box{-2, -2, 82, 82}
+
+	// Case A: subSpan=0.5 < pi, yet sOpp (~0.283) < subSpan so true winding angle lies in (pi, 2*pi).
+	specEcc := mkEllSpec(0.14, -0.5)
+	dpsiA, okA := specEcc.invisibleWindingDelta(clipBox, 0, 0.5)
+	if !okA || !(dpsiA < -math.Pi && dpsiA > -2*math.Pi) {
+		t.Fatalf("eccentric Case A winding delta = %g (ok=%v), want in (-2*pi, -pi)", dpsiA, okA)
+	}
+	// Wrap-around boundary with sOpp < subSpan: arc sweeps nearly full turn around Q so
+	// float64 phase addition wraps slightly past 2*pi (delta in [0, pi/2)) -> resolves to 2*pi.
+	specWrapFull := mkEllSpec(1.0, math.Nextafter(2*math.Pi, 0))
+	dpsiWrapFull, okWF := specWrapFull.invisibleWindingDelta(clipBox, 0, specWrapFull.span)
+	if !okWF || math.Abs(dpsiWrapFull-2*math.Pi) > 1e-6 {
+		t.Fatalf("eccentric near-full-turn winding delta = %g (ok=%v), want ~2*pi", dpsiWrapFull, okWF)
+	}
+	// Case B: subSpan=5.8 > pi, yet along dir=+1 sOpp (~6.00) > subSpan so true winding lies in (0, pi).
+	specEccB := mkEllSpec(0.14, 5.8)
+	dpsiB, okB := specEccB.invisibleWindingDelta(clipBox, 0, 5.8)
+	if !okB || !(dpsiB > 0 && dpsiB < math.Pi) {
+		t.Fatalf("eccentric Case B winding delta = %g (ok=%v), want in (0, pi)", dpsiB, okB)
+	}
+	// Tiny positive subSpan with sOpp > subSpan where endpoint rounding nudges
+	// (psi1 - psi0)*sigma slightly negative (delta > 1.5*pi) -> resolves to 0.
+	snT, csT := math.Sincos(0.14)
+	tinyStart := Pt{ellC.X + aAxis*csT, ellC.Y + bAxis*snT + 1e-9}
+	specTiny := newAffineArcSpec(ellC, aAxis, 0, 0, bAxis, math.Hypot(aAxis, bAxis), 0.14, 1e-16, tinyStart)
+	dpsiTiny, okTiny := specTiny.invisibleWindingDelta(clipBox, 0, specTiny.span)
+	if !okTiny || math.Abs(dpsiTiny) > 1e-6 {
+		t.Fatalf("eccentric tiny-span winding delta = %g (ok=%v), want ~0", dpsiTiny, okTiny)
+	}
+
+	// End-to-end pixel parity for eccentric open elliptical arcs closed to a far interior point.
+	for _, tc := range []struct {
+		name     string
+		a0, a1   float32
+		wantFill uint8
+	}{
+		// Open arc wrapping right tip around (40,40) closed by chord across left of (40,40) -> covers viewport.
+		{"eccentric_open_wrap_covers_viewport", 0.14, -0.36, 255},
+		// Open arc sweeping around the far left half only (chord stays left of (40,40)) -> excludes viewport.
+		{"eccentric_open_far_arc_excludes_viewport", 0.14, 5.94, 0},
+	} {
+		var p Path
+		p.Arc(0, 0, 1, tc.a0, tc.a1)
+		p.Close()
+		op := Operation{
+			Path:      &p,
+			Transform: AffineTransform(aAxis, 0, 0, bAxis, ellC.X, ellC.Y),
+			FillRule:  FillNonZero,
+			Paint:     black,
+			Tolerance: 0.25,
+		}
+		sh, ok := op.ShapeClipped(viewport)
+		if !ok {
+			t.Fatalf("%s ShapeClipped failed", tc.name)
+		}
+		img := Rasterize(sh, viewport, black)
+		if got := img.RGBAAt(40, 40).A; got != tc.wantFill {
+			t.Fatalf("%s center (40,40) alpha=%d, want %d", tc.name, got, tc.wantFill)
+		}
+	}
+
+	// 2. Huge radii r = 2e14 and r = 2^50 crossing viewport, plus ultra-short open arc (span < 1e-12 rad).
+	for _, tc := range []struct {
+		name  string
+		scale float64
+		rUser float32
+	}{
+		{"radius_2e14", 1e8, 2e6},
+		{"radius_2p50", 0x1p30, 0x1p20},
+	} {
+		rPhys := tc.scale * float64(tc.rUser)
+		var pFull Path
+		pFull.Arc(0, 0, tc.rUser, 0, 2*math.Pi)
+		pFull.Close()
+		opFull := Operation{
+			Path:      &pFull,
+			Transform: Transform{Scale: tc.scale, DX: 40 - rPhys, DY: 40},
+			FillRule:  FillNonZero,
+			Paint:     black,
+			Tolerance: 0.25,
+		}
+		shFull, ok := opFull.ShapeClipped(viewport)
+		if !ok {
+			t.Fatalf("%s full circle ShapeClipped failed", tc.name)
+		}
+		imgFull := Rasterize(shFull, viewport, black)
+		if imgFull.RGBAAt(35, 40).A != 255 || imgFull.RGBAAt(45, 40).A != 0 {
+			t.Fatalf("%s circle boundary lost: (35,40)=%d (45,40)=%d",
+				tc.name, imgFull.RGBAAt(35, 40).A, imgFull.RGBAAt(45, 40).A)
+		}
+	}
+
+	// Open arc on r=2^50 spanning only 120 px (~1.066e-13 rad < 1e-12) must not collapse to 0 intervals.
+	const r2p50 = float64(1 << 50)
+	halfSpan := 60.0 / r2p50
+	snS, csS := math.Sincos(-halfSpan)
+	startShort := Pt{(40 - r2p50) + r2p50*csS, 40 + r2p50*snS}
+	specShort := newCircleArcSpec(Pt{40 - r2p50, 40}, r2p50, -halfSpan, 2*halfSpan, startShort)
+	ivs, nIvs := specShort.visibleIntervals(box{-2, -2, 82, 82})
+	if nIvs == 0 {
+		t.Fatal("ultra-short open arc at r=2^50 collapsed to 0 intervals")
+	}
+	foundVis := false
+	for i := range nIvs {
+		if ivs[i].visible {
+			foundVis = true
+		}
+	}
+	if !foundVis {
+		t.Fatalf("ultra-short open arc at r=2^50 missed visible interval: %+v", ivs[:nIvs])
+	}
+
+	// 3. High-shear non-singular ellipse AffineTransform(1e15, 1e15, 0, 100, 40, 40):
+	//    detUV = 1e-13 <= 1e-12 yet minor semi-axis is ~70.7 px covering viewport center.
+	//    Single CW circle must fill (40,40)=255; CW+CCW pair under FillNonZero must cancel to 0.
+	var unitCW Path
+	unitCW.Arc(0, 0, 1, 0, 2*math.Pi)
+	unitCW.Close()
+	shearXF := AffineTransform(1e15, 1e15, 0, 100, 40, 40)
+	shShear, ok := (&Operation{Path: &unitCW, Transform: shearXF, FillRule: FillNonZero, Tolerance: 0.25}).ShapeClipped(viewport)
+	if !ok {
+		t.Fatal("high-shear ellipse ShapeClipped failed")
+	}
+	if img := Rasterize(shShear, viewport, black); img.RGBAAt(40, 40).A != 255 {
+		t.Fatalf("high-shear ellipse center alpha=%d, want 255", img.RGBAAt(40, 40).A)
+	}
+
+	var unitCancel Path
+	unitCancel.Arc(0, 0, 1, 0, 2*math.Pi)
+	unitCancel.Close()
+	unitCancel.Arc(0, 0, 1, 0, -2*math.Pi)
+	unitCancel.Close()
+	shCancel, ok := (&Operation{Path: &unitCancel, Transform: shearXF, FillRule: FillNonZero, Tolerance: 0.25}).ShapeClipped(viewport)
+	if !ok {
+		t.Fatal("high-shear CW+CCW ShapeClipped failed")
+	}
+	if img := Rasterize(shCancel, viewport, black); img.RGBAAt(40, 40).A != 0 {
+		t.Fatalf("high-shear CW+CCW failed to cancel under NonZero: alpha=%d", img.RGBAAt(40, 40).A)
+	}
+
+	// True singular ellipse (detUV == 0, zero-area line segment) must produce zero fill.
+	shDeg, ok := (&Operation{
+		Path:      &unitCW,
+		Transform: AffineTransform(1e7, 1e7, 0, 0, 40, 40),
+		FillRule:  FillNonZero,
+		Tolerance: 0.25,
+	}).ShapeClipped(viewport)
+	if !ok {
+		t.Fatal("singular degenerate ellipse ShapeClipped failed")
+	}
+	if img := Rasterize(shDeg, viewport, black); img.RGBAAt(40, 40).A != 0 {
+		t.Fatalf("singular degenerate ellipse filled center: alpha=%d", img.RGBAAt(40, 40).A)
+	}
+
+	// 4. Outset overflow disables arc clipping safely rather than clipping with outset=0.
+	var hugeCircle Path
+	hugeCircle.Arc(0, 0, 2.1e6, 0, 2*math.Pi)
+	hugeCircle.Close()
+	opOutsetOv := Operation{
+		Path:      &hugeCircle,
+		Transform: Transform{Scale: 1, DX: 40, DY: 40},
+		Stroke:    &StrokeStyle{Width: 1e308, Join: JoinMiter, MiterLimit: 10},
+		Tolerance: 0.25,
+	}
+	if _, hasClip := opOutsetOv.computeFlattenClip(viewport, false); hasClip {
+		t.Fatal("computeFlattenClip unexpectedly enabled clipping when Stroke.Outset() overflowed")
+	}
+
+	// 5. Extreme ±1e308 ClipPolys must not overflow boxCenterHalf or emit non-finite bridge vertices.
+	ox, oy, hx, hy := boxCenterHalf(box{-1e308, -1e308, 1e308, 1e308})
+	if !finite(ox) || !finite(oy) || !finite(hx) || !finite(hy) || ox != 0 || hx != 1e308 {
+		t.Fatalf("boxCenterHalf(-1e308..1e308) = (%g,%g,%g,%g)", ox, oy, hx, hy)
+	}
+	opWideClip := Operation{
+		Path:      &hugeCircle,
+		Transform: Transform{Scale: 1, DX: 40, DY: 40},
+		FillRule:  FillNonZero,
+		ClipPolys: [][]Pt{{{-1e308, -1e308}, {1e308, -1e308}, {1e308, 1e308}, {-1e308, 1e308}}},
+		Tolerance: 0.25,
+	}
+	shWideClip, ok := opWideClip.Shape()
+	if !ok {
+		t.Fatal("±1e308 ClipPolys Shape failed")
+	}
+	for _, pt := range shWideClip.Pts {
+		if !finite(pt.X) || !finite(pt.Y) {
+			t.Fatalf("±1e308 ClipPolys produced non-finite vertex %v", pt)
+		}
+	}
+	if _, ok := appendBoxBridge(nil, box{math.NaN(), 0, 10, 10}, Pt{0, 0}, Pt{10, 10}, 1); ok {
+		t.Fatal("appendBoxBridge accepted NaN clip box")
+	}
+
+	// 6. High-eccentricity dashed ellipse (1e7:1e4, aspect 1000:1) preserves dash phase via
+	//    hyperbolic-substituted arc-length quadrature.
+	const heA, heB = 1e7, 1e4
+	const heAng = math.Pi + 0.05
+	snH, csH := math.Sincos(heAng)
+	heC := Pt{40 - heA*csH, 40 - heB*snH}
+	var hePath Path
+	hePath.Arc(0, 0, 1, 0, 2*math.Pi)
+	hePath.Close()
+	opHeDash := Operation{
+		Path:      &hePath,
+		Transform: AffineTransform(heA, 0, 0, heB, heC.X, heC.Y),
+		Stroke:    &StrokeStyle{Width: 6, Cap: CapButt, Dash: []float64{12, 8}, DashOffset: 1.5},
+		Paint:     black,
+		Tolerance: 0.25,
+	}
+	shHeDash, ok := opHeDash.ShapeClipped(viewport)
+	if !ok || shHeDash.Polygons() == 0 {
+		t.Fatalf("high-eccentricity dashed ellipse ShapeClipped failed: ok=%v polys=%d", ok, shHeDash.Polygons())
+	}
+	imgHeDash := Rasterize(shHeDash, viewport, black)
+	heOn, heOff := 0, 0
+	for k := -20; k <= 20; k++ {
+		ang := heAng + float64(k)*4e-6
+		snK, csK := math.Sincos(ang)
+		pt := Pt{heC.X + heA*csK, heC.Y + heB*snK}
+		ix, iy := int(math.Floor(pt.X)), int(math.Floor(pt.Y))
+		if ix < 4 || ix >= 76 || iy < 4 || iy >= 76 {
+			continue
+		}
+		exactLen := ellipseArcLength(heA, 0, 0, heB, 0, 1, 0, ang)
+		phase := math.Mod(exactLen+1.5, 20.0)
+		if phase > 2.5 && phase < 9.5 {
+			heOn++
+			if got := imgHeDash.RGBAAt(ix, iy).A; got != 255 {
+				t.Fatalf("high-eccentricity ellipse missing dash at (%d,%d) phase=%.2f: alpha=%d", ix, iy, phase, got)
+			}
+		} else if phase > 14.5 && phase < 17.5 {
+			heOff++
+			if got := imgHeDash.RGBAAt(ix, iy).A; got != 0 {
+				t.Fatalf("high-eccentricity ellipse painted gap at (%d,%d) phase=%.2f: alpha=%d", ix, iy, phase, got)
+			}
+		}
+	}
+	if heOn < 4 || heOff < 3 {
+		t.Fatalf("insufficient high-eccentricity ellipse dash samples: on=%d off=%d", heOn, heOff)
 	}
 }

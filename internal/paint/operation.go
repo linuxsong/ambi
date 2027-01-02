@@ -286,6 +286,10 @@ func (o *Operation) Shape() (*Shape, bool) {
 // inflated view of r (in physical pixels) so rasterization inside r preserves
 // chord tolerance, fill winding, and dash phase even for multi-million-pixel
 // circles and ellipses.
+//
+// Callers sharing a cache keyed by Key(r) or CoverageKey(r) must consistently
+// populate that cache with either Shape or ShapeClipped(r), rather than mixing
+// both within the same cache domain.
 func (o *Operation) ShapeClipped(r image.Rectangle) (*Shape, bool) {
 	return o.shape(r)
 }
@@ -309,7 +313,7 @@ func (o *Operation) shape(clipRect image.Rectangle) (*Shape, bool) {
 	if clipBox, ok := o.computeFlattenClip(clipRect, false); ok {
 		clipPtr = &clipBox
 	}
-	cs, ok := flattenClipped(o.Path, o.Transform, flattenOptions{
+	cs, dashSkips, ok := flattenClipped(o.Path, o.Transform, flattenOptions{
 		tol:         o.Tolerance,
 		hw:          hw,
 		trackSmooth: trackSmooth,
@@ -320,7 +324,7 @@ func (o *Operation) shape(clipRect image.Rectangle) (*Shape, bool) {
 		return nil, false
 	}
 	if o.Stroke != nil {
-		return strokePath(cs, *o.Stroke, o.Tolerance, o.strokeEps(1)), true
+		return strokePath(cs, dashSkips, *o.Stroke, o.Tolerance, o.strokeEps(1)), true
 	}
 	return FillShapeWithRule(cs, o.FillRule), true
 }
@@ -344,7 +348,7 @@ func (o *Operation) shapeUserStroke(clipRect image.Rectangle) (*Shape, bool) {
 	if clipBox, ok := o.computeFlattenClip(clipRect, true); ok {
 		clipPtr = &clipBox
 	}
-	cs, ok := flattenClipped(o.Path, Transform{Scale: 1}, flattenOptions{
+	cs, dashSkips, ok := flattenClipped(o.Path, Transform{Scale: 1}, flattenOptions{
 		tol:         userTol,
 		hw:          o.Stroke.Width / 2,
 		trackSmooth: o.Stroke.Join != JoinRound,
@@ -354,7 +358,7 @@ func (o *Operation) shapeUserStroke(clipRect image.Rectangle) (*Shape, bool) {
 	if !ok {
 		return nil, false
 	}
-	s := strokePath(cs, *o.Stroke, userTol, o.strokeEps(maxScale))
+	s := strokePath(cs, dashSkips, *o.Stroke, userTol, o.strokeEps(maxScale))
 	for i := range s.Pts {
 		s.Pts[i] = o.Transform.Apply(s.Pts[i].X, s.Pts[i].Y)
 		if !finite(s.Pts[i].X) || !finite(s.Pts[i].Y) {
@@ -383,13 +387,13 @@ func (o *Operation) strokeExactAxisAlignedRect() (*Shape, bool) {
 	pts[0] = Pt{0, 0}
 	for i := 1; i < 4; i++ {
 		q := lin.Apply(float64(o.Path.args[2*i])-x0, float64(o.Path.args[2*i+1])-y0)
-		if !finite(q.X) || !finite(q.Y) {
+		if !finite(q.X) || !finite(q.Y) || !finite(anchor.X+q.X) || !finite(anchor.Y+q.Y) {
 			return nil, false
 		}
 		pts[i] = q
 	}
 	cs := [1]Contour{{Pts: pts[:], Closed: true}}
-	s := strokeWithEps(cs[:], *o.Stroke, o.Tolerance, math.SmallestNonzeroFloat64)
+	s := strokeWithEps(cs[:], nil, *o.Stroke, o.Tolerance, math.SmallestNonzeroFloat64)
 	for i := range s.Pts {
 		s.Pts[i].X += anchor.X
 		s.Pts[i].Y += anchor.Y
@@ -438,8 +442,8 @@ func inverseTransformBox(t Transform, phys box) (box, bool) {
 	out := box{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
 	for _, pt := range corners {
 		dx, dy := pt.X-tx, pt.Y-ty
-		qx := ((vy*dx - vx*dy) / detUV) / s1
-		qy := ((-uy*dx + ux*dy) / detUV) / s2
+		qx := (vy*(dx/s1) - vx*(dy/s1)) / detUV
+		qy := (-uy*(dx/s2) + ux*(dy/s2)) / detUV
 		if !finite(qx) || !finite(qy) {
 			return box{}, false
 		}
@@ -457,9 +461,12 @@ func (o *Operation) computeFlattenClip(r image.Rectangle, userSpace bool) (box, 
 	const aaPad = 2.0
 	var outset float64
 	if o.Stroke != nil {
-		if d, okOut := o.Stroke.Outset(); okOut {
-			outset = d
+		d, okOut := o.Stroke.Outset()
+		if !okOut {
+			// Never clip arcs with a zeroed outset when stroke width/miter overflows.
+			return box{}, false
 		}
+		outset = d
 	}
 	if !userSpace {
 		pad := outset + aaPad
@@ -507,14 +514,14 @@ func (o *Operation) strokeEps(maxScale float64) float64 {
 
 // strokePath owns the freshly flattened contours. Dash phase restarts
 // at each move, but the budget for dashes and gaps spans the whole path.
-func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
+func strokePath(cs []Contour, dashSkips []float64, st StrokeStyle, tol, eps float64) *Shape {
 	if len(cs) < 2 || len(st.Dash) == 0 {
-		return strokeWithEps(cs, st, tol, eps)
+		return strokeWithEps(cs, dashSkips, st, tol, eps)
 	}
 	var dashInline [inlineDashEntries]float64
 	st.Dash = dashPattern(st.Dash, &dashInline)
 	if st.Dash == nil {
-		return strokeWithEps(cs, st, tol, eps)
+		return strokeWithEps(cs, dashSkips, st, tol, eps)
 	}
 	var period float64
 	for _, d := range st.Dash {
@@ -535,8 +542,8 @@ func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 			continue
 		}
 		idx, remain := first, initial
-		if c.dashSkip != 0 {
-			idx, remain, _ = dashStartWithSkip(st.Dash, period, st.DashOffset, c.dashSkip)
+		if i < len(dashSkips) && dashSkips[i] != 0 {
+			idx, remain, _ = dashStartWithSkip(st.Dash, period, st.DashOffset, dashSkips[i])
 		}
 		left--
 		for j := 1; j < len(pts) || c.Closed && j == len(pts); j++ {
@@ -549,15 +556,19 @@ func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 				remain = st.Dash[idx]
 			}
 			if left < 0 {
-				s := strokeWithEps(cs[:i], st, tol, eps)
+				var prefixSkips []float64
+				if len(dashSkips) > 0 {
+					prefixSkips = dashSkips[:min(i, len(dashSkips))]
+				}
+				s := strokeWithEps(cs[:i], prefixSkips, st, tol, eps)
 				st.Dash = nil
-				strokeOutline(s, cs[i:], st, tol, eps)
+				strokeOutline(s, cs[i:], nil, st, tol, eps)
 				return s
 			}
 			remain -= length - pos
 		}
 	}
-	return strokeWithEps(cs, st, tol, eps)
+	return strokeWithEps(cs, dashSkips, st, tol, eps)
 }
 
 // Key identifies the pixels Rasterize(o.Shape(), r, o.Paint) produces,

@@ -484,16 +484,53 @@ func TestGradientPhysicalSpanDegeneracy(t *testing.T) {
 		t.Fatalf("huge-scale !HasUserDir gradient collapsed: left=%v right=%v", imgHuge.RGBAAt(2, 16), imgHuge.RGBAAt(30, 16))
 	}
 
-	// 3. Extreme aspect ratio where max(s1, s2)/min(s1, s2) overflows exercises min(s1, s2) fallback.
-	gExtremeAspect := &Gradient{
+	// 3. Extreme aspect ratio along either axis (small or large scale) and simultaneous
+	//    extreme anisotropy (M = diag(1e308, 1e-308), d = (1e308, 5e-324)) all resolve
+	//    cleanly in Frexp/Ldexp exponent space without underflow or overflow.
+	gExtremeY := &Gradient{
 		X0: 0, Y0: 0, X1: 0, Y1: 64,
 		HasMatrix: true,
 		A:         1e200, D: 1e-200,
 		Stops: stops,
 	}
-	gx, gy, ok = linearGradientStep(gExtremeAspect)
+	gx, gy, ok = linearGradientStep(gExtremeY)
 	if !ok || math.Abs(gx) > 1e-12 || math.Abs(gy-1.0/64.0) > 1e-12 {
-		t.Fatalf("extreme-aspect fallback linearGradientStep = (%g, %g, %v), want (0, 1/64, true)", gx, gy, ok)
+		t.Fatalf("extreme-aspect Y linearGradientStep = (%g, %g, %v), want (0, 1/64, true)", gx, gy, ok)
+	}
+	gExtremeX := &Gradient{
+		X0: 0, Y0: 0, X1: 64, Y1: 0,
+		HasMatrix: true,
+		A:         1e200, D: 1e-200,
+		Stops: stops,
+	}
+	gx, gy, ok = linearGradientStep(gExtremeX)
+	if !ok || math.Abs(gx-1.0/64.0) > 1e-12 || math.Abs(gy) > 1e-12 {
+		t.Fatalf("extreme-aspect X linearGradientStep = (%g, %g, %v), want (1/64, 0, true)", gx, gy, ok)
+	}
+	imgExtremeX := Rasterize(shQuad, r32, Paint{Gradient: gExtremeX})
+	if imgExtremeX.RGBAAt(2, 16).R < 220 || imgExtremeX.RGBAAt(30, 16).B < 100 {
+		t.Fatalf("extreme-aspect X gradient collapsed: left=%v right=%v", imgExtremeX.RGBAAt(2, 16), imgExtremeX.RGBAAt(30, 16))
+	}
+	gDualExtreme := &Gradient{
+		X0: 0, Y0: 0, X1: 1e308, Y1: math.SmallestNonzeroFloat64,
+		HasMatrix: true,
+		A:         1e308, D: 1e-308,
+		Stops: stops,
+	}
+	gx, gy, ok = linearGradientStep(gDualExtreme)
+	if !ok || !finite(gx) || !finite(gy) || math.Abs(gx*1e308-1.0) > 1e-12 {
+		t.Fatalf("dual-extreme linearGradientStep = (%g, %g, %v), want gx~1e-308", gx, gy, ok)
+	}
+	gUserExtreme := &Gradient{
+		X0: 0, Y0: 0, X1: 100, Y1: 0,
+		UX: 1e-306, UY: 0,
+		HasMatrix: true, HasUserDir: true,
+		A: 1e308, D: 1e-308,
+		Stops: stops,
+	}
+	gx, gy, ok = linearGradientStep(gUserExtreme)
+	if !ok || math.Abs(gx-0.01) > 1e-12 || math.Abs(gy) > 1e-12 {
+		t.Fatalf("user-dir extreme scale linearGradientStep = (%g, %g, %v), want (0.01, 0, true)", gx, gy, ok)
 	}
 
 	// 4. Matrixless large-coordinate linear gradient uses Hypot and does not overflow dx*dx+dy*dy.
@@ -541,9 +578,25 @@ func TestGradientPhysicalSpanDegeneracy(t *testing.T) {
 		}
 	}
 
-	// Degenerate physical radial semi-axis (< 1e-12) falls back to final stop (blue).
+	// Non-degenerate anisotropic radial gradient with minor semi-axis 5e-13 (< 1e-12)
+	// still renders exact t=0.5 along its major axis at y=0.5 while clamping off-axis pixels to blue.
+	gThinRad := &Gradient{
+		X0: 0, Y0: 0.5, Radius: 1,
+		Radial: true, HasMatrix: true,
+		A: 1, D: 5e-13,
+		Stops: stops,
+	}
+	imgThinRad := Rasterize(shQuad, image.Rect(0, 0, 4, 4), Paint{Gradient: gThinRad})
+	onAxis := imgThinRad.RGBAAt(0, 0)  // pixel center (0.5, 0.5) -> t = 0.5
+	offAxis := imgThinRad.RGBAAt(0, 1) // pixel center (0.5, 1.5) -> t = 2e12 -> clamp to blue
+	if onAxis.R < 100 || onAxis.B < 100 || offAxis != (color.RGBA{0, 0, 255, 255}) {
+		t.Fatalf("sub-1e-12 minor semi-axis radial gradient wrong: onAxis=%v offAxis=%v", onAxis, offAxis)
+	}
+
+	// Degenerate radial gradients (zero/non-finite radius or underflowed semi-axis) fall back to final stop (blue).
 	for _, gBadRad := range []*Gradient{
 		{X0: 16, Y0: 16, Radius: 0x1p-80, Radial: true, HasMatrix: true, A: 0x1p38, D: 0x1p37, Stops: stops},
+		{X0: 16, Y0: 16, Radius: 1e-200, Radial: true, HasMatrix: true, A: 1e-200, D: 1e-200, Stops: stops},
 		{X0: 16, Y0: 16, Radius: 0, Radial: true, HasMatrix: true, A: 0x1p38, D: 0x1p37, Stops: stops},
 		{X0: 16, Y0: 16, Radius: math.NaN(), Radial: true, Stops: stops},
 		{X0: 16, Y0: 16, Radius: math.Inf(1), Radial: true, Stops: stops},
@@ -645,6 +698,16 @@ func TestDeviceSpaceTinyRectAndCanonicalDash(t *testing.T) {
 	if s, ok := opZeroW.Shape(); !ok || s.Polygons() != 0 {
 		t.Fatalf("zero-width tiny rect returned (polys=%d, ok=%v), want (0, true)", s.Polygons(), ok)
 	}
+	// Even with Width <= 0, transformed vertex overflow must return (nil, false) consistently with flatten.
+	opZeroWOverflow := Operation{
+		Path:      mkRect(0, 0, 1e38, 1e38),
+		Transform: Transform{Scale: 1e270, DX: 1e308},
+		Stroke:    &StrokeStyle{Width: 0},
+		Tolerance: 0.25,
+	}
+	if s, ok := opZeroWOverflow.Shape(); ok || s != nil {
+		t.Fatalf("zero-width overflowed rect returned (%v, %v), want (nil, false)", s, ok)
+	}
 
 	// 2. hasValidDash and dashPattern inline stack buffer boundary (cap vs cap+1 slow heap path).
 	if hasValidDash(nil) || hasValidDash([]float64{}) || hasValidDash([]float64{0, 0}) ||
@@ -721,6 +784,24 @@ func TestDeviceSpaceTinyRectAndCanonicalDash(t *testing.T) {
 			StrokeOutline(&pre, lineContours, stOdd3, 0.25)
 		}); allocs != 0 {
 			t.Fatalf("StrokeOutline with inline odd dash allocated %v allocs/op, want 0", allocs)
+		}
+		// Operation.Key and CoverageKey with odd dash (both inline and > 32) allocate 0 allocs/op.
+		var pKey Path
+		pKey.MoveTo(2, 10)
+		pKey.LineTo(62, 10)
+		opKeyOdd := Operation{
+			Path:      &pKey,
+			Transform: Transform{Scale: 1},
+			Stroke:    &StrokeStyle{Width: 4, Cap: CapButt, Dash: odd17, DashOffset: 1.5},
+			Paint:     black,
+			Tolerance: 0.25,
+		}
+		regKey := image.Rect(0, 0, 64, 20)
+		if allocs := testing.AllocsPerRun(50, func() {
+			_ = opKeyOdd.Key(regKey)
+			_ = opKeyOdd.CoverageKey(regKey)
+		}); allocs != 0 {
+			t.Fatalf("Operation.Key/CoverageKey with odd dash allocated %v allocs/op, want 0", allocs)
 		}
 	}
 

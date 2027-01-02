@@ -1425,6 +1425,47 @@ func normalizeMatrix2x2(a, b, c, d float64) (ux, uy, vx, vy, s1, s2, detUV float
 	return ux, uy, vx, vy, s1, s2, detUV, true
 }
 
+// scaledFloat splits a finite non-zero float64 into mantissa*2^exp in an
+// overflow-free integer exponent domain.
+type scaledFloat struct {
+	m       float64
+	exp     int
+	nonZero bool
+}
+
+func toScaledFloat(v float64) scaledFloat {
+	if v == 0 {
+		return scaledFloat{}
+	}
+	m, e := math.Frexp(v)
+	return scaledFloat{m: m, exp: e, nonZero: true}
+}
+
+func divScaledFloat(num, den float64) scaledFloat {
+	if num == 0 {
+		return scaledFloat{}
+	}
+	mn, en := math.Frexp(num)
+	md, ed := math.Frexp(den)
+	m, dm := math.Frexp(mn / md)
+	return scaledFloat{m: m, exp: en - ed + dm, nonZero: true}
+}
+
+func linearGradientScaledDir(g *Gradient, dx, dy, ux, uy, vx, vy, s1, s2, detUV float64) (wx, wy scaledFloat, ok bool) {
+	if g.HasUserDir {
+		if !finite(g.UX) || !finite(g.UY) {
+			return scaledFloat{}, scaledFloat{}, false
+		}
+		return toScaledFloat(g.UX), toScaledFloat(g.UY), true
+	}
+	px := (vy*dx - vx*dy) / detUV
+	py := (-uy*dx + ux*dy) / detUV
+	if !finite(px) || !finite(py) {
+		return scaledFloat{}, scaledFloat{}, false
+	}
+	return divScaledFloat(px, s1), divScaledFloat(py, s2), true
+}
+
 func linearGradientStep(g *Gradient) (gx, gy float64, ok bool) {
 	if !finite(g.X0) || !finite(g.Y0) || !finite(g.X1) || !finite(g.Y1) {
 		return 0, 0, false
@@ -1445,68 +1486,58 @@ func linearGradientStep(g *Gradient) (gx, gy float64, ok bool) {
 	if !ok {
 		return 0, 0, false
 	}
-	wx, wy, scaleRef, ok := linearGradientUserDir(g, dx, dy, ux, uy, vx, vy, s1, s2, detUV)
-	if !ok {
+	wx, wy, ok := linearGradientScaledDir(g, dx, dy, ux, uy, vx, vy, s1, s2, detUV)
+	if !ok || (!wx.nonZero && !wy.nonZero) {
 		return 0, 0, false
 	}
-	lw := math.Hypot(wx, wy)
-	if !(lw > 0) || !finite(lw) {
+	eMax := wx.exp
+	if !wx.nonZero || (wy.nonZero && wy.exp > eMax) {
+		eMax = wy.exp
+	}
+	var sx, sy float64
+	if wx.nonZero {
+		sx = math.Ldexp(wx.m, wx.exp-eMax)
+	}
+	if wy.nonZero {
+		sy = math.Ldexp(wy.m, wy.exp-eMax)
+	}
+	lwScaled := math.Hypot(sx, sy)
+	if !(lwScaled > 0) || !finite(lwScaled) {
 		return 0, 0, false
 	}
-	ex, ey := wx/lw, wy/lw
-	d1, d2 := (s1/scaleRef)*lw, (s2/scaleRef)*lw
-	if !(d1 > 0 && d2 > 0) {
-		return 0, 0, false
-	}
-	var span1, span2 float64
+	ex, ey := sx/lwScaled, sy/lwScaled
+	mlw, dlw := math.Frexp(lwScaled)
+	elw := eMax + dlw
+
+	var span1, span2, q1, q2 float64
 	if ex != 0 {
+		ms1, es1 := math.Frexp(s1)
+		d1 := math.Ldexp(ms1*mlw, es1+elw)
+		if !(d1 > 0) || !finite(d1) {
+			return 0, 0, false
+		}
 		span1 = ex * d1
+		q1 = ex / d1
 	}
 	if ey != 0 {
+		ms2, es2 := math.Frexp(s2)
+		d2 := math.Ldexp(ms2*mlw, es2+elw)
+		if !(d2 > 0) || !finite(d2) {
+			return 0, 0, false
+		}
 		span2 = ey * d2
+		q2 = ey / d2
 	}
 	physSpan := math.Hypot(ux*span1+vx*span2, uy*span1+vy*span2)
 	if !(physSpan > 1e-6) || !finite(physSpan) {
 		return 0, 0, false
 	}
-	gx = (vy*ex/d1 - uy*ey/d2) / detUV
-	gy = (-vx*ex/d1 + ux*ey/d2) / detUV
+	gx = (vy*q1 - uy*q2) / detUV
+	gy = (-vx*q1 + ux*q2) / detUV
 	if !finite(gx) || !finite(gy) {
 		return 0, 0, false
 	}
 	return gx, gy, true
-}
-
-// linearGradientUserDir returns a scaled user-space gradient direction vector
-// (wx, wy) = scaleRef * w. When HasUserDir is false, prescaling by max(s1, s2)
-// prevents large column norms from underflowing (wx, wy) to zero before
-// direction normalization, falling back to min(s1, s2) when extreme aspect
-// ratios overflow max(s1, s2)/min(s1, s2).
-func linearGradientUserDir(g *Gradient, dx, dy, ux, uy, vx, vy, s1, s2, detUV float64) (wx, wy, scaleRef float64, ok bool) {
-	if g.HasUserDir {
-		if !finite(g.UX) || !finite(g.UY) {
-			return 0, 0, 0, false
-		}
-		return g.UX, g.UY, 1, true
-	}
-	px := (vy*dx - vx*dy) / detUV
-	py := (-uy*dx + ux*dy) / detUV
-	if !finite(px) || !finite(py) {
-		return 0, 0, 0, false
-	}
-	scaleRef = max(s1, s2)
-	if px != 0 {
-		wx = px * (scaleRef / s1)
-	}
-	if py != 0 {
-		wy = py * (scaleRef / s2)
-	}
-	if !finite(wx) || !finite(wy) {
-		scaleRef = min(s1, s2)
-		wx = px * (scaleRef / s1)
-		wy = py * (scaleRef / s2)
-	}
-	return wx, wy, scaleRef, finite(wx) && finite(wy)
 }
 
 func shadeLinearGradient(dst *image.RGBA, mask *image.Alpha, g *Gradient, st []Stop, cols []premul, ox, oy float64) {
@@ -1548,7 +1579,7 @@ func shadeRadialGradient(dst *image.RGBA, mask *image.Alpha, g *Gradient, st []S
 	r := g.Radius
 	pr1, pr2 := r*s1, r*s2
 	degenerate := !(r > 0) || !finite(r) || !matOK || !finite(g.X0) || !finite(g.Y0) ||
-		!(min(pr1, pr2) > 1e-12) || !finite(pr1) || !finite(pr2)
+		!(pr1 > 0) || !(pr2 > 0) || !finite(pr1) || !finite(pr2)
 	var qxx, qxy, qyx, qyy float64
 	if !degenerate {
 		inv1 := 1.0 / (pr1 * detUV)

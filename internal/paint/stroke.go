@@ -124,10 +124,10 @@ const maxDashes = 100000
 // FillNonZero. Round joins, caps and zero-length subpaths are flattened within
 // tol pixels. A width that is not positive and finite strokes nothing.
 func Stroke(cs []Contour, st StrokeStyle, tol float64) *Shape {
-	return strokeWithEps(cs, st, tol, 0)
+	return strokeWithEps(cs, nil, st, tol, 0)
 }
 
-func strokeWithEps(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
+func strokeWithEps(cs []Contour, dashSkips []float64, st StrokeStyle, tol, eps float64) *Shape {
 	s := &Shape{}
 	if !(st.Width > 0) || math.IsInf(st.Width, 0) {
 		return s
@@ -144,7 +144,7 @@ func strokeWithEps(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 		s.Pts = make([]Pt, 0, capPts)
 		s.Ends = make([]int, 0, 2*len(cs)+4)
 	}
-	strokeOutline(s, cs, st, tol, eps)
+	strokeOutline(s, cs, dashSkips, st, tol, eps)
 	return s
 }
 

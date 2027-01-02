@@ -180,6 +180,7 @@ func printHelp(w io.Writer, manifest Manifest, cfg *Config) {
 	for _, s := range manifest.Steps {
 		fmt.Fprintf(w, "  %-17s %s\n", s.Name, s.Description)
 	}
+	fmt.Fprintf(w, "  %-17s alias for: %s\n", "gui-darwin", strings.Join(stepAliases["gui-darwin"], " "))
 	fmt.Fprintln(w)
 	fmt.Fprintf(w, "Settings (policy %s):\n", cfg.Policy)
 	for _, line := range cfg.SortedSettings() {

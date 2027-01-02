@@ -567,6 +567,23 @@ merge_go_tags() {
 	printf '%s\n' "$out"
 }
 
+# write_toast_silence_cmd <run.cmd> appends idempotent HKCU registry edits and
+# stops any existing ShellExperienceHost instance before GUI tests start so
+# cached base images that predate vm-setup.cmd do not pop toast banners over
+# test windows.
+write_toast_silence_cmd() {
+	local out=$1
+	printf 'rem Silence Windows system toast banners (ShellExperienceHost) on cached base images.\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\PushNotifications" /v ToastEnabled /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings" /v NOC_GLOBAL_SETTING_TOASTS_ENABLED /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings" /v NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings" /v NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\Windows.ActionCenter.SmartOptOut" /v Enabled /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager" /v SubscribedContent-338389Enabled /t REG_DWORD /d 0 /f >nul 2>&1\r\n' >>"$out"
+	printf 'reg add "HKCU\\Software\\Policies\\Microsoft\\Windows\\CurrentVersion\\PushNotifications" /v NoToastApplicationNotification /t REG_DWORD /d 1 /f >nul 2>&1\r\n' >>"$out"
+	printf 'taskkill /f /im ShellExperienceHost.exe >nul 2>&1\r\n' >>"$out"
+}
+
 build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
@@ -745,6 +762,7 @@ build_job() {
 		printf 'xcopy "%%~dp0%s" "%%work%%\\%s" /e /i /q /y >nul\r\nif %%errorlevel%% neq 0 (echo vm-test: copying %s to %%work%% failed & exit /b 1)\r\n' \
 			"$f" "$f" "$f" >>"$job/run.cmd"
 	done
+	write_toast_silence_cmd "$job/run.cmd"
 	# The console of the agent's cmd.exe comes to the front whenever a test
 	# window closes or loses the foreground, and could cover the next one
 	# (D3404): the watcher minimizes it and logs every change of the

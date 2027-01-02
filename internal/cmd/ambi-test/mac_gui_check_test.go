@@ -21,14 +21,18 @@ if [ "${1:-}" = "-test.list" ]; then
   echo TestGUIAccessKitSmoke
   exit 0
 fi
-echo "darwin-bin wgpu=${AMBI_WGPU_LIB-<unset>} backend=${AMBI_GPU_TEST_BACKEND-<unset>} args=$*" >> "$CALL_LOG"
+echo "darwin-bin wgpu=${AMBI_WGPU_LIB-<unset>} backend=${AMBI_GPU_TEST_BACKEND-<unset>} ak=${AMBI_ACCESSKIT-<unset>} scope=${AMBI_GUI_TEST_SCOPE-<unset>} args=$*" >> "$CALL_LOG"
 `
 	if err := os.WriteFile(bin, []byte(nativeScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	resolvedBin, err := filepath.EvalSymlinks(bin)
+	if err != nil {
+		resolvedBin = bin
+	}
 	goScript := `#!/usr/bin/env bash
 set -euo pipefail
-echo "go wgpu=${AMBI_WGPU_LIB-<unset>} backend=${AMBI_GPU_TEST_BACKEND-<unset>} args=$*" >> "$CALL_LOG"
+echo "go wgpu=${AMBI_WGPU_LIB-<unset>} backend=${AMBI_GPU_TEST_BACKEND-<unset>} ak=${AMBI_ACCESSKIT-<unset>} scope=${AMBI_GUI_TEST_SCOPE-<unset>} args=$*" >> "$CALL_LOG"
 if [ "${1:-}" = "run" ]; then
   if [ "${MOCK_MISSING_WGPU:-0}" = "1" ]; then
     case "$*" in
@@ -127,6 +131,8 @@ fi
 				strings.HasPrefix(e, "AMBI_ACCESSKIT_LIB=") ||
 				strings.HasPrefix(e, "AMBI_GPU_TEST_BACKEND=") ||
 				strings.HasPrefix(e, "AMBI_MAC_WGPU=") ||
+				strings.HasPrefix(e, "AMBI_MAC_GUI_SCOPE=") ||
+				strings.HasPrefix(e, "AMBI_GUI_TEST_SCOPE=") ||
 				strings.HasPrefix(e, "AMBI_MAC_GUI_FORCE_E2E=") {
 				continue
 			}
@@ -203,14 +209,14 @@ fi
 			t.Fatalf("AMBI_MAC_WGPU=0 unexpectedly looked up wgpu:\n%s", calls)
 		}
 		for _, want := range []string{
-			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -count=1 -v -skip ",
+			"/wgpu-disabled.dylib backend=native ak=<unset> scope=<unset> args=test -tags ambi_metal_native -count=1 -v -skip ",
 			"./internal/gpu ./internal/gpu/metalnative",
-			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -c -o ",
+			"/wgpu-disabled.dylib backend=native ak=<unset> scope=<unset> args=test -tags ambi_metal_native -c -o ",
 			"TestWebViewSyncProbe",
 			"TestGUIMetalLayerColorSpacePreservedAcrossGPUBackends$/^wgpunative$",
 			"TestGUITrayPanel$/^GPURenderAndReopenLatencyAndHiddenZeroFrames$",
-			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metrics,ambi_metal_native -count=1 ./internal/platform/darwin",
-			"/wgpu-disabled.dylib backend=native args=test -tags ambi_metal_native -count=1 -v ./e2e/",
+			"/wgpu-disabled.dylib backend=native ak=<unset> scope=<unset> args=test -tags ambi_metrics,ambi_metal_native -count=1 ./internal/platform/darwin",
+			"/wgpu-disabled.dylib backend=native ak=<unset> scope=<unset> args=test -tags ambi_metal_native -count=1 -v ./e2e/",
 		} {
 			if !strings.Contains(calls, want) {
 				t.Fatalf("AMBI_MAC_WGPU=0 calls missing %q:\n%s", want, calls)
@@ -262,6 +268,134 @@ fi
 			"    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n"
 		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+onfSkip); rc != 2 {
 			t.Fatalf("onf skip rc=%d want 2 out=%q", rc, out)
+		}
+	})
+
+	t.Run("scope_invalid_fails_closed", func(t *testing.T) {
+		t.Parallel()
+		rc, out, calls := run(t, "AMBI_MAC_GUI_SCOPE=bogus", "AMBI_WGPU_LIB="+bin)
+		if rc != 1 || !strings.Contains(out, "AMBI_MAC_GUI_SCOPE must be all, hidden, or visible") || calls != "" {
+			t.Fatalf("invalid scope rc=%d out=%q calls=%q", rc, out, calls)
+		}
+	})
+
+	t.Run("scope_all_isolates_outer_gui_scope", func(t *testing.T) {
+		t.Parallel()
+		for _, scopeEnv := range []string{"", "all"} {
+			extra := []string{
+				"AMBI_WGPU_LIB=" + bin,
+				"AMBI_ACCESSKIT_LIB=" + bin,
+				"AMBI_GUI_TEST_SCOPE=hidden",
+			}
+			if scopeEnv != "" {
+				extra = append(extra, "AMBI_MAC_GUI_SCOPE="+scopeEnv)
+			}
+			rc, out, calls := run(t, extra...)
+			if rc != 0 {
+				t.Fatalf("scope=%q rc=%d out=%q calls=%q", scopeEnv, rc, out, calls)
+			}
+			for _, want := range []string{
+				"scope=<unset> args=test -count=1 -v ./internal/gpu/...",
+				"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=<unset> scope=<unset> args=-test.v -test.skip",
+				"ak=<unset> scope=<unset> args=test -tags ambi_metrics -count=1 ./internal/platform/darwin -run ^(TestAXExternalEventNotification|TestGUIAXExternalEventNotification)$",
+				"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=1 scope=<unset> args=-test.v -test.run",
+				"ak=1 scope=<unset> args=test -tags ambi_metrics -count=1 ./internal/platform/darwin -run ^TestAccessKitExternalEventNotification$",
+				"scope=<unset> args=test -count=1 -v ./e2e/",
+			} {
+				if !strings.Contains(calls, want) {
+					t.Fatalf("scope=%q missing %q:\n%s", scopeEnv, want, calls)
+				}
+			}
+			if strings.Contains(calls, "scope=hidden") || strings.Contains(calls, "scope=visible") {
+				t.Fatalf("scope=%q leaked outer AMBI_GUI_TEST_SCOPE:\n%s", scopeEnv, calls)
+			}
+		}
+	})
+
+	t.Run("scope_hidden_runs_gpu_darwin_metrics_without_e2e", func(t *testing.T) {
+		t.Parallel()
+		rc, out, calls := run(t,
+			"AMBI_MAC_GUI_SCOPE=hidden",
+			"AMBI_GUI_TEST_SCOPE=visible",
+			"AMBI_WGPU_LIB="+bin,
+			"AMBI_ACCESSKIT_LIB="+bin,
+		)
+		if rc != 0 {
+			t.Fatalf("hidden scope rc=%d out=%q calls=%q", rc, out, calls)
+		}
+		for _, want := range []string{
+			"scope=hidden args=test -count=1 -v ./internal/gpu/...",
+			"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=<unset> scope=hidden args=-test.v -test.skip",
+			"ak=<unset> scope=hidden args=test -tags ambi_metrics -count=1 ./internal/platform/darwin -run ^(TestAXExternalEventNotification|TestGUIAXExternalEventNotification)$",
+			"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=1 scope=hidden args=-test.v -test.run",
+			"ak=1 scope=hidden args=test -tags ambi_metrics -count=1 ./internal/platform/darwin -run ^TestAccessKitExternalEventNotification$",
+		} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("hidden scope missing %q:\n%s", want, calls)
+			}
+		}
+		if strings.Contains(calls, "./e2e/") {
+			t.Fatalf("hidden scope must not run ./e2e/:\n%s", calls)
+		}
+	})
+
+	t.Run("scope_visible_runs_darwin_and_e2e_without_gpu_or_metrics", func(t *testing.T) {
+		t.Parallel()
+		rc, out, calls := run(t,
+			"AMBI_MAC_GUI_SCOPE=visible",
+			"AMBI_GUI_TEST_SCOPE=hidden",
+			"AMBI_WGPU_LIB="+bin,
+			"AMBI_ACCESSKIT_LIB="+bin,
+		)
+		if rc != 0 {
+			t.Fatalf("visible scope rc=%d out=%q calls=%q", rc, out, calls)
+		}
+		for _, want := range []string{
+			"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=<unset> scope=visible args=-test.v -test.skip",
+			"darwin-bin wgpu=" + resolvedBin + " backend=<unset> ak=1 scope=visible args=-test.v -test.run",
+			"scope=visible args=test -count=1 -v ./e2e/",
+		} {
+			if !strings.Contains(calls, want) {
+				t.Fatalf("visible scope missing %q:\n%s", want, calls)
+			}
+		}
+		for _, forbidden := range []string{"./internal/gpu/...", "ambi_metrics"} {
+			if strings.Contains(calls, forbidden) {
+				t.Fatalf("visible scope must not run %q:\n%s", forbidden, calls)
+			}
+		}
+	})
+
+	t.Run("scope_split_with_native_metal_zero_wgpu", func(t *testing.T) {
+		t.Parallel()
+		rcH, outH, callsH := run(t,
+			"AMBI_MAC_WGPU=0",
+			"AMBI_MAC_GUI_SCOPE=hidden",
+			"MOCK_MISSING_WGPU=1",
+			"MOCK_MISSING_ACCESSKIT=1",
+		)
+		if rcH != 0 {
+			t.Fatalf("native hidden rc=%d out=%q calls=%q", rcH, outH, callsH)
+		}
+		if !strings.Contains(callsH, "./internal/gpu ./internal/gpu/metalnative") ||
+			!strings.Contains(callsH, "scope=hidden args=test -tags ambi_metrics,ambi_metal_native") ||
+			strings.Contains(callsH, "./e2e/") {
+			t.Fatalf("native hidden calls unexpected:\n%s", callsH)
+		}
+
+		rcV, outV, callsV := run(t,
+			"AMBI_MAC_WGPU=0",
+			"AMBI_MAC_GUI_SCOPE=visible",
+			"MOCK_MISSING_WGPU=1",
+			"MOCK_MISSING_ACCESSKIT=1",
+		)
+		if rcV != 0 {
+			t.Fatalf("native visible rc=%d out=%q calls=%q", rcV, outV, callsV)
+		}
+		if strings.Contains(callsV, "./internal/gpu/metalnative") ||
+			strings.Contains(callsV, "ambi_metrics") ||
+			!strings.Contains(callsV, "scope=visible args=test -tags ambi_metal_native -count=1 -v ./e2e/") {
+			t.Fatalf("native visible calls unexpected:\n%s", callsV)
 		}
 	})
 }

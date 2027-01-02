@@ -18,9 +18,10 @@ import (
 const (
 	minDualVMMemBytes uint64 = 24 << 30
 	streamCopyBufSize        = 32 * 1024
+	numGUITargetSlots        = 6
 )
 
-var guiJoinOrder = []string{"darwin", "linux", "linux-arm64", "windows"}
+var guiJoinOrder = []string{"darwin", "darwin-hidden", "darwin-visible", "linux", "linux-arm64", "windows"}
 
 type stepOutputMode uint8
 
@@ -227,6 +228,9 @@ func guiTargetResource(t guiTarget) (ResourceMask, bool) {
 	}
 	switch t.host {
 	case HostLocal:
+		if t.offscreen {
+			return ResLocalHeavy, true
+		}
 		return ResLocalWindow, true
 	case HostLinux:
 		return ResLocalLinuxVM, true
@@ -344,7 +348,7 @@ type guiRunState struct {
 	prestartNodeID      int
 	gateNodeID          int
 	joinNodeID          int
-	targetSlots         [4]guiTargetSlot
+	targetSlots         [numGUITargetSlots]guiTargetSlot
 	plan                GUIPlan
 	evalErr             error
 	startTime           time.Time
@@ -370,10 +374,6 @@ func guiSlotIndex(osName string) int {
 		}
 	}
 	return -1
-}
-
-func isGUIStepName(name string) bool {
-	return name == "gui" || name == "gui-if-touched"
 }
 
 type dagGraph struct {
@@ -414,7 +414,7 @@ func (r *Runner) buildDAGGraph(steps []string, env stepRunEnv, maxLocal int) (*d
 		if !ok {
 			return nil, fmt.Errorf("unknown step %q", name)
 		}
-		if isGUIStepName(name) {
+		if isMultiHostGUIStep(name) {
 			st := r.buildGUIGraphNodes(i, name, env, lastExcl, prevGUI, addNode, addEdge)
 			g.guiStates[i] = st
 			entry := st.gateNodeID
@@ -557,6 +557,12 @@ func (r *Runner) buildGUIGraphNodes(
 		addEdge(st.gateNodeID, tid)
 		addEdge(tid, st.joinNodeID)
 	}
+	hiddenSlot := guiSlotIndex("darwin-hidden")
+	visibleSlot := guiSlotIndex("darwin-visible")
+	if hiddenSlot >= 0 && visibleSlot >= 0 &&
+		st.targetSlots[hiddenSlot].nodeID >= 0 && st.targetSlots[visibleSlot].nodeID >= 0 {
+		addEdge(st.targetSlots[hiddenSlot].nodeID, st.targetSlots[visibleSlot].nodeID)
+	}
 	return st
 }
 
@@ -606,10 +612,11 @@ func applyDAGRules(
 		segStart = i + 1
 	}
 
-	// Rule 4: serialize identical step names and any pair of gui* steps.
+	// Rule 4: serialize identical step names and any pair of GUI steps so
+	// concurrent steps never race over the same local window or VM targets.
 	for i := range steps {
 		for j := i + 1; j < len(steps); j++ {
-			if steps[i] == steps[j] || (isGUIStepName(steps[i]) && isGUIStepName(steps[j])) {
+			if steps[i] == steps[j] || (isAnyGUIStep(steps[i]) && isAnyGUIStep(steps[j])) {
 				addEdge(stepEnds[i], stepEntries[j])
 				if st, ok := guiStates[j]; ok {
 					addEdge(stepEnds[i], st.gateNodeID)

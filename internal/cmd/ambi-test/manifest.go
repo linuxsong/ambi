@@ -596,6 +596,20 @@ func DefaultManifest() Manifest {
 			Resources: ResNone,
 		},
 		{
+			Name:        "gui-darwin-hidden",
+			Description: "macOS offscreen GPU, hidden real-window, and metrics checks (AMBI_MAC_GUI_SCOPE=hidden; runs concurrently with heavy local steps and VMs)",
+			Host:        HostLocal,
+			Trigger:     Always(),
+			Resources:   ResLocalHeavy,
+		},
+		{
+			Name:        "gui-darwin-visible",
+			Description: "macOS visible real-window and e2e checks (AMBI_MAC_GUI_SCOPE=visible; runs after concurrent heavy steps and VMs on a quiet desktop)",
+			Host:        HostLocal,
+			Trigger:     Always(),
+			Resources:   ResLocalWindow,
+		},
+		{
 			Name:        "daily-status",
 			Description: "the last daily run on this machine passed",
 			Host:        HostLocal,
@@ -659,16 +673,43 @@ func findStep(m Manifest, name string) (StepSpec, bool) {
 	return StepSpec{}, false
 }
 
+// stepAliases expands legacy or shorthand step names into canonical manifest
+// steps during step resolution and daily plan calculation.
+var stepAliases = map[string][]string{
+	"gui-darwin": {"gui-darwin-hidden", "gui-darwin-visible"},
+}
+
+func expandStepAliases(steps []string) []string {
+	out := make([]string, 0, len(steps))
+	for _, s := range steps {
+		if alias, ok := stepAliases[s]; ok {
+			out = append(out, alias...)
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+func isMultiHostGUIStep(name string) bool {
+	return name == "gui" || name == "gui-if-touched"
+}
+
+func isDarwinGUIStep(name string) bool {
+	return name == "gui-darwin-hidden" || name == "gui-darwin-visible"
+}
+
+func isAnyGUIStep(name string) bool {
+	return isMultiHostGUIStep(name) || isDarwinGUIStep(name)
+}
+
 // orderExclusiveBeforeGUI enforces that whenever exclusive steps (such as bench
-// or profile-overhead) co-occur with gui or gui-if-touched, any GUI step that
-// appeared earlier is moved stably right after the last exclusive step so heavy
-// container/VM runs never precede noise-sensitive measurements.
+// or profile-overhead) co-occur with GUI steps, any GUI step that appeared
+// earlier is moved stably right after the last exclusive step so heavy
+// container/VM or window runs never precede noise-sensitive measurements.
 func orderExclusiveBeforeGUI(m Manifest, steps []string) []string {
 	lastExcl := -1
 	hasGUIBeforeExcl := false
-	isGUIStep := func(name string) bool {
-		return name == "gui" || name == "gui-if-touched"
-	}
 	for i, s := range steps {
 		if spec, ok := findStep(m, s); ok && spec.Exclusive {
 			lastExcl = i
@@ -678,7 +719,7 @@ func orderExclusiveBeforeGUI(m Manifest, steps []string) []string {
 		return append([]string(nil), steps...)
 	}
 	for i := range lastExcl {
-		if isGUIStep(steps[i]) {
+		if isAnyGUIStep(steps[i]) {
 			hasGUIBeforeExcl = true
 			break
 		}
@@ -689,7 +730,7 @@ func orderExclusiveBeforeGUI(m Manifest, steps []string) []string {
 	out := make([]string, 0, len(steps))
 	deferredGUI := make([]string, 0, 2)
 	for i, s := range steps {
-		if i < lastExcl && isGUIStep(s) {
+		if i < lastExcl && isAnyGUIStep(s) {
 			deferredGUI = append(deferredGUI, s)
 			continue
 		}

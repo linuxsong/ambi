@@ -41,7 +41,7 @@ func (r *Runner) dailyPlan() dailyPlan {
 			fmt.Fprintf(h, "%s=%s\x00", key, value)
 		}
 	}
-	steps := orderExclusiveBeforeGUI(r.Manifest, r.Config.Fields("AMBI_TEST_STEPS_DAILY"))
+	steps := orderExclusiveBeforeGUI(r.Manifest, expandStepAliases(r.Config.Fields("AMBI_TEST_STEPS_DAILY")))
 	return dailyPlan{Steps: strings.Join(steps, " "), Coverage: fmt.Sprintf("%x", h.Sum(nil))}
 }
 

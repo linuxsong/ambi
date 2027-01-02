@@ -186,6 +186,7 @@ func (r *Runner) ResolveSteps(explicitTier string) (tier Tier, steps []string, r
 		runName = string(tier)
 	}
 
+	steps = expandStepAliases(steps)
 	for _, step := range steps {
 		if _, ok := findStep(r.Manifest, step); !ok {
 			return "", nil, "", false, fmt.Errorf("unknown step %q; see scripts/test.sh -h", step)
@@ -193,7 +194,7 @@ func (r *Runner) ResolveSteps(explicitTier string) (tier Tier, steps []string, r
 	}
 	steps = orderExclusiveBeforeGUI(r.Manifest, steps)
 
-	dailySteps := orderExclusiveBeforeGUI(r.Manifest, r.Config.Fields("AMBI_TEST_STEPS_DAILY"))
+	dailySteps := orderExclusiveBeforeGUI(r.Manifest, expandStepAliases(r.Config.Fields("AMBI_TEST_STEPS_DAILY")))
 	fullDaily = tier == TierDaily && slices.Equal(steps, dailySteps)
 	return tier, steps, runName, fullDaily, nil
 }
@@ -947,12 +948,10 @@ func (r *Runner) shouldWaitExclusiveLockFree(name string) bool {
 	if !ok || spec.Exclusive {
 		return false
 	}
-	switch name {
-	case "daily-status", "gui", "gui-if-touched":
+	if name == "daily-status" || isAnyGUIStep(name) {
 		return false
-	default:
-		return true
 	}
+	return true
 }
 
 func (r *Runner) waitExclusiveLockFree(ctx *stepContext, out io.Writer) error {
@@ -1080,6 +1079,12 @@ func (r *Runner) runStep(name string, ctx *stepContext, out io.Writer) int {
 
 	case "gui-if-touched":
 		return r.runGUIIfTouched(ctx, out)
+
+	case "gui-darwin-hidden":
+		return r.runGUIDarwinScope(ctx, "hidden", out)
+
+	case "gui-darwin-visible":
+		return r.runGUIDarwinScope(ctx, "visible", out)
 
 	case "daily-status":
 		return r.CheckDailyStatus(out)
@@ -1367,12 +1372,42 @@ type guiTarget struct {
 	osName string
 	host   Host
 	cmd    []string
-	// env is added to the command's environment (the Docker daemon of a
-	// Linux container target).
-	env           []string
+	// env is added to the command's environment (for example DOCKER_HOST for a
+	// Linux container target or AMBI_MAC_GUI_SCOPE for split macOS runs).
+	env []string
+	// offscreen marks a local host target that opens no on-screen windows and
+	// can therefore share local execution slots with heavy steps and VMs.
+	offscreen     bool
 	isRemoteLinux bool
 	remoteTask    *remoteTask
 	remotePlan    linuxGUIPlan
+}
+
+// supportsMacGUIScopeSplit reports whether a darwin GUI command is the
+// repository's mac-gui-check.sh driver, which supports splitting into
+// offscreen hidden and quiet-desktop visible scopes via AMBI_MAC_GUI_SCOPE.
+func supportsMacGUIScopeSplit(cmdFields []string) bool {
+	return len(cmdFields) > 0 && filepath.Base(cmdFields[0]) == "mac-gui-check.sh"
+}
+
+func (r *Runner) runGUIDarwinScope(ctx *stepContext, scope string, out io.Writer) int {
+	stepName := "gui-darwin-" + scope
+	if r.localOS() != "darwin" {
+		fmt.Fprintf(out, "%s: skipped on %s; run the macOS %s real-window checks on darwin\n", stepName, r.localOS(), scope)
+		ctx.notes = append(ctx.notes, fmt.Sprintf("darwin skipped: host is %s", r.localOS()))
+		return 2
+	}
+	cmdFields := r.Config.Fields("AMBI_TEST_GUI_DARWIN")
+	if len(cmdFields) == 0 {
+		fmt.Fprintf(out, "%s: AMBI_TEST_GUI_DARWIN is empty; run the macOS %s real-window checks manually\n", stepName, scope)
+		return 2
+	}
+	releaseLock, ok := r.acquireGUISharedLock(ctx.ctx, ctx.cleanups, out)
+	if !ok {
+		return 1
+	}
+	defer releaseLock()
+	return r.execStepCmd(ctx, []string{"AMBI_MAC_GUI_SCOPE=" + scope}, out, cmdFields)
 }
 
 func (r *Runner) probeHost(host Host) (bool, string) {
@@ -1497,6 +1532,24 @@ func (r *Runner) resolveGUITargetPlan(workDir string, hasBase bool, changed []st
 		targetHost, canRun := guiTargetHostForOS(localOS, osName, cmdFields)
 		if !canRun {
 			manualOSes = append(manualOSes, osName)
+			continue
+		}
+		if osName == "darwin" && supportsMacGUIScopeSplit(cmdFields) {
+			candidates = append(candidates,
+				guiTarget{
+					osName:    "darwin-hidden",
+					host:      targetHost,
+					cmd:       cmdFields,
+					env:       []string{"AMBI_MAC_GUI_SCOPE=hidden"},
+					offscreen: true,
+				},
+				guiTarget{
+					osName: "darwin-visible",
+					host:   targetHost,
+					cmd:    cmdFields,
+					env:    []string{"AMBI_MAC_GUI_SCOPE=visible"},
+				},
+			)
 			continue
 		}
 		candidates = append(candidates, guiTarget{
@@ -1667,20 +1720,33 @@ func (r *Runner) runGUITargets(ctx *stepContext, stepName string, oses []string,
 		}
 
 		outcomes := make([]guiOutcome, len(targets))
-		var wg sync.WaitGroup
-		for i, tgt := range targets {
-			outcomes[i].osName = tgt.osName
-			wg.Add(1)
-			go func(o *guiOutcome, t guiTarget) {
-				defer wg.Done()
-				if t.isRemoteLinux {
-					o.code = r.runRemoteGUITarget(ctx, stepName, t, o)
-					return
-				}
-				o.code = r.runGUITarget(ctx, stepName, t, o)
-			}(&outcomes[i], tgt)
+		runWave := func(indices []int) {
+			var wg sync.WaitGroup
+			for _, idx := range indices {
+				tgt := targets[idx]
+				outcomes[idx].osName = tgt.osName
+				wg.Add(1)
+				go func(o *guiOutcome, t guiTarget) {
+					defer wg.Done()
+					if t.isRemoteLinux {
+						o.code = r.runRemoteGUITarget(ctx, stepName, t, o)
+						return
+					}
+					o.code = r.runGUITarget(ctx, stepName, t, o)
+				}(&outcomes[idx], tgt)
+			}
+			wg.Wait()
 		}
-		wg.Wait()
+		var firstWave, quietWave []int
+		for i, tgt := range targets {
+			if tgt.osName == "darwin-visible" {
+				quietWave = append(quietWave, i)
+			} else {
+				firstWave = append(firstWave, i)
+			}
+		}
+		runWave(firstWave)
+		runWave(quietWave)
 
 		var arm64Outcome *guiOutcome
 		for i := range outcomes {

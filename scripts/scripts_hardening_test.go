@@ -883,6 +883,7 @@ func TestBash32SyntaxCheck(t *testing.T) {
 	}
 	scripts := []string{
 		"test.sh",
+		"mac-gui-check.sh",
 		"lib/native-deps.sh",
 		"lib/linux-test-helpers.sh",
 		"linux/wayland-test.sh",
@@ -1174,5 +1175,383 @@ fi
 				t.Fatalf("native-deps failure tests failed under %s: %v\n%s", shell, err, out)
 			}
 		})
+	}
+}
+
+func TestMacGUICheckScopeContracts(t *testing.T) {
+	dir := t.TempDir()
+	nativeBin := filepath.Join(dir, "native")
+	nativeScript := `#!/usr/bin/env bash
+if [[ $1 == -test.list ]]; then
+  echo TestGUIAccessKitSmoke
+  exit 0
+fi
+printf 'native ak=%s scope=%s args=%s\n' "${AMBI_ACCESSKIT-<unset>}" "${AMBI_GUI_TEST_SCOPE-<unset>}" "$*" >>"$CALL_LOG"
+if [[ $1 == -test.v && $2 == -test.skip ]]; then
+  printf '%s' "${DARWIN_LOG:-}"
+fi
+exit 0
+`
+	if err := os.WriteFile(nativeBin, []byte(nativeScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	goStub := filepath.Join(dir, "go")
+	goScript := `#!/usr/bin/env bash
+printf 'go ak=%s scope=%s args=%s\n' "${AMBI_ACCESSKIT-<unset>}" "${AMBI_GUI_TEST_SCOPE-<unset>}" "$*" >>"$CALL_LOG"
+if [[ $2 == -c ]]; then
+  cp "$NATIVE" "$4"
+  exit 0
+fi
+if [[ $4 == ./internal/gpu/... ]]; then
+  printf '%s' "${GPU_LOG:-}"
+  exit 0
+fi
+if [[ $4 == ./e2e/ ]]; then
+  printf '%s' "${E2E_LOG:-}"
+  exit 0
+fi
+exit 0
+`
+	if err := os.WriteFile(goStub, []byte(goScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
+	const idleSkip = helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n"
+
+	repo := t.TempDir()
+	for _, sub := range []string{"scripts/lib", "internal/platform/darwin", "e2e"} {
+		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(sub)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rel := range []string{"mac-gui-check.sh", "lib/native-deps.sh", "check-no-gpu-skip.sh"} {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, "scripts", filepath.FromSlash(rel)), data, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "e2e", "idle_window_test.go"), []byte("package e2e\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	shell := "bash"
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		shell = "/bin/bash"
+	}
+
+	cases := []struct {
+		name      string
+		scope     string
+		outer     string
+		gpuLog    string
+		darwinLog string
+		e2eLog    string
+		wantRC    int
+		wantOut   string
+		wantCalls []string
+		denyCalls []string
+	}{
+		{
+			name:      "invalid_scope_fails_before_invoking_tools",
+			scope:     "partial",
+			wantRC:    1,
+			wantOut:   "AMBI_MAC_GUI_SCOPE must be all, hidden, or visible",
+			denyCalls: []string{"go ", "native "},
+		},
+		{
+			name:   "hidden_runs_gpu_darwin_metrics_and_skips_e2e",
+			scope:  "hidden",
+			outer:  "visible",
+			e2eLog: "--- SKIP: TestUnexpectedE2E (0.01s)\n",
+			wantRC: 0,
+			wantCalls: []string{
+				"go ak=<unset> scope=hidden args=test -count=1 -v ./internal/gpu/...",
+				"native ak=<unset> scope=hidden args=-test.v -test.skip",
+				"go ak=<unset> scope=hidden args=test -tags ambi_metrics",
+				"native ak=1 scope=hidden args=-test.v -test.run",
+				"go ak=1 scope=hidden args=test -tags ambi_metrics",
+			},
+			denyCalls: []string{"./e2e/"},
+		},
+		{
+			name:    "hidden_enforces_gpu_skip_guard",
+			scope:   "hidden",
+			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
+			wantRC:  1,
+			wantOut: "unexpected skip in ./internal/gpu/...",
+		},
+		{
+			name:    "visible_runs_darwin_and_e2e_without_gpu_or_metrics",
+			scope:   "visible",
+			outer:   "hidden",
+			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
+			e2eLog:  idleSkip,
+			wantRC:  2,
+			wantOut: "needs attention",
+			wantCalls: []string{
+				"native ak=<unset> scope=visible args=-test.v -test.skip",
+				"native ak=1 scope=visible args=-test.v -test.run",
+				"go ak=<unset> scope=visible args=test -count=1 -v ./e2e/",
+			},
+			denyCalls: []string{"./internal/gpu/...", "ambi_metrics"},
+		},
+		{
+			name:      "visible_enforces_darwin_gpu_unavailable_guard",
+			scope:     "visible",
+			darwinLog: "    gpu_smoke_darwin_test.go:28: gpu unavailable: wgpu-native unavailable\n",
+			e2eLog:    helloPass,
+			wantRC:    1,
+			wantOut:   "check-no-gpu-skip:",
+		},
+		{
+			name:   "all_clears_outer_gui_scope_and_runs_full_suite",
+			scope:  "all",
+			outer:  "hidden",
+			e2eLog: helloPass + "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
+			wantRC: 0,
+			wantCalls: []string{
+				"go ak=<unset> scope=<unset> args=test -count=1 -v ./internal/gpu/...",
+				"native ak=<unset> scope=<unset> args=-test.v -test.skip",
+				"go ak=<unset> scope=<unset> args=test -tags ambi_metrics",
+				"native ak=1 scope=<unset> args=-test.v -test.run",
+				"go ak=1 scope=<unset> args=test -tags ambi_metrics",
+				"go ak=<unset> scope=<unset> args=test -count=1 -v ./e2e/",
+			},
+			denyCalls: []string{"scope=hidden", "scope=visible"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			callLog := filepath.Join(t.TempDir(), "calls.log")
+			cmd := exec.Command(shell, filepath.Join(repo, "scripts", "mac-gui-check.sh"))
+			cmd.Dir = repo
+			env := make([]string, 0, len(os.Environ())+10)
+			for _, kv := range os.Environ() {
+				if strings.HasPrefix(kv, "AMBI_MAC_GUI_SCOPE=") || strings.HasPrefix(kv, "AMBI_GUI_TEST_SCOPE=") || strings.HasPrefix(kv, "AMBI_MAC_WGPU=") {
+					continue
+				}
+				env = append(env, kv)
+			}
+			env = append(env,
+				"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"AMBI_WGPU_LIB="+nativeBin,
+				"AMBI_ACCESSKIT_LIB="+nativeBin,
+				"AMBI_MAC_GUI_SCOPE="+tc.scope,
+				"NATIVE="+nativeBin,
+				"CALL_LOG="+callLog,
+				"GPU_LOG="+tc.gpuLog,
+				"DARWIN_LOG="+tc.darwinLog,
+				"E2E_LOG="+tc.e2eLog,
+			)
+			if tc.outer != "" {
+				env = append(env, "AMBI_GUI_TEST_SCOPE="+tc.outer)
+			}
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			gotRC := 0
+			if err != nil {
+				if cmd.ProcessState == nil {
+					t.Fatalf("mac-gui-check failed to start: %v", err)
+				}
+				gotRC = cmd.ProcessState.ExitCode()
+			}
+			if gotRC != tc.wantRC {
+				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
+			}
+			if tc.wantOut != "" && !strings.Contains(string(out), tc.wantOut) {
+				t.Fatalf("output missing %q:\n%s", tc.wantOut, out)
+			}
+			rawCalls, _ := os.ReadFile(callLog)
+			calls := string(rawCalls)
+			for _, want := range tc.wantCalls {
+				if !strings.Contains(calls, want) {
+					t.Fatalf("calls missing %q:\n%s", want, calls)
+				}
+			}
+			for _, deny := range tc.denyCalls {
+				if strings.Contains(calls, deny) {
+					t.Fatalf("calls unexpectedly contained %q:\n%s", deny, calls)
+				}
+			}
+		})
+	}
+}
+
+func TestWindowsVMToastSilencingHardening(t *testing.T) {
+	// 1. Static baseline check on scripts/windows/vm-setup.cmd (new base image).
+	setupBytes, err := os.ReadFile(filepath.Join("windows", "vm-setup.cmd"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup := string(setupBytes)
+	if strings.Contains(strings.ReplaceAll(setup, "\r\n", ""), "\n") {
+		t.Fatal("scripts/windows/vm-setup.cmd must use CRLF line endings")
+	}
+	for _, want := range []string{
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotification /t REG_DWORD /d 1 /f`,
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotificationOnLockScreen /t REG_DWORD /d 1 /f`,
+		`reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoCloudApplicationNotification /t REG_DWORD /d 1 /f`,
+		`reg load "HKU\AmbiDefault" "C:\Users\Default\NTUSER.DAT"`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\PushNotifications" /v ToastEnabled /t REG_DWORD /d 0 /f`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_TOASTS_ENABLED /t REG_DWORD /d 0 /f`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.ActionCenter.SmartOptOut" /v Enabled /t REG_DWORD /d 0 /f`,
+		`reg add "HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /v SubscribedContent-338389Enabled /t REG_DWORD /d 0 /f`,
+		`reg unload "HKU\AmbiDefault"`,
+	} {
+		if !strings.Contains(setup, want) {
+			t.Fatalf("vm-setup.cmd missing %q", want)
+		}
+	}
+	iLoad := strings.Index(setup, `reg load "HKU\AmbiDefault"`)
+	iToast := strings.Index(setup, `HKU\AmbiDefault\Software\Microsoft\Windows\CurrentVersion\PushNotifications`)
+	iUnload := strings.Index(setup, `reg unload "HKU\AmbiDefault"`)
+	if !(iLoad >= 0 && iLoad < iToast && iToast < iUnload) {
+		t.Fatalf("vm-setup.cmd default hive load/write/unload order invalid: load=%d toast=%d unload=%d", iLoad, iToast, iUnload)
+	}
+
+	// 2. Rendered run.cmd check via scripts/windows/vm-test.sh (cached base images).
+	repo := t.TempDir()
+	for _, args := range [][]string{{"init", "-q", "-b", "main"}, {"config", "user.name", "t"}, {"config", "user.email", "t@e"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	copyFile := func(src, dst string, mode os.FileMode) {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dst, data, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	copyFile(filepath.Join("windows", "vm-test.sh"), filepath.Join(repo, "scripts", "windows", "vm-test.sh"), 0o755)
+	copyFile(filepath.Join("windows", "vm-foreground.ps1"), filepath.Join(repo, "scripts", "windows", "vm-foreground.ps1"), 0o644)
+	copyFile(filepath.Join("lib", "native-deps.sh"), filepath.Join(repo, "scripts", "lib", "native-deps.sh"), 0o755)
+	copyFile("check-no-gpu-skip.sh", filepath.Join(repo, "scripts", "check-no-gpu-skip.sh"), 0o755)
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/vmtoast\n\ngo 1.27\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pkgDir := filepath.Join(repo, "pkg")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "sample_test.go"), []byte("package pkg\nimport \"testing\"\nfunc TestSample(t *testing.T) {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "."}, {"commit", "-q", "-m", "fixture"}} {
+		c := exec.Command("git", args...)
+		c.Dir = repo
+		c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	mockRoot := t.TempDir()
+	mockBin := filepath.Join(mockRoot, "bin")
+	fwDir := filepath.Join(mockRoot, "share", "qemu")
+	for _, d := range []string{mockBin, fwDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{"edk2-aarch64-code.fd", "edk2-arm-vars.fd"} {
+		if err := os.WriteFile(filepath.Join(fwDir, f), []byte("fw"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMock := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(mockBin, name), []byte("#!/usr/bin/env bash\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeMock("qemu-system-aarch64", "printf 'VM status: paused (shutdown)\\n'\nwhile IFS= read -r cmd; do [[ $cmd == quit ]] && break; done\n")
+	writeMock("mformat", "exit 0\n")
+	writeMock("qemu-img", "for a in \"$@\"; do last=$a; done; touch \"$last\"\n")
+	writeMock("mtype", "echo 0\n")
+	capturedRunCmd := filepath.Join(t.TempDir(), "run.cmd")
+	writeMock("mcopy", `for a in "$@"; do last=$a; done
+for a in "$@"; do
+  if [[ -d $a && -f $a/run.cmd ]]; then
+    cp "$a/run.cmd" "$MOCK_RUN_CMD_OUT"
+    exit 0
+  fi
+  if [[ $a == ::/ambi-job/result.log ]]; then
+    printf '### example.com/vmtoast/pkg\nPASS\n' >"$last"
+    exit 0
+  fi
+  if [[ $a == ::/ambi-job/* ]]; then
+    exit 1
+  fi
+done
+exit 1
+`)
+	vmDir := t.TempDir()
+	for _, f := range []string{"windows.qcow2", "windows-vars.fd"} {
+		if err := os.WriteFile(filepath.Join(vmDir, f), []byte("img"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	shell := "bash"
+	if _, err := os.Stat("/bin/bash"); err == nil {
+		shell = "/bin/bash"
+	}
+	cmd := exec.Command(shell, filepath.Join(repo, "scripts", "windows", "vm-test.sh"), "./pkg")
+	cmd.Env = append(os.Environ(),
+		"PATH="+mockBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"AMBI_VM_ACCEL=hvf",
+		"AMBI_VM_ARCH=arm64",
+		"AMBI_VM_DIR="+vmDir,
+		"AMBI_TEST_UNATTENDED=1",
+		"MOCK_RUN_CMD_OUT="+capturedRunCmd,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("vm-test.sh render failed: %v\n%s", err, out)
+	}
+	rawRunCmd, err := os.ReadFile(capturedRunCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCmd := string(rawRunCmd)
+	if strings.Contains(strings.ReplaceAll(runCmd, "\r\n", ""), "\n") {
+		t.Fatal("rendered run.cmd must use CRLF line endings")
+	}
+	wantLines := []string{
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\PushNotifications" /v ToastEnabled /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_TOASTS_ENABLED /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings" /v NOC_GLOBAL_SETTING_ALLOW_CRITICAL_TOASTS_ABOVE_LOCK /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings\Windows.ActionCenter.SmartOptOut" /v Enabled /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Microsoft\Windows\CurrentVersion\ContentDeliveryManager" /v SubscribedContent-338389Enabled /t REG_DWORD /d 0 /f >nul 2>&1`,
+		`reg add "HKCU\Software\Policies\Microsoft\Windows\CurrentVersion\PushNotifications" /v NoToastApplicationNotification /t REG_DWORD /d 1 /f >nul 2>&1`,
+		`taskkill /f /im ShellExperienceHost.exe >nul 2>&1`,
+	}
+	for _, want := range wantLines {
+		if !strings.Contains(runCmd, want+"\r\n") {
+			t.Fatalf("rendered run.cmd missing %q:\n%s", want, runCmd)
+		}
+	}
+	iCopy := strings.LastIndex(runCmd, `xcopy "%~dp0src"`)
+	iFirstReg := strings.Index(runCmd, wantLines[0])
+	iTaskkill := strings.Index(runCmd, wantLines[len(wantLines)-1])
+	iWatcher := strings.Index(runCmd, `vm-foreground.ps1`)
+	iPkg := strings.Index(runCmd, `### example.com/vmtoast/pkg`)
+	if !(iCopy >= 0 && iCopy < iFirstReg && iFirstReg < iTaskkill && iTaskkill < iWatcher && iWatcher < iPkg) {
+		t.Fatalf("rendered run.cmd ordering invalid: copy=%d reg=%d taskkill=%d watcher=%d pkg=%d\n%s",
+			iCopy, iFirstReg, iTaskkill, iWatcher, iPkg, runCmd)
 	}
 }

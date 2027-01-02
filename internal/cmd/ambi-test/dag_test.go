@@ -790,6 +790,7 @@ func TestDAGCycleDetectionAndCrossPlatformMapping(t *testing.T) {
 		wantLocal bool
 	}{
 		{guiTarget{host: HostLocal}, ResLocalWindow, true},
+		{guiTarget{host: HostLocal, offscreen: true}, ResLocalHeavy, true},
 		{guiTarget{host: HostLinux}, ResLocalLinuxVM, true},
 		{guiTarget{host: HostWindows}, ResLocalWindowsVM, true},
 		{guiTarget{host: HostLinux, isRemoteLinux: true}, ResRemoteLinux, false},
@@ -2264,4 +2265,348 @@ func TestDAGStageTopologyNextLayoutCoreFuzz(t *testing.T) {
 				i, lines[i], wantStep, wantLabel, string(sumData))
 		}
 	}
+}
+
+func TestDAGMacGUISplitConcurrencyAndQuietVisible(t *testing.T) {
+	t.Parallel()
+
+	t.Run("multi_host_gui_splits_mac_gui_check", func(t *testing.T) {
+		t.Parallel()
+		r, out, _, stateDir := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=layoutcheck fuzz gui",
+			"AMBI_TEST_MAX_PARALLEL=5",
+			"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+			"AMBI_TEST_GUI_LINUX=scripts/linux/container-test.sh all",
+			"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+		)
+		r.hostMemBytes = func() uint64 { return 32 << 30 }
+		r.ProbeHost = func(Host) (bool, string) { return true, "" }
+		r.docker = func(_ context.Context, _ ...string) ([]byte, error) { return nil, nil }
+
+		var (
+			mu                sync.Mutex
+			active            = map[string]bool{}
+			hiddenSawPeers    []string
+			visibleSawActive  []string
+			maxActive         int
+			hiddenAndPeerSync = make(chan struct{})
+			syncOnce          sync.Once
+			hiddenDone        atomic.Bool
+			visibleRan        atomic.Bool
+		)
+		enter := func(name string) {
+			mu.Lock()
+			active[name] = true
+			if len(active) > maxActive {
+				maxActive = len(active)
+			}
+			if active["darwin-hidden"] && (active["layoutcheck"] || active["fuzz"] || active["linux"] || active["windows"]) {
+				for k := range active {
+					if k != "darwin-hidden" {
+						hiddenSawPeers = append(hiddenSawPeers, k)
+					}
+				}
+				syncOnce.Do(func() { close(hiddenAndPeerSync) })
+			}
+			if name == "darwin-visible" {
+				visibleRan.Store(true)
+				for k := range active {
+					if k != "darwin-visible" {
+						visibleSawActive = append(visibleSawActive, k)
+					}
+				}
+			}
+			mu.Unlock()
+		}
+		leave := func(name string) {
+			mu.Lock()
+			delete(active, name)
+			mu.Unlock()
+		}
+		waitSync := func(name string) {
+			select {
+			case <-hiddenAndPeerSync:
+			case <-time.After(10 * time.Second):
+				t.Errorf("%s timed out waiting for darwin-hidden concurrent overlap", name)
+			}
+		}
+
+		r.ExecStep = func(_ string, extraEnv []string, w io.Writer, argv []string) int {
+			switch {
+			case slices.Contains(argv, "ambi_layoutcheck"):
+				if slices.Contains(argv, "./internal/layout") {
+					enter("layoutcheck")
+					waitSync("layoutcheck")
+					leave("layoutcheck")
+				}
+			case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+				enter("fuzz")
+				waitSync("fuzz")
+				leave("fuzz")
+			case filepath.Base(argv[0]) == "container-test.sh":
+				enter("linux")
+				waitSync("linux")
+				fmt.Fprintln(w, "linux ok")
+				leave("linux")
+			case filepath.Base(argv[0]) == "vm-test.sh":
+				enter("windows")
+				waitSync("windows")
+				fmt.Fprintln(w, "windows ok")
+				leave("windows")
+			case filepath.Base(argv[0]) == "mac-gui-check.sh":
+				switch {
+				case slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden"):
+					enter("darwin-hidden")
+					waitSync("darwin-hidden")
+					fmt.Fprintln(w, "darwin hidden ok")
+					hiddenDone.Store(true)
+					leave("darwin-hidden")
+				case slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible"):
+					if !hiddenDone.Load() {
+						t.Error("darwin-visible started before darwin-hidden finished")
+					}
+					enter("darwin-visible")
+					fmt.Fprintln(w, "darwin visible ok")
+					leave("darwin-visible")
+				default:
+					t.Errorf("mac-gui-check.sh missing AMBI_MAC_GUI_SCOPE env: %v", extraEnv)
+					return 1
+				}
+			default:
+				t.Errorf("unexpected argv: %v", argv)
+				return 1
+			}
+			return 0
+		}
+
+		if rc := r.RunTier("stage"); rc != 0 {
+			t.Fatalf("split multi-host gui rc=%d, want 0\n%s", rc, out.String())
+		}
+		if len(hiddenSawPeers) == 0 || maxActive < 2 {
+			t.Fatalf("expected darwin-hidden to run concurrently with heavy/VM work: peers=%v maxActive=%d", hiddenSawPeers, maxActive)
+		}
+		if !visibleRan.Load() || len(visibleSawActive) > 0 {
+			t.Fatalf("darwin-visible must run quietly after all heavy/VM work: ran=%v active=%v", visibleRan.Load(), visibleSawActive)
+		}
+		s := out.String()
+		iH := strings.Index(s, "=== gui (darwin-hidden)")
+		iV := strings.Index(s, "=== gui (darwin-visible)")
+		iL := strings.Index(s, "=== gui (linux)")
+		iW := strings.Index(s, "=== gui (windows)")
+		if !(iH >= 0 && iH < iV && iV < iL && iL < iW) {
+			t.Fatalf("unexpected split gui join order:\n%s", s)
+		}
+		logDir := latestLogDir(t, stateDir)
+		for _, f := range []string{"gui-darwin-hidden.log", "gui-darwin-visible.log"} {
+			if _, err := os.Stat(filepath.Join(logDir, f)); err != nil {
+				t.Fatalf("missing per-target log %s: %v", f, err)
+			}
+		}
+	})
+
+	t.Run("alias_gui_darwin_concurrent_hidden_and_quiet_visible", func(t *testing.T) {
+		t.Parallel()
+		r, out, _, stateDir := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=fuzz gui-darwin",
+			"AMBI_TEST_MAX_PARALLEL=3",
+			"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+		)
+		lockPath := filepath.Join(stateDir, "exclusive.lock")
+		overlapCh := make(chan struct{})
+		var overlapOnce sync.Once
+		var mu sync.Mutex
+		active := map[string]bool{}
+		var visibleSawActive []string
+		var hiddenRan, visibleRan, lockExBlocked atomic.Bool
+
+		r.ExecStep = func(_ string, extraEnv []string, w io.Writer, argv []string) int {
+			switch {
+			case slices.Contains(argv, "./ui") && slices.Contains(argv, "-v"):
+				mu.Lock()
+				active["fuzz"] = true
+				if active["hidden"] {
+					overlapOnce.Do(func() { close(overlapCh) })
+				}
+				mu.Unlock()
+				select {
+				case <-overlapCh:
+				case <-time.After(10 * time.Second):
+					t.Error("fuzz did not overlap with gui-darwin-hidden")
+				}
+				mu.Lock()
+				delete(active, "fuzz")
+				mu.Unlock()
+			case filepath.Base(argv[0]) == "mac-gui-check.sh":
+				switch {
+				case slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden"):
+					hiddenRan.Store(true)
+					mu.Lock()
+					active["hidden"] = true
+					if active["fuzz"] {
+						overlapOnce.Do(func() { close(overlapCh) })
+					}
+					mu.Unlock()
+					if ex, err := AcquireLock(lockPath, true, LockMeta{Step: "probe"}, 0, io.Discard); err != nil {
+						lockExBlocked.Store(true)
+					} else {
+						ex.Release()
+					}
+					select {
+					case <-overlapCh:
+					case <-time.After(10 * time.Second):
+						t.Error("gui-darwin-hidden did not overlap with fuzz")
+					}
+					fmt.Fprintln(w, "hidden ok")
+					mu.Lock()
+					delete(active, "hidden")
+					mu.Unlock()
+				case slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible"):
+					visibleRan.Store(true)
+					mu.Lock()
+					for k := range active {
+						visibleSawActive = append(visibleSawActive, k)
+					}
+					mu.Unlock()
+					fmt.Fprintln(w, "visible ok")
+				default:
+					t.Errorf("unexpected extraEnv for mac-gui-check.sh: %v", extraEnv)
+					return 1
+				}
+			default:
+				t.Errorf("unexpected argv: %v", argv)
+				return 1
+			}
+			return 0
+		}
+
+		if rc := r.RunTier("stage"); rc != 0 {
+			t.Fatalf("fuzz gui-darwin rc=%d, want 0\n%s", rc, out.String())
+		}
+		if !hiddenRan.Load() || !visibleRan.Load() || len(visibleSawActive) > 0 {
+			t.Fatalf("hidden=%v visible=%v visibleSawActive=%v", hiddenRan.Load(), visibleRan.Load(), visibleSawActive)
+		}
+		if runtime.GOOS != "js" && !lockExBlocked.Load() {
+			t.Fatal("expected gui-darwin-hidden to hold LOCK_SH blocking LOCK_EX")
+		}
+		if ex, err := AcquireLock(lockPath, true, LockMeta{Step: "post"}, 0, io.Discard); err != nil {
+			t.Fatalf("LOCK_EX after gui-darwin failed: %v", err)
+		} else {
+			ex.Release()
+		}
+	})
+
+	t.Run("standalone_darwin_scope_non_darwin_empty_and_lock_blocked", func(t *testing.T) {
+		t.Parallel()
+		// 1. Non-darwin host returns attention (2) without executing command.
+		rNonDarwin, outNonDarwin, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-darwin-hidden gui-darwin-visible", "AMBI_TEST_MAX_PARALLEL=2")
+		rNonDarwin.OS = "linux"
+		rNonDarwin.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			t.Fatalf("non-darwin host must not execute %v", argv)
+			return 1
+		}
+		if rc := rNonDarwin.RunTier("stage"); rc != 2 || !strings.Contains(outNonDarwin.String(), "skipped on linux") {
+			t.Fatalf("non-darwin rc=%d, want 2\n%s", rc, outNonDarwin.String())
+		}
+
+		// 2. Empty AMBI_TEST_GUI_DARWIN returns attention (2) without executing command.
+		rEmpty, outEmpty, _, _ := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-darwin-hidden", "AMBI_TEST_GUI_DARWIN=", "AMBI_TEST_MAX_PARALLEL=2")
+		rEmpty.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+			t.Fatalf("empty AMBI_TEST_GUI_DARWIN must not execute %v", argv)
+			return 1
+		}
+		if rc := rEmpty.RunTier("stage"); rc != 2 || !strings.Contains(outEmpty.String(), "AMBI_TEST_GUI_DARWIN is empty") {
+			t.Fatalf("empty darwin cmd rc=%d, want 2\n%s", rc, outEmpty.String())
+		}
+
+		// 3. Active LOCK_EX with LOCK_WAIT=0 fails (1) without executing command.
+		if runtime.GOOS != "js" {
+			rLocked, outLocked, _, stateDir := newDAGTestRunner(t, "AMBI_TEST_STEPS=gui-darwin-visible", "AMBI_TEST_MAX_PARALLEL=2")
+			ex, err := AcquireLock(filepath.Join(stateDir, "exclusive.lock"), true, LockMeta{PID: os.Getpid(), Step: "bench"}, 0, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ex.Release()
+			rLocked.ExecStep = func(_ string, _ []string, _ io.Writer, argv []string) int {
+				t.Fatalf("locked gui-darwin-visible must not execute %v", argv)
+				return 1
+			}
+			if rc := rLocked.RunTier("stage"); rc != 1 || !strings.Contains(outLocked.String(), "gui:") {
+				t.Fatalf("locked gui-darwin-visible rc=%d, want 1\n%s", rc, outLocked.String())
+			}
+		}
+	})
+
+	t.Run("serial_waves_darwin_visible_after_hidden_and_vms", func(t *testing.T) {
+		t.Parallel()
+		r, out, _, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=gui",
+			"AMBI_TEST_MAX_PARALLEL=1",
+			"AMBI_TEST_GUI_DARWIN="+DefaultGUIDarwin,
+			"AMBI_TEST_GUI_LINUX=",
+			"AMBI_TEST_GUI_WINDOWS=scripts/windows/vm-test.sh ./e2e",
+		)
+		r.ProbeHost = func(h Host) (bool, string) { return h == HostLocal || h == HostWindows, "" }
+
+		var hiddenDone, winDone, visibleRan atomic.Bool
+		r.ExecStep = func(_ string, extraEnv []string, w io.Writer, argv []string) int {
+			switch filepath.Base(argv[0]) {
+			case "vm-test.sh":
+				winDone.Store(true)
+				fmt.Fprintln(w, "win ok")
+			case "mac-gui-check.sh":
+				if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") {
+					hiddenDone.Store(true)
+					fmt.Fprintln(w, "hidden ok")
+				} else if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=visible") {
+					if !hiddenDone.Load() || !winDone.Load() {
+						t.Errorf("serial darwin-visible started before wave 1 finished: hidden=%v win=%v", hiddenDone.Load(), winDone.Load())
+					}
+					visibleRan.Store(true)
+					fmt.Fprintln(w, "visible ok")
+				} else {
+					t.Errorf("missing AMBI_MAC_GUI_SCOPE in serial mode: %v", extraEnv)
+					return 1
+				}
+			}
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 2 || !visibleRan.Load() {
+			t.Fatalf("serial wave rc=%d (want 2 for manual linux) visibleRan=%v\n%s", rc, visibleRan.Load(), out.String())
+		}
+	})
+
+	t.Run("custom_darwin_cmd_stays_unsplit_and_serializes_with_darwin_steps", func(t *testing.T) {
+		t.Parallel()
+		r, out, _, _ := newDAGTestRunner(
+			t,
+			"AMBI_TEST_STEPS=gui-darwin-hidden gui",
+			"AMBI_TEST_MAX_PARALLEL=3",
+			"AMBI_TEST_GUI_DARWIN=scripts/custom-darwin.sh",
+			"AMBI_TEST_GUI_LINUX=",
+			"AMBI_TEST_GUI_WINDOWS=",
+		)
+		var events []string
+		var mu sync.Mutex
+		r.ExecStep = func(_ string, extraEnv []string, _ io.Writer, argv []string) int {
+			mu.Lock()
+			if slices.Contains(extraEnv, "AMBI_MAC_GUI_SCOPE=hidden") {
+				events = append(events, "step-hidden")
+			} else if len(extraEnv) == 0 {
+				events = append(events, "gui-unsplit")
+			} else {
+				events = append(events, fmt.Sprintf("unexpected:%v:%v", argv, extraEnv))
+			}
+			mu.Unlock()
+			return 0
+		}
+		if rc := r.RunTier("stage"); rc != 2 {
+			t.Fatalf("custom darwin rc=%d, want 2 (manual linux/windows)\n%s", rc, out.String())
+		}
+		if !slices.Equal(events, []string{"step-hidden", "gui-unsplit"}) {
+			t.Fatalf("events = %v, want [step-hidden gui-unsplit]", events)
+		}
+	})
 }

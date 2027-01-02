@@ -476,7 +476,7 @@ func TestListJSON(t *testing.T) {
 	if out.Policy != "dev" {
 		t.Errorf("policy = %q, want dev", out.Policy)
 	}
-	if len(out.Policies) != 2 || len(out.Steps) != 15 || len(out.BenchGroups) != 27 {
+	if len(out.Policies) != 2 || len(out.Steps) != 17 || len(out.BenchGroups) != 27 {
 		t.Errorf("unexpected counts: policies=%d steps=%d bench_groups=%d", len(out.Policies), len(out.Steps), len(out.BenchGroups))
 	}
 	stepByName := make(map[string]StepSpec, len(out.Steps))
@@ -491,6 +491,28 @@ func TestListJSON(t *testing.T) {
 		}
 		if st.Host != HostMulti || !slices.Equal(st.Hosts, wantMultiHosts) {
 			t.Errorf("%s = (host=%q hosts=%v), want (%q, %v)", name, st.Host, st.Hosts, HostMulti, wantMultiHosts)
+		}
+	}
+	for _, name := range []string{"gui-darwin-hidden", "gui-darwin-visible"} {
+		st, ok := stepByName[name]
+		if !ok {
+			t.Fatalf("missing step %q in list -json", name)
+		}
+		if st.Host != HostLocal || len(st.Hosts) != 0 || st.Trigger.Kind != TriggerAlways {
+			t.Errorf("%s = (host=%q hosts=%v trigger=%q), want (local, empty, always)", name, st.Host, st.Hosts, st.Trigger.Kind)
+		}
+	}
+	var helpOut, helpErr bytes.Buffer
+	if helpRC := runCLI([]string{"-h"}, []string{
+		"HOME=" + dir,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dir, "none"),
+		"AMBI_TEST_STATE_DIR=" + filepath.Join(dir, "state"),
+	}, dir, &helpOut, &helpErr); helpRC != 0 {
+		t.Fatalf("-h rc = %d, stderr = %s", helpRC, helpErr.String())
+	}
+	for _, want := range []string{"gui-darwin-hidden", "gui-darwin-visible", "gui-darwin        alias for: gui-darwin-hidden gui-darwin-visible"} {
+		if !strings.Contains(helpOut.String(), want) {
+			t.Fatalf("-h output missing %q:\n%s", want, helpOut.String())
 		}
 	}
 	if checkStep := stepByName["check"]; checkStep.Host != HostLocal || len(checkStep.Hosts) != 0 {
@@ -2046,8 +2068,40 @@ func TestResolveStepsForcesBenchBeforeGUI(t *testing.T) {
 	if got := resolve("stage", "gui profile-overhead"); !slices.Equal(got, []string{"profile-overhead", "gui"}) {
 		t.Fatalf("gui before exclusive profile-overhead = %v", got)
 	}
+	if got := resolve("stage", "gui-darwin"); !slices.Equal(got, []string{"gui-darwin-hidden", "gui-darwin-visible"}) {
+		t.Fatalf("gui-darwin alias expansion = %v, want [gui-darwin-hidden gui-darwin-visible]", got)
+	}
+	if got := resolve("stage", "gui-darwin bench"); !slices.Equal(got, []string{"bench", "gui-darwin-hidden", "gui-darwin-visible"}) {
+		t.Fatalf("gui-darwin before bench = %v, want [bench gui-darwin-hidden gui-darwin-visible]", got)
+	}
+	if got := resolve("stage", "gui-darwin-visible profile-overhead"); !slices.Equal(got, []string{"profile-overhead", "gui-darwin-visible"}) {
+		t.Fatalf("gui-darwin-visible before profile-overhead = %v", got)
+	}
 	if got := resolve("stage", ""); !slices.Equal(got, []string{"daily-status", "bench", "race-if-touched", "metrics", "layoutcheck-if-touched", "notify", "fuzz", "gui-if-touched"}) {
 		t.Fatalf("default stage order disturbed: %v", got)
+	}
+	// dailyPlan expands step aliases consistently with ResolveSteps.
+	dailyState := t.TempDir()
+	dailyCfg, err := LoadConfig(DefaultManifest(), []string{
+		"HOME=" + dailyState,
+		"AMBI_TEST_LOCAL_CONFIG=" + filepath.Join(dailyState, "none"),
+		"AMBI_TEST_STATE_DIR=" + dailyState,
+		"AMBI_TEST_STEPS_DAILY=gui-darwin bench",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dailyRunner, err := NewRunner(DefaultManifest(), dailyCfg, dir, ioDiscard{}, ioDiscard{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, resolvedDaily, _, fullDaily, err := dailyRunner.ResolveSteps("daily")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantDaily := []string{"bench", "gui-darwin-hidden", "gui-darwin-visible"}
+	if !fullDaily || !slices.Equal(resolvedDaily, wantDaily) || dailyRunner.dailyPlan().Steps != strings.Join(wantDaily, " ") {
+		t.Fatalf("daily alias resolution = (full=%v steps=%v plan=%q), want (true, %v)", fullDaily, resolvedDaily, dailyRunner.dailyPlan().Steps, wantDaily)
 	}
 }
 

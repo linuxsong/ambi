@@ -951,8 +951,7 @@ func (h *realAppHost) closeAllWindowsForShutdown() any {
 	var firstPanic any
 	for len(a.windows) > 0 {
 		prevLen := len(a.windows)
-		snap := slices.Clone(a.windows)
-		for _, w := range slices.Backward(snap) {
+		for _, w := range a.postOrderWindows(a.windows) {
 			firstPanic = mergePanic(firstPanic, h.closeSingleWindowForShutdown(w))
 		}
 		if len(a.windows) >= prevLen {
@@ -1157,37 +1156,97 @@ func (w *Window) Activate() {
 		return
 	}
 	w.app.checkUIThread("Window.Activate")
-	if w.closed {
-		return
-	}
-	if w.isRealHostUnavailable() {
+	if w.closed || w.isRealHostUnavailable() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
-	_, permit := w.admitWindowOutbound()
-	if permit == outboundNative {
-		w.ime.pendingNativeOp = imeNativeOpActivate
+	if st := w.modalBlock(); st.blocked() {
+		w.bounceModalBlock(st, true)
+		return
 	}
-	completed := false
-	defer func() {
-		if !completed && w.ime.convergeDepth == 0 {
-			w.ime.pendingNativeOp = imeNativeOpNone
-		}
-	}()
-	if w.effectiveHidden() {
+	_, permit := w.admitWindowOutbound()
+	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
+		w.activateNested(permit)
+		return
+	}
+	wasHidden, needRevealSelf, restored := w.runActivateConvergence(permit)
+	if w.closed || w.effectiveHidden() {
+		return
+	}
+	w.presentActivatedSubtree(wasHidden || needRevealSelf, restored)
+}
+
+func (w *Window) activateNested(permit outboundPermit) {
+	wasHidden := w.effectiveHidden() || w.isHiddenTarget()
+	wasPendingHide := w.ime.pendingNativeOp == imeNativeOpHide
+	w.meta.modalFlags &^= winModalHiddenByParent
+	if wasHidden {
 		w.show()
 	}
-	if permit == outboundHeadless && !w.closed && !w.isHiddenTarget() {
+	if w.closed || w.isHiddenTarget() {
+		return
+	}
+	if permit == outboundNative {
+		// Unconditionally record native op (never gated on !w.isModalBlocked()),
+		// so an outer Hide->Activate reversal whose w.show() became modal-blocked
+		// never leaves pendingNativeOp stuck on imeNativeOpHide and drops restored
+		// children or skips canceling macOS full-screen pendingHide.
+		if wasHidden || wasPendingHide || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
+			w.ime.pendingNativeOp = imeNativeOpRevealAndActivate
+		} else {
+			w.ime.pendingNativeOp = imeNativeOpActivate
+		}
+		return
+	}
+	if permit == outboundHeadless && !w.isModalBlocked() {
 		if w.meta.geometry.tuple.state == WindowStateMinimized ||
 			len(w.meta.geometry.headlessReqs) > 0 {
 			w.enqueueHeadlessStateReq(headlessReqRestore)
 		}
-		if !w.closed && !w.isHiddenTarget() {
+		if !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
 			w.setActive(true)
 		}
 	}
-	w.flushPendingNativeWindowOp()
+}
+
+func (w *Window) runActivateConvergence(permit outboundPermit) (wasHidden, needRevealSelf bool, restored []*Window) {
+	completed := false
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+		if !completed {
+			if w.ime.convergeDepth == 0 {
+				w.ime.pendingNativeOp = imeNativeOpNone
+			}
+			return
+		}
+		if w.ime.convergeDepth == 0 {
+			if w.closed || w.effectiveHidden() {
+				w.flushPendingNativeWindowOp()
+			} else {
+				if w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
+					needRevealSelf = true
+				}
+				w.ime.pendingNativeOp = imeNativeOpNone
+			}
+		}
+	}()
+	wasHidden = w.effectiveHidden()
+	w.meta.modalFlags &^= winModalHiddenByParent
+	if wasHidden {
+		w.show()
+	}
+	if permit == outboundHeadless && !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
+		if w.meta.geometry.tuple.state == WindowStateMinimized ||
+			len(w.meta.geometry.headlessReqs) > 0 {
+			w.enqueueHeadlessStateReq(headlessReqRestore)
+		}
+	}
+	if !w.closed && !w.effectiveHidden() {
+		restored = w.convergeHiddenByParentSubtree()
+	}
 	completed = true
+	return wasHidden, needRevealSelf, restored
 }
 
 // Hide logically hides w and asks the window system to hide it.
@@ -1196,10 +1255,7 @@ func (w *Window) Hide() {
 		return
 	}
 	w.app.checkUIThread("Window.Hide")
-	if w.closed {
-		return
-	}
-	if w.isRealHostUnavailable() {
+	if w.closed || w.isRealHostUnavailable() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
@@ -1207,13 +1263,23 @@ func (w *Window) Hide() {
 		w.ime.pendingNativeOp = imeNativeOpHide
 	}
 	completed := false
+	w.ime.convergeDepth++
 	defer func() {
-		if !completed && w.ime.convergeDepth == 0 {
+		w.ime.convergeDepth--
+		if completed {
+			w.flushPendingNativeWindowOp()
+		} else if w.ime.convergeDepth == 0 {
 			w.ime.pendingNativeOp = imeNativeOpNone
 		}
 	}()
+	w.meta.modalFlags &^= winModalHiddenByParent
 	w.hide()
-	w.flushPendingNativeWindowOp()
+	if !w.closed && w.effectiveHidden() {
+		w.hideSubtreeByParent()
+		if !w.closed && w.effectiveHidden() && w.app != nil {
+			w.app.syncModalState()
+		}
+	}
 	completed = true
 }
 
@@ -1228,7 +1294,7 @@ func (w *Window) Close() {
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Close")
 	if w.host != nil {
-		w.host.requestForceClose()
+		w.closeRealWindowTree()
 		return
 	}
 	if w.closeSelf != nil {

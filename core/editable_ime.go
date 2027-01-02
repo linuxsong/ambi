@@ -253,6 +253,11 @@ const (
 	imeNativeOpNone imeNativeOp = iota
 	imeNativeOpHide
 	imeNativeOpActivate
+	// imeNativeOpRevealAndActivate marks a deferred Activate that transitioned
+	// the window out of hidden state or reversed a pending Hide, so the native
+	// window is always revealed even when async VisibilityChanged(false) has not
+	// yet cleared platVisible or macOS full-screen pendingHide is in flight.
+	imeNativeOpRevealAndActivate
 )
 
 type imeInputOp uint8
@@ -663,7 +668,7 @@ func (w *Window) isIMEBusyForOutbound() bool {
 }
 
 func (w *Window) canAcceptControlledIMEInput() bool {
-	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil {
+	if w == nil || w.closed || w.hidden || !w.active || w.pipeline == nil || w.isModalBlocked() {
 		return false
 	}
 	r := &w.input
@@ -1820,6 +1825,36 @@ func (w *Window) convergeLifecycleState() {
 	completed = true
 }
 
+func (w *Window) convergePendingRestoredSubtree(op *imeNativeOp) []*Window {
+	var restored []*Window
+	completed := false
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+		if !completed {
+			if w.ime.convergeDepth == 0 {
+				w.ime.pendingNativeOp = imeNativeOpNone
+			}
+			return
+		}
+		if w.ime.convergeDepth == 0 {
+			if w.closed || w.effectiveHidden() {
+				w.flushPendingNativeWindowOp()
+			} else {
+				if w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
+					*op = imeNativeOpRevealAndActivate
+				} else if *op == imeNativeOpNone && w.ime.pendingNativeOp == imeNativeOpActivate {
+					*op = imeNativeOpActivate
+				}
+				w.ime.pendingNativeOp = imeNativeOpNone
+			}
+		}
+	}()
+	restored = w.convergeHiddenByParentSubtree()
+	completed = true
+	return restored
+}
+
 // flushPendingNativeWindowOp is the only outlet of Window.Hide and
 // Window.Activate to the native window. It waits for the outermost lifecycle
 // convergence, including the callbacks it runs after the state settles, and
@@ -1830,15 +1865,51 @@ func (w *Window) flushPendingNativeWindowOp() {
 	}
 	op := w.ime.pendingNativeOp
 	w.ime.pendingNativeOp = imeNativeOpNone
-	if w.closed || w.isRealHostUnavailable() || op == imeNativeOpNone || w.effectiveHidden() != (op == imeNativeOpHide) {
+	if w.closed || w.isRealHostUnavailable() {
 		return
 	}
+	var restored []*Window
+	if !w.effectiveHidden() && w.hasDirectChildHiddenByParent() {
+		restored = w.convergePendingRestoredSubtree(&op)
+		if w.closed || w.effectiveHidden() {
+			return
+		}
+	}
+	if !w.effectiveHidden() && op != imeNativeOpHide && op != imeNativeOpNone && w.app != nil {
+		w.app.syncModalState()
+		if w.closed || w.effectiveHidden() {
+			return
+		}
+	}
 	pw, permit := w.admitWindowOutbound()
-	switch {
-	case permit == outboundNative && op == imeNativeOpHide:
-		pw.Hide()
-	case permit == outboundNative:
-		pw.Activate()
+	if permit != outboundNative {
+		if permit == outboundHeadless && !w.effectiveHidden() && len(restored) > 0 {
+			w.presentRestoredSubtreeOnly(restored)
+		}
+		return
+	}
+	if op == imeNativeOpHide {
+		if w.effectiveHidden() {
+			pw.Hide()
+		}
+		return
+	}
+	if w.effectiveHidden() {
+		return
+	}
+	switch op {
+	case imeNativeOpRevealAndActivate:
+		w.presentActivatedSubtree(true, restored)
+	case imeNativeOpActivate:
+		needRevealSelf := w.host != nil && !w.host.platVisible
+		w.presentActivatedSubtree(needRevealSelf, restored)
+	case imeNativeOpNone:
+		// Fallback native presentation for restored hiddenByParent children when
+		// outer lifecycle convergence revealed w without setting pendingNativeOp.
+		if len(restored) > 0 {
+			w.presentRestoredSubtreeOnly(restored)
+		}
+	case imeNativeOpHide:
 	}
 }
 
@@ -2154,7 +2225,7 @@ func (w *Window) isLiveForExitCommitRead() bool {
 		w.app != nil &&
 		w.pipeline != nil &&
 		!w.app.isVerifyReadOnly() &&
-		!w.isBlockedByModalFilePanel()
+		!w.isModalBlocked()
 }
 
 func (w *Window) liveIMEQueryNodeAllowExit(allowExit bool) (*treeStore, *RenderNode) {

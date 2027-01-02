@@ -389,23 +389,7 @@ func (a *App) removeFilePanel(target *activeFilePanel) {
 	if !a.canAcceptWindow() {
 		return
 	}
-	if target.parentWin != nil {
-		target.parentWin.resumeAfterModalFilePanel()
-		return
-	}
-	for _, w := range a.windows {
-		w.resumeAfterModalFilePanel()
-	}
-}
-
-// resumeAfterModalFilePanel restores text input withdrawn by
-// settleIMEForModalBlock once no remaining panel blocks w.
-func (w *Window) resumeAfterModalFilePanel() {
-	if w == nil || w.closed || !w.isVisibleActive() {
-		return
-	}
-	w.restoreIMESessionIfNeeded()
-	w.wakeIfNeedsNextFrame()
+	a.syncModalState()
 }
 
 // OpenFiles opens a native or headless file/directory selection dialog.
@@ -580,7 +564,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 	}
 	parentWin := spec.parentWin()
 	validParent := parentWin
-	if validParent != nil && (validParent.app != a || validParent.closed) {
+	if validParent != nil && (validParent.app != a || validParent.isClosingForModal()) {
 		validParent = nil
 	}
 	entry := &activeFilePanel{
@@ -604,7 +588,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		a.postFileDialogImmediateResult(entry, ErrCanceled)
 		return
 	}
-	if parentWin != nil && (parentWin.app != a || parentWin.closed) {
+	if parentWin != nil && (parentWin.app != a || parentWin.isClosingForModal()) {
 		a.postFileDialogImmediateResult(entry, fmt.Errorf("%w: invalid or closed file dialog parent window", ErrInvalidInput))
 		return
 	}
@@ -646,7 +630,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		a.removeFilePanel(entry)
 	}()
 
-	a.interruptWindowsForModalFilePanel(parentWin)
+	a.syncModalState()
 
 	if cause := a.recheckFilePanelBeforeLaunch(entry); cause != cancelNone {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cause))
@@ -675,7 +659,7 @@ func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCanc
 	if !a.canAcceptWindow() {
 		return cancelByAppClose
 	}
-	if entry.parentWin != nil && entry.parentWin.closed {
+	if entry.parentWin != nil && entry.parentWin.isClosingForModal() {
 		return cancelByParentClose
 	}
 	if entry.isCx && !a.isFileDialogOwnerLive(entry) {
@@ -688,39 +672,8 @@ func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCanc
 	return cancelNone
 }
 
-func (a *App) interruptWindowsForModalFilePanel(parentWin *Window) {
-	if parentWin != nil {
-		parentWin.interruptForModalFilePanel()
-		return
-	}
-	for _, w := range slices.Clone(a.windows) {
-		if w == nil || w.closed {
-			continue
-		}
-		w.interruptForModalFilePanel()
-	}
-}
-
 func (w *Window) interruptForModalFilePanel() {
-	if w == nil || w.closed {
-		return
-	}
-	w.bumpActiveEditPasteEpoch()
-	w.input.extOutPending = externalDragOutPending{}
-	if !w.settleIMEForModalBlock() {
-		return
-	}
-	if w.input.flush.phase == flushRunning {
-		w.input.retireForFlushAbort()
-		w.wakeIfPendingDeferredWork()
-		return
-	}
-	extNeedWake := w.input.retireExternalDragNoWake(deliveryNotify, true)
-	w.input.retireAll(deliveryNotify)
-	w.flushPostAndPendingAtSafeExit()
-	if extNeedWake && !w.hidden && !w.closed {
-		w.input.wakeIfNeeded(true)
-	}
+	w.interruptForModalBlock(modalBlockState{fpBlocked: true})
 }
 
 func (a *App) launchFileDialogBackend(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) {
@@ -1249,11 +1202,11 @@ func (hc *headlessCore) ClearFileDialogRequests() {
 }
 
 func (hc *headlessCore) RequestClose() {
-	if hc == nil || hc.isClosed() {
+	if hc == nil || hc.isClosed() || hc.win.isClosingForModal() {
 		return
 	}
 	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), "Window.RequestClose")
-	if hc.win.isBlockedByModalFilePanel() {
+	if !hc.win.requestCloseTree() {
 		return
 	}
 	hc.Close()

@@ -75,7 +75,7 @@ func (w *Window) isLiveVisibleForExternalDrag() bool {
 		w.app.canAcceptWindow() &&
 		w.pipeline != nil &&
 		!w.app.isVerifyReadOnly() &&
-		!w.isBlockedByModalFilePanel()
+		!w.isModalBlocked()
 }
 
 func (w *Window) externalDragRetireDelivery() retirementDelivery {
@@ -218,7 +218,7 @@ func (r *inputRouter) externalDragDispatchAborted() bool {
 		r.win.effectiveHidden() ||
 		r.win.hideGen != r.activeStartHideGen ||
 		r.commitGen != r.activeStartCommitGen ||
-		r.win.isBlockedByModalFilePanel()
+		r.win.isModalBlocked()
 }
 
 func (r *inputRouter) buildExternalDropEventForNode(

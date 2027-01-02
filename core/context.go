@@ -429,6 +429,11 @@ type App struct {
 	modalCandidateCount    uint32
 	quitOnLast             bool
 	closingFinalized       bool
+	syncingModal           bool
+	modalSyncDirty         bool
+	modalSyncScheduled     bool
+	closingUtilities       bool
+	modalBouncing          bool
 }
 
 type appFontState struct {

@@ -4934,3 +4934,185 @@ func TestWindowStateMethodsAdmission(t *testing.T) {
 		}
 	})
 }
+
+type fakeModalScopeWindow struct {
+	*fakeRealWindow
+	name             string
+	log              *[]string
+	localScope       platform.ModalBlockScope
+	effectsApplied   bool
+	scopeCalls       []platform.ModalBlockScope
+	blockedCalls     []bool
+	attentionCnt     int
+	showNoActCnt     int
+	onSetScope       func(w *fakeModalScopeWindow, scope platform.ModalBlockScope)
+	onAttention      func(w *fakeModalScopeWindow)
+	onShowNoActivate func(w *fakeModalScopeWindow)
+	onActivate       func(w *fakeModalScopeWindow)
+	onHide           func(w *fakeModalScopeWindow)
+	onClose          func(w *fakeModalScopeWindow)
+}
+
+func (w *fakeModalScopeWindow) recordModal(ev string) {
+	if w.log != nil {
+		*w.log = append(*w.log, w.name+":"+ev)
+	}
+}
+
+func (w *fakeModalScopeWindow) SetModalBlocked(blocked bool) {
+	w.blockedCalls = append(w.blockedCalls, blocked)
+	if blocked {
+		w.SetModalBlockScope(platform.ModalBlockAppExternal)
+	} else {
+		w.SetModalBlockScope(platform.ModalBlockNone)
+	}
+}
+
+func (w *fakeModalScopeWindow) SetModalBlockScope(scope platform.ModalBlockScope) {
+	if w.localScope == scope {
+		return
+	}
+	prev := w.localScope
+	w.localScope = scope
+	done := false
+	defer func() {
+		if !done && w.localScope == scope {
+			w.localScope = prev
+		}
+	}()
+	w.scopeCalls = append(w.scopeCalls, scope)
+	w.recordModal("scope=" + fakeScopeName(scope))
+	if w.onSetScope != nil {
+		w.onSetScope(w, scope)
+	}
+	w.effectsApplied = true
+	done = true
+}
+
+func (w *fakeModalScopeWindow) ModalAttention() {
+	w.attentionCnt++
+	w.recordModal("attention")
+	if w.onAttention != nil {
+		w.onAttention(w)
+	}
+}
+
+func (w *fakeModalScopeWindow) ShowWithoutActivating() {
+	w.showNoActCnt++
+	w.recordModal("show_no_activate")
+	if w.onShowNoActivate != nil {
+		w.onShowNoActivate(w)
+	}
+}
+
+func (w *fakeModalScopeWindow) Activate() {
+	w.activateCnt++
+	w.recordModal("activate")
+	if w.onActivate != nil {
+		w.onActivate(w)
+	}
+}
+
+func (w *fakeModalScopeWindow) Hide() {
+	w.hideCnt++
+	w.recordModal("hide")
+	if w.onHide != nil {
+		w.onHide(w)
+	}
+}
+
+func (w *fakeModalScopeWindow) Close() {
+	if w.closed {
+		return
+	}
+	w.recordModal("close")
+	if w.onClose != nil {
+		w.onClose(w)
+	}
+	w.fakeRealWindow.Close()
+}
+
+type fakeModalLegacyWindow struct {
+	*fakeRealWindow
+	name         string
+	log          *[]string
+	blocked      bool
+	blockedCalls []bool
+	attentionCnt int
+	onSetBlocked func(w *fakeModalLegacyWindow, blocked bool)
+	onActivate   func(w *fakeModalLegacyWindow)
+	onHide       func(w *fakeModalLegacyWindow)
+}
+
+func (w *fakeModalLegacyWindow) recordModal(ev string) {
+	if w.log != nil {
+		*w.log = append(*w.log, w.name+":"+ev)
+	}
+}
+
+func (w *fakeModalLegacyWindow) SetModalBlocked(blocked bool) {
+	if w.blocked == blocked {
+		return
+	}
+	prev := w.blocked
+	w.blocked = blocked
+	done := false
+	defer func() {
+		if !done && w.blocked == blocked {
+			w.blocked = prev
+		}
+	}()
+	w.blockedCalls = append(w.blockedCalls, blocked)
+	if blocked {
+		w.recordModal("blocked=true")
+	} else {
+		w.recordModal("blocked=false")
+	}
+	if w.onSetBlocked != nil {
+		w.onSetBlocked(w, blocked)
+	}
+	done = true
+}
+
+func (w *fakeModalLegacyWindow) ModalAttention() {
+	w.attentionCnt++
+	w.recordModal("attention")
+}
+
+func (w *fakeModalLegacyWindow) Activate() {
+	w.activateCnt++
+	w.recordModal("activate")
+	if w.onActivate != nil {
+		w.onActivate(w)
+	}
+}
+
+func (w *fakeModalLegacyWindow) Hide() {
+	w.hideCnt++
+	w.recordModal("hide")
+	if w.onHide != nil {
+		w.onHide(w)
+	}
+}
+
+func fakeScopeName(s platform.ModalBlockScope) string {
+	switch s {
+	case platform.ModalBlockNone:
+		return "none"
+	case platform.ModalBlockDirectSheetHost:
+		return "direct_sheet"
+	case platform.ModalBlockDescendantNonSheet:
+		return "desc_non_sheet"
+	case platform.ModalBlockAppExternal:
+		return "app_external"
+	default:
+		return "unknown"
+	}
+}
+
+var (
+	_ platform.ModalWindow             = (*fakeModalScopeWindow)(nil)
+	_ platform.ModalBlockScopeWindow   = (*fakeModalScopeWindow)(nil)
+	_ platform.NonActivatingShowWindow = (*fakeModalScopeWindow)(nil)
+	_ platform.ModalWindow             = (*fakeModalLegacyWindow)(nil)
+)

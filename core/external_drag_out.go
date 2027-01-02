@@ -529,7 +529,7 @@ func (w *Window) isLiveForHeadlessExternalDragOut() bool {
 		w.app.canAcceptWindow() &&
 		w.pipeline != nil &&
 		!w.app.isVerifyReadOnly() &&
-		!w.isBlockedByModalFilePanel()
+		!w.isModalBlocked()
 }
 
 func closeFilesReverseIsolated(files []FileHandle) {
@@ -611,7 +611,7 @@ func (hc *headlessCore) TriggerExternalDragNode(nodeID uint64, chosen uint8) (an
 	w := hc.win
 	a := hc.app
 	if !w.isLiveForHeadlessExternalDragOut() {
-		if w.isBlockedByModalFilePanel() {
+		if w.isModalBlocked() {
 			return DataPackage{}, 0, ErrUnavailable
 		}
 		return DataPackage{}, 0, ErrCanceled

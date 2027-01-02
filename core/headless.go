@@ -945,6 +945,7 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		win.env.active.value = false
 	}
 	app.notifyWindowAdded(win)
+	app.syncModalState()
 	hc.Frame()
 	committed = true
 	return hc
@@ -958,10 +959,12 @@ func (hc *headlessCore) Close() {
 }
 
 type windowDestroyHooks struct {
-	closeOwnedApp      bool
-	beforeCollectSlots func(tree *treeStore)
-	beforeRemoveWindow func()
-	afterFinalize      func(unwinding bool)
+	closeOwnedApp       bool
+	deferModalPostClose bool
+	modalPostCloseOut   *modalPostCloseState
+	beforeCollectSlots  func(tree *treeStore)
+	beforeRemoveWindow  func()
+	afterFinalize       func(unwinding bool)
 }
 
 func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
@@ -970,8 +973,25 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 	}
 	win := hc.win
 	app := hc.app
+	if win != nil && win.meta.modalFlags&winModalClosingTree != 0 {
+		return
+	}
 	if win != nil && !win.closed {
 		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
+		win.meta.modalFlags |= winModalClosingTree
+		defer func() {
+			win.meta.modalFlags &^= winModalClosingTree
+		}()
+		win.closeChildrenPostOrder()
+		if !win.closed {
+			win.meta.modalFlags |= winModalUnblockingForClose
+			if app != nil {
+				app.syncModalState()
+			}
+		}
+	}
+	if hc.closed {
+		return
 	}
 	hc.closed = true
 	if win == nil || win.closed {
@@ -1004,9 +1024,15 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 	if win == nil || win.closed {
 		return
 	}
+	isRollback := win.host != nil && win.host.rollbackInProgress
+	postClose := win.captureModalPostClose(isRollback)
+	if hooks.modalPostCloseOut != nil {
+		*hooks.modalPostCloseOut = postClose
+	}
 	win.freezeHeadlessGeometryOnClose()
 	app := win.app
 	win.closed = true
+	win.clearModalTopologyOnClose()
 	if app == nil {
 		win.async.closedAtomic.Store(true)
 	}
@@ -1129,10 +1155,19 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 					notifyClosedWindowEnv(app, win.env, envSafeNotify, envKBNotify, envScaleNotify, envActiveNotify, unwinding)
 				}))
 			}
+			if !hooks.closeOwnedApp && app.canAcceptWindow() {
+				merged = mergePanic(merged, callRecover(app.syncModalState))
+			}
 			if !outerPanicking && merged == nil && app.canAcceptWindow() {
 				merged = mergePanic(merged, callRecover(app.flushDirtyCursors))
 			} else {
 				app.wakeWindowsWithPendingSideEffectsSafe()
+			}
+			if !hooks.deferModalPostClose && !outerPanicking && merged == nil && !hooks.closeOwnedApp && !isRollback && app.canAcceptWindow() {
+				merged = mergePanic(merged, callRecover(func() {
+					app.closeRemainingUtilityWindows(postClose.wasPrimary)
+					app.restoreModalFocusAfterClose(postClose.restoreParent)
+				}))
 			}
 		}
 		if hooks.afterFinalize != nil {
@@ -1666,6 +1701,13 @@ func (hc *headlessCore) FocusOrder() []uint64 {
 func (hc *headlessCore) SetWindowActive(active bool) {
 	if hc.isClosed() {
 		return
+	}
+	if active {
+		if st := hc.win.modalBlock(); st.blocked() {
+			checkWindowStateWriteAllowed(hc.app, hc.win.pipeline, "Window.setActive")
+			hc.win.bounceModalBlock(st, false)
+			return
+		}
 	}
 	hc.win.setActive(active)
 }

@@ -598,7 +598,14 @@ func TestWindowModalityStructSizes(t *testing.T) {
 	if got := typePtrData(appType); got != wantAppPtrData {
 		t.Fatalf("ptrdata(App) = %d, want %d (pointer-free scalar tail invariant)", got, wantAppPtrData)
 	}
-	for _, name := range []string{"modalCandidateCount"} {
+	for _, name := range []string{
+		"modalCandidateCount",
+		"syncingModal",
+		"modalSyncDirty",
+		"modalSyncScheduled",
+		"closingUtilities",
+		"modalBouncing",
+	} {
 		f, found := appType.FieldByName(name)
 		if !found {
 			t.Fatalf("App.%s field not found", name)

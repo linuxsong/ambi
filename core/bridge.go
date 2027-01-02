@@ -957,6 +957,7 @@ func (a *App) closeBareWindowCollectPanic(w *Window) any {
 	}
 	w.freezeHeadlessGeometryOnClose()
 	w.closed = true
+	w.clearModalTopologyOnClose()
 	var merged any
 	merged = mergePanic(merged, callRecover(func() { a.cancelSystemOpsByWindow(w, true) }))
 	merged = mergePanic(merged, callRecover(w.onCloseSystemIntegration))
@@ -1011,7 +1012,7 @@ func (a *App) closeAppInternal(alreadyClosing bool) {
 		firstPanic = mergePanic(firstPanic, recover())
 		a.deferOrFinishCloseApp(firstPanic)
 	}()
-	for _, w := range slices.Clone(a.windows) {
+	for _, w := range a.postOrderWindows(a.windows) {
 		if w == nil {
 			continue
 		}

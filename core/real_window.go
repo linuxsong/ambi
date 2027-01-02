@@ -296,6 +296,21 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errInvalidWindowParent
 	}
 
+	var needPostCommitHide bool
+	var needPostCommitShow bool
+	if opts.Parent != nil && opts.Parent.effectiveHidden() && !w.effectiveHidden() {
+		// Direction A: parent transitioned to hidden during opening callbacks.
+		w.hidden = true
+		wh.platVisible = false
+		w.meta.modalFlags |= winModalHiddenByParent
+		needPostCommitHide = true
+	} else if inheritHidden && opts.Parent != nil && !opts.Parent.effectiveHidden() {
+		// Direction B: parent started hidden and became visible during opening callbacks.
+		w.hidden = false
+		w.meta.modalFlags &^= winModalHiddenByParent
+		needPostCommitShow = true
+	}
+
 	wh.state = realWinOpen
 	h.winOpenGen++
 	h.zeroWinSettle = zeroWinSettleReq{}
@@ -316,6 +331,33 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	if w.closed || wh.state >= realWinClosing {
 		committed = true
 		return nil, errWindowClosedDuringOpen
+	}
+	if needPostCommitHide && !w.closed && wh.state == realWinOpen && w.effectiveHidden() {
+		if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
+			pw.Hide()
+		}
+		if w.closed || wh.state >= realWinClosing {
+			committed = true
+			return nil, errWindowClosedDuringOpen
+		}
+	}
+	a.syncModalState()
+	if w.closed || wh.state >= realWinClosing {
+		committed = true
+		return nil, errWindowClosedDuringOpen
+	}
+	if needPostCommitShow && !w.effectiveHidden() {
+		if w.isModalBlocked() {
+			w.showNativeWithoutActivatingOrFallback()
+		} else if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
+			pw.Activate()
+		}
+		if w.closed || wh.state >= realWinClosing {
+			committed = true
+			return nil, errWindowClosedDuringOpen
+		}
+		// Never write wh.platVisible = true here (H2 single source of truth);
+		// handleVisibilityChanged(true) updates platVisible and schedules first frame.
 	}
 	committed = true
 
@@ -363,7 +405,7 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 	if !wh.win.closed {
 		_ = callRecover(func() {
-			wh.win.destroyCore(windowDestroyHooks{})
+			wh.win.destroyCore(windowDestroyHooks{deferModalPostClose: true})
 		})
 	}
 }
@@ -494,17 +536,36 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	if wh == nil || wh.state != realWinOpen || wh.win == nil || wh.win.closed {
 		return true
 	}
-	fn := wh.win.meta.onCloseRequest
-	if fn == nil {
-		return true
+	w := wh.win
+	if w.meta.modalFlags&(winModalClosingTree|winModalRequestingClose) != 0 {
+		return false
 	}
-	tok := pushActiveUIApp(wh.win.app)
-	defer popActiveUIApp(tok)
-	var res bool
-	wh.win.app.runHostCallbackScope(func() {
-		res = fn(wh.win.windowEventCx())
-	})
-	return res
+	if !w.requestCloseTree() {
+		return false
+	}
+	committed := false
+	w.meta.modalFlags |= winModalClosingTree
+	defer func() {
+		w.meta.modalFlags &^= winModalClosingTree
+		if !committed && !w.closed {
+			w.meta.modalFlags &^= winModalUnblockingForClose
+			if w.app != nil {
+				w.app.syncModalState()
+			}
+		}
+	}()
+	if !w.closeChildrenForCloseRequest(wh) {
+		return false
+	}
+	w.meta.modalFlags |= winModalUnblockingForClose
+	if w.app != nil {
+		w.app.syncModalState()
+	}
+	if w.closed || wh.state != realWinOpen {
+		return false
+	}
+	committed = true
+	return true
 }
 
 func (wh *realWindowHost) handleClosed() {
@@ -552,6 +613,7 @@ func (wh *realWindowHost) handleClosed() {
 	surfacePanic := callRecover(wh.releaseSurfaceWithDeferredDestroy)
 	priorPanic := mergePanic(mergePanic(geomPanic, activePanic), surfacePanic)
 
+	var postClose modalPostCloseState
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
 		if unwinding || priorPanic != nil {
@@ -574,6 +636,23 @@ func (wh *realWindowHost) handleClosed() {
 				completedOnClosed = true
 			}()
 		}
+		if !wh.rollbackInProgress {
+			func() {
+				h.hostCallbackDepth++
+				h.enterAgentBusy()
+				completedPostClose := false
+				defer func() {
+					h.hostCallbackDepth--
+					h.leaveAgentBusy(completedPostClose)
+				}()
+				tok := pushActiveUIApp(a)
+				defer popActiveUIApp(tok)
+				a.closeRemainingUtilityWindows(postClose.wasPrimary)
+				a.restoreModalFocusAfterClose(postClose.restoreParent)
+				snapGen = h.winOpenGen
+				completedPostClose = true
+			}()
+		}
 
 		// Zero-window GPU release & quit-on-last only after all reentrant callbacks
 		// and active resource leases, re-verifying len(a.windows) == 0, !h.isStopping(),
@@ -591,8 +670,10 @@ func (wh *realWindowHost) handleClosed() {
 	if !w.closed {
 		destroyPanic = callRecover(func() {
 			w.destroyCore(windowDestroyHooks{
-				beforeRemoveWindow: func() { snapGen = h.winOpenGen },
-				afterFinalize:      finishClosed,
+				deferModalPostClose: true,
+				modalPostCloseOut:   &postClose,
+				beforeRemoveWindow:  func() { snapGen = h.winOpenGen },
+				afterFinalize:       finishClosed,
 			})
 		})
 	} else {
@@ -815,9 +896,24 @@ func (wh *realWindowHost) handleVisibilityChanged(visible bool) {
 	}
 }
 
+func (wh *realWindowHost) bounceFocusModalBlock(st modalBlockState) {
+	if !wh.win.canRunModalBounce() {
+		return
+	}
+	wh.runTx(func() {
+		wh.win.bounceModalBlock(st, false)
+	})
+}
+
 func (wh *realWindowHost) handleFocusChanged(focused bool) {
 	if !wh.canDispatchEvent() {
 		return
+	}
+	if focused {
+		if st := wh.win.modalBlock(); st.blocked() {
+			wh.bounceFocusModalBlock(st)
+			return
+		}
 	}
 	wh.runTx(func() {
 		wh.win.setActive(focused)

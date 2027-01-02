@@ -138,8 +138,12 @@ func (r *inputRouter) markCommittedLogicalState(seq uint64) {
 	r.lastFlushedFullDirtySeq = seq
 }
 
+func (w *Window) isLiveWithoutModalCheck() bool {
+	return w != nil && !w.closed && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly()
+}
+
 func (w *Window) isLiveBase() bool {
-	return w != nil && !w.closed && w.app != nil && w.pipeline != nil && !w.app.isVerifyReadOnly() && !w.isBlockedByModalFilePanel()
+	return w.isLiveWithoutModalCheck() && !w.isModalBlocked()
 }
 
 func (w *Window) activeSatisfiesInputKind(kind pendingInputKind) bool {
@@ -262,11 +266,24 @@ func canonicalizeKeyInput(ev KeyEvent) (KeyEvent, bool) {
 }
 
 func (w *Window) sendPointer(ev PointerEvent) {
-	if !w.canAcceptPointerRetainedRelease() {
+	if !w.isLiveWithoutModalCheck() {
 		return
 	}
 	canon, ok := canonicalizePointerInput(ev)
 	if !ok {
+		return
+	}
+	if st := w.modalBlock(); st.blocked() {
+		if !w.effectiveHidden() &&
+			canon.Phase == PointerDown &&
+			canon.Button == PointerButtonPrimary &&
+			canon.Primary &&
+			w.canRunModalBounce() {
+			w.bounceModalBlock(st, true)
+		}
+		return
+	}
+	if !w.activeSatisfiesInputKind(inputKindPointer) {
 		return
 	}
 	r := &w.input

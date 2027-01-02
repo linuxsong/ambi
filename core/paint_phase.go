@@ -360,7 +360,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			onErr = p.enqueueBoundaryError
 		}
 		presentSt.phase1Started = true
-		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
+		st := p.tree.runRootPhase1Internal(p, rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.markLBReconciled(st.lbReconciled)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
@@ -1659,7 +1659,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
-		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadNodeTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		if vp := visualParent(n); vp != nil {

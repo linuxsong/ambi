@@ -1016,3 +1016,87 @@ func TestLayoutBuilderEditableMultiLineScrollController(t *testing.T) {
 		t.Fatalf("ScrollToY(25) after remount failed: settled=%v offset=%v", remountSettled, ctrl.Offset())
 	}
 }
+
+func TestLayoutBuilderRestoredAfterFailedMigration(t *testing.T) {
+	envKey := NewEnvironmentKey("default")
+	key := NewGlobalKey()
+	move := NewState(false)
+	var builderEnv, childEnv string
+	box := func() Element {
+		return Column(LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			builderEnv = ReadEnvironment(cx, envKey)
+			return Mount(func(*InitContext) *probeComp {
+				return &probeComp{name: "child", buildFn: func(cx *Cx) Element {
+					childEnv = ReadEnvironment(cx, envKey)
+					return Text(childEnv)
+				}}
+			}).ID("child")
+		}).ID("lb").Style(NewStyle().Height(20).Build())).GlobalKey(key)
+	}
+	hc := newLBHeadless(t, Func(func(cx *Cx) Element {
+		if move.Get(cx) {
+			return Row(
+				WithEnvironment(envKey, "b", Div(box()).ID("b")),
+				Func(func(*Cx) Element { panic("move failed") }),
+			)
+		}
+		return Row(Text("left"), WithEnvironment(envKey, "a", Div(box()).ID("a")))
+	}), 200, 100, true)
+	root := hc.win.pipeline.tree.rootNode()
+	lbNode, child := findNodeByID(root, "lb"), findNodeByID(root, "child")
+
+	move.Set(true)
+	expectPanicString(t, "move failed", hc.Frame)
+	if !lbNode.layoutBuilderCold().pendingParentMigrated || lbNode.dirty&dirtyPostLayout == 0 {
+		t.Fatal("restored builder is not pending")
+	}
+	if child.cold.buildSub.state == computedDirty {
+		t.Fatal("content of the restored builder was invalidated directly")
+	}
+
+	builderEnv, childEnv = "", ""
+	move.Set(false)
+	hc.Frame()
+	if err := hc.VerifyIncremental(); err != nil {
+		t.Fatal(err)
+	}
+	if builderEnv != "a" || childEnv != "a" {
+		t.Fatalf("environment after recovery: builder %q, child %q, want a", builderEnv, childEnv)
+	}
+}
+
+func TestLayoutBuilderReportsErrorsOfItsContent(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		buildFails   bool
+		inner, outer int
+	}{
+		{"content recovers", false, 1, 0},
+		{"builder fails after its content recovered", true, 0, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			inner, outer := 0, 0
+			fallback := func(error, func()) Element { return Text("fallback") }
+			hc := newLBHeadless(t, ErrorBoundary(func(*Cx) Element {
+				return LayoutBuilder(func(*Cx, BoxConstraints) Element {
+					return Row(
+						ErrorBoundary(func(*Cx) Element { panic("content") }, fallback).OnError(func(error) { inner++ }),
+						Func(func(*Cx) Element {
+							if test.buildFails {
+								panic("builder")
+							}
+							return nil
+						}),
+					)
+				}).Style(NewStyle().Width(100).Height(40).Build())
+			}, fallback).OnError(func(error) { outer++ }), 200, 100, true)
+			hc.Frame()
+			if err := hc.VerifyIncremental(); err != nil {
+				t.Fatal(err)
+			}
+			if inner != test.inner || outer != test.outer {
+				t.Fatalf("reported content %d, builder %d times, want %d and %d", inner, outer, test.inner, test.outer)
+			}
+		})
+	}
+}

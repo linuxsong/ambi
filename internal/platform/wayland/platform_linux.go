@@ -60,6 +60,8 @@ type Platform struct {
 	compositor, shell, viewporter, outputManager    uintptr
 	fractional, decorations, presentation           uintptr
 	textInputManager, gestureManager, tabletManager uintptr
+	colorManager                                    uintptr
+	colorManagerID                                  uint32
 	fifo, imeTrace                                  bool
 
 	globals       map[uint32]string
@@ -256,6 +258,14 @@ func newConnection() (*Platform, error) {
 	if client.roundtrip(display) < 0 || client.roundtrip(display) < 0 {
 		return nil, p.connectionError()
 	}
+	for range maxInitialColorRoundtrips {
+		if !p.hasPendingColorQueries() {
+			break
+		}
+		if client.roundtrip(display) < 0 {
+			return nil, p.connectionError()
+		}
+	}
 	if p.err != nil {
 		return nil, p.err
 	}
@@ -289,6 +299,8 @@ func (p *Platform) handleRegistryRemove(id uint32) {
 		p.removeOutputGlobal(id)
 	case "zxdg_exporter_v2":
 		p.removeExporterGlobal(id)
+	case "wp_color_manager_v1":
+		p.removeColorManagerGlobal(id)
 	case "wp_fifo_manager_v1":
 		p.err = errors.New("wayland: compositor withdrew FIFO presentation support")
 	}
@@ -306,6 +318,7 @@ func (p *Platform) removeOutputGlobal(id uint32) {
 		for _, w := range p.windows {
 			w.outputLeft(proxy)
 		}
+		p.cleanupOutputColor(o)
 		if o.xdgOutput != 0 {
 			p.release(o.xdgOutput, 0)
 			o.xdgOutput = 0
@@ -394,6 +407,8 @@ func (p *Platform) handleRegistryGlobal(id uint32, name string, version uint32) 
 		for proxy, o := range p.outputs {
 			p.bindXDGOutput(proxy, o)
 		}
+	case "wp_color_manager_v1":
+		p.bindColorManagerGlobal(id, version)
 	case "wl_seat":
 		p.input.addSeat(id, p.bind(id, name, version), min(version, uint32(descriptions().interfaces[name].version)))
 	}
@@ -799,6 +814,7 @@ func (p *Platform) releaseNativeResources(windows []*window) {
 	p.feedbackMu.Unlock()
 	p.destroyWrapper(p.presentationWrapper)
 	p.presentationWrapper = 0
+	p.releaseColorManagementResources()
 	// wl_display_disconnect only destroys libwayland's own display and queue.
 	for proxy := range p.proxies {
 		p.destroy(proxy)

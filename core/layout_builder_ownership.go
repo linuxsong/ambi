@@ -8,6 +8,7 @@ import (
 func (p *framePipeline) commitLayoutBuilderLocalState(localSt *phase1State, lbNode *RenderNode, tx *presentRestartState) {
 	t := p.tree
 	t.finalizeDetached(localSt)
+	localSt.flushPendingBoundaryErrors()
 	tx.importPhase1FaultTracking(localSt)
 	tx.markLBReconciled(localSt.lbReconciled)
 	if !p.verifyOnly {

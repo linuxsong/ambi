@@ -1597,6 +1597,7 @@ func (p *framePipeline) reconcileOverlayContent(ovNode *RenderNode, ov *overlayC
 	}
 
 	t.finalizeDetached(localSt)
+	localSt.flushPendingBoundaryErrors()
 	tx.importPhase1FaultTracking(localSt)
 	if !p.verifyOnly {
 		p.appendLifecycleFromPhase1(localSt)

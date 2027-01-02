@@ -1791,6 +1791,7 @@ func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
 		val := core.NewState(calendar.TimeOf(14, 30, 0))
 		cycle := core.NewState(core.HourCycle12)
 		showSec := core.NewState(true)
+		outerEnter := 0
 		h := newFieldTestHost(t,
 			core.Func(func(cx *core.Cx) core.Element {
 				return core.Div(
@@ -1802,7 +1803,13 @@ func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
 						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
 						Element(),
 					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
-				).Style(core.NewStyle().Column().Gap(8).Build())
+				).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					if ev.Key == core.KeyEnter {
+						outerEnter++
+						return true
+					}
+					return false
+				}).Style(core.NewStyle().Column().Gap(8).Build())
 			}),
 			360, 140,
 		)
@@ -1860,7 +1867,9 @@ func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
 		h.Settle()
 		assertSegValueText(t, h, "tf/hour", "13")
 
-		// 5. 12h activeBuf on Period ("午") directly switching to 24h clears Period activeBuf.
+		// 5. 12h activeBuf on Period ("午") directly switching to 24h clears Period activeBuf:
+		// plain Enter bubbles (no stale activeBuf) and switching back to 12h leaves Period clean.
+		val.Set(calendar.TimeOf(16, 20, 0))
 		cycle.Set(core.HourCycle12)
 		h.Settle()
 		focusByID(t, h, "tf/dayPeriod")
@@ -1868,13 +1877,44 @@ func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
 		h.Settle()
 		cycle.Set(core.HourCycle24)
 		h.Settle()
+		focusByID(t, h, "tf/hour")
+		enterBefore := outerEnter
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if outerEnter != enterBefore+1 {
+			t.Fatalf("stale Period activeBuf blocked plain Enter after 12h->24h: outerEnter=%d want=%d", outerEnter, enterBefore+1)
+		}
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		assertSegValueText(t, h, "tf/dayPeriod", "午後")
 
-		// 6. Active buffer on Second ("1") cleared on ShowSeconds(false).
+		// 6. Active buffer on Second ("1") cleared on ShowSeconds(false):
+		// plain Enter bubbles and re-enabling ShowSeconds does not concatenate stale "1" with "5".
+		val.Set(calendar.TimeOf(15, 25, 0))
+		cycle.Set(core.HourCycle24)
+		showSec.Set(true)
+		h.Settle()
 		focusByID(t, h, "tf/second")
 		h.Type("1")
 		h.Settle()
 		showSec.Set(false)
 		h.Settle()
+		focusByID(t, h, "tf/minute")
+		enterBefore = outerEnter
+		h.Press(core.KeyEnter)
+		h.Settle()
+		if outerEnter != enterBefore+1 {
+			t.Fatalf("stale Second activeBuf blocked plain Enter after ShowSeconds(false): outerEnter=%d want=%d", outerEnter, enterBefore+1)
+		}
+		showSec.Set(true)
+		h.Settle()
+		focusByID(t, h, "tf/second")
+		h.Type("5")
+		h.Settle()
+		assertSegValueText(t, h, "tf/second", "05")
+		if got := val.Peek().String(); got != "15:25:00" {
+			t.Fatalf("typing '5' after ShowSeconds re-enable unexpectedly merged old buffer: val=%q", got)
+		}
 
 		// 7. Empty committed + 12h unset Period + Hour activeBuf "1" -> 24h clears Hour & activeBuf.
 		val.Set(calendar.TimeOfDay{})
@@ -1941,70 +1981,136 @@ func TestTimeFieldHourCycleNoTwelveDeadlock(t *testing.T) {
 func TestTimeFieldShowSecondsDraftVisibility(t *testing.T) {
 	t.Parallel()
 
-	val := core.NewState(calendar.TimeOf(14, 30, 10))
-	showSec := core.NewState(true)
-	maxTime := core.NewState(calendar.TimeOf(14, 30, 30))
-	var drafts []bool
-	h := newFieldTestHost(t,
-		core.Func(func(cx *core.Cx) core.Element {
-			return calendar.TimeField(val.Get(cx)).
-				ID("tf").
-				HourCycle(core.HourCycle24).
-				ShowSeconds(showSec.Get(cx)).
-				Max(maxTime.Get(cx)).
-				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
-				OnDraftChange(func(_ *core.Cx, pending bool) { drafts = append(drafts, pending) }).
-				Element()
-		}),
-		320, 120,
-	)
+	t.Run("valid_baseline_clears_invalid_on_hide_seconds", func(t *testing.T) {
+		t.Parallel()
 
-	h.Settle()
-	if len(drafts) != 0 {
-		t.Fatalf("initial clean mount emitted OnDraftChange: %v", drafts)
-	}
-	// Make seconds out-of-range (14:30:55 > 14:30:30) -> invalid & pending=true.
-	focusByID(t, h, "tf/second")
-	h.Type("55")
-	h.Settle()
-	if root, _ := h.Find("tf"); !root.Invalid() {
-		t.Fatal("out-of-range seconds draft should be invalid")
-	}
-	if len(drafts) != 1 || !drafts[0] {
-		t.Fatalf("drafts after invalid second = %v, want [true]", drafts)
-	}
+		val := core.NewState(calendar.TimeOf(14, 30, 10))
+		showSec := core.NewState(true)
+		maxTime := core.NewState(calendar.TimeOf(14, 30, 30))
+		var drafts []bool
+		h := newFieldTestHost(t,
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					HourCycle(core.HourCycle24).
+					ShowSeconds(showSec.Get(cx)).
+					Max(maxTime.Get(cx)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					OnDraftChange(func(_ *core.Cx, pending bool) { drafts = append(drafts, pending) }).
+					Element()
+			}),
+			320, 120,
+		)
 
-	// Turning ShowSeconds(false) resets second draft to committed baseline, clears invalid,
-	// emits OnDraftChange(false), and preserves committed seconds (14:30:10) until next edit.
-	showSec.Set(false)
-	h.Settle()
-	root, _ := h.Find("tf")
-	if root.Invalid() {
-		t.Fatal("hiding sole dirty out-of-range second segment must clear invalidReason")
-	}
-	if root.Value() != "14:30" || val.Peek().String() != "14:30:10" {
-		t.Fatalf("after ShowSeconds(false): root.Value=%q committed=%q", root.Value(), val.Peek().String())
-	}
-	if len(drafts) != 2 || drafts[1] {
-		t.Fatalf("drafts after ShowSeconds(false) = %v, want [true false]", drafts)
-	}
+		h.Settle()
+		if len(drafts) != 0 {
+			t.Fatalf("initial clean mount emitted OnDraftChange: %v", drafts)
+		}
+		// Make seconds out-of-range (14:30:55 > 14:30:30) -> invalid & pending=true.
+		focusByID(t, h, "tf/second")
+		h.Type("55")
+		h.Settle()
+		if root, _ := h.Find("tf"); !root.Invalid() {
+			t.Fatal("out-of-range seconds draft should be invalid")
+		}
+		if len(drafts) != 1 || !drafts[0] {
+			t.Fatalf("drafts after invalid second = %v, want [true]", drafts)
+		}
 
-	// Re-enabling ShowSeconds(true) restores committed seconds (10) and never resurrects 55.
-	showSec.Set(true)
-	h.Settle()
-	assertSegValueText(t, h, "tf/second", "10")
+		// Turning ShowSeconds(false) resets second draft to committed baseline, revalidates via
+		// reconcileEffect to clear invalid, emits OnDraftChange(false), and preserves committed seconds.
+		showSec.Set(false)
+		h.Settle()
+		root, _ := h.Find("tf")
+		if root.Invalid() {
+			t.Fatal("hiding sole dirty out-of-range second segment over valid baseline must clear invalidReason")
+		}
+		if root.Value() != "14:30" || val.Peek().String() != "14:30:10" {
+			t.Fatalf("after ShowSeconds(false): root.Value=%q committed=%q", root.Value(), val.Peek().String())
+		}
+		if len(drafts) != 2 || drafts[1] {
+			t.Fatalf("drafts after ShowSeconds(false) = %v, want [true false]", drafts)
+		}
 
-	// Hiding seconds again and editing minute commits seconds=0.
-	showSec.Set(false)
-	h.Settle()
-	maxTime.Set(calendar.TimeOfDay{})
-	h.Settle()
-	focusByID(t, h, "tf/minute")
-	h.Press(core.KeyUp)
-	h.Settle()
-	if got := val.Peek().String(); got != "14:31:00" {
-		t.Fatalf("edit with ShowSeconds(false) committed %q, want 14:31:00", got)
-	}
+		// Re-enabling ShowSeconds(true) restores committed seconds (10) and never resurrects 55.
+		showSec.Set(true)
+		h.Settle()
+		assertSegValueText(t, h, "tf/second", "10")
+
+		// Hiding seconds again and editing minute commits seconds=0.
+		showSec.Set(false)
+		h.Settle()
+		maxTime.Set(calendar.TimeOfDay{})
+		h.Settle()
+		focusByID(t, h, "tf/minute")
+		h.Press(core.KeyUp)
+		h.Settle()
+		if got := val.Peek().String(); got != "14:31:00" {
+			t.Fatalf("edit with ShowSeconds(false) committed %q, want 14:31:00", got)
+		}
+	})
+
+	t.Run("invalid_baseline_retains_out_of_range_on_hide_seconds", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(14, 30, 10))
+		showSec := core.NewState(true)
+		minTime := core.NewState(calendar.TimeOf(14, 35, 0))
+		var drafts []bool
+		h := newFieldTestHost(t,
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					HourCycle(core.HourCycle24).
+					ShowSeconds(showSec.Get(cx)).
+					Min(minTime.Get(cx)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					OnDraftChange(func(_ *core.Cx, pending bool) { drafts = append(drafts, pending) }).
+					Element()
+			}),
+			320, 120,
+		)
+
+		h.Settle()
+		// Form !pending && invalidOutOfRange on committed 14:30:10 (< Min 14:35:00).
+		focusByID(t, h, "tf/hour")
+		h.Type("13")
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Type("14")
+		h.Settle()
+		if root, _ := h.Find("tf"); !root.Invalid() || !strings.Contains(root.ValueText(), "Outside allowed range") {
+			t.Fatalf("expected !pending invalidOutOfRange before editing seconds: invalid=%v vt=%q", root.Invalid(), root.ValueText())
+		}
+
+		// Edit seconds to 55 -> pending && invalidOutOfRange.
+		drafts = nil
+		focusByID(t, h, "tf/second")
+		h.Type("55")
+		h.Settle()
+		if len(drafts) != 1 || !drafts[0] {
+			t.Fatalf("drafts after editing seconds = %v, want [true]", drafts)
+		}
+
+		// Turning ShowSeconds(false) discards pending second delta (emits OnDraftChange(false)),
+		// yet MUST retain Invalid()==true && Outside allowed range because 14:30:00 < Min 14:35:00.
+		showSec.Set(false)
+		h.Settle()
+		root, _ := h.Find("tf")
+		if !root.Invalid() || !strings.Contains(root.ValueText(), "Outside allowed range") {
+			t.Fatalf("hiding seconds over out-of-range baseline erroneously cleared invalidReason: invalid=%v vt=%q", root.Invalid(), root.ValueText())
+		}
+		if len(drafts) != 2 || drafts[1] {
+			t.Fatalf("drafts after ShowSeconds(false) = %v, want [true false]", drafts)
+		}
+
+		// Relaxing Min below 14:30 clears invalid via reconcileEffect.
+		minTime.Set(calendar.TimeOf(14, 0, 0))
+		h.Settle()
+		if root, _ := h.Find("tf"); root.Invalid() {
+			t.Fatalf("relaxing Min did not clear retained invalidOutOfRange: vt=%q", root.ValueText())
+		}
+	})
 }
 
 func TestTimeFieldLocalePeriodRevalidation(t *testing.T) {
@@ -2797,6 +2903,122 @@ func TestDateAndTimeFieldEnterEdgeOrder(t *testing.T) {
 		h.Settle()
 		if outerEnter != 3 {
 			t.Fatalf("selected period continuation buffer blocked plain Enter: outerEnter=%d, want 3", outerEnter)
+		}
+	})
+
+	t.Run("modifiers_alt_down_and_noop_accepted_edits_clear_repeat", func(t *testing.T) {
+		t.Parallel()
+
+		tVal := core.NewState(calendar.TimeOf(14, 30, 0))
+		dVal := core.NewState(calendar.DateOf(2026, time.May, 10))
+		dRO := core.NewState(false)
+		outerEnter := 0
+		h := newFieldTestHost(t,
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Column(
+					calendar.TimeField(tVal.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+						HourCycle(core.HourCycle24).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { tVal.Set(next) }).
+						Element(),
+					calendar.DateField(dVal.Get(cx)).
+						ID("df").
+						Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+						ReadOnly(dRO.Get(cx)).
+						OnChange(func(_ *core.Cx, next calendar.Date) { dVal.Set(next) }).
+						Element(),
+				).OnKeyDown(func(_ *core.Cx, ev core.KeyEvent) bool {
+					if ev.Key == core.KeyEnter {
+						outerEnter++
+						return true
+					}
+					return false
+				})
+			}),
+			360, 180,
+		)
+
+		h.Settle()
+		// 1. Modified non-Enter key (Shift+Left) clears enterRepeat cursor at keyDown source.
+		focusByID(t, h, "tf/hour")
+		h.Type("1")
+		h.Settle()
+		h.Press(core.KeyEnter) // commits 01:30:00 and sets enterRepeat.consumed = true
+		h.Settle()
+		if outerEnter != 0 || tVal.Peek().String() != "01:30:00" {
+			t.Fatalf("setup Enter commit failed: outerEnter=%d val=%q", outerEnter, tVal.Peek().String())
+		}
+		h.Press(core.KeyLeft, core.ModifierShift)
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if outerEnter != 1 {
+			t.Fatalf("Repeat Enter after Shift+Left reused stale consumed cursor: outerEnter=%d, want 1", outerEnter)
+		}
+
+		// 2. Accepted same-value semantic setPart clears enterRepeat before next==cur early return.
+		h.Type("0")
+		h.Settle()
+		h.Press(core.KeyEnter) // commits 00:30:00 and sets consumed = true
+		h.Settle()
+		if !h.PerformAction("tf/hour", "set_value", "0") {
+			t.Fatal("same-value set_value on tf/hour failed")
+		}
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if outerEnter != 2 {
+			t.Fatalf("Repeat Enter after same-value setPart did not bubble: outerEnter=%d, want 2", outerEnter)
+		}
+
+		// 3. Accepted same-value paste clears enterRepeat.
+		h.Type("1")
+		h.Settle()
+		h.Press(core.KeyEnter) // commits 01:30:00 and sets consumed = true
+		h.Settle()
+		if err := h.SetClipboardText("01:30"); err != nil {
+			t.Fatal(err)
+		}
+		h.SendKey(core.KeyEvent{Key: "v", Modifiers: modKeyForOS()})
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if outerEnter != 3 {
+			t.Fatalf("Repeat Enter after same-value paste did not bubble: outerEnter=%d, want 3", outerEnter)
+		}
+
+		// 4. Accepted same-value root set_value clears enterRepeat before next==cur early return.
+		h.Type("0")
+		h.Settle()
+		h.Press(core.KeyEnter) // commits 00:30:00 and sets consumed = true
+		h.Settle()
+		if !h.PerformAction("tf", "set_value", "00:30") {
+			t.Fatal("same-value root set_value on tf failed")
+		}
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if outerEnter != 4 {
+			t.Fatalf("Repeat Enter after same-value root set_value did not bubble: outerEnter=%d, want 4", outerEnter)
+		}
+
+		// 5. ReadOnly DateField Alt+Down clears enterRepeat even though popup does not open.
+		focusByID(t, h, "df/day")
+		h.Type("2")
+		h.Settle()
+		dRO.Set(true)
+		h.Settle()
+		h.Press(core.KeyEnter) // ReadOnly pending Enter consumes and sets consumed = true
+		h.Settle()
+		if outerEnter != 4 {
+			t.Fatalf("ReadOnly DateField pending Enter leaked: outerEnter=%d", outerEnter)
+		}
+		h.Press(core.KeyDown, core.ModifierAlt)
+		h.Settle()
+		h.SendKey(core.KeyEvent{Key: core.KeyEnter, Repeat: true})
+		h.Settle()
+		if outerEnter != 5 {
+			t.Fatalf("Repeat Enter after ReadOnly Alt+Down did not bubble: outerEnter=%d, want 5", outerEnter)
 		}
 	})
 }

@@ -47,6 +47,7 @@ func (c *dateFieldComp) handleFieldBlur(ecx *core.Cx, fromButton bool) {
 func (c *dateFieldComp) handleSegmentKeyDown(ecx *core.Cx, part cldr.DateField, ev core.KeyEvent) bool {
 	cfg := c.resolveConfig(ecx)
 	if ev.Key == core.KeyDown && ev.Modifiers == core.ModifierAlt {
+		c.engine.invalidateEnterRepeat()
 		if !c.engine.editable(cfg) {
 			return false
 		}
@@ -66,9 +67,6 @@ func (c *dateFieldComp) openPopup(cx *core.Cx, sourceRef *core.Ref) {
 	c.actualOpenSourceRef = sourceRef
 	c.open.Set(true)
 	c.engine.settlePopupOpen(cx, cfg)
-	if !c.open.Peek() {
-		return
-	}
 }
 
 func (c *dateFieldComp) acceptPopupDate(cx *core.Cx, day Date) bool {
@@ -136,10 +134,6 @@ func (c *dateFieldComp) buildCalendarButton(
 	}
 	if editable {
 		btn.OnClick(func(ecx *core.Cx) {
-			if c.open.Peek() {
-				c.closePopup(ecx)
-				return
-			}
 			c.openPopup(ecx, c.calendarButtonRef)
 		})
 	}

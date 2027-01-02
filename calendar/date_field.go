@@ -339,10 +339,10 @@ func (c *dateFieldComp) reconcileEffect(cx *core.Cx) func() {
 	locale := cx.Locale()
 	inheritedRO := widgets.InheritedReadOnly(cx)
 	cfg := resolveDateConfig(p, locale, inheritedRO)
-	c.engine.reconcileEffect(cx, cfg)
 	if !c.engine.editable(cfg) && c.open.Peek() {
 		c.open.Set(false)
 	}
+	c.engine.reconcileEffect(cx, cfg)
 	return nil
 }
 

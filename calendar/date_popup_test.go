@@ -343,14 +343,44 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	if _, ok := h.Find("df/popup"); !ok {
 		t.Fatal("Delete on already-empty segment is a zero-change rejection and must not close popup")
 	}
-	h.Press(core.KeyEscape)
+
+	// Focusing df/calendar button while popup is open and pressing Enter / Space toggles popup closed.
+	focusByID(t, h, "df/calendar")
+	h.Press(core.KeyEnter)
 	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("Enter on focused calendar button did not toggle open popup closed")
+	}
+	h.Press(core.KeySpace)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); !ok {
+		t.Fatal("Space on focused calendar button did not reopen popup")
+	}
+	focusByID(t, h, "df/calendar")
+	h.Press(core.KeySpace)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("Space on focused calendar button did not toggle open popup closed")
+	}
 
 	// Subsequent blur outside triggers unique settle exposing Incomplete date.
 	focusByID(t, h, "outside")
 	root, _ := h.Find("df")
 	if !root.Invalid() || !strings.Contains(root.ValueText(), "Incomplete date") {
 		t.Fatalf("subsequent outside blur did not expose Incomplete: invalid=%v vt=%q", root.Invalid(), root.ValueText())
+	}
+
+	// Reopening popup over an already-invalid draft (invalidIncomplete, activeBuf empty)
+	// and pressing plain Enter on a segment closes popup even when commitEvaluated returns false.
+	if err := h.ClickPath("df/calendar"); err != nil {
+		t.Fatalf("reopen popup over invalidIncomplete draft: %v", err)
+	}
+	h.Settle()
+	focusByID(t, h, "df/year")
+	h.Press(core.KeyEnter)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("plain Enter on dirty invalid draft while popup open did not close popup")
 	}
 }
 
@@ -734,6 +764,126 @@ func TestDateFieldPopupSelection(t *testing.T) {
 	if errs := h.Errors(); len(errs) != 0 {
 		t.Fatalf("popup selection produced unexpected errors (e.g. errInvalidFocusTarget): %v", errs)
 	}
+
+	t.Run("outside_month_click_and_drag_cancel", func(t *testing.T) {
+		t.Parallel()
+
+		oVal := core.NewState(calendar.DateOf(2026, time.May, 10))
+		oh := newFieldTestHost(t,
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.DateField(oVal.Get(cx)).
+					ID("df").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					OnChange(func(_ *core.Cx, next calendar.Date) { oVal.Set(next) }).
+					Element()
+			}),
+			460, 460,
+		)
+
+		oh.Settle()
+		// 1. Same-frame ClickPath on next-month selectable outside-month cell (2026-06-01)
+		// commits, closes popup, restores focus to calendar button, and records ZERO errors.
+		btnNode, _ := oh.Find("df/calendar")
+		if err := oh.ClickPath("df/calendar"); err != nil {
+			t.Fatalf("open popup for next-month outside cell: %v", err)
+		}
+		oh.Settle()
+		if err := oh.ClickPath(popupCalendarDayPath("2026-06-01")); err != nil {
+			t.Fatalf("click outside-month cell 2026-06-01: %v", err)
+		}
+		oh.Settle()
+		if _, ok := oh.Find("df/popup"); ok {
+			t.Fatal("clicking outside-month cell 2026-06-01 did not close popup")
+		}
+		if oVal.Peek() != calendar.DateOf(2026, time.June, 1) {
+			t.Fatalf("outside-month click committed %v, want 2026-06-01", oVal.Peek())
+		}
+		if oh.FocusedNode() != btnNode.NodeID() {
+			t.Fatalf("focus after outside-month selection = %v, want button %v", oh.FocusedNode(), btnNode.NodeID())
+		}
+		if errs := oh.Errors(); len(errs) != 0 {
+			t.Fatalf("outside-month selection produced unexpected errors: %v", errs)
+		}
+
+		// 2. Same-frame ClickPath on previous-month selectable outside-month cell (2026-05-31 in June grid).
+		if err := oh.ClickPath("df/calendar"); err != nil {
+			t.Fatalf("open popup for prev-month outside cell: %v", err)
+		}
+		oh.Settle()
+		if err := oh.ClickPath(popupCalendarDayPath("2026-05-31")); err != nil {
+			t.Fatalf("click outside-month cell 2026-05-31: %v", err)
+		}
+		oh.Settle()
+		if _, ok := oh.Find("df/popup"); ok {
+			t.Fatal("clicking outside-month cell 2026-05-31 did not close popup")
+		}
+		if oVal.Peek() != calendar.DateOf(2026, time.May, 31) {
+			t.Fatalf("prev-month outside click committed %v, want 2026-05-31", oVal.Peek())
+		}
+		if errs := oh.Errors(); len(errs) != 0 {
+			t.Fatalf("prev-month outside selection produced unexpected errors: %v", errs)
+		}
+
+		// 3. Split-frame PointerDown on outside-month cell -> Settle -> drag away -> PointerUp:
+		// focus stays anchored on hostRef (in-month focused day), no month jump, no selection, zero errors.
+		oVal.Set(calendar.DateOf(2026, time.May, 10))
+		oh.Settle()
+		if err := oh.ClickPath("df/calendar"); err != nil {
+			t.Fatalf("open popup for drag-cancel check: %v", err)
+		}
+		oh.Settle()
+		hostCell, ok := oh.Find(popupCalendarDayPath("2026-05-10"))
+		if !ok || oh.FocusedNode() != hostCell.NodeID() {
+			t.Fatalf("initial popup focus = %v, want hostRef 2026-05-10 (%v, ok=%v)", oh.FocusedNode(), hostCell.NodeID(), ok)
+		}
+		outsideCell, ok := oh.Find(popupCalendarDayPath("2026-06-01"))
+		if !ok {
+			t.Fatal("2026-06-01 outside-month cell missing from May 2026 grid")
+		}
+		oh.SendPointer(core.PointerEvent{
+			Phase:     core.PointerDown,
+			Type:      core.PointerMouse,
+			Primary:   true,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  outsideCell.Bounds().Center(),
+		})
+		oh.Settle()
+		if _, ok := oh.Find("df/popup"); !ok {
+			t.Fatal("PointerDown on outside-month cell closed popup prematurely")
+		}
+		if oh.FocusedNode() != hostCell.NodeID() {
+			t.Fatalf("PointerDown on outside-month cell shifted focus to %v, want hostRef %v", oh.FocusedNode(), hostCell.NodeID())
+		}
+		oh.SendPointer(core.PointerEvent{
+			Phase:     core.PointerMove,
+			Type:      core.PointerMouse,
+			Primary:   true,
+			PointerID: core.MousePointerID,
+			Position:  hostCell.Bounds().Center(),
+		})
+		oh.SendPointer(core.PointerEvent{
+			Phase:     core.PointerUp,
+			Type:      core.PointerMouse,
+			Primary:   true,
+			PointerID: core.MousePointerID,
+			Button:    core.PointerButtonPrimary,
+			Position:  hostCell.Bounds().Center(),
+		})
+		oh.Settle()
+		if _, ok := oh.Find("df/popup"); !ok {
+			t.Fatal("drag-cancel PointerUp unexpectedly closed popup")
+		}
+		if oVal.Peek() != calendar.DateOf(2026, time.May, 10) {
+			t.Fatalf("drag-cancel unexpectedly committed %v, want 2026-05-10", oVal.Peek())
+		}
+		if oh.FocusedNode() != hostCell.NodeID() {
+			t.Fatalf("after drag-cancel PointerUp focus = %v, want hostRef %v", oh.FocusedNode(), hostCell.NodeID())
+		}
+		if errs := oh.Errors(); len(errs) != 0 {
+			t.Fatalf("split-frame outside-month drag-cancel produced unexpected errors: %v", errs)
+		}
+	})
 }
 
 func TestDateFieldPopupLifecycle(t *testing.T) {

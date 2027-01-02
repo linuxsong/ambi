@@ -78,6 +78,49 @@ func TestSegmentDisplayTextAllZeroYearEcho(t *testing.T) {
 	if got := segmentDisplayText(dates, hour12Tok, h12State, 1, 2); got != "0" {
 		t.Fatalf("segmentDisplayText(12h leading-zero fallback) = %q, want 0", got)
 	}
+	if lo, hi, digits := timePartBounds(cldr.Year, segmentAppliedMode{}); lo != 0 || hi != 0 || digits != 0 {
+		t.Fatalf("timePartBounds(Year) = (%d,%d,%d), want (0,0,0)", lo, hi, digits)
+	}
+}
+
+func TestSegmentEngineSameValuePasteAndSetPartClearEnterRepeat(t *testing.T) {
+	t.Parallel()
+
+	dates := cldr.DateLocale("en-US")
+	mode := segmentAppliedMode{twelve: false}
+	cfg := segmentConfig{
+		dates:    dates,
+		tokens:   dateformat.ParseSegmentPattern(dates.Pattern(cldr.Time24)),
+		mode:     mode,
+		external: "01:30:00",
+	}
+	eng := newSegmentEngine(segmentAdapter{
+		fromISO:    timeFromISO,
+		parsePaste: parsePasteTime,
+		partBounds: timePartBounds,
+		evaluate: func(_ segmentConfig, _ segmentFieldState, _ bool) evaluation {
+			return evaluation{outcome: outcomeValid, canonicalWire: "01:30:00"}
+		},
+	}, cfg)
+
+	enterKey := core.KeyEvent{Key: core.KeyEnter}.Keystroke()
+	// Direct same-value paste (bypassing keyDown) must still clear enterRepeat before next==cur early return.
+	eng.enterRepeat = enterRepeatState{key: enterKey, consumed: true, valid: true}
+	if !eng.paste(nil, cfg, "01:30") {
+		t.Fatal("same-value paste returned false")
+	}
+	if eng.enterRepeat.valid {
+		t.Fatal("same-value paste did not invalidate enterRepeat before next==cur early return")
+	}
+
+	// Direct same-value setPart (bypassing keyDown) must also clear enterRepeat before next==cur early return.
+	eng.enterRepeat = enterRepeatState{key: enterKey, consumed: true, valid: true}
+	if !eng.setPart(nil, cfg, cldr.Hour, 1) {
+		t.Fatal("same-value setPart returned false")
+	}
+	if eng.enterRepeat.valid {
+		t.Fatal("same-value setPart did not invalidate enterRepeat before next==cur early return")
+	}
 }
 
 // cldrUniqueDayPeriodLocales lists one representative tag per unique (AM, PM)

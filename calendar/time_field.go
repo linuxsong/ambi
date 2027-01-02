@@ -536,10 +536,12 @@ func timePartBounds(part cldr.DateField, mode segmentAppliedMode) (lo, hi, digit
 			return 1, 12, 2
 		}
 		return 0, 23, 2
+	case cldr.Minute, cldr.Second:
+		return 0, 59, 2
 	case cldr.Period:
 		return 1, 2, 1
-	default: // minute, second
-		return 0, 59, 2
+	default:
+		return 0, 0, 0
 	}
 }
 

@@ -315,46 +315,8 @@ func (e *segmentEngine) isPending(state segmentFieldState, cfg segmentConfig) bo
 	return false
 }
 
-func (e *segmentEngine) isPendingForMode(state segmentFieldState, mode segmentAppliedMode) bool {
-	base := e.adapter.fromISO(state.committed, mode)
-	for part := cldr.Year; part <= cldr.Period; part++ {
-		if part == cldr.Second && !mode.showSeconds {
-			continue
-		}
-		if part == cldr.Period && !mode.twelve {
-			continue
-		}
-		lo, _, digits := e.adapter.partBounds(part, mode)
-		if digits == 0 {
-			continue
-		}
-		if segmentUnresolvedText(state, part, lo, digits) != "" {
-			return true
-		}
-		cur := state.draft[part]
-		ref := base[part]
-		if cur.set != ref.set || (cur.set && cur.number != ref.number) {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *segmentEngine) hasUnresolvedInput(state segmentFieldState, cfg segmentConfig) bool {
-	for _, tok := range cfg.tokens {
-		if tok.Width == 0 {
-			continue
-		}
-		lo, _, digits := e.adapter.partBounds(tok.Part, cfg.mode)
-		if segmentUnresolvedText(state, tok.Part, lo, digits) != "" {
-			return true
-		}
-	}
-	return false
-}
-
-func (e *segmentEngine) hasActiveInput(state segmentFieldState, cfg segmentConfig) bool {
-	return e.hasUnresolvedInput(state, cfg) || (state.activeBuf.text != "" && !state.hasSelectedPeriodBuffer())
+func (e *segmentEngine) hasActiveInput(state segmentFieldState) bool {
+	return state.activeBuf.text != "" && !state.hasSelectedPeriodBuffer()
 }
 
 func (e *segmentEngine) isStructurallyIncomplete(state segmentFieldState, cfg segmentConfig) bool {
@@ -390,7 +352,6 @@ func (e *segmentEngine) reconcileConfig(state segmentFieldState, cfg segmentConf
 	beforeDraft := state.draft
 	beforeBuf := state.activeBuf
 	beforeMode := state.appliedMode
-	wasPending := state.invalidReason != invalidNone && e.isPendingForMode(state, beforeMode)
 
 	// Stage 2: HourCycle change (12h <-> 24h).
 	if state.appliedMode.twelve != cfg.mode.twelve && e.adapter.convertHourCycle != nil {
@@ -412,16 +373,12 @@ func (e *segmentEngine) reconcileConfig(state segmentFieldState, cfg segmentConf
 		state.activeBuf = activeBuffer{}
 	}
 
-	// Stage 6: Persist appliedMode and clear invalidReason only when normalization
-	// genuinely discarded a dirty draft or resolved an Incomplete structure.
+	// Stage 6: Persist appliedMode and clear invalidIncomplete once structural
+	// incompleteness is resolved; constraint errors are revalidated by reconcileEffect.
 	state.appliedMode = cfg.mode
 	normalized := state.draft != beforeDraft || state.activeBuf != beforeBuf || state.appliedMode != beforeMode
-	if normalized && state.invalidReason != invalidNone {
-		if wasPending && !e.isPending(state, cfg) {
-			state.invalidReason = invalidNone
-		} else if state.invalidReason == invalidIncomplete && !e.isStructurallyIncomplete(state, cfg) {
-			state.invalidReason = invalidNone
-		}
+	if normalized && state.invalidReason == invalidIncomplete && !e.isStructurallyIncomplete(state, cfg) {
+		state.invalidReason = invalidNone
 	}
 	return state
 }
@@ -461,10 +418,7 @@ func (e *segmentEngine) reconcileEffect(cx *core.Cx, cfg segmentConfig) {
 	externalReplaced := raw.external != cfg.external && raw.committed != cfg.external
 	next := e.reconcileConfig(raw, cfg)
 	pending := e.isPending(next, cfg)
-	needsEval := (pending && !next.hasActiveNumericPrefix()) ||
-		next.invalidReason != invalidNone ||
-		(!externalReplaced && pending && raw.invalidReason != invalidNone)
-	if needsEval {
+	if (pending && !next.hasActiveNumericPrefix()) || next.invalidReason != invalidNone {
 		ev := e.adapter.evaluate(cfg, next, next.invalidReason == invalidIncomplete)
 		next.invalidReason = ev.invalidReason
 	}
@@ -538,11 +492,11 @@ func (e *segmentEngine) commitEvaluated(
 	case outcomeIncomplete, outcomeInvalid:
 		// Retain draft and prior committed value.
 	}
-	if next == cur {
-		return false
-	}
 	if invalidateEnter {
 		e.invalidateEnterRepeat()
+	}
+	if next == cur {
+		return false
 	}
 	e.notifyBeforeAcceptEdit(cx, closePopup)
 	e.state.Set(next)
@@ -737,7 +691,6 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 	next.activeBuf = activeBuffer{}
 	ev := e.adapter.evaluate(cfg, next, false)
 	if !e.commitEvaluated(cx, cfg, cur, next, ev, true, true) {
-		e.invalidateEnterRepeat()
 		e.notifyBeforeAcceptEdit(cx, true)
 	}
 	e.move(cx, cfg, part, 1)
@@ -838,13 +791,13 @@ func (e *segmentEngine) typePeriod(cx *core.Cx, cfg segmentConfig, cur segmentFi
 }
 
 func (e *segmentEngine) keyDown(cx *core.Cx, cfg segmentConfig, part cldr.DateField, ev core.KeyEvent) bool {
-	if ev.Modifiers != core.ModifierNone {
-		return false
-	}
-	if ev.Key == core.KeyEnter {
+	if ev.Key == core.KeyEnter && ev.Modifiers == core.ModifierNone {
 		return e.handleEnter(cx, cfg, ev)
 	}
 	e.invalidateEnterRepeat()
+	if ev.Modifiers != core.ModifierNone {
+		return false
+	}
 	key := logicalHorizontalKey(cx.LayoutDirection(), ev.Key)
 	if key == core.KeyLeft || key == core.KeyRight {
 		delta := 1
@@ -881,7 +834,7 @@ func (e *segmentEngine) handleEnter(cx *core.Cx, cfg segmentConfig, ev core.KeyE
 		return e.enterRepeat.valid && e.enterRepeat.key == ks && e.enterRepeat.consumed
 	}
 	cur := e.currentState(cfg)
-	dirty := e.isPending(cur, cfg) || e.hasActiveInput(cur, cfg)
+	dirty := e.isPending(cur, cfg) || e.hasActiveInput(cur)
 	e.enterRepeat = enterRepeatState{
 		key:      ks,
 		consumed: dirty,
@@ -895,7 +848,9 @@ func (e *segmentEngine) handleEnter(cx *core.Cx, cfg segmentConfig, ev core.KeyE
 	}
 	next := e.flushActiveBuffer(cur, cfg, true)
 	res := e.adapter.evaluate(cfg, next, true)
-	e.commitEvaluated(cx, cfg, cur, next, res, true, false)
+	if !e.commitEvaluated(cx, cfg, cur, next, res, true, false) {
+		e.notifyBeforeAcceptEdit(cx, true)
+	}
 	return true
 }
 
@@ -1132,7 +1087,7 @@ func (e *segmentEngine) settle(cx *core.Cx, cfg segmentConfig) {
 	}
 	cur := e.currentState(cfg)
 	next := e.flushActiveBuffer(cur, cfg, true)
-	if next == cur && !e.isPending(next, cfg) && !e.hasUnresolvedInput(next, cfg) {
+	if next == cur && !e.isPending(next, cfg) {
 		return
 	}
 	ev := e.adapter.evaluate(cfg, next, true)

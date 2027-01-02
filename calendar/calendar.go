@@ -1047,6 +1047,8 @@ func (component *calendarComp) buildGrid(
 		Style(core.NewStyle().Column().AlignItems(core.Stretch).Build())
 	if inverted {
 		grid.Ref(component.hostRef)
+	} else if props.onAccept != nil && !props.disabled {
+		grid.FocusDelegate(component.hostRef)
 	}
 	if props.common.ident.id != "" {
 		grid.ID("grid")
@@ -1107,7 +1109,9 @@ func (component *calendarComp) buildDayCell(
 		content = core.Text(strconv.Itoa(day.Day()))
 	}
 	content = core.IgnorePointer(core.Div(content).ExcludeFocus(true).Style(core.NewStyle().Row().AlignItems(core.Center).JustifyContent(core.Center).Build()))
-	cell := core.Div(content).Key(day.String()).Focusable(fits && !props.disabled).BlockActivation(!fits || unavailable || props.readOnly).
+	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
+	cellFocusable := fits && !props.disabled && !(props.onAccept != nil && state.OutsideMonth && canSelect)
+	cell := core.Div(content).Key(day.String()).Focusable(cellFocusable).BlockActivation(!fits || unavailable || props.readOnly).
 		Style(component.dayCellStyle(state, metrics, extent))
 	renderedMonth := calendarMonthStart(view.focusedDay)
 	if fits {
@@ -1117,14 +1121,13 @@ func (component *calendarComp) buildDayCell(
 			component.boundaryKey = core.Keystroke{}
 		})
 	}
-	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if fits && !props.disabled && state.OutsideMonth {
 		cell.OnPointer(func(pointerContext *core.Cx, event core.PointerEvent) bool {
 			if event.Phase == core.PointerDown && event.Primary && event.Button == core.PointerButtonPrimary {
 				if !canSelectGridDay(component.view.Peek(), component.props.Peek(), component.adoptedValue, renderedMonth, day) {
 					return true
 				}
-				if canSelect {
+				if canSelect && props.onAccept == nil {
 					component.hostRef.Focus(pointerContext)
 				}
 			}

@@ -437,7 +437,6 @@ func (p *framePipeline) syncLayoutBuilderStyleCtx(n *RenderNode, childCtx inheri
 	lb.hasChildStyleCtx = true
 	if childCtx.hidden {
 		lb.needsBuild = true
-		n.dirty &^= dirtyPostLayout
 	}
 	if (!wasReady && !lb.hasBuilt) || (wasHidden && !childCtx.hidden) {
 		lb.needsBuild = true
@@ -721,7 +720,8 @@ func (p *framePipeline) projectBlockedLBNode(n *RenderNode, scope lbScopeSpec, t
 				lb.lastFrameBlocked = rec.code
 				lb.blockedConstraints = rec.constraints
 				delete(tx.lbBlocked, lbBlockedKey{nodeID: n.id, scopeID: scope.scopeID})
-			} else {
+			} else if !scope.layoutFailed || tx.lbNodeRoundCount(n.id) > 0 {
+				// A failed layout has no new constraints that could end the block.
 				if lb.lastFrameBlocked != lbDiagNone {
 					lb.lastFrameBlocked = lbDiagNone
 					lb.blockedConstraints = BoxConstraints{}

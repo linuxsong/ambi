@@ -303,6 +303,42 @@ func TestLBPostCommitRecoveryPath1AndPath2(t *testing.T) {
 	}
 }
 
+// A builder that is built for the first time in a frame whose Paint fails keeps that
+// build. The next frame switches to the fallback without running the builder again.
+func TestLayoutBuilderFirstBuildSurvivesPaintFailure(t *testing.T) {
+	for hostName, host := range gridHosts() {
+		for mode, verify := range verifyModes {
+			t.Run(hostName+"/"+mode, func(t *testing.T) {
+				shown, builds, paints := NewState(false), 0, 0
+				hc := newLBHeadless(t, Column(host(Func(func(cx *Cx) Element {
+					if !shown.Get(cx) {
+						return Div()
+					}
+					return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+						if !IsVerifyReadOnly(cx) {
+							builds++
+						}
+						return ErrorBoundary(func(*Cx) Element {
+							return Canvas(func(*Painter) {
+								paints++
+								panic("paint")
+							}).Style(fixedBoxStyle(30, 10, false))
+						}, func(error, func()) Element { return lbTestBox("fallback-leaf", 40) })
+					}).Style(fixedBoxStyle(80, 20, false))
+				}))), 200, 100, verify)
+				runLBFrames(t, hc, func(any) { shown.Set(true) })
+				requireSettled(t, hc, "recovery")
+				if paints == 0 || builds != 1 {
+					t.Fatalf("paints = %d, builds = %d, want a failed paint and 1 build", paints, builds)
+				}
+				if info, err := hc.Inspect("fallback-leaf"); err != nil || info.Bounds.Width != 40 {
+					t.Fatalf("fallback leaf = %+v, err=%v, want width 40", info.Bounds, err)
+				}
+			})
+		}
+	}
+}
+
 func TestLBPostCommitEscapeKeepsReplacedSubtreePurgedMeta(t *testing.T) {
 	for _, path2 := range []bool{false, true} {
 		name := "path1"

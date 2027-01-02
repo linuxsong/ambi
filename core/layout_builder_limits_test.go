@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -939,4 +940,39 @@ func TestBlockedLayoutBuilderKeepsLastConstraintsOfFrame(t *testing.T) {
 	check("mount")
 	hc.Run(func(any) { other.Set(20) })
 	check("unrelated change")
+}
+
+// A layout error beside a blocked builder is not a change of its input. Once the error
+// is gone the builder is still blocked, so it neither builds nor reports again.
+func TestBlockedLayoutBuilderStaysBlockedAcrossLayoutError(t *testing.T) {
+	bad := NewState(false)
+	builds, cycles := 0, 0
+	root := Column(
+		Func(func(cx *Cx) Element { return Div().Style(gridStyleInvalidWhen(bad.Get(cx))) }),
+		lbFeedbackGrid(LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
+			if !IsVerifyReadOnly(cx) {
+				builds++
+			}
+			return lbTestBox("leaf", 5)
+		})),
+	)
+	hc := newLBHeadless(t, root, 300, 300, true, withNoAutoVerifyAssert(), withOnError(func(err error) {
+		if errors.Is(err, errLayoutBuilderCycle) {
+			cycles++
+		}
+	}))
+	if cycles == 0 {
+		t.Fatal("no builder is blocked")
+	}
+	builds, cycles = 0, 0
+	// The Oracle does not model the geometry that the main tree keeps under an error.
+	hc.Run(func(any) { bad.Set(true) })
+	if errs := hc.Errors(); len(errs) == 0 {
+		t.Fatal("no layout error")
+	}
+	hc.Run(func(any) { bad.Set(false) })
+	requireSettled(t, hc, "recovery")
+	if builds != 0 || cycles != 0 {
+		t.Fatalf("builds = %d, reported cycles = %d after the error, want none", builds, cycles)
+	}
 }

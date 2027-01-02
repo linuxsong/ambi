@@ -1046,3 +1046,36 @@ func TestLayoutBuilderWithoutBuildFunctionUnmountsContent(t *testing.T) {
 		}
 	}
 }
+
+// A hidden builder at the root of the window has nothing above it that reports its work.
+// Losing the build function must still unmount its content, also if only paint changes
+// along with it.
+func TestHiddenLayoutBuilderAtWindowRootUnmountsContent(t *testing.T) {
+	for mode, verify := range verifyModes {
+		t.Run(mode, func(t *testing.T) {
+			unmounts := 0
+			build := func(*Cx, BoxConstraints) Element {
+				return Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onUnmount: func() { unmounts++ }}
+				})
+			}
+			root := func(build func(*Cx, BoxConstraints) Element, hidden bool, background Color) Element {
+				return LayoutBuilder(build).
+					Style(NewStyle().Width(50).Height(10).Hidden(hidden).Background(background).Build())
+			}
+			hc := newLBHeadless(t, root(build, false, RGB(0x222222)), 200, 100, verify, withNoAutoVerifyAssert())
+			replace := func(label string, next Element) {
+				pipe := hc.win.pipeline
+				pipe.rootEl = next
+				pipe.tree.rootSub.state = computedDirty
+				hc.Frame()
+				requireSettled(t, hc, label)
+			}
+			replace("hide", root(build, true, RGB(0x222222)))
+			replace("without a build function", root(nil, true, RGB(0x5588cc)))
+			if unmounts != 1 {
+				t.Fatalf("unmounts = %d, want 1", unmounts)
+			}
+		})
+	}
+}

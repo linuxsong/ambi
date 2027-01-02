@@ -25,11 +25,15 @@ var (
 // BoxConstraints describes the width and height bounds offered to a
 // LayoutBuilder content box, in logical pixels.
 //
-// An axis is tight when Min == Max. Tight is strict: the content box has exactly
-// that size whatever subtree the builder returns. Otherwise Max is a soft offer:
-// the space available while content does not trigger an automatic minimum size.
-// Content may exceed it under CSS min-size:auto rules. Max never depends on the
-// builder's own subtree. MaxWidth and MaxHeight are +Inf when no such offer exists.
+// An axis is tight when Min == Max. Its size is then set from outside: the
+// content box has that size, and larger content overflows it. Otherwise Max is
+// the space left by the limits of the ancestors and by the siblings that cannot
+// flex. It is a soft limit, as an automatic minimum size lets content exceed it.
+// MaxWidth and MaxHeight are +Inf when nothing limits the axis.
+//
+// When no space is left, Max equals Min, which is zero unless the builder's
+// style sets a minimum. Such an axis counts as tight although content can still
+// enlarge the box, so handle a Max of zero before dividing by it.
 type BoxConstraints struct {
 	MinWidth  float32
 	MaxWidth  float32

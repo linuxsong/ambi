@@ -40,6 +40,7 @@ type gridItem struct {
 	crossesFlexibleColumn  bool
 	crossesIntrinsicRow    bool
 	crossesIntrinsicColumn bool
+	ctx                    layoutCtx
 
 	hasGridAreaSizeCache        bool
 	gridAreaSizeCache           Size[optF64]
@@ -279,7 +280,7 @@ func (it *gridItem) minContentContribution(axis abstractAxis, tree *Tree, gridAr
 		Width:  optIntoAvailableMinContent(availMinusMargins.Width),
 		Height: optIntoAvailableMinContent(availMinusMargins.Height),
 	}
-	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive())
+	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive(), it.ctx)
 }
 
 func (it *gridItem) minContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {
@@ -302,7 +303,7 @@ func (it *gridItem) maxContentContribution(axis abstractAxis, tree *Tree, gridAr
 		Width:  optIntoAvailableMaxContent(availMinusMargins.Width),
 		Height: optIntoAvailableMaxContent(availMinusMargins.Height),
 	}
-	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive())
+	return tree.measureChildSize(it.node, known, gridAreaSize, avail, sizingModeInherentSize, axis.asAbsNaive(), it.ctx)
 }
 
 func (it *gridItem) maxContentContributionCached(axis abstractAxis, tree *Tree, gridAreaSize, availableSpace Size[optF64]) float64 {

@@ -75,23 +75,8 @@ func (t *Tree) revalidate(root NodeID) {
 }
 
 func (t *Tree) tryRevalidateCutoff(id NodeID, n *node) bool {
-	hasObserved := t.hasObservedInSubtree(id)
-	var savedCtx feedForwardCtx
-	if hasObserved {
-		var ok bool
-		savedCtx, ok = t.observedFeedForward[id]
-		if !ok || !savedCtx.valid {
-			t.clearCache(id)
-			return false
-		}
-	}
 	old := n.cache
 	t.clearCache(id)
-	if hasObserved {
-		prev := t.curFeedForward
-		t.curFeedForward = savedCtx
-		defer func() { t.curFeedForward = prev }()
-	}
 	return t.answersUnchanged(id, &old)
 }
 

@@ -474,7 +474,7 @@ func genRandomDim(rng *rand.Rand, allowPct bool, maxPx float32) Dimension {
 	case r < 8 || !allowPct:
 		return Length(float32(rng.IntN(int(maxPx) + 1)))
 	default:
-		return Percent(float32(rng.IntN(9)+1) * 0.1)
+		return Percent(float32(rng.IntN(9)+1) * 10)
 	}
 }
 
@@ -484,7 +484,7 @@ func genRandomEdges(rng *rand.Rand, maxPx float32, allowPct bool) Rect[Dimension
 	}
 	pick := func() Dimension {
 		if allowPct && rng.IntN(5) == 0 {
-			return Percent(float32(rng.IntN(15)) * 0.01)
+			return Percent(float32(rng.IntN(15)))
 		}
 		return Length(float32(rng.IntN(int(maxPx) + 1)))
 	}
@@ -500,7 +500,7 @@ func genRandomTrack(rng *rand.Rand) GridTemplateComponent {
 	case 2:
 		return GridTemplateSingle(TrackAuto())
 	case 3:
-		return GridTemplateSingle(TrackPercent(float32(2+rng.IntN(4)) * 0.1))
+		return GridTemplateSingle(TrackPercent(float32(2+rng.IntN(4)) * 10))
 	case 4:
 		return GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(float32(20+rng.IntN(60))), MaxTrackFlexFunc(1)))
 	case 5:
@@ -522,7 +522,7 @@ func genRandomAlignContent(rng *rand.Rand) AlignContent {
 
 func genRandomAlignItems(rng *rand.Rand) AlignItems {
 	vals := []AlignItems{
-		AlignItemsNormal, AlignItemsStretch, AlignItemsStart, AlignItemsCenter, AlignItemsEnd,
+		AlignItemsNormal, AlignItemsStretch, AlignItemsStart, AlignItemsCenter, AlignItemsEnd, AlignItemsBaseline,
 	}
 	return vals[rng.IntN(len(vals))]
 }

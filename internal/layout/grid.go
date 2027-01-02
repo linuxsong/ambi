@@ -195,6 +195,12 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	resolveItemTrackIndexes(items, finalColCounts, finalRowCounts)
 	determineIfItemCrossesFlexibleOrIntrinsicTracks(items, columns, rows)
 	flags := inspectGridPassFlags(columns, rows, items)
+	if t.nodes[node].observed != 0 {
+		for i := range items {
+			it := &items[i]
+			it.ctx = gridItemCtx(it, &t.nodes[it.node].style, style, &c, inputs.ctx, columns, rows)
+		}
+	}
 
 	definiteHeight := c.innerNodeSize.Height.isSome() && (inputs.knownDimensions.Height.isNone() || inputs.knownDimensionsAreDefinite.Height)
 	needsBaselineContributions := false
@@ -505,7 +511,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			hiddenLayout := layoutWithOrder64(order)
 			t.setUnroundedLayout(child, &hiddenLayout, Point[float64]{})
 			t.setPhysBorder(child, Rect[int32]{})
-			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
+			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize, 0)
 			order++
 			continue
 		}

@@ -881,7 +881,7 @@ func TestLayoutCheckBaselineQuery(t *testing.T) {
 	tree := NewTree()
 	box := tree.NewNode(DefaultStyle(), tree.NewLeaf(DefaultStyle(), fixedMeasure(30, 15)))
 	query := func() {
-		tree.layoutChild(runModeBaseline, box, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
+		tree.layoutChild(runModeBaseline, box, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize, 0)
 	}
 	query()
 	m := &tree.baselines.memo

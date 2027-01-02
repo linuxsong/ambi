@@ -298,6 +298,7 @@ type layoutInput struct {
 	runMode    runMode
 	sizingMode sizingMode
 	axis       requestedAxis
+	ctx        layoutCtx
 	// knownDimensions are dimensions that must be taken as fixed.
 	knownDimensions Size[optF64]
 	// knownDimensionsAreDefinite says whether each known dimension is
@@ -389,6 +390,7 @@ type node struct {
 	layoutChanged, subtreeChanged bool
 	unroundedCollapsed, collapsed bool
 	roundRTL                      bool
+	observed                      observedFlags
 	roundOrigin                   Point[float64]
 }
 
@@ -913,14 +915,18 @@ func (t *Tree) ObserveConstraints(id NodeID, enable bool) {
 			t.observedConstraints = make(map[NodeID]ObservedConstraints)
 		}
 		t.observedConstraints[id] = ObservedConstraints{}
+		t.nodes[id].observed |= nodeObserved
 		t.adjustObservedAncestors(id, 1)
+		t.markPending(id)
 		return
 	}
 	if _, ok := t.observedConstraints[id]; !ok {
 		return
 	}
 	delete(t.observedConstraints, id)
+	t.nodes[id].observed &^= nodeObserved
 	t.adjustObservedAncestors(id, -1)
+	t.markPending(id)
 }
 
 // ObservedConstraints returns the latest observed constraints for id, or an
@@ -947,10 +953,13 @@ func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
 		next := t.observedSubtree[cur] + delta
 		if next <= 0 {
 			delete(t.observedSubtree, cur)
+			t.nodes[cur].observed &^= nodeHasObserved
 		} else {
 			t.observedSubtree[cur] = next
+			t.nodes[cur].observed |= nodeHasObserved
 		}
-		delete(t.observedFeedForward, cur)
+		// The ancestors asked their questions with another context.
+		t.clearCache(cur)
 		if !t.nodes[cur].hasParent {
 			break
 		}
@@ -1406,7 +1415,8 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 		t.roundAll = true
 	}
 
-	t.computeRootLayout(root, availSizeFromPublic(available, t.effScale()))
+	solverAvailable := availSizeFromPublic(available, t.effScale())
+	t.computeRootLayout(root, solverAvailable)
 	if opts.RoundingScale > 0 {
 		t.roundLayout(root, opts.RoundingScale, opts.RoundingOrigin)
 		for _, u := range t.physBorderUndo {
@@ -1419,6 +1429,9 @@ func (t *Tree) Compute(root NodeID, available Size[AvailableSpace], opts Options
 	}
 	if !hasParent {
 		t.upsertRootState(root, available, opts.RoundingScale)
+	}
+	if len(t.observedConstraints) > 0 {
+		t.updateObservedConstraints(root, solverAvailable)
 	}
 	t.generation++
 	completed = true
@@ -1887,21 +1900,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 
-	ffChanged := false
-	if inputs.runMode == runModePerformLayout && t.hasObservedInSubtree(id) && !t.checkActive() {
-		prev, hasPrev := t.observedFeedForward[id]
-		if !hasPrev || prev != t.curFeedForward {
-			ffChanged = true
-			if n.cache.validEntries != 0 && n.hasParent {
-				n.evictedGen = t.nodes[n.parent].cacheGen
-			}
-			t.clearCache(id)
-			if t.observedFeedForward == nil {
-				t.observedFeedForward = make(map[NodeID]feedForwardCtx)
-			}
-			t.observedFeedForward[id] = t.curFeedForward
-		}
-	}
+	n.resolveCtx(&inputs)
 
 	var cached layoutOutput
 	var hit bool
@@ -1913,7 +1912,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 			t.recordBaselineDependency(id, &inputs, e)
 			cached, hit = outputFromSizes(e.size, Rect[float64]{}, e.first), true
 		}
-	} else if !ffChanged {
+	} else {
 		cached, hit = n.cache.get(&inputs)
 		if hit {
 			t.verifyCacheHit(id, &inputs, cached)
@@ -1929,7 +1928,7 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 	writes := t.layoutWrites
 	var out layoutOutput
 	switch {
-	case len(n.children) == 0:
+	case n.isLeaf() || inputs.ctx&ctxEmpty != 0 && n.observed&nodeObserved != 0:
 		out = t.computeLeafLayout(id, n, inputs)
 	case n.style.Display == DisplayGrid:
 		out = t.computeGridLayout(id, inputs)
@@ -1966,11 +1965,6 @@ func (t *Tree) computeChildLayout(id NodeID, inputs layoutInput) layoutOutput {
 		}
 	}
 	t.verifyParentSizeNorm(id, &inputs, rawParentSize, out)
-	if inputs.runMode == runModePerformLayout && len(t.observedConstraints) > 0 && !t.checkActive() {
-		if _, ok := t.observedConstraints[id]; ok {
-			t.recordObservedConstraints(id, n, inputs)
-		}
-	}
 	return out
 }
 
@@ -2061,7 +2055,7 @@ func (t *Tree) measureLeaf(id NodeID, n *node, known Size[optF64], available Siz
 }
 
 // measureChildSize computes the size of a node in one axis.
-func (t *Tree) measureChildSize(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode, axis absoluteAxis) float64 {
+func (t *Tree) measureChildSize(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode, axis absoluteAxis, ctx layoutCtx) float64 {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -2069,12 +2063,13 @@ func (t *Tree) measureChildSize(id NodeID, known Size[optF64], parentSize Size[o
 		availableSpace:             available,
 		sizingMode:                 sizing,
 		axis:                       axis.requested(),
+		ctx:                        ctx,
 		runMode:                    runModeComputeSize,
 	}).size.getAbs(axis)
 }
 
 // measureChildSizeBoth computes the size of a node in both axes.
-func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode) Size[float64] {
+func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode, ctx layoutCtx) Size[float64] {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -2083,11 +2078,12 @@ func (t *Tree) measureChildSizeBoth(id NodeID, known Size[optF64], parentSize Si
 		sizingMode:                 sizing,
 		axis:                       requestedAxisBoth,
 		runMode:                    runModeComputeSize,
+		ctx:                        ctx,
 	}).size
 }
 
 // layoutChild requests both axes with definite known dimensions.
-func (t *Tree) layoutChild(mode runMode, id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode) layoutOutput {
+func (t *Tree) layoutChild(mode runMode, id NodeID, known Size[optF64], parentSize Size[optF64], available Size[availableSpace64], sizing sizingMode, ctx layoutCtx) layoutOutput {
 	return t.computeChildLayout(id, layoutInput{
 		knownDimensions:            known,
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -2096,6 +2092,7 @@ func (t *Tree) layoutChild(mode runMode, id NodeID, known Size[optF64], parentSi
 		sizingMode:                 sizing,
 		axis:                       requestedAxisBoth,
 		runMode:                    mode,
+		ctx:                        ctx,
 	})
 }
 

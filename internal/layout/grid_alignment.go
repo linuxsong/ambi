@@ -177,7 +177,7 @@ func (t *Tree) layoutGridItem(mode runMode, it *gridItem, area Size[optF64], res
 		prevFF = t.curFeedForward
 		t.curFeedForward = t.buildGridItemFeedForward(it, area, result, clamped, minSize, maxSize, gridFF)
 	}
-	layoutOutput := t.layoutChild(mode, it.node, clamped, area, avail, sizingModeInherentSize)
+	layoutOutput := t.layoutChild(mode, it.node, clamped, area, avail, sizingModeInherentSize, it.ctx)
 	if hasFF {
 		t.curFeedForward = prevFF
 	}

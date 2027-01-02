@@ -142,7 +142,7 @@ func (t *Tree) verifyCacheHit(id NodeID, inputs *layoutInput, cached layoutOutpu
 	if t.check.active {
 		return
 	}
-	if len(t.nodes[id].children) == 0 {
+	if t.nodes[id].isLeaf() {
 		var got layoutOutput
 		func() {
 			t.check.active = true
@@ -189,7 +189,7 @@ func (t *Tree) verifyParentSizeNorm(id NodeID, inputs *layoutInput, rawParentSiz
 		rawInputs.runMode = runModePerformLayout
 	}
 
-	if len(t.nodes[id].children) == 0 {
+	if t.nodes[id].isLeaf() {
 		var want layoutOutput
 		func() {
 			t.check.active = true
@@ -288,6 +288,7 @@ func (t *Tree) cloneSubtreeForCheck(s *Tree, orig NodeID) NodeID {
 	cn.unroundedCollapsed = false
 	cn.collapsed = false
 	cn.roundRTL = false
+	cn.observed = on.observed & (nodeObserved | nodeHasObserved)
 	cn.roundOrigin = Point[float64]{}
 	cn.roundScale = 0
 
@@ -368,6 +369,7 @@ func (t *Tree) measureChildSizeNoSideEffects(
 	parentSize Size[optF64],
 	available Size[availableSpace64],
 	axis absoluteAxis,
+	ctx layoutCtx,
 ) float64 {
 	in := layoutInput{
 		knownDimensions:            known,
@@ -378,7 +380,7 @@ func (t *Tree) measureChildSizeNoSideEffects(
 		axis:                       axis.requested(),
 		runMode:                    runModeComputeSize,
 	}
-	if len(t.nodes[id].children) == 0 {
+	if t.nodes[id].isLeaf() {
 		t.check.active = true
 		defer func() { t.check.active = false }()
 		out := t.computeLeafLayout(id, &t.nodes[id], in)
@@ -391,7 +393,7 @@ func (t *Tree) measureChildSizeNoSideEffects(
 		defer func() { t.check.active = false }()
 		s := t.prepareCheckScratch()
 		copyRoot := t.cloneSubtreeForCheck(s, id)
-		out = s.measureChildSize(copyRoot, known, parentSize, available, sizingModeContentSize, axis)
+		out = s.measureChildSize(copyRoot, known, parentSize, available, sizingModeContentSize, axis, ctx)
 	}()
 	return out
 }
@@ -409,7 +411,7 @@ func (t *Tree) recordFlexAutoMinCheck(
 		return
 	}
 	childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
-	minContent := t.measureChildSizeNoSideEffects(child.node, childKnownDimensions, childParentSize, childAvailableSpace, dir.mainAxis())
+	minContent := t.measureChildSizeNoSideEffects(child.node, childKnownDimensions, childParentSize, childAvailableSpace, dir.mainAxis(), child.ctx)
 	clamped := maybeMinF(maybeMinF(minContent, child.size.main(dir)), transferredMaxMain)
 	eagerR := f64Max(clamped, pbMain)
 

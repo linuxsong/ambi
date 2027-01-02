@@ -85,9 +85,9 @@ func TestBaselineQueryIsolation(t *testing.T) {
 	before := slices.Clone(tree.nodes)
 	writes := tree.layoutWrites
 	for _, mode := range []runMode{runModeComputeSize, runModeBaseline} {
-		tree.layoutChild(mode, root, sizeNone, sizeNone, availSizeFromPublic(definiteAvailable(70, 50), 1), sizingModeInherentSize)
-		tree.layoutChild(mode, bar, optSize(Size[float64]{Width: 60, Height: 20}), sizeNone, maxContentSize64, sizingModeInherentSize)
-		out := tree.layoutChild(mode, hidden, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize)
+		tree.layoutChild(mode, root, sizeNone, sizeNone, availSizeFromPublic(definiteAvailable(70, 50), 1), sizingModeInherentSize, 0)
+		tree.layoutChild(mode, bar, optSize(Size[float64]{Width: 60, Height: 20}), sizeNone, maxContentSize64, sizingModeInherentSize, 0)
+		out := tree.layoutChild(mode, hidden, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize, 0)
 		if out.size != (Size[float64]{}) || out.firstBaseline.isSome() {
 			t.Fatalf("hidden query returned %+v", out)
 		}
@@ -171,7 +171,7 @@ func TestBaselineDependencyEviction(t *testing.T) {
 		t.Fatal("expected a baseline dependency")
 	}
 	// A sizing mode change clears the ordinary slots inside cache.store.
-	tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize)
+	tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize, 0)
 	if tree.nodes[a].evictedGen != gen || tree.baselines.deps.heads[a] != 0 {
 		t.Fatal("lost dependency did not force propagation")
 	}
@@ -222,7 +222,7 @@ func TestBaselineRetireNestedDependencies(t *testing.T) {
 		mustCompute(t, tree, root, definiteAvailable(500, 30), Options{})
 		// Fixed tracks do not ask provisional questions themselves. Model
 		// an additional parent query at a different percentage basis.
-		tree.layoutChild(runModeBaseline, parent, sizeNone, optSize(Size[float64]{Width: float64(400 + i), Height: 20}), maxContentSize64, sizingModeInherentSize)
+		tree.layoutChild(runModeBaseline, parent, sizeNone, optSize(Size[float64]{Width: float64(400 + i), Height: 20}), maxContentSize64, sizingModeInherentSize, 0)
 		d := &tree.baselines.deps
 		if d.heads[child] == 0 {
 			t.Fatal("expected a percentage baseline question")
@@ -295,8 +295,8 @@ func TestBaselineLeafNegativeParentSize(t *testing.T) {
 	style.Padding.Top = Percent(100)
 	id := tree.NewLeaf(style, &coldText{natural: 10, lineHeight: 20})
 	parent := optSize(Size[float64]{Width: -10, Height: -10})
-	summary := tree.layoutChild(runModeBaseline, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize)
-	final := tree.layoutChild(runModePerformLayout, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize)
+	summary := tree.layoutChild(runModeBaseline, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize, 0)
+	final := tree.layoutChild(runModePerformLayout, id, sizeNone, parent, maxContentSize64, sizingModeInherentSize, 0)
 	if !size64BitEq(summary.size, final.size) || !optBitEq(summary.firstBaseline, final.firstBaseline) || !f64BitEq(final.size.Height, 0) {
 		t.Fatalf("summary %+v, final %+v", summary, final)
 	}

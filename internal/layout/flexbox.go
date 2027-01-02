@@ -41,6 +41,7 @@ type flexItem struct {
 	// pbMain <= R <= autoMinUpperBound (ADR-097 L2).
 	autoMinPending bool
 	ffFlags        uint8
+	ctx            layoutCtx
 
 	// resolvedMinimumMainSize includes content-based automatic minimum sizes.
 	resolvedMinimumMainSize float64
@@ -134,6 +135,8 @@ type flexLine struct {
 
 // algoConstants holds values that are reused during the flexbox algorithm.
 type algoConstants struct {
+	style           *Style
+	ctx             layoutCtx
 	dir             FlexDirection
 	layoutDirection Direction
 	isRow           bool
@@ -267,6 +270,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 	// algorithm.
 	constants := t.computeConstants(&t.nodes[node].style, knownDimensions, inputs.knownDimensionsAreDefinite, inputs.parentSize, inputs.availableSpace)
 	constants.innerFeedForward = innerFF
+	constants.ctx = inputs.ctx
 	dir := constants.dir
 
 	// A container with no children has no flex items or lines.
@@ -413,7 +417,7 @@ func (t *Tree) computePreliminary(node NodeID, inputs layoutInput, innerFF feedF
 			hiddenLayout := layoutWithOrder64(uint32(order))
 			t.setUnroundedLayout(child, &hiddenLayout, Point[float64]{})
 			t.setPhysBorder(child, Rect[int32]{})
-			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize)
+			t.layoutChild(runModePerformLayout, child, sizeNone, sizeNone, maxContentSize64, sizingModeContentSize, 0)
 		}
 	}
 	for _, child := range collapsedNodes {
@@ -527,6 +531,7 @@ func (t *Tree) computeConstants(style *Style, knownDimensions Size[optF64], know
 	gap := resolveSizeOrZero(style.Gap, gapContext, effScale)
 
 	return algoConstants{
+		style:                             style,
 		dir:                               dir,
 		layoutDirection:                   layoutDirection,
 		isRow:                             isRow,
@@ -767,7 +772,7 @@ func (t *Tree) resolveAutoMinMainSize(child *flexItem, constants *algoConstants,
 	dir := constants.dir
 	childParentSize, crossAxisAvailableSpace, childKnownDimensions, _, transferredMaxSize, _ := computeFlexItemCrossSizing(child, constants, availableSpace, t.effScale())
 	childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
-	minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
+	minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis(), child.ctx)
 	pbMain := sumAxes(rectAdd(child.padding, child.border)).main(dir)
 	clampedMinContentSize := maybeMinF(maybeMinF(minContentMainSize, child.size.main(dir)), transferredMaxSize.main(dir))
 	child.resolvedMinimumMainSize = f64Max(clampedMinContentSize, pbMain)
@@ -795,6 +800,11 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 		}
 		flexBasisStyle := childStyle.FlexBasis
 		flexBasis := flexBasisStyle.maybeResolve(percentResolutionMainSize, effScale).maybeAdd(some(boxSizingAdjustment))
+
+		if t.nodes[child.node].observed != 0 {
+			basisIsResolved := flexBasis.isSome() || flexBasisStyle.IsAuto() && child.size.main(dir).isSome()
+			child.ctx = flexItemCtx(child, childStyle, constants, basisIsResolved, childCrossSizeIsDefinite)
+		}
 
 		child.flexBasis = func() float64 {
 			// A. If the item has a definite used flex basis, that's the flex
@@ -833,7 +843,7 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 			}
 			childAvailableSpace := maxContentSize64.withMain(dir, mainAvailable).withCross(dir, crossAxisAvailableSpace)
 			child.ffFlags |= ffBasisFromContent
-			return t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
+			return t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis(), child.ctx)
 		}()
 
 		// Floor flex-basis by the padding+border sum (floors innerFlexBasis
@@ -887,7 +897,7 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 				t.recordFlexAutoMinCheck(child, childParentSize, crossAxisAvailableSpace, childKnownDimensions, transferredMaxMain, pbMain, dir)
 			} else {
 				childAvailableSpace := minContentSize64.withCross(dir, crossAxisAvailableSpace)
-				minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
+				minContentMainSize := t.measureChildSize(child.node, childKnownDimensions, childParentSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis(), child.ctx)
 
 				// 4.5. Automatic Minimum Size of Flex Items
 				// https://www.w3.org/TR/css-flexbox-1/#min-size-auto
@@ -1217,7 +1227,7 @@ func (t *Tree) determineContainerMainSize(availableSpace Size[availableSpace64],
 
 							// Either the min- or max-content size depending on the
 							// constraint we are sizing under.
-							measuredMainSize := t.measureChildSize(item.node, childKnownDimensions, constants.nodeInnerSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis())
+							measuredMainSize := t.measureChildSize(item.node, childKnownDimensions, constants.nodeInnerSize, childAvailableSpace, sizingModeContentSize, dir.mainAxis(), item.ctx)
 
 							// A known cross size is transferred through the aspect
 							// ratio and floors the measured content size.
@@ -1511,6 +1521,7 @@ func (t *Tree) determineHypotheticalCrossSize(line *flexLine, constants *algoCon
 				runMode:                    runModeComputeSize,
 				sizingMode:                 sizingModeContentSize,
 				axis:                       dir.crossAxis().requested(),
+				ctx:                        child.ctx,
 				knownDimensions:            known,
 				knownDimensionsAreDefinite: itemKnownDimensionDefiniteness(constants, child),
 				parentSize:                 constants.nodeInnerSize,
@@ -1575,6 +1586,7 @@ func (t *Tree) calculateChildrenBaseLines(nodeSize Size[optF64], availableSpace 
 
 			measured := t.computeChildLayout(child.node, layoutInput{
 				runMode:                    runModeBaseline,
+				ctx:                        child.ctx,
 				sizingMode:                 sizingModeContentSize,
 				axis:                       requestedAxisBoth,
 				knownDimensions:            known,
@@ -2032,6 +2044,7 @@ func (t *Tree) calculateFlexItem(mode runMode, l *flexLine, item *flexItem, curs
 	}
 	output := t.computeChildLayout(item.node, layoutInput{
 		runMode:                    mode,
+		ctx:                        item.ctx,
 		sizingMode:                 sizingModeContentSize,
 		axis:                       requestedAxisBoth,
 		knownDimensions:            optSize(item.targetSize),

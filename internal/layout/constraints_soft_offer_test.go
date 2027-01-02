@@ -637,7 +637,7 @@ func TestSoftOfferExhausted(t *testing.T) {
 	}
 	for _, content := range []float32{0, 100, 500} {
 		got := runSoftOfferProbe(t, factory, content, 0)
-		assertObs(t, "exhausted soft offer", got, 500, float32(math.Inf(1)), float32(got.MinHeight), float32(got.MaxHeight), true)
+		assertObs(t, "exhausted soft offer", got, 500, 500, float32(got.MinHeight), float32(got.MaxHeight), true)
 	}
 }
 

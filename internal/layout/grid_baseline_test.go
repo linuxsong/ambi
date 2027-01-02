@@ -17,7 +17,7 @@ func TestGridBaselineArea(t *testing.T) {
 		g.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(40)), GridTemplateSingle(TrackLength(80)))
 		root := tree.NewNode(g, a, b)
 		// Fixed rows have no intrinsic baseline contribution.
-		if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize); got.Height != 120 || tree.layoutWrites != 0 {
+		if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize, 0); got.Height != 120 || tree.layoutWrites != 0 {
 			t.Fatalf("fixed size query: size %v, writes %d", got, tree.layoutWrites)
 		}
 		if tree.baselines != nil && len(tree.baselines.memo.entries) != 0 {
@@ -127,7 +127,7 @@ func TestGridBaselineRerunsAutoRowAfterColumnResize(t *testing.T) {
 	g.Display, g.AlignItems = DisplayGrid, AlignItemsBaseline
 	g.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackPercent(50)), GridTemplateSingle(TrackLength(40)))
 	root := tree.NewNode(g, a, b)
-	if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize); got.Width != 120 || got.Height != 44 {
+	if got := tree.measureChildSizeBoth(root, sizeNone, sizeNone, maxContentSize64, sizingModeInherentSize, 0); got.Width != 120 || got.Height != 44 {
 		t.Fatalf("size query after column resize: got %v, want 120x44", got)
 	}
 	sawInitialWidth = false

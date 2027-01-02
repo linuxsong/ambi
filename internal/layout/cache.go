@@ -56,6 +56,7 @@ type cacheKey struct {
 	// Normalized such that an axis without a known dimension is true.
 	knownDimensionsAreDefinite Size[bool]
 	axis                       requestedAxis
+	ctx                        layoutCtx
 }
 
 // answers reports whether a measurement with key k answers the question q.
@@ -71,14 +72,15 @@ func (k cacheKey) answers(q cacheKey) bool {
 		k.availableValue == q.availableValue &&
 		k.availableKind == q.availableKind &&
 		k.knownDimensionsAreDefinite == q.knownDimensionsAreDefinite &&
+		k.ctx == q.ctx &&
 		axis == q.axis
 }
 
 func cacheKeyFrom(input *layoutInput) cacheKey {
-	return makeCacheKey(input.knownDimensions, input.knownDimensionsAreDefinite, input.parentSize, input.availableSpace, input.axis)
+	return makeCacheKey(input.knownDimensions, input.knownDimensionsAreDefinite, input.parentSize, input.availableSpace, input.axis, input.ctx)
 }
 
-func makeCacheKey(kd Size[optF64], definite Size[bool], parentSize Size[optF64], avs Size[availableSpace64], axis requestedAxis) cacheKey {
+func makeCacheKey(kd Size[optF64], definite Size[bool], parentSize Size[optF64], avs Size[availableSpace64], axis requestedAxis, ctx layoutCtx) cacheKey {
 	definite.Width = definite.Width || kd.Width.isNone()
 	definite.Height = definite.Height || kd.Height.isNone()
 	if definite.Width && kd.Width.isSome() {
@@ -100,6 +102,7 @@ func makeCacheKey(kd Size[optF64], definite Size[bool], parentSize Size[optF64],
 		availableKind:              Size[AvailableKind]{Width: avs.Width.Kind, Height: avs.Height.Kind},
 		knownDimensionsAreDefinite: definite,
 		axis:                       axis,
+		ctx:                        ctx,
 	}
 }
 
@@ -132,6 +135,7 @@ type cachedInput struct {
 	runMode                    runMode
 	sizingMode                 sizingMode
 	axis                       requestedAxis
+	ctx                        layoutCtx
 }
 
 func packInput(in *layoutInput) cachedInput {
@@ -144,11 +148,12 @@ func packInput(in *layoutInput) cachedInput {
 		runMode:                    in.runMode,
 		sizingMode:                 in.sizingMode,
 		axis:                       in.axis,
+		ctx:                        in.ctx,
 	}
 }
 
 func (c *cachedInput) key() cacheKey {
-	return makeCacheKey(c.knownDimensions, c.knownDimensionsAreDefinite, c.parentSize, c.availableSpace(), c.axis)
+	return makeCacheKey(c.knownDimensions, c.knownDimensionsAreDefinite, c.parentSize, c.availableSpace(), c.axis, c.ctx)
 }
 
 func (c *cachedInput) availableSpace() Size[availableSpace64] {
@@ -163,6 +168,7 @@ func (c *cachedInput) unpack() layoutInput {
 		runMode:                    c.runMode,
 		sizingMode:                 c.sizingMode,
 		axis:                       c.axis,
+		ctx:                        c.ctx,
 		knownDimensions:            c.knownDimensions,
 		knownDimensionsAreDefinite: c.knownDimensionsAreDefinite,
 		parentSize:                 c.parentSize,
@@ -193,7 +199,7 @@ func keyTag(key cacheKey) uint16 {
 	h := (key.knownDimensions.Width ^ (key.knownDimensions.Height * m)) * m
 	h = (h ^ key.parentSize.Width ^ (key.parentSize.Height * m)) * m
 	h = (h ^ key.availableValue.Width ^ (key.availableValue.Height * m) ^
-		uint64(key.availableKind.Width)<<8 ^ uint64(key.availableKind.Height)) * m
+		uint64(key.ctx)<<16 ^ uint64(key.availableKind.Width)<<8 ^ uint64(key.availableKind.Height)) * m
 	return uint16(h >> 48)
 }
 

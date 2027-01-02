@@ -563,19 +563,17 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 		knownDimensions = sizeMaybeClamp(maybeApplyAspectRatio(knownDimensions, stretchAspectRatio, effScale), minSize, maxSize)
 	}
 
-	oofCtx := buildOOFFeedForward(knownDimensions, minSize, maxSize, availableSpace)
+	ctx := externalAxes(knownDimensions.Width.isSome(), knownDimensions.Height.isSome())
 
 	var finalSize Size[float64]
 	if knownDimensions.Width.isSome() && knownDimensions.Height.isSome() {
 		finalSize = Size[float64]{Width: float64(knownDimensions.Width), Height: float64(knownDimensions.Height)}
 	} else {
-		measured := t.measureChildSizeBoth(candidate.node, knownDimensions, areaOpt, availableSpace, sizingModeContentSize)
+		measured := t.measureChildSizeBoth(candidate.node, knownDimensions, areaOpt, availableSpace, sizingModeContentSize, ctx)
 		finalSize = sizeUnwrapOr(knownDimensions, measured)
 	}
 	finalSize = sizeMaybeClampF(finalSize, minSize, maxSize)
 
-	prevFF := t.curFeedForward
-	t.curFeedForward = oofCtx
 	layoutOutput := t.computeChildLayout(candidate.node, layoutInput{
 		knownDimensions:            optSize(finalSize),
 		knownDimensionsAreDefinite: Size[bool]{Width: true, Height: true},
@@ -584,8 +582,8 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 		sizingMode:                 sizingModeContentSize,
 		axis:                       requestedAxisBoth,
 		runMode:                    runModePerformLayout,
+		ctx:                        ctx,
 	})
-	t.curFeedForward = prevFF
 
 	// Resolve auto margins.
 	horizontalMargin := horizontal.resolveMargins(finalSize.Width)

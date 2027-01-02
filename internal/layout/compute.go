@@ -75,14 +75,9 @@ func (t *Tree) computeInFlowRootLayout(root NodeID, available Size[availableSpac
 		sizingMode:                 sizingModeInherentSize,
 		axis:                       requestedAxisBoth,
 		runMode:                    runModePerformLayout,
+		ctx:                        rootCtx(style, available),
 	}
-	prevFF := t.curFeedForward
-	t.curFeedForward = newFeedForwardCtx(
-		rootAxisFeedForward(rootAvailable.Width),
-		rootAxisFeedForward(rootAvailable.Height),
-	)
 	output := t.computeChildLayout(root, inputs)
-	t.curFeedForward = prevFF
 
 	style = &t.nodes[root].style
 	padding := resolveRectOrZero(style.Padding, availableWidth, effScale)
@@ -149,11 +144,7 @@ func (t *Tree) computeHiddenLayout(id NodeID) layoutOutput {
 		n.evictedGen = t.nodes[n.parent].cacheGen
 	}
 	if len(t.observedConstraints) > 0 {
-		delete(t.observedFeedForward, id)
-		if obs, ok := t.observedConstraints[id]; ok {
-			obs.Active = false
-			t.observedConstraints[id] = obs
-		}
+		t.nodes[id].observed &^= nodeLaidOut
 	}
 	hiddenLayout := layoutWithOrder64(0)
 	t.setUnroundedLayout(id, &hiddenLayout, Point[float64]{})

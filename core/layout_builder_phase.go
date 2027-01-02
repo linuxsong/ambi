@@ -175,11 +175,6 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, depth int, visible bool, s
 	}
 	in.allowPath1 = in.hasConstraints
 	item := lbWaveItem{node: n, constraints: in.constraints, depth: depth, allowPath1: in.allowPath1}
-	if lb.buildFn == nil && len(n.children) > 0 {
-		item.work = lbWorkNilUnmount
-		p.queueLBWaveItem(s, item)
-		return true
-	}
 	if in.allowPath1 {
 		in.subNeedsRun = p.lbSubNeedsRun(n)
 		if !scope.layoutFailed {
@@ -193,6 +188,10 @@ func (p *framePipeline) tryQueueLBNode(n *RenderNode, depth int, visible bool, s
 		in.subReconcile = p.lbHasSubReconcileDirty(n, lb, in.block.inheritedFreeze)
 	}
 	item.work = classifyLBNodeWork(n, lb, in)
+	if item.work == lbWorkNilUnmount {
+		p.queueLBWaveItem(s, item)
+		return true
+	}
 	if item.work == lbWorkPath1 || item.work == lbWorkResize {
 		tx.clearLBBlocked(n.id, scope.scopeID)
 		if !p.blockLBPath1IfLimited(n, lb, in.constraints, depth, scope, tx) {

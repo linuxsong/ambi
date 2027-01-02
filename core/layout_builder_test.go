@@ -1214,3 +1214,72 @@ func TestHiddenLayoutBuilderTriggerIsPendingWork(t *testing.T) {
 		t.Fatalf("leaf = %+v, err=%v, want width 30", info.Bounds, err)
 	}
 }
+
+func TestLayoutBuilderElementOptions(t *testing.T) {
+	bound, opacity, ref := NewState(true), NewState[float32](0.5), NewRef()
+	hc := newLBHeadless(t, Func(func(cx *Cx) Element {
+		bindings := PaintBindings{}
+		if bound.Get(cx) {
+			bindings.Opacity = opacity
+		}
+		return LayoutBuilder(func(*Cx, BoxConstraints) Element { return lbTestBox("leaf", 20) }).
+			ID("lb").ScopeID("panel").Ref(ref).Private().Disabled(true).Paint(bindings)
+	}), 200, 100, true)
+	node := findNodeByID(hc.win.pipeline.tree.rootNode(), "lb")
+	if ref.NodeID() != node.id {
+		t.Fatalf("ref = %v, want %v", ref.NodeID(), node.id)
+	}
+	if !slices.Equal(node.cold.scopeIDs, []string{"panel"}) {
+		t.Fatalf("scope IDs = %q, want panel", node.cold.scopeIDs)
+	}
+	if leaf := findNodeByID(node, "leaf"); node.flags&flagPrivate == 0 || leaf.flags&flagDisabled == 0 {
+		t.Fatalf("private or disabled is missing: builder %#x, content %#x", node.flags, leaf.flags)
+	}
+	if !node.hasPaintBindings() {
+		t.Fatal("the paint bindings are missing")
+	}
+	runLBFrames(t, hc, func(any) { bound.Set(false) })
+	if node.hasPaintBindings() {
+		t.Fatal("empty bindings did not clear the previous ones")
+	}
+}
+
+// Content below a builder can depend on a Computed that was only possibly changed. The
+// check for pending logical work has to evaluate it, and must not report an unchanged one.
+func TestLayoutBuilderContentComputedIsPendingWork(t *testing.T) {
+	anchorRef := NewRef()
+	hosts := map[string]func(content Element) Element{
+		"main": func(content Element) Element { return content },
+		"overlay": func(content Element) Element {
+			return Column(
+				Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
+				Overlay(OverlaySpec{AnchorRef: anchorRef, Placement: OverlayBelow, Content: func(*Cx) Element { return content }}),
+			)
+		},
+	}
+	for name, host := range hosts {
+		t.Run(name, func(t *testing.T) {
+			raw, builds := NewState(0), 0
+			parity := NewComputed(func(rc ReadContext) int { return raw.Get(rc) % 2 })
+			hc := newLBHeadless(t, host(countingLB(&builds, func(*Cx) Element {
+				return Row(lbTestBox("still", 10), lbTestFunc("leaf", func(cx *Cx) float32 { return float32(20 + 10*parity.Get(cx)) }))
+			})), 300, 200, true)
+			lb := findNodeByID(hc.win.pipeline.tree.rootNode(), "lb").layoutBuilderCold()
+			hc.app.Batch(func() { raw.Set(2) })
+			if !lb.subReconcileDirty {
+				t.Fatal("the possible change did not reach the builder")
+			}
+			if hc.win.hasLogicalWorkForDiscreteFlush() || lb.subReconcileDirty {
+				t.Fatal("an unchanged Computed is reported as work")
+			}
+			hc.app.Batch(func() { raw.Set(3) })
+			if !hc.win.hasLogicalWorkForDiscreteFlush() {
+				t.Fatal("a changed Computed is not reported as work")
+			}
+			mustOracleFrame(t, hc)
+			if info, err := hc.Inspect("leaf"); err != nil || info.Bounds.Width != 30 || builds != 1 {
+				t.Fatalf("leaf = %+v, err=%v after %d builds, want width 30 after 1", info.Bounds, err, builds)
+			}
+		})
+	}
+}

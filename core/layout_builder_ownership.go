@@ -149,16 +149,6 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 	return meta
 }
 
-func (p *framePipeline) routeLBFailureMain(lbNode *RenderNode, err error, tx *presentRestartState, extraPurged *purgedFaultMeta) {
-	baseTheme := p.tree.app.Theme()
-	baseDir := p.tree.effectiveLayoutDir()
-	if tx != nil && tx.baseTheme != nil {
-		baseTheme = tx.baseTheme
-		baseDir = tx.baseDir
-	}
-	p.recoverMainBoundary(lbNode.parentPtr, err, baseTheme, baseDir, tx, extraPurged)
-}
-
 func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {
 	switch scope.kind {
 	case lbScopeOverlay:
@@ -168,7 +158,8 @@ func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbSc
 	case lbScopeVirtualRow:
 		return p.routeLBFailureVirtualRow(lbNode, err, scope, tx, extraPurged)
 	default:
-		p.routeLBFailureMain(lbNode, err, tx, extraPurged)
+		baseTheme, baseDir := p.lbScopeBaseThemeDir(scope, tx)
+		p.recoverMainBoundary(lbNode.parentPtr, err, baseTheme, baseDir, tx, extraPurged)
 		return true, false, nil
 	}
 }
@@ -226,12 +217,7 @@ func (p *framePipeline) routeLBFailureFallback(lbNode *RenderNode, err error, sc
 	bn := scope.root
 	curNode := lbNode.parentPtr
 	curErr := err
-	baseTheme := p.tree.app.Theme()
-	baseDir := p.tree.effectiveLayoutDir()
-	if tx != nil && tx.baseTheme != nil {
-		baseTheme = tx.baseTheme
-		baseDir = tx.baseDir
-	}
+	baseTheme, baseDir := p.lbScopeBaseThemeDir(scope, tx)
 	for {
 		innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
 		if innerBN == nil {

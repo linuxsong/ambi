@@ -859,15 +859,7 @@ func (p *framePipeline) buildSingleScopeLB(item lbWaveItem, scope lbScopeSpec, t
 	}
 	oldChildren := slices.Clone(lbNode.children)
 	localSt := newPhase1State(t)
-	baseTheme := t.app.Theme()
-	baseDir := t.effectiveLayoutDir()
-	if scope.ovCtx.baseTheme != nil {
-		baseTheme = scope.ovCtx.baseTheme
-		baseDir = scope.ovCtx.baseDir
-	} else if tx != nil && tx.baseTheme != nil {
-		baseTheme = tx.baseTheme
-		baseDir = tx.baseDir
-	}
+	baseTheme, baseDir := p.lbScopeBaseThemeDir(scope, tx)
 	baseCx := t.baseCx()
 	baseCx.now = p.now
 	baseCx.theme = baseTheme
@@ -1166,15 +1158,13 @@ func (p *framePipeline) unmountNilLBChildren(item lbWaveItem, scope lbScopeSpec,
 }
 
 func (p *framePipeline) lbScopeBaseThemeDir(scope lbScopeSpec, tx *presentRestartState) (*Theme, LayoutDirection) {
-	baseTheme := p.tree.app.Theme()
-	baseDir := p.tree.effectiveLayoutDir()
 	if scope.ovCtx.baseTheme != nil {
 		return scope.ovCtx.baseTheme, scope.ovCtx.baseDir
 	}
 	if tx != nil && tx.baseTheme != nil {
 		return tx.baseTheme, tx.baseDir
 	}
-	return baseTheme, baseDir
+	return p.tree.app.Theme(), p.tree.effectiveLayoutDir()
 }
 
 type pendingLBStyleRecovery struct {

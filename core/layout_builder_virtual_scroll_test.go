@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 )
@@ -350,5 +351,53 @@ func TestRowLayoutBuilderComputedPanicReachesItsBoundary(t *testing.T) {
 	mustOracleFrame(t, hc)
 	if _, err := hc.Inspect("row-fallback"); err != nil {
 		t.Fatalf("the boundary in the row did not catch the panic: %v", err)
+	}
+}
+
+// A phase violation is no error a boundary may catch. In a row it still has to take down
+// what the builder has moved so far before it reaches the caller.
+func TestVirtualRowLBPhaseViolationReachesCaller(t *testing.T) {
+	for _, inBuilder := range []bool{true, false} {
+		t.Run(fmt.Sprintf("in builder %v", inBuilder), func(t *testing.T) {
+			bad, key := NewState(false), NewGlobalKey()
+			unmounts := 0
+			content := func(cx *Cx) Element {
+				violate := bad.Get(cx)
+				moved := Element(Mount(func(*InitContext) *mountHookComp {
+					return &mountHookComp{onUnmount: func() { unmounts++ }}
+				}).GlobalKey(key))
+				if violate {
+					moved = Div(moved)
+				}
+				return Row(lbTestBox("leaf", 20), moved, Func(func(*Cx) Element {
+					if violate {
+						panic(lifecyclePhaseError{op: "test", phase: phaseBuild.String()})
+					}
+					return nil
+				}))
+			}
+			hc := newLBHeadless(t, ErrorBoundary(func(*Cx) Element {
+				return lbTestRows(1, func(int) Element {
+					return plainLB(func(cx *Cx) Element {
+						if inBuilder {
+							return content(cx)
+						}
+						return Func(content)
+					})
+				})
+			}, func(error, func()) Element { return lbTestBox("fallback", 30) }), 200, 100, false)
+			value := callRecover(func() { hc.Run(func(any) { bad.Set(true) }) })
+			if !isUncatchablePanic(value) {
+				t.Fatalf("panic = %v, want the phase violation", value)
+			}
+			if _, err := hc.Inspect("fallback"); err == nil {
+				t.Fatal("a boundary caught the phase violation")
+			}
+			hc.Run(func(any) { bad.Set(false) })
+			requireSettled(t, hc, "recovered")
+			if info, err := hc.Inspect("leaf"); err != nil || info.Bounds.Width != 20 || unmounts != 1 {
+				t.Fatalf("leaf = %+v, err=%v after %d unmounts, want width 20 after 1", info.Bounds, err, unmounts)
+			}
+		})
 	}
 }

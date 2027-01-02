@@ -345,6 +345,36 @@ func TestOverlayGeometryFlipRTLBesideAndMatchWidth(t *testing.T) {
 		}
 	})
 
+	t.Run("match_width_keeps_larger_fixed_minimum", func(t *testing.T) {
+		t.Parallel()
+		for _, inBuilder := range []bool{false, true} {
+			triggerRef := NewRef()
+			hc := newOverlayOracleHeadless(t, corebridge.HeadlessConfig{
+				Width:  400,
+				Height: 300,
+				Root: Column(
+					Div().Ref(triggerRef).Style(NewStyle().Width(120).Height(20).Build()),
+					Overlay(OverlaySpec{
+						AnchorRef:  triggerRef,
+						Placement:  OverlayBelow,
+						MatchWidth: true,
+						Content: func(*Cx) Element {
+							style := NewStyle().MinWidth(150).Height(20).Build()
+							if inBuilder {
+								return LayoutBuilder(func(*Cx, BoxConstraints) Element { return nil }).Style(style).ID("mw-fixed-panel")
+							}
+							return Div().Style(style).ID("mw-fixed-panel")
+						},
+					}),
+				),
+			})
+			assertNoVerifyErr(t, hc)
+			if info, err := hc.Inspect("mw-fixed-panel"); err != nil || info.Bounds.Width != 150 {
+				t.Fatalf("in builder %v: bounds = %+v, err=%v, want width 150", inBuilder, info.Bounds, err)
+			}
+		}
+	})
+
 	t.Run("scale_snapping_and_physical_pixel_alignment", func(t *testing.T) {
 		t.Parallel()
 		pos := Point{X: 10.3, Y: 20.7}

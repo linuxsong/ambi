@@ -87,6 +87,10 @@ func TestContainerBuildersPaintBindingsAndNilReceivers(t *testing.T) {
 	if nilText.Style().Paint(PaintBindings{}).Ref(nil).Private().ID("x").ScopeID("s").Key("k").GlobalKey(NewGlobalKey()) != nil {
 		t.Fatal("nil TextElement chain must stay nil")
 	}
+	var nilBuilder *LayoutBuilderElement
+	if nilBuilder.Style().Paint(PaintBindings{}).Ref(nil).Private().Disabled(true).ID("x").ScopeID("s").Key("k").GlobalKey(NewGlobalKey()) != nil {
+		t.Fatal("nil LayoutBuilderElement chain must stay nil")
+	}
 
 	op := NewState[float32](0.5)
 	s1 := NewStyle().Padding(4).Build()

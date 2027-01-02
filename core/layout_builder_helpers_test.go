@@ -96,6 +96,11 @@ func plainLB(body func(cx *Cx) Element) Element {
 		Style(NewStyle().Width(100).Height(20).Build())
 }
 
+// plainSizedLB is as large as its content.
+func plainSizedLB(content func() Element) Element {
+	return LayoutBuilder(func(*Cx, BoxConstraints) Element { return content() }).Style(NewStyle().Shrink(0).Build())
+}
+
 func lbTestRows(items int, build func(index int) Element) Element {
 	return VirtualScroll(VirtualScrollSpec{
 		Axis: ScrollAxisVertical, ItemCount: items, ItemExtent: 20,
@@ -121,7 +126,7 @@ func panicPaintWhen(on bool) PaintBindings {
 	if !on {
 		return PaintBindings{}
 	}
-	return PaintBindings{Style: func(FrameClock, *PaintStyleBuilder) { panic("r11 fallback style") }}
+	return PaintBindings{Style: func(FrameClock, *PaintStyleBuilder) { panic("fallback style") }}
 }
 
 // gridHosts place content in every scope that reports a layout error of its own.

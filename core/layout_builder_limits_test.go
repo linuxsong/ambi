@@ -896,3 +896,47 @@ func TestOracleDeferredLBFollowsReadsMadeWithinFrame(t *testing.T) {
 		}
 	}
 }
+
+// The constraints of a blocked builder can still change in the frame that blocks it. The
+// next frame has to compare against the last ones, or it builds again without a cause.
+func TestBlockedLayoutBuilderKeepsLastConstraintsOfFrame(t *testing.T) {
+	other := NewState[float32](10)
+	builds := 0
+	box := func(width, height float32) Element {
+		return Div().Style(NewStyle().Width(width).Height(height).Shrink(0).Build())
+	}
+	root := Column(
+		lbTestFunc("other", func(cx *Cx) float32 { return other.Get(cx) }),
+		Grid(
+			LayoutBuilder(func(cx *Cx, c BoxConstraints) Element {
+				if !IsVerifyReadOnly(cx) {
+					builds++
+				}
+				if c.MaxWidth > 50 {
+					return box(5, 80)
+				}
+				return box(5, 20)
+			}).ID("blocked").Style(NewStyle().GridColumn(1).GridRow(0).Build()),
+			LayoutBuilder(func(_ *Cx, c BoxConstraints) Element {
+				width, nested := float32(20), float32(5)
+				if c.MaxHeight < 50 {
+					width, nested = 70, 15
+				}
+				return Row(box(width, 10), plainSizedLB(func() Element { return box(nested, 10) }))
+			}).Style(NewStyle().GridColumn(0).GridRow(1).Build()),
+		).Style(NewStyle().Width(100).Height(100).Shrink(0).
+			GridColumns(TrackAuto, TrackFraction(1)).GridRows(TrackAuto, TrackFraction(1)).Build()),
+	)
+	hc := newLBHeadless(t, root, 200, 200, true)
+	check := func(label string) {
+		t.Helper()
+		requireSettled(t, hc, label)
+		lb := findNodeByID(hc.win.pipeline.tree.rootNode(), "blocked").layoutBuilderCold()
+		if lb.lastFrameBlocked != lbDiagCycle || lb.blockedConstraints.MaxWidth != 15 || builds != 2 {
+			t.Fatalf("%s: block %v at %+v after %d builds, want a cycle at width 15 after 2", label, lb.lastFrameBlocked, lb.blockedConstraints, builds)
+		}
+	}
+	check("mount")
+	hc.Run(func(any) { other.Set(20) })
+	check("unrelated change")
+}

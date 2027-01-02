@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"testing"
 )
 
@@ -1005,6 +1006,42 @@ func TestLayoutBuilderTriggerMatrix(t *testing.T) {
 						requireLeaf("change after on")
 					})
 				}
+			}
+		}
+	}
+}
+
+// A builder whose build function goes away unmounts its content in the same frame, also
+// while it is hidden and has nothing else to do.
+func TestLayoutBuilderWithoutBuildFunctionUnmountsContent(t *testing.T) {
+	hosts := map[string]func(content func() Element) Element{
+		"main":        func(content func() Element) Element { return content() },
+		"virtual row": func(content func() Element) Element { return lbTestRows(1, func(int) Element { return content() }) },
+	}
+	for hostName, host := range hosts {
+		for _, hidden := range []bool{false, true} {
+			for mode, verify := range verifyModes {
+				t.Run(fmt.Sprintf("%s/hidden %v/%s", hostName, hidden, mode), func(t *testing.T) {
+					gone, unmounts := NewState(false), 0
+					hc := newLBHeadless(t, host(func() Element {
+						return Func(func(cx *Cx) Element {
+							build := func(*Cx, BoxConstraints) Element {
+								return Mount(func(*InitContext) *mountHookComp {
+									return &mountHookComp{onUnmount: func() { unmounts++ }}
+								})
+							}
+							if gone.Get(cx) {
+								build = nil
+							}
+							return Div(LayoutBuilder(build).ID("lb").Style(fixedBoxStyle(50, 10, gone.Get(cx) && hidden)))
+						})
+					}), 200, 100, verify)
+					hc.Run(func(any) { gone.Set(true) })
+					requireSettled(t, hc, "without a build function")
+					if lb := findNodeByID(hc.win.pipeline.tree.rootNode(), "lb"); len(lb.children) != 0 || unmounts != 1 {
+						t.Fatalf("children = %d, unmounts = %d, want 0 and 1", len(lb.children), unmounts)
+					}
+				})
 			}
 		}
 	}

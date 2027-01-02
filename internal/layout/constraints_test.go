@@ -368,8 +368,16 @@ func TestConstraintsOfGridItems(t *testing.T) {
 			s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateRepeat(RepeatAutoFill(), TrackLength(80)))
 		}, nil, nil, 80, 80, 100, 100},
 	}
+	contentWidth := func(align AlignContent) func(*Style) {
+		return func(s *Style) {
+			columns(align, TrackLength(100), TrackLength(100))(s)
+			s.Size.Width, s.MinSize.Width, s.JustifySelf = Auto(), Length(400), AlignSelfStart
+		}
+	}
+	tests = append(tests, constraintsCase{"span in a grid as wide as its content", contentWidth(AlignContentStart), both, nil, 200, 200, 100, 100})
 	for _, align := range []AlignContent{AlignContentSpaceBetween, AlignContentSpaceAround, AlignContentSpaceEvenly} {
 		tests = append(tests,
+			constraintsCase{fmt.Sprint("distributed span in a grid as wide as its content, ", align), contentWidth(align), both, nil, 0, 800, 100, 100},
 			constraintsCase{fmt.Sprint("distributed span, safe ", align), columns(align.Safe(), TrackLength(100), TrackAuto()), both, nil, 0, 400, 100, 100},
 			constraintsCase{fmt.Sprint("distributed span, unsafe ", align), columns(align.Unsafe(), TrackLength(100), TrackAuto()), both, nil, 0, 400, 100, 100})
 	}

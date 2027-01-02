@@ -2,7 +2,9 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -604,7 +606,7 @@ func TestVirtualRowLBFallbackIsStyledBeforeRelayout(t *testing.T) {
 							return ErrorBoundary(func(*Cx) Element {
 								return LayoutBuilder(func(cx *Cx, _ BoxConstraints) Element {
 									if boom.Get(cx) {
-										panic("r11 row builder")
+										panic("row builder")
 									}
 									return lbTestBox("body-leaf", 20)
 								})
@@ -847,7 +849,7 @@ func TestVirtualRowLBLayoutErrorReachesBoundary(t *testing.T) {
 // limit. Its caller must learn that the layout it got is already out of date.
 func TestFallbackLayoutReportsUnsettledBuilders(t *testing.T) {
 	width := NewState[float32](20)
-	hc := newLBHeadless(t, ErrorBoundary(func(*Cx) Element { panic("r11 body") }, func(error, func()) Element {
+	hc := newLBHeadless(t, ErrorBoundary(func(*Cx) Element { panic("body") }, func(error, func()) Element {
 		return plainLB(func(*Cx) Element { return lbTestFunc("leaf", func(cx *Cx) float32 { return width.Get(cx) }) })
 	}), 100, 40, false)
 	pipe := hc.win.pipeline
@@ -873,5 +875,120 @@ func TestFallbackLayoutReportsUnsettledBuilders(t *testing.T) {
 	hc.app.Batch(func() { width.Set(40) })
 	if !layoutAgain(maxLayoutBuilderScopeIters) {
 		t.Fatal("a fallback stopped at the scope limit reported a finished layout")
+	}
+}
+
+// A failure below a builder ends at the closest boundary whose fallback works, whatever
+// layer the builder is in and whatever stage fails.
+func TestLayoutBuilderFailureReachesWorkingBoundary(t *testing.T) {
+	anchorRef := NewRef()
+	hosts := map[string]func(failing *State[bool], content func() Element) Element{
+		"main": func(_ *State[bool], content func() Element) Element { return content() },
+		"overlay": func(_ *State[bool], content func() Element) Element {
+			return Column(
+				Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
+				Overlay(OverlaySpec{AnchorRef: anchorRef, Placement: OverlayBelow, Content: func(*Cx) Element { return content() }}),
+			)
+		},
+		"virtual row": func(_ *State[bool], content func() Element) Element {
+			return lbTestRows(1, func(int) Element { return Div(content()) })
+		},
+		"fallback": func(failing *State[bool], content func() Element) Element {
+			return ErrorBoundary(func(cx *Cx) Element { return fallbackTestBody(100, failing.Get(cx)) },
+				func(error, func()) Element { return content() })
+		},
+		"fallback in overlay": func(failing *State[bool], content func() Element) Element {
+			return Column(
+				Div().Ref(anchorRef).Style(fixedBoxStyle(40, 20, false)),
+				Overlay(OverlaySpec{AnchorRef: anchorRef, Placement: OverlayBelow, Content: func(*Cx) Element {
+					return ErrorBoundary(func(cx *Cx) Element { return fallbackTestBody(100, failing.Get(cx)) },
+						func(error, func()) Element { return content() })
+				}}),
+			)
+		},
+	}
+	stages := map[string]func(failing bool) Element{
+		"build": func(failing bool) Element {
+			if failing {
+				panic("content build")
+			}
+			return lbTestBox("leaf", 20)
+		},
+		"style": func(failing bool) Element {
+			return Div().ID("leaf").Style(fixedBoxStyle(20, 10, false)).Paint(panicPaintWhen(failing))
+		},
+		"layout": func(bool) Element { return Text("text").ID("leaf") },
+	}
+	for hostName, host := range hosts {
+		for stageName, stage := range stages {
+			for _, innerWorks := range []bool{true, false} {
+				for mode, verify := range verifyModes {
+					if stageName == "layout" && verify {
+						continue // the measure hook only exists in the production tree
+					}
+					t.Run(fmt.Sprintf("%s/%s/inner fallback works %v/%s", hostName, stageName, innerWorks, mode), func(t *testing.T) {
+						failing := NewState(false)
+						hc := newLBHeadless(t, host(failing, func() Element {
+							return ErrorBoundary(func(*Cx) Element {
+								return ErrorBoundary(func(*Cx) Element {
+									return plainLB(func(*Cx) Element { return Func(func(cx *Cx) Element { return stage(failing.Get(cx)) }) })
+								}, func(error, func()) Element {
+									if !innerWorks {
+										panic("inner fallback")
+									}
+									return lbTestBox("inner", 30)
+								})
+							}, func(error, func()) Element { return lbTestBox("outer", 30) })
+						}), 200, 150, verify)
+						tree := hc.win.pipeline.tree
+						if stageName == "layout" {
+							tree.leafMeasureHook = func(id NodeID, _ layout.Size[float32], _ layout.Size[layout.AvailableSpace]) (layout.Size[float32], bool) {
+								if n := tree.arena.resolve(id); failing.Peek() && n != nil && n.cold != nil && n.cold.explicitID == "leaf" {
+									panic("content layout")
+								}
+								return layout.Size[float32]{}, false
+							}
+						}
+						fail := func() {
+							hc.Run(func(any) {
+								failing.Set(true)
+								if leaf := findNodeByID(tree.rootNode(), "leaf"); leaf != nil {
+									tree.layout.MarkDirty(leaf.layoutID)
+									tree.markDirty(leaf, dirtyLayout)
+								}
+							})
+						}
+						if strings.HasPrefix(hostName, "fallback") && !innerWorks {
+							// Painting already used one of the recoveries a frame may make.
+							defer func() {
+								if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "inner fallback") {
+									t.Fatalf("panic = %v, want the error of the inner fallback", r)
+								}
+							}()
+							fail()
+							return
+						}
+						fail()
+						want, other := "inner", "outer"
+						if !innerWorks {
+							want, other = other, want
+						}
+						for _, label := range []string{"failing frame", "idle frame"} {
+							requireSettled(t, hc, label)
+							if info, err := hc.Inspect(want); err != nil || info.Bounds.Width != 30 || info.Bounds.Height != 10 {
+								t.Fatalf("%s: %s = %+v, err=%v, want 30x10", label, want, info.Bounds, err)
+							}
+							if _, err := hc.Inspect(other); err == nil {
+								t.Fatalf("%s: %s is mounted too", label, other)
+							}
+							if errs := hc.Errors(); len(errs) != 0 {
+								t.Fatalf("%s: errors = %v", label, errs)
+							}
+							hc.Frame()
+						}
+					})
+				}
+			}
+		}
 	}
 }

@@ -339,10 +339,3 @@ func findWGPU(target, lib string) string {
 	}
 	return nativedeps.FindInstalled(cwd, nativedeps.ComponentWGPU, target, lib)
 }
-
-func appendBuildTagsArg(args, tags []string) []string {
-	if len(tags) == 0 {
-		return args
-	}
-	return append(args, "-tags", strings.Join(tags, ","))
-}

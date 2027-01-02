@@ -218,7 +218,7 @@ func (*idleProbeController) QueryAppState() (idleprobe.AppState, error) {
 			return
 		}
 		st.WindowCount = len(a.windows)
-		settled := !h.hasPendingEffects() && h.pendingAsyncCloses() == 0 && !h.hasAbandonedExecutor()
+		settled := !h.hasPendingEffects() && h.executor().pendingAsyncCloses() == 0 && !h.hasAbandonedExecutor()
 		visible := true
 		for _, w := range a.windows {
 			if !isRealWindowSettledForIdleProbe(w) {

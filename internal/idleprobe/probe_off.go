@@ -27,3 +27,4 @@ func NoteFirstPresent() bool           { return false }
 func HasFirstPresent() bool            { return false }
 func OnFirstPresent(func())            {}
 func DispatchFirstPresent()            {}
+func ResetFirstPresentForTest()        {}

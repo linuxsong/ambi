@@ -567,7 +567,7 @@ func TestThreadedRendererUnpresentedAndOrphanedMetrics(t *testing.T) {
 		}
 	})
 
-	t.Run("orphan_executor_settles_abandoned_frames_and_retains_async_close_accounting", func(t *testing.T) {
+	t.Run("orphan_executor_settles_abandoned_frames_and_allows_zero_window_settle", func(t *testing.T) {
 		idleprobe.SetActive(true)
 		defer idleprobe.SetActive(false)
 
@@ -638,8 +638,8 @@ func TestThreadedRendererUnpresentedAndOrphanedMetrics(t *testing.T) {
 
 			// Close w2 asynchronously while w1 holds the render thread -> counted destroy lease stays unsettled on exec.
 			w2.Close()
-			if exec.pendingAsyncCloses() != 1 || h.pendingAsyncCloses() != 1 {
-				t.Fatalf("pendingAsyncCloses before orphan = (%d, %d), want (1, 1)", exec.pendingAsyncCloses(), h.pendingAsyncCloses())
+			if exec.pendingAsyncCloses() != 1 || h.executor().pendingAsyncCloses() != 1 {
+				t.Fatalf("pendingAsyncCloses before orphan = (%d, %d), want (1, 1)", exec.pendingAsyncCloses(), h.executor().pendingAsyncCloses())
 			}
 
 			// Inject both an unpresented stale receipt and a physically presented stale receipt.
@@ -672,7 +672,9 @@ func TestThreadedRendererUnpresentedAndOrphanedMetrics(t *testing.T) {
 			)
 			exec.mu.Unlock()
 
-			// Fallback times out -> orphanThreadedExecutor detaches exec while preserving counted destroy lease accounting.
+			// Fallback times out -> orphanThreadedExecutor detaches exec. Active inline executor
+			// must not deadlock zero-window settle/quitOnLast on frozen orphaned asyncCloses,
+			// while hasAbandonedExecutor and realSurfaceOrphaned keep idleprobe Settled=false.
 			h.fallbackToInline()
 			if w1.metrics.stagedCount != 0 {
 				t.Fatalf("stagedCount after orphanThreadedExecutor = %d, want 0", w1.metrics.stagedCount)
@@ -683,11 +685,11 @@ func TestThreadedRendererUnpresentedAndOrphanedMetrics(t *testing.T) {
 			if h.executor().pendingAsyncCloses() != 0 {
 				t.Fatalf("active inline executor pendingAsyncCloses = %d, want 0", h.executor().pendingAsyncCloses())
 			}
-			if h.pendingAsyncCloses() != 1 {
-				t.Fatalf("host pendingAsyncCloses after orphan = %d, want 1 (must retain orphaned executor leases)", h.pendingAsyncCloses())
+			if !h.hasAbandonedExecutor() {
+				t.Fatal("expected hasAbandonedExecutor() == true after orphanThreadedExecutor")
 			}
-			if h.canRunZeroWindowSettleNow() {
-				t.Fatal("canRunZeroWindowSettleNow must be false while orphaned executor holds unsettled destroy leases")
+			if !h.canRunZeroWindowSettleNow() {
+				t.Fatal("canRunZeroWindowSettleNow must remain true after orphan so quitOnLast and inline GPU release never deadlock")
 			}
 			// Orphaned window and orphaned executor must never report Settled=true.
 			if w1.host.surfaceState != realSurfaceOrphaned {
@@ -706,7 +708,17 @@ func TestThreadedRendererUnpresentedAndOrphanedMetrics(t *testing.T) {
 			if st.LastError == "" {
 				t.Fatalf("expected non-empty LastError after executor orphan: %+v", st)
 			}
-			_ = rec.Drain()
+			drained := rec.Drain()
+			foundPresented := false
+			for _, f := range drained {
+				if f.Phases[metricPhaseAcquire] >= time.Millisecond && f.HasLatency {
+					foundPresented = true
+					break
+				}
+			}
+			if !foundPresented {
+				t.Fatalf("expected physically presented stale receipt with acquire>=1ms and HasLatency in drained frames: %+v", drained)
+			}
 			return nil
 		})
 		if err != nil {

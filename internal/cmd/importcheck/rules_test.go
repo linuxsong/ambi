@@ -3237,19 +3237,11 @@ func TestIdleprobeImportRules(t *testing.T) {
 			},
 		},
 		{
-			name: "idlecheck_allows_idleprobe_under_ambi_metrics",
-			spec: loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
-			pkg: pkgInfo{
-				ImportPath: modPrefix + "/internal/cmd/idlecheck",
-				Imports:    []string{idlePkg},
-			},
-		},
-		{
 			name:     "core_default_build_rejects_idleprobe",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{idlePkg}},
 			wantFail: true,
-			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+			wantSub:  "only core and e2e/testdata/idleprobe under ambi_metrics may import internal/idleprobe",
 		},
 		{
 			name:     "core_default_build_test_rejects_idleprobe",
@@ -3263,14 +3255,14 @@ func TestIdleprobeImportRules(t *testing.T) {
 			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", Imports: []string{idlePkg}},
 			wantFail: true,
-			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+			wantSub:  "only core and e2e/testdata/idleprobe under ambi_metrics may import internal/idleprobe",
 		},
 		{
 			name:     "platform_under_ambi_metrics_rejects_idleprobe",
 			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/darwin", Imports: []string{idlePkg}},
 			wantFail: true,
-			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+			wantSub:  "only core and e2e/testdata/idleprobe under ambi_metrics may import internal/idleprobe",
 		},
 	}
 

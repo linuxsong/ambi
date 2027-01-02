@@ -127,7 +127,7 @@ func (c *ruleChecker) checkIdleprobeRules(p *pkgInfo) {
 	if hasBuildTag(c.spec.tags, "ambi_metrics") && isIdleprobeAllowedPkg(ip) {
 		return
 	}
-	rule := "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe"
+	rule := "only core and e2e/testdata/idleprobe under ambi_metrics may import internal/idleprobe"
 	c.forbidImports(p, func(imp string) bool {
 		return matchesTree(imp, idleprobePkg)
 	}, rule)
@@ -1227,8 +1227,7 @@ func upperInternalAllowlist(top string) []string {
 func isIdleprobeAllowedPkg(ip string) bool {
 	switch ip {
 	case modPrefix + "/core",
-		modPrefix + "/e2e/testdata/idleprobe",
-		modPrefix + "/internal/cmd/idlecheck":
+		modPrefix + "/e2e/testdata/idleprobe":
 		return true
 	default:
 		return false

@@ -39,6 +39,7 @@ func TestIdleProbeDisabledInDefaultBuild(t *testing.T) {
 	called := false
 	OnFirstPresent(func() { called = true })
 	DispatchFirstPresent()
+	ResetFirstPresentForTest()
 	if called {
 		t.Fatal("OnFirstPresent callback must not run in default build")
 	}

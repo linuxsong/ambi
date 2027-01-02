@@ -3,11 +3,14 @@
 package main
 
 import (
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/linuxsong/ambi/core"
+	"github.com/linuxsong/ambi/internal/idleprobe"
 )
 
 func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
@@ -111,6 +114,49 @@ func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
 		}
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("quitApp called %d times without late appReady, want 0", got)
+		}
+	})
+}
+
+func TestWGPULibValidationAndReportExecutorState(t *testing.T) {
+	t.Run("missing_wgpu_lib_matches_backend_requirement", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "wgpu-disabled.dylib")
+		t.Setenv("AMBI_WGPU_LIB", missing)
+		detail := validateWGPULibEnv()
+		if idleprobeUsesWGPU {
+			if detail == "" || !strings.Contains(detail, missing) {
+				t.Fatalf("validateWGPULibEnv() = %q, want error mentioning %q", detail, missing)
+			}
+			rep := probe(config{duration: time.Second, settleQuiet: 100 * time.Millisecond, settleTimeout: time.Second, fault: "none"})
+			if rep.ExitCode != exitFail || rep.Reason != "invalid_config" || !strings.Contains(rep.Detail, missing) {
+				t.Fatalf("probe() with missing AMBI_WGPU_LIB = %+v, want invalid_config", rep)
+			}
+			t.Setenv("AMBI_WGPU_LIB", "")
+			if got := validateWGPULibEnv(); got != "" {
+				t.Fatalf("validateWGPULibEnv() with empty env = %q, want empty", got)
+			}
+			t.Setenv("AMBI_WGPU_LIB", t.TempDir())
+			if got := validateWGPULibEnv(); got != "" {
+				t.Fatalf("validateWGPULibEnv() with existing path = %q, want empty", got)
+			}
+			return
+		}
+		if detail != "" {
+			t.Fatalf("non-wgpu build rejected disabled AMBI_WGPU_LIB: %q", detail)
+		}
+	})
+
+	t.Run("report_state_propagates_executor_mode", func(t *testing.T) {
+		cfg := config{fault: "none"}
+		rep := newReport(cfg, exitFail, "settle_timeout", "timed out")
+		setReportState(&rep, idleprobe.AppState{ExecutorMode: "threaded", WindowCount: 1})
+		if rep.ExecutorActual != "threaded" || rep.FinalState.ExecutorMode != "threaded" {
+			t.Fatalf("setReportState did not propagate threaded executor: %+v", rep)
+		}
+		// Empty ExecutorMode preserves existing ExecutorActual.
+		setReportState(&rep, idleprobe.AppState{WindowCount: 1})
+		if rep.ExecutorActual != "threaded" {
+			t.Fatalf("empty ExecutorMode overwrote ExecutorActual: %+v", rep)
 		}
 	})
 }

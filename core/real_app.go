@@ -400,23 +400,6 @@ func (h *realAppHost) hasAbandonedExecutor() bool {
 	return false
 }
 
-// pendingAsyncCloses returns the total count of unsettled counted destroy
-// leases across the active executor and all orphaned executors so zero-window
-// settle and idle probe never drop lease accounting after executor abandonment.
-func (h *realAppHost) pendingAsyncCloses() int {
-	if h == nil {
-		return 0
-	}
-	active := h.executor()
-	total := active.pendingAsyncCloses()
-	for _, ex := range h.orphanedExecutors {
-		if ex != nil && ex != h.exec.impl {
-			total += ex.pendingAsyncCloses()
-		}
-	}
-	return total
-}
-
 func (h *realAppHost) isWindowsPlatform() bool {
 	return h != nil && (h.testForceWindowsSyncWndProc || isWindowsRuntimePlatform())
 }
@@ -978,7 +961,7 @@ func (h *realAppHost) isHostBusyForSideEffects() bool {
 func (h *realAppHost) canRunZeroWindowSettleNow() bool {
 	return h != nil &&
 		h.syncWaitDepth == 0 &&
-		h.pendingAsyncCloses() == 0 &&
+		h.executor().pendingAsyncCloses() == 0 &&
 		!h.isHostBusyForSideEffects() &&
 		h.app.effectivePhase() == phaseIdle
 }

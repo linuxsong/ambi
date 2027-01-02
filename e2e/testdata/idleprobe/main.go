@@ -123,14 +123,31 @@ func newReport(cfg config, code int, reason, detail string) report {
 	}
 }
 
+func setReportState(rep *report, st idleprobe.AppState) {
+	rep.FinalState = st
+	if st.ExecutorMode != "" {
+		rep.ExecutorActual = st.ExecutorMode
+	}
+}
+
+func validateWGPULibEnv() string {
+	if !idleprobeUsesWGPU {
+		return ""
+	}
+	if p := os.Getenv("AMBI_WGPU_LIB"); p != "" {
+		if _, err := os.Stat(p); err != nil {
+			return fmt.Sprintf("AMBI_WGPU_LIB=%q: %v", p, err)
+		}
+	}
+	return ""
+}
+
 func probe(cfg config) report {
 	if !idleprobe.Available() {
 		return newReport(cfg, exitAttention, "env_unavailable", "idleprobe requires -tags ambi_metrics")
 	}
-	if p := os.Getenv("AMBI_WGPU_LIB"); p != "" {
-		if _, err := os.Stat(p); err != nil {
-			return newReport(cfg, exitFail, "invalid_config", fmt.Sprintf("AMBI_WGPU_LIB=%q: %v", p, err))
-		}
+	if detail := validateWGPULibEnv(); detail != "" {
+		return newReport(cfg, exitFail, "invalid_config", detail)
 	}
 
 	idleprobe.SetActive(true)
@@ -266,7 +283,7 @@ func measure(
 			rep := newReport(cfg, exitAttention, "external_interference",
 				fmt.Sprintf("first present timed out while window hidden/occluded or disturbed (visible=%v ext=%d)",
 					st.VisibleUnoccluded, st.Snapshot.ExternalEvents))
-			rep.FinalState = st
+			setReportState(&rep, st)
 			return rep
 		}
 		detail := "timed out waiting for first presentation"
@@ -274,7 +291,7 @@ func measure(
 			detail += ": " + st.LastError
 		}
 		rep := newReport(cfg, exitFail, "first_present_timeout", detail)
-		rep.FinalState = st
+		setReportState(&rep, st)
 		return rep
 	}
 
@@ -297,7 +314,7 @@ func measure(
 		if st.LastError != "" {
 			quitApp(app, runDone)
 			rep := newReport(cfg, exitFail, "runtime_error", st.LastError)
-			rep.FinalState = st
+			setReportState(&rep, st)
 			return rep
 		}
 		if st.Settled && st.VisibleUnoccluded {
@@ -310,12 +327,12 @@ func measure(
 				rep := newReport(cfg, exitAttention, "external_interference",
 					fmt.Sprintf("settle timed out (visible=%v occluded=%v hidden=%v ext=%d:%s)",
 						st.VisibleUnoccluded, st.AnyOccluded, st.AnyHidden, diff.ExternalEvents, diff.ExternalEventNames))
-				rep.FinalState = st
+				setReportState(&rep, st)
 				return rep
 			}
 			rep := newReport(cfg, exitFail, "settle_timeout",
 				fmt.Sprintf("app did not settle before deadline (last_error=%q)", st.LastError))
-			rep.FinalState = st
+			setReportState(&rep, st)
 			return rep
 		}
 		time.Sleep(settlePoll)
@@ -345,13 +362,13 @@ func measure(
 					fmt.Sprintf("quiet settle disturbed (visible=%v ext=%d:%s)",
 						st.VisibleUnoccluded, lastDiff.ExternalEvents, lastDiff.ExternalEventNames))
 				rep.Delta = lastDiff
-				rep.FinalState = st
+				setReportState(&rep, st)
 				return rep
 			}
 			rep := newReport(cfg, exitFail, "settle_timeout",
 				fmt.Sprintf("counters did not stabilize before deadline (delta=%+v last_error=%q)", lastDiff, st.LastError))
 			rep.Delta = lastDiff
-			rep.FinalState = st
+			setReportState(&rep, st)
 			return rep
 		}
 	}
@@ -410,10 +427,7 @@ func measure(
 	default:
 		rep = newReport(cfg, exitPass, "ok", "")
 	}
-	if finalState.ExecutorMode != "" {
-		rep.ExecutorActual = finalState.ExecutorMode
-	}
+	setReportState(&rep, finalState)
 	rep.Delta = delta
-	rep.FinalState = finalState
 	return rep
 }

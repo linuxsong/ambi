@@ -187,8 +187,8 @@ func DispatchFirstPresent() {
 // and any pending OnFirstPresent callback for test isolation without altering
 // the registered controller.
 func ResetFirstPresentForTest() {
-	state.firstPresentSeen.Store(false)
 	state.firstPresentMu.Lock()
+	state.firstPresentSeen.Store(false)
 	state.firstPresentNotify = nil
 	state.firstPresentMu.Unlock()
 }

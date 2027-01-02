@@ -3047,6 +3047,81 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     )
     page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "restored shown state before BFCache cycle",
+    )
+
+    # W11-4: Back-to-back pagehide(persisted=true) -> pageshow(persisted=true) must advance recoveryEpoch
+    # across Main/Worker without stale syncHosts(windowVisible:false) re-hiding the live iframe.
+    page.evaluate("""() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      window.__w114HiddenFlips = 0;
+      window.__w114Watch = false;
+      if (window.__w114Observer) window.__w114Observer.disconnect();
+      window.__w114Observer = new MutationObserver(() => {
+        if (window.__w114Watch && f && f.style.visibility !== 'visible') {
+          window.__w114HiddenFlips += 1;
+        }
+      });
+      window.__w114Observer.observe(f, { attributes: true, attributeFilter: ['style', 'inert', 'aria-hidden'] });
+    }""")
+    for expected_epoch in (1, 2):
+        _dispatch_page_transition(page, "pagehide", True)
+        if expected_epoch == 2:
+            wait_for_js_value(
+                page,
+                "() => document.querySelector('iframe.ambi-host-webview')?.style.visibility || ''",
+                "hidden",
+                label,
+                f"bfcache suspend hidden before epoch {expected_epoch}",
+            )
+        _dispatch_page_transition(page, "pageshow", True)
+        page.evaluate("() => { window.__w114HiddenFlips = 0; window.__w114Watch = true; }")
+        wait_for_js_value(
+            page,
+            """() => {
+          const f = document.querySelector('iframe.ambi-host-webview');
+          const st = window.__ambiHostController?.getState?.();
+          return f && st ? {
+            epoch: st.recoveryEpoch,
+            vis: f.style.visibility,
+            pe: f.style.pointerEvents,
+            inert: Boolean(f.inert),
+          } : null;
+        }""",
+            {"epoch": expected_epoch, "vis": "visible", "pe": "auto", "inert": False},
+            label,
+            f"bfcache resume epoch={expected_epoch}",
+        )
+        page.wait_for_timeout(250)
+        bf_post = page.evaluate("""() => {
+          window.__w114Watch = false;
+          const f = document.querySelector('iframe.ambi-host-webview');
+          return {
+            flips: window.__w114HiddenFlips,
+            vis: f?.style.visibility || '',
+            pe: f?.style.pointerEvents || '',
+            inert: Boolean(f?.inert),
+          };
+        }""")
+        assert bf_post == {"flips": 0, "vis": "visible", "pe": "auto", "inert": False}, (
+            f"[{label}] bfcache epoch={expected_epoch} unexpected re-hide/flicker: {bf_post}"
+        )
+    page.evaluate("() => { window.__w114Observer?.disconnect(); delete window.__w114Observer; }")
+
+    bf_foc_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=bf_foc_mark)
+    bf_out_mark = len(logs)
+    page.mouse.click(520, 360)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=bf_out_mark)
 
     page.keyboard.press("F8")
     wait_for_marker(page, logs, "SMOKE_J_UNSUPPORTED_OK")

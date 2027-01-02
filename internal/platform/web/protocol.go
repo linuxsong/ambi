@@ -104,7 +104,7 @@ const (
 	FocusPayloadSize       = 2
 	VisibilityPayloadSize  = 2
 	AppearancePayloadSize  = 3
-	LifecyclePayloadSize   = 3
+	LifecyclePayloadSize   = 8
 	TextPreeditHeaderSize  = 24
 	TextCommitHeaderSize   = 24
 	SystemPrefsPayloadSize = 6
@@ -239,6 +239,7 @@ type ControlMessage struct {
 	TextScale           float32
 	Locale              *webLocaleWire
 	Phase               LifecyclePhase
+	RecoveryEpoch       uint32
 
 	// Shared input metadata.
 	Mods        platform.Modifiers
@@ -902,10 +903,19 @@ func decodeLifecycle(data []byte) (ControlMessage, error) {
 		return ControlMessage{}, ErrInvalidControlValue
 	}
 	docVisible, ok := validBoolByte(data[2])
-	if !ok {
+	if !ok || data[3] != 0 {
 		return ControlMessage{}, ErrInvalidControlValue
 	}
-	return ControlMessage{Type: MsgPageLifecycle, Phase: phase, DocVisible: docVisible}, nil
+	recoveryEpoch := binary.LittleEndian.Uint32(data[4:8])
+	if phase == LifecycleResume && recoveryEpoch < 1 {
+		return ControlMessage{}, ErrInvalidControlValue
+	}
+	return ControlMessage{
+		Type:          MsgPageLifecycle,
+		Phase:         phase,
+		DocVisible:    docVisible,
+		RecoveryEpoch: recoveryEpoch,
+	}, nil
 }
 
 func decodeAXActivate(data []byte) (ControlMessage, error) {
@@ -1335,8 +1345,13 @@ func EncodeLocale(l webLocaleWire) []byte {
 }
 
 // EncodePageLifecycle encodes a MsgPageLifecycle wire packet.
-func EncodePageLifecycle(phase LifecyclePhase, docVisible bool) []byte {
-	return []byte{MsgPageLifecycle, uint8(phase), boolByte(docVisible)}
+func EncodePageLifecycle(phase LifecyclePhase, docVisible bool, recoveryEpoch uint32) []byte {
+	buf := make([]byte, LifecyclePayloadSize)
+	buf[0] = MsgPageLifecycle
+	buf[1] = uint8(phase)
+	buf[2] = boolByte(docVisible)
+	binary.LittleEndian.PutUint32(buf[4:8], recoveryEpoch)
+	return buf
 }
 
 // EncodeAXActivate encodes a MsgAXActivate wire packet.

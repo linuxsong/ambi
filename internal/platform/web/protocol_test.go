@@ -179,10 +179,26 @@ func TestDecodeControlBatchValidAndMulti(t *testing.T) {
 		t.Fatalf("wide resize = (%+v, %v), want 16384x1", wideMsgs, err)
 	}
 
-	for _, phase := range []LifecyclePhase{LifecycleSuspend, LifecycleResume, LifecycleUnload} {
-		lc, err := DecodeControlBatch(EncodePageLifecycle(phase, phase == LifecycleResume))
-		if err != nil || len(lc) != 1 || lc[0].Phase != phase || lc[0].DocVisible != (phase == LifecycleResume) {
-			t.Fatalf("lifecycle phase %d = (%+v, %v)", phase, lc, err)
+	for _, tc := range []struct {
+		phase LifecyclePhase
+		vis   bool
+		epoch uint32
+		want  []byte
+	}{
+		{LifecycleSuspend, false, 0, []byte{MsgPageLifecycle, 1, 0, 0, 0, 0, 0, 0}},
+		{LifecycleSuspend, false, 7, []byte{MsgPageLifecycle, 1, 0, 0, 7, 0, 0, 0}},
+		{LifecycleResume, true, 1, []byte{MsgPageLifecycle, 2, 1, 0, 1, 0, 0, 0}},
+		{LifecycleResume, false, 0xffffffff, []byte{MsgPageLifecycle, 2, 0, 0, 0xff, 0xff, 0xff, 0xff}},
+		{LifecycleUnload, false, 0, []byte{MsgPageLifecycle, 3, 0, 0, 0, 0, 0, 0}},
+		{LifecycleUnload, false, 3, []byte{MsgPageLifecycle, 3, 0, 0, 3, 0, 0, 0}},
+	} {
+		raw := EncodePageLifecycle(tc.phase, tc.vis, tc.epoch)
+		if !bytes.Equal(raw, tc.want) {
+			t.Fatalf("EncodePageLifecycle(%d, %t, %d) = %v, want %v", tc.phase, tc.vis, tc.epoch, raw, tc.want)
+		}
+		lc, err := DecodeControlBatch(raw)
+		if err != nil || len(lc) != 1 || lc[0].Phase != tc.phase || lc[0].DocVisible != tc.vis || lc[0].RecoveryEpoch != tc.epoch {
+			t.Fatalf("lifecycle phase %d = (%+v, %v)", tc.phase, lc, err)
 		}
 	}
 
@@ -257,7 +273,8 @@ func TestDecodeControlBatchRejections(t *testing.T) {
 		{name: "trunc_focus", data: []byte{MsgFocus}, want: ErrTruncatedControlMsg},
 		{name: "trunc_visibility", data: []byte{MsgVisibility}, want: ErrTruncatedControlMsg},
 		{name: "trunc_appearance", data: []byte{MsgAppearance, 1}, want: ErrTruncatedControlMsg},
-		{name: "trunc_lifecycle", data: []byte{MsgPageLifecycle, 1}, want: ErrTruncatedControlMsg},
+		{name: "trunc_lifecycle", data: []byte{MsgPageLifecycle, 1, 0}, want: ErrTruncatedControlMsg},
+		{name: "trunc_lifecycle_7b", data: []byte{MsgPageLifecycle, 1, 0, 0, 0, 0, 0}, want: ErrTruncatedControlMsg},
 		{name: "bad_resize_nan_w", data: EncodeResize(nan32, 10, 1, 10, 10), want: ErrInvalidControlValue},
 		{name: "bad_resize_inf_h", data: EncodeResize(10, inf32, 1, 10, 10), want: ErrInvalidControlValue},
 		{name: "bad_resize_zero_w", data: EncodeResize(0, 10, 1, 10, 10), want: ErrInvalidControlValue},
@@ -329,17 +346,19 @@ func TestDecodeControlBatchRejections(t *testing.T) {
 		{name: "bad_visibility_bool", data: []byte{MsgVisibility, 9}, want: ErrInvalidControlValue},
 		{name: "bad_appearance_dark", data: []byte{MsgAppearance, 2, 0}, want: ErrInvalidControlValue},
 		{name: "bad_appearance_motion", data: []byte{MsgAppearance, 0, 3}, want: ErrInvalidControlValue},
-		{name: "bad_lifecycle_phase_0", data: []byte{MsgPageLifecycle, 0, 0}, want: ErrInvalidControlValue},
-		{name: "bad_lifecycle_phase_4", data: []byte{MsgPageLifecycle, 4, 0}, want: ErrInvalidControlValue},
-		{name: "bad_lifecycle_bool", data: []byte{MsgPageLifecycle, 1, 2}, want: ErrInvalidControlValue},
+		{name: "bad_lifecycle_phase_0", data: []byte{MsgPageLifecycle, 0, 0, 0, 0, 0, 0, 0}, want: ErrInvalidControlValue},
+		{name: "bad_lifecycle_phase_4", data: []byte{MsgPageLifecycle, 4, 0, 0, 0, 0, 0, 0}, want: ErrInvalidControlValue},
+		{name: "bad_lifecycle_bool", data: []byte{MsgPageLifecycle, 1, 2, 0, 0, 0, 0, 0}, want: ErrInvalidControlValue},
+		{name: "bad_lifecycle_reserved", data: []byte{MsgPageLifecycle, 1, 0, 1, 0, 0, 0, 0}, want: ErrInvalidControlValue},
+		{name: "bad_lifecycle_resume_zero_epoch", data: EncodePageLifecycle(LifecycleResume, true, 0), want: ErrInvalidControlValue},
 		{
 			name: "lifecycle_mixed_with_focus",
-			data: bytes.Join([][]byte{EncodeFocus(true), EncodePageLifecycle(LifecycleUnload, false)}, nil),
+			data: bytes.Join([][]byte{EncodeFocus(true), EncodePageLifecycle(LifecycleUnload, false, 0)}, nil),
 			want: ErrLifecycleMixedBatch,
 		},
 		{
 			name: "lifecycle_leading_mixed_with_visibility",
-			data: bytes.Join([][]byte{EncodePageLifecycle(LifecycleSuspend, false), EncodeVisibility(false)}, nil),
+			data: bytes.Join([][]byte{EncodePageLifecycle(LifecycleSuspend, false, 0), EncodeVisibility(false)}, nil),
 			want: ErrLifecycleMixedBatch,
 		},
 	}
@@ -831,7 +850,7 @@ func TestDisplayProtocol(t *testing.T) {
 	if err != nil || len(msgs) != 2 || msgs[0].Type != MsgResize || msgs[1].Type != MsgDisplay {
 		t.Fatalf("DecodeControlBatch(resize+display) = (%+v, %v)", msgs, err)
 	}
-	mixedLife := append(EncodePageLifecycle(LifecycleResume, true), golden...)
+	mixedLife := append(EncodePageLifecycle(LifecycleResume, true, 1), golden...)
 	if _, err := DecodeControlBatch(mixedLife); !errors.Is(err, ErrLifecycleMixedBatch) {
 		t.Fatalf("mixed lifecycle+display err = %v, want ErrLifecycleMixedBatch", err)
 	}

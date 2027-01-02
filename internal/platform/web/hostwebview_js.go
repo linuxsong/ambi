@@ -41,6 +41,7 @@ func (p webHostSyncPatch) toJSMap() map[string]any {
 		"syncSeq":       float64(p.syncSeq),
 		"clearAll":      p.clearAll,
 		"windowVisible": p.windowVisible,
+		"recoveryEpoch": float64(p.recoveryEpoch),
 		"upserts":       upserts,
 		"removes":       removes,
 	}
@@ -76,7 +77,7 @@ func (w *Window) SyncHosts(specs []platform.HostSpec) {
 	if !w.hostsLive() {
 		return
 	}
-	patch, send, rejected := w.hosts.planSync(specs, w.acceptsInput())
+	patch, send, rejected := w.hosts.planSync(specs, w.acceptsInput(), w.plat.recoveryEpoch)
 	if send {
 		w.plat.callHostSafe("syncHosts", patch.toJSMap())
 	}
@@ -103,14 +104,14 @@ func (w *Window) syncHostsWindowVisibility() {
 	if !w.hostsLive() {
 		return
 	}
-	patch, send := w.hosts.setWindowVisible(w.acceptsInput())
+	patch, send := w.hosts.setWindowVisible(w.acceptsInput(), w.plat.recoveryEpoch)
 	if send {
 		w.plat.callHostSafe("syncHosts", patch.toJSMap())
 	}
 }
 
 func (w *Window) closeAllHosts() {
-	patch, send := w.hosts.takeClearAll()
+	patch, send := w.hosts.takeClearAll(w.plat.recoveryEpoch)
 	if send {
 		w.plat.callHostSafe("syncHosts", patch.toJSMap())
 	}

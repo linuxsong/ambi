@@ -248,6 +248,12 @@ func (w *window) dispatchPenSteps(osID uint32, info *pointerPenInfo, in win32Poi
 	}
 }
 
+func (w *window) dispatchPointerEvent(ev platform.PointerEvent) {
+	w.p.enterUI()
+	defer w.p.leaveUI()
+	w.h.Pointer(ev)
+}
+
 func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 	for i := range batch.n {
 		ev := batch.events[i]
@@ -258,9 +264,7 @@ func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 		if !isTerminal && (w.hidden || w.modalBlocked) {
 			return
 		}
-		w.p.enterUI()
-		w.h.Pointer(ev)
-		w.p.leaveUI()
+		w.dispatchPointerEvent(ev)
 	}
 }
 
@@ -282,8 +286,6 @@ func (w *window) cancelAllPointers(closing bool) {
 		if !ok {
 			return
 		}
-		w.p.enterUI()
-		w.h.Pointer(ev)
-		w.p.leaveUI()
+		w.dispatchPointerEvent(ev)
 	}
 }

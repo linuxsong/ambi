@@ -610,40 +610,50 @@ func TestWin32PointerCaptureChangedAndDrainAllBuffers(t *testing.T) {
 		t.Fatalf("hovering pen capture changed = %+v, want [Leave]", hb)
 	}
 
-	// Drain all remaining entries before callbacks so reentrant close/modal calls cannot double-cancel.
-	var buf [16]platform.PointerEvent
-	drained := s.drainAll(buf[:0], platform.ModCtrl)
+	// Pop terminal events incrementally before callbacks so reentrant close/modal calls cannot double-cancel.
+	popAll := func(mods platform.Modifiers) []platform.PointerEvent {
+		var out []platform.PointerEvent
+		for {
+			ev, ok := s.popNextTerminalEvent(mods)
+			if !ok {
+				return out
+			}
+			out = append(out, ev)
+		}
+	}
+	drained := popAll(platform.ModCtrl)
 	if len(drained) != 4 || len(s.entries) != 0 {
 		t.Fatalf("drained=%d remaining=%d, want 4 ([Cancel,Leave]*2) and 0", len(drained), len(s.entries))
 	}
 	if drained[0].Phase != platform.PointerCancel || drained[1].Phase != platform.PointerLeave ||
-		drained[2].Phase != platform.PointerCancel || drained[3].Phase != platform.PointerLeave {
+		drained[2].Phase != platform.PointerCancel || drained[3].Phase != platform.PointerLeave ||
+		drained[0].Mods != platform.ModCtrl || drained[3].Mods != platform.ModCtrl {
 		t.Fatalf("unexpected drained sequence: %+v", drained)
 	}
-	if again := s.drainAll(nil, 0); len(again) != 0 {
-		t.Fatalf("reentrant drainAll emitted duplicates: %+v", again)
+	if again := popAll(0); len(again) != 0 {
+		t.Fatalf("reentrant popNextTerminalEvent emitted duplicates: %+v", again)
 	}
 
-	// Exact 16-event stack buffer boundary: 8 active touches -> 16 terminal events, 0 heap allocations.
+	// 8 active touches -> 16 paired terminal events.
 	for osID := uint32(1); osID <= 8; osID++ {
 		ti := testTouchInfo(osID, pointerFlagInContact, 200, touchMaskNone, 0, int32(osID), 1, rect{})
 		s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: int32(osID), y: 1}, scale: 1})
 	}
-	drained = s.drainAll(buf[:0], 0)
+	drained = popAll(0)
 	if len(drained) != 16 {
-		t.Fatalf("8-touch drain emitted %d events, want 16", len(drained))
+		t.Fatalf("8-touch terminal pop emitted %d events, want 16", len(drained))
 	}
 
-	// Overflow boundary: 8 active touches + 1 hovering pen -> 17 events (> 16 stack buf, grows on heap).
+	// 8 active touches + 1 hovering pen -> 17 terminal events.
 	for osID := uint32(1); osID <= 8; osID++ {
 		ti := testTouchInfo(osID, pointerFlagInContact, 200, touchMaskNone, 0, int32(osID), 1, rect{})
 		s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: int32(osID), y: 1}, scale: 1})
 	}
 	pen := testPenInfo(99, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 210)
 	drivePen(&s, &pen, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
-	drained = s.drainAll(buf[:0], 0)
+	drained = popAll(0)
 	if len(drained) != 17 || drained[16].Type != platform.PointerPen || drained[16].Phase != platform.PointerLeave {
-		t.Fatalf("17-event overflow drain = len %d last %+v", len(drained), drained[len(drained)-1])
+		t.Fatalf("17-event terminal pop = len %d last %+v", len(drained), drained[len(drained)-1])
 	}
 }
 
@@ -714,12 +724,16 @@ func TestWin32PointerSteadyAllocZero(t *testing.T) {
 		t.Fatalf("steady pen update allocated %v times", allocs)
 	}
 
-	var buf [16]platform.PointerEvent
+	s.entries = make([]win32PointerEntry, 0, 4)
 	if allocs := testing.AllocsPerRun(50, func() {
-		s.entries = append(s.entries, win32PointerEntry{osID: 10, pointerID: 10, typ: platform.PointerTouch, inContact: true, buttons: platform.PointerButtonsPrimary})
-		_ = s.drainAll(buf[:0], 0)
+		s.entries = append(s.entries[:0], win32PointerEntry{osID: 10, pointerID: 10, typ: platform.PointerTouch, inContact: true, buttons: platform.PointerButtonsPrimary})
+		for {
+			if _, ok := s.popNextTerminalEvent(0); !ok {
+				break
+			}
+		}
 	}); allocs != 0 {
-		t.Fatalf("stack-buffered drainAll allocated %v times", allocs)
+		t.Fatalf("popNextTerminalEvent allocated %v times", allocs)
 	}
 }
 

@@ -180,6 +180,8 @@ type win32PointerState struct {
 	entries            []win32PointerEntry
 	nextID             int
 	touchPrimaryActive bool
+	cancelMods         platform.Modifiers
+	cancelModsValid    bool
 	touchClicks        clickCounter
 	penClicks          clickCounter
 }
@@ -289,6 +291,10 @@ func (s *win32PointerState) removeAt(idx int) win32PointerEntry {
 	s.entries = slices.Delete(s.entries, idx, idx+1)
 	if entry.typ == platform.PointerTouch && !s.hasActiveType(platform.PointerTouch) {
 		s.touchPrimaryActive = false
+	}
+	if len(s.entries) == 0 {
+		s.cancelMods = 0
+		s.cancelModsValid = false
 	}
 	return entry
 }
@@ -790,14 +796,23 @@ func (s *win32PointerState) hasActiveTouchContact() bool {
 // popNextTerminalEvent retires one terminal event from the oldest active
 // touch/pen entry, mutating state before returning the event so reentrant or
 // panicking callbacks never duplicate an already-emitted event and retries
-// resume cleanly at the next pending terminal event.
+// resume cleanly at the next pending terminal event. It freezes the modifier
+// snapshot on the first pending terminal event and clears it once all entries
+// have retired.
 func (s *win32PointerState) popNextTerminalEvent(mods platform.Modifiers) (platform.PointerEvent, bool) {
 	if len(s.entries) == 0 {
+		s.cancelMods = 0
+		s.cancelModsValid = false
 		return platform.PointerEvent{}, false
 	}
+	if !s.cancelModsValid {
+		s.cancelMods = mods
+		s.cancelModsValid = true
+	}
+	frozenMods := s.cancelMods
 	entry := &s.entries[0]
 	if entry.isContact() {
-		ev := cancelEventForEntry(*entry, mods, time.Time{})
+		ev := cancelEventForEntry(*entry, frozenMods, time.Time{})
 		entry.inContact = false
 		entry.buttons = 0
 		s.resetClicksFor(entry.typ)
@@ -807,29 +822,7 @@ func (s *win32PointerState) popNextTerminalEvent(mods platform.Modifiers) (platf
 		return ev, true
 	}
 	old := s.removeAt(0)
-	return leaveEventForEntry(old, mods, time.Time{}), true
-}
-
-// drainAll retires every active touch and pen entry before any user callback
-// runs and appends their terminal events ([PointerCancel, PointerLeave] for
-// contacts, [PointerLeave] for hovering pens) to dst.
-func (s *win32PointerState) drainAll(dst []platform.PointerEvent, mods platform.Modifiers) []platform.PointerEvent {
-	if len(s.entries) == 0 {
-		return dst
-	}
-	for i := range s.entries {
-		entry := s.entries[i]
-		if entry.isContact() {
-			dst = append(dst, cancelEventForEntry(entry, mods, time.Time{}))
-		}
-		dst = append(dst, leaveEventForEntry(entry, mods, time.Time{}))
-	}
-	clear(s.entries)
-	s.entries = s.entries[:0]
-	s.touchPrimaryActive = false
-	s.touchClicks.reset()
-	s.penClicks.reset()
-	return dst
+	return leaveEventForEntry(old, frozenMods, time.Time{}), true
 }
 
 type penAxes struct {

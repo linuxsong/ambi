@@ -4,6 +4,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/linuxsong/ambi/internal/platform"
 )
@@ -424,6 +425,13 @@ func TestWin32FirstShowAndPendingCancelStates(t *testing.T) {
 }
 
 func TestWin32PointerPopNextTerminalEventResumeAndZeroAlloc(t *testing.T) {
+	// Verify cancelMods + cancelModsValid fit strictly inside the existing padding hole
+	// after touchPrimaryActive (+0 B on both 32-bit and 64-bit).
+	gap := unsafe.Offsetof(win32PointerState{}.touchClicks) - unsafe.Offsetof(win32PointerState{}.touchPrimaryActive)
+	if want := unsafe.Alignof(clickCounter{}); gap != want {
+		t.Fatalf("win32PointerState padding hole broken: gap=%d, want %d (+0 B)", gap, want)
+	}
+
 	var s win32PointerState
 	s.touchPrimaryActive = true
 	s.entries = []win32PointerEntry{
@@ -432,40 +440,50 @@ func TestWin32PointerPopNextTerminalEventResumeAndZeroAlloc(t *testing.T) {
 		{osID: 3, pointerID: 13, typ: platform.PointerPen, primary: true, inContact: false},
 	}
 
-	// Step 1: pop first contact's Cancel; entry stays in entries[0] with contact cleared so retry emits Leave next.
+	// Step 1: pop first contact's Cancel; freezes ModShift snapshot while leaving entry[0] queued for Leave.
 	ev1, ok := s.popNextTerminalEvent(platform.ModShift)
 	if !ok || ev1.PointerID != 11 || ev1.Phase != platform.PointerCancel || ev1.Mods != platform.ModShift {
-		t.Fatalf("step 1 = (%+v, %v), want pointer 11 Cancel", ev1, ok)
+		t.Fatalf("step 1 = (%+v, %v), want pointer 11 Cancel with ModShift", ev1, ok)
 	}
-	if len(s.entries) != 3 || s.entries[0].isContact() || !s.touchPrimaryActive {
-		t.Fatalf("state after step 1 mismatch: len=%d contact0=%v touchPrimary=%v",
-			len(s.entries), s.entries[0].isContact(), s.touchPrimaryActive)
+	if len(s.entries) != 3 || s.entries[0].isContact() || !s.touchPrimaryActive || !s.cancelModsValid || s.cancelMods != platform.ModShift {
+		t.Fatalf("state after step 1 mismatch: len=%d contact0=%v touchPrimary=%v modsValid=%v mods=%v",
+			len(s.entries), s.entries[0].isContact(), s.touchPrimaryActive, s.cancelModsValid, s.cancelMods)
 	}
 
-	// Step 2 (simulating retry after panic in step 1 callback): emits Leave for pointer 11, never re-emits Cancel.
-	ev2, ok := s.popNextTerminalEvent(platform.ModShift)
-	if !ok || ev2.PointerID != 11 || ev2.Phase != platform.PointerLeave {
-		t.Fatalf("step 2 = (%+v, %v), want pointer 11 Leave", ev2, ok)
+	// Step 2 (simulating retry after panic while OS modifiers changed to ModAlt|ModCtrl):
+	// emits Leave for pointer 11 keeping frozen ModShift snapshot, never re-emits Cancel.
+	ev2, ok := s.popNextTerminalEvent(platform.ModAlt | platform.ModCtrl)
+	if !ok || ev2.PointerID != 11 || ev2.Phase != platform.PointerLeave || ev2.Mods != platform.ModShift {
+		t.Fatalf("step 2 = (%+v, %v), want pointer 11 Leave with frozen ModShift", ev2, ok)
 	}
-	// Step 3: Cancel for pointer 12 clears touchPrimaryActive (no remaining touch contact).
-	ev3, ok := s.popNextTerminalEvent(0)
-	if !ok || ev3.PointerID != 12 || ev3.Phase != platform.PointerCancel || s.touchPrimaryActive {
-		t.Fatalf("step 3 = (%+v, %v, touchPrimary=%v), want pointer 12 Cancel and touchPrimary=false",
+	// Step 3: Cancel for pointer 12 keeps frozen ModShift and clears touchPrimaryActive.
+	ev3, ok := s.popNextTerminalEvent(platform.ModCtrl)
+	if !ok || ev3.PointerID != 12 || ev3.Phase != platform.PointerCancel || ev3.Mods != platform.ModShift || s.touchPrimaryActive {
+		t.Fatalf("step 3 = (%+v, %v, touchPrimary=%v), want pointer 12 Cancel(ModShift) and touchPrimary=false",
 			ev3, ok, s.touchPrimaryActive)
 	}
-	// Step 4: Leave for pointer 12.
+	// Step 4: Leave for pointer 12 keeps frozen ModShift.
 	ev4, ok := s.popNextTerminalEvent(0)
-	if !ok || ev4.PointerID != 12 || ev4.Phase != platform.PointerLeave {
-		t.Fatalf("step 4 = (%+v, %v), want pointer 12 Leave", ev4, ok)
+	if !ok || ev4.PointerID != 12 || ev4.Phase != platform.PointerLeave || ev4.Mods != platform.ModShift {
+		t.Fatalf("step 4 = (%+v, %v), want pointer 12 Leave(ModShift)", ev4, ok)
 	}
-	// Step 5: Hovering pen emits only Leave.
+	// Step 5: Hovering pen emits Leave with frozen ModShift and clears cancelModsValid on last entry removal.
 	ev5, ok := s.popNextTerminalEvent(0)
-	if !ok || ev5.PointerID != 13 || ev5.Phase != platform.PointerLeave {
-		t.Fatalf("step 5 = (%+v, %v), want pointer 13 Leave", ev5, ok)
+	if !ok || ev5.PointerID != 13 || ev5.Phase != platform.PointerLeave || ev5.Mods != platform.ModShift || s.cancelModsValid {
+		t.Fatalf("step 5 = (%+v, %v, modsValid=%v), want pointer 13 Leave(ModShift) and modsValid=false",
+			ev5, ok, s.cancelModsValid)
 	}
-	// Step 6: Empty returns false.
-	if _, ok := s.popNextTerminalEvent(0); ok || len(s.entries) != 0 {
-		t.Fatalf("step 6 expected empty state: ok=%v len=%d", ok, len(s.entries))
+	// Step 6: Empty returns false and keeps cancelModsValid cleared.
+	if _, ok := s.popNextTerminalEvent(platform.ModAlt); ok || len(s.entries) != 0 || s.cancelModsValid {
+		t.Fatalf("step 6 expected empty state: ok=%v len=%d modsValid=%v", ok, len(s.entries), s.cancelModsValid)
+	}
+
+	// Next independent cancel batch captures fresh modifier snapshot (ModAlt).
+	s.entries = []win32PointerEntry{{osID: 4, pointerID: 14, typ: platform.PointerPen, primary: true, inContact: false}}
+	evFresh, ok := s.popNextTerminalEvent(platform.ModAlt)
+	if !ok || evFresh.PointerID != 14 || evFresh.Phase != platform.PointerLeave || evFresh.Mods != platform.ModAlt || s.cancelModsValid {
+		t.Fatalf("fresh batch = (%+v, %v, modsValid=%v), want pointer 14 Leave(ModAlt) and modsValid=false",
+			evFresh, ok, s.cancelModsValid)
 	}
 
 	// Zero-allocation invariant for popNextTerminalEvent.

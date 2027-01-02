@@ -442,6 +442,9 @@ func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
 	if pw.modalBlocked {
 		t.Fatal("SetModalBlocked failed to roll back modalBlocked on panic")
 	}
+	if p.uiBusy != 0 {
+		t.Fatalf("p.uiBusy leaked after pointer cancel panic: got %d, want 0", p.uiBusy)
+	}
 	if len(pw.pointers.entries) != 2 || pw.pointers.entries[0].isContact() || !pw.pointers.entries[1].isContact() {
 		t.Fatalf("entries after mid-cancel panic mismatch: %+v", pw.pointers.entries)
 	}
@@ -452,9 +455,9 @@ func TestWin32ModalFirstShowAndNonActivating(t *testing.T) {
 		{id: 2, phase: platform.PointerCancel},
 		{id: 2, phase: platform.PointerLeave},
 	}
-	if !pw.modalBlocked || len(pw.pointers.entries) != 0 || !slices.Equal(h.events, wantEvents) {
-		t.Fatalf("SetModalBlocked retry mismatch: blocked=%v remaining=%d events=%+v want=%+v",
-			pw.modalBlocked, len(pw.pointers.entries), h.events, wantEvents)
+	if !pw.modalBlocked || p.uiBusy != 0 || len(pw.pointers.entries) != 0 || !slices.Equal(h.events, wantEvents) {
+		t.Fatalf("SetModalBlocked retry mismatch: blocked=%v uiBusy=%d remaining=%d events=%+v want=%+v",
+			pw.modalBlocked, p.uiBusy, len(pw.pointers.entries), h.events, wantEvents)
 	}
 	// Unblocking with w.p == nil and pending initial state must not panic.
 	pwNil := &window{

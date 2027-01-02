@@ -97,12 +97,16 @@ func TestWin32PointerLifecycleCancelAndReentrancy(t *testing.T) {
 		t.Fatalf("close cancel: closed=%d events=%d active=%d, want 1/4/0", h1.closedCount, len(h1.pointers), len(w1.pointers.entries))
 	}
 
-	// Reentrant Close from SetModalBlocked(true) stops dispatching after Closed and never double-cancels.
+	// Reentrant Close from SetModalBlocked(true) completes paired terminal events before Closed,
+	// delivers zero pointer events after Closed, and never double-cancels.
 	p2 := &plat{windows: make(map[uintptr]*window)}
 	h2 := &win32PointerSpyHandler{}
 	var w2 *window
 	h2.onPointer = func(e platform.PointerEvent) {
-		if e.Phase == platform.PointerCancel {
+		if h2.closedCount != 0 {
+			t.Errorf("pointer event %v delivered after Closed", e.Phase)
+		}
+		if e.Phase == platform.PointerCancel && !w2.closed {
 			w2.Close()
 		}
 	}
@@ -110,8 +114,11 @@ func TestWin32PointerLifecycleCancelAndReentrancy(t *testing.T) {
 	seedActiveTouch(w2, 3)
 	seedActiveTouch(w2, 4)
 	w2.SetModalBlocked(true)
-	if h2.closedCount != 1 || len(h2.pointers) != 1 || len(w2.pointers.entries) != 0 {
-		t.Fatalf("modal block reentrant close: closed=%d events=%d active=%d, want 1/1/0", h2.closedCount, len(h2.pointers), len(w2.pointers.entries))
+	if h2.closedCount != 1 || len(h2.pointers) != 4 || len(w2.pointers.entries) != 0 ||
+		h2.pointers[0].Phase != platform.PointerCancel || h2.pointers[1].Phase != platform.PointerLeave ||
+		h2.pointers[2].Phase != platform.PointerCancel || h2.pointers[3].Phase != platform.PointerLeave {
+		t.Fatalf("modal block reentrant close: closed=%d events=%+v active=%d, want 1 / [Cancel Leave Cancel Leave] / 0",
+			h2.closedCount, h2.pointers, len(w2.pointers.entries))
 	}
 
 	// WM_POINTERCAPTURECHANGED emits [Cancel, Leave] for active touch and passes unknown IDs through.
@@ -308,12 +315,16 @@ func TestWin32PointerTerminalDeliveryAndNCCaptureHandoff(t *testing.T) {
 			resOpen, wCancelOpen.altTap, wCancelOpen.closed, hCancelOpen.pointers, len(wCancelOpen.pointers.entries))
 	}
 
-	// WM_CANCELMODE whose cancel callback closes the window stops before Leave and returns 0.
+	// WM_CANCELMODE whose cancel callback closes the window finishes paired [Cancel, Leave]
+	// before Closed, delivers zero events after Closed, and returns 0.
 	_ = withStubDestroyWindow(t)
 	hCancelClose := &win32PointerSpyHandler{}
 	var wCancelClose *window
 	hCancelClose.onPointer = func(e platform.PointerEvent) {
-		if e.Phase == platform.PointerCancel {
+		if hCancelClose.closedCount != 0 {
+			t.Errorf("pointer event %v delivered after Closed", e.Phase)
+		}
+		if e.Phase == platform.PointerCancel && !wCancelClose.closed {
 			wCancelClose.Close()
 		}
 	}
@@ -321,8 +332,8 @@ func TestWin32PointerTerminalDeliveryAndNCCaptureHandoff(t *testing.T) {
 	seedActiveTouch(wCancelClose, 31)
 	resClose := wCancelClose.handle(wmCancelMode, 0, 0)
 	if resClose != 0 || wCancelClose.altTap || !wCancelClose.closed || hCancelClose.closedCount != 1 ||
-		len(hCancelClose.pointers) != 1 || hCancelClose.pointers[0].Phase != platform.PointerCancel ||
-		len(wCancelClose.pointers.entries) != 0 {
+		len(hCancelClose.pointers) != 2 || hCancelClose.pointers[0].Phase != platform.PointerCancel ||
+		hCancelClose.pointers[1].Phase != platform.PointerLeave || len(wCancelClose.pointers.entries) != 0 {
 		t.Fatalf("wmCancelMode close result: res=%d altTap=%v closed=%v closedCount=%d events=%+v active=%d",
 			resClose, wCancelClose.altTap, wCancelClose.closed, hCancelClose.closedCount, hCancelClose.pointers, len(wCancelClose.pointers.entries))
 	}

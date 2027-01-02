@@ -1103,13 +1103,16 @@ func (component *calendarComp) buildDayCell(
 			component.boundaryKey = core.Keystroke{}
 		})
 	}
+	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if fits && !props.disabled && state.OutsideMonth {
 		cell.OnPointer(func(pointerContext *core.Cx, event core.PointerEvent) bool {
 			if event.Phase == core.PointerDown && event.Primary && event.Button == core.PointerButtonPrimary {
 				if !canSelectGridDay(component.view.Peek(), component.props.Peek(), component.adoptedValue, renderedMonth, day) {
 					return true
 				}
-				component.hostRef.Focus(pointerContext)
+				if canSelect {
+					component.hostRef.Focus(pointerContext)
+				}
 			}
 			return false
 		})
@@ -1136,7 +1139,6 @@ func (component *calendarComp) buildDayCell(
 	}
 	semantics.Label(label).Value(day.String()).ValueText(label).Selected(state.Selected).
 		Disabled(disabled || unavailable).Description(strings.Join(descriptions, ", "))
-	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if canSelect {
 		cell.OnClick(func(clickContext *core.Cx) {
 			component.selectCell(clickContext, renderedMonth, day)

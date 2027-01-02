@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"image"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -98,6 +99,38 @@ func (b *gpuContextBackend) close() {
 	}
 }
 
+func (b *gpuContextBackend) renderImage(sc *scene.Scene, raster scene.GlyphRasterizer) (*image.RGBA, error) {
+	return b.ctx.RenderImage(sc, raster)
+}
+
+func (b *gpuContextBackend) setRenderWatch(w *gpu.RenderWatch) {
+	b.ctx.SetRenderWatch(w)
+}
+
+func (b *gpuContextBackend) adapterInfo() webgpu.AdapterInfo {
+	return b.ctx.Adapter()
+}
+
+func (b *gpuContextBackend) presentMode() string {
+	return b.ctx.PresentMode()
+}
+
+func (b *gpuContextBackend) deviceError() error {
+	return b.ctx.DeviceError()
+}
+
+func (b *gpuContextBackend) abandonedSurfaces() int {
+	return b.ctx.AbandonedSurfaces()
+}
+
+func (b *gpuContextBackend) abandonedOverflow() bool {
+	return b.ctx.AbandonedOverflow()
+}
+
+func (b *gpuContextBackend) abandonedExhausted() bool {
+	return b.ctx.AbandonedExhausted()
+}
+
 type hostStopPhase uint8
 
 const (
@@ -120,113 +153,6 @@ type zeroWinSettleReq struct {
 	gen   uint64
 }
 
-type inlineRenderExecutor struct{}
-
-func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Scene, raster scene.GlyphRasterizer) {
-	var cfgErr error
-	var renderErr error
-	presented := false
-	aborted := false
-	skippedNoPres := false
-	reconfigNeeded := false
-
-	ran := wh.withSurfaceOp(func(surf renderSurface) {
-		var pc platform.PresentationController
-		var pf platform.PresentationFrame
-		pw, permit := wh.win.admitWindowOutbound()
-		if permit == outboundDenied {
-			aborted = true
-			return
-		}
-		if permit == outboundNative {
-			if ctrl, ok := pw.(platform.PresentationController); ok {
-				pc = ctrl
-				pf = pc.PreparePresent()
-				if pf == nil {
-					// Wayland frame callback not ready yet: keep presentDirty
-					// (including presentDirtySurfaceConfig) and make zero GPU or
-					// frame-ID calls until the next Frame callback.
-					skippedNoPres = true
-					return
-				}
-			}
-		}
-		if pc != nil {
-			defer func() {
-				pc.CompletePresent(pf, presented)
-			}()
-		}
-
-		// Abort check #1 (after PreparePresent): protects synchronous Closed/Terminate before Configure.
-		if wh.shouldAbortFrame() {
-			aborted = true
-			return
-		}
-		if wh.presentDirty&presentDirtySurfaceConfig != 0 {
-			cfgW, cfgH := wh.physWidth, wh.physHeight
-			cfgErr = surf.Configure(cfgW, cfgH)
-			if cfgErr != nil {
-				return
-			}
-			// Abort check #2 (after Configure): protects synchronous Closed/Terminate before Render.
-			if wh.shouldAbortFrame() {
-				aborted = true
-				return
-			}
-			if wh.physWidth != cfgW || wh.physHeight != cfgH {
-				// Physical size changed during Configure: preserve presentDirtySurfaceConfig
-				// and defer Render until the next frame reconfigures at the new size.
-				reconfigNeeded = true
-				return
-			}
-			wh.presentDirty &^= presentDirtySurfaceConfig
-		}
-
-		wh.nextSubID++
-		subID := wh.nextSubID
-		surf.SetNextPresentation(pf)
-		surf.SetNextFrame(subID)
-		// Consume presentDirtyFrame before Render so synchronous Resized or
-		// Frame(ContentLost: true) arriving during Render or CompletePresent
-		// re-sets presentDirtyFrame and survives this submission.
-		consumedDirtyFrame := wh.presentDirty&presentDirtyFrame != 0
-		wh.presentDirty &^= presentDirtyFrame
-		defer func() {
-			if consumedDirtyFrame && !presented {
-				wh.presentDirty |= presentDirtyFrame
-			}
-		}()
-		renderErr = surf.Render(sc, raster)
-		if renderErr == nil {
-			presented = true
-		}
-	})
-
-	if !ran || skippedNoPres {
-		return
-	}
-	// Check abort/closing/stopping BEFORE cfgErr, reconfigNeeded, and renderErr
-	// so synchronous Closed/Terminate surface errors never trigger handleFatalGPUError.
-	if aborted || wh.shouldAbortFrame() {
-		wh.needsDeferredWake = false
-		return
-	}
-	if reconfigNeeded {
-		wh.needsDeferredWake = true
-		return
-	}
-	if cfgErr != nil {
-		wh.handleRenderError(cfgErr, true)
-		return
-	}
-	if renderErr != nil {
-		wh.handleRenderError(renderErr, false)
-		return
-	}
-	wh.presentedFrames++
-	wh.skipStreak = 0
-}
-
 type pumpDispatch struct {
 	host *realAppHost
 	plat platform.Platform
@@ -238,7 +164,22 @@ type realAppHost struct {
 	openGPU gpuBackendFactory
 	gpu     gpuBackend
 	raster  *text.GlyphRasterizer
-	exec    inlineRenderExecutor
+	exec    renderExecutorHandle
+
+	deviceEpoch        uint64
+	orphanedExecutors  []renderExecutor
+	terminalStartupErr error
+
+	// Protected by L1 (App.postMu): intercepts external/concurrent App.Quit
+	// while a modal fatal error dialog is active so Quit runs only once after
+	// ShowFatalMessage returns.
+	fatalDialogActive bool
+	fatalQuitPending  bool
+
+	// UI-thread exclusive persistent effect queue and global fatal barrier.
+	pendingEffects    []renderEffect
+	pendingEffectHead int
+	fatalBarrier      bool
 
 	stopPhase         atomic.Uint32
 	fatalShown        atomic.Bool
@@ -248,6 +189,7 @@ type realAppHost struct {
 	hostCallbackDepth int
 	agentBusyDepth    int
 	openingWinDepth   int
+	syncWaitDepth     int
 	winOpenGen        uint64
 
 	// Unified post/pump gate (canonical lock order: App.postMu -> realAppHost.pumpMu).
@@ -256,9 +198,11 @@ type realAppHost struct {
 	pumpOpen        bool
 	pumpDraining    bool
 	pumpNeedsMore   bool
+	pumpRenderDirty bool
 	pumpInFlight    int
 	nextWakeToken   uint64
 	activeWakeToken uint64
+	drainUIPumpFn   func()
 
 	// Optional test seam between drainUIPump pass completion and atomic
 	// pumpNeedsMore check for deterministic lost-wakeup barrier tests.
@@ -278,10 +222,14 @@ func Run(opts AppOptions, setup func(app *App) error) error {
 		a.closeApp()
 		return err
 	}
-	return a.runWithPlatform(plat, openDefaultGPUBackend, setup)
+	return a.runWithPlatform(plat, nil, setup)
 }
 
 func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory, setup func(app *App) error) error {
+	return a.runWithPlatformWithMode(plat, openGPU, renderExecAuto, setup)
+}
+
+func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackendFactory, mode renderExecMode, setup func(app *App) error) error {
 	if a == nil {
 		return errAppClosed
 	}
@@ -295,16 +243,21 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	if a.host.Load() != nil {
 		return errRealHostAlreadyRunning
 	}
+	isDefaultGPU := openGPU == nil
 	if openGPU == nil {
 		openGPU = openDefaultGPUBackend
 	}
+	_ = isDefaultGPU
+	_ = mode
 
 	h := &realAppHost{
-		app:      a,
-		openGPU:  openGPU,
-		pumpOpen: true,
+		app:         a,
+		openGPU:     openGPU,
+		deviceEpoch: 1,
+		pumpOpen:    true,
 	}
 	h.pumpCond = sync.NewCond(&h.pumpMu)
+	h.drainUIPumpFn = h.drainUIPump
 	a.postMu.Lock()
 	a.host.Store(h)
 	a.postMu.Unlock()
@@ -354,7 +307,43 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 	if setupErr != nil {
 		return setupErr
 	}
-	return runErr
+	if runErr != nil {
+		return runErr
+	}
+	return h.terminalStartupErr
+}
+
+func (h *realAppHost) executor() renderExecutor {
+	if h == nil {
+		return inlineRenderExecutor{}
+	}
+	return h.exec.get()
+}
+
+func (h *realAppHost) currentDeviceEpoch() uint64 {
+	if h == nil {
+		return 0
+	}
+	return h.deviceEpoch
+}
+
+func (h *realAppHost) hasPendingEffects() bool {
+	return h != nil && h.pendingEffectHead < len(h.pendingEffects)
+}
+
+func (h *realAppHost) allRenderExecutorsStopped() bool {
+	if h == nil {
+		return true
+	}
+	if !h.executor().isShutdownStopped() {
+		return false
+	}
+	for _, ex := range h.orphanedExecutors {
+		if ex != nil && !ex.isShutdownStopped() {
+			return false
+		}
+	}
+	return true
 }
 
 func (h *realAppHost) stopPhaseValue() hostStopPhase {
@@ -385,6 +374,7 @@ func (h *realAppHost) closePumpGateLocked() {
 	h.pumpMu.Lock()
 	h.pumpOpen = false
 	h.pumpNeedsMore = false
+	h.pumpRenderDirty = false
 	if h.pumpInFlight == 0 && h.pumpCond != nil {
 		h.pumpCond.Broadcast()
 	}
@@ -470,8 +460,13 @@ func (a *App) runHostCallbackScope(fn func()) {
 		defer func() {
 			h.leaveAgentBusy(settleCompleted)
 		}()
-		if completed && h.hostCallbackDepth == 0 {
-			h.flushDeferredZeroWindowSettle()
+		if h.hostCallbackDepth == 0 {
+			if completed {
+				h.flushDeferredZeroWindowSettle()
+				h.maybeEnqueueUIPumpAtSafepoint()
+			} else {
+				h.maybeEnqueueUIPumpAtSafepointSafe()
+			}
 		}
 		settleCompleted = completed
 	}()
@@ -530,7 +525,68 @@ func (h *realAppHost) isHostBusyForSideEffects() bool {
 }
 
 func (h *realAppHost) canRunZeroWindowSettleNow() bool {
-	return h != nil && !h.isHostBusyForSideEffects() && h.app.effectivePhase() == phaseIdle
+	return h != nil &&
+		h.syncWaitDepth == 0 &&
+		h.executor().pendingAsyncCloses() == 0 &&
+		!h.isHostBusyForSideEffects() &&
+		h.app.effectivePhase() == phaseIdle
+}
+
+func (h *realAppHost) beginSyncWait() {
+	if h != nil {
+		h.syncWaitDepth++
+	}
+}
+
+func (h *realAppHost) endSyncWait() {
+	if h == nil {
+		return
+	}
+	h.syncWaitDepth--
+	if h.syncWaitDepth == 0 {
+		h.maybeEnqueueUIPumpAtSafepoint()
+	}
+}
+
+func (h *realAppHost) canDispatchUIPumpAtSafepoint() bool {
+	if h == nil || h.app == nil {
+		return false
+	}
+	a := h.app
+	return !h.isStopping() &&
+		h.syncWaitDepth == 0 &&
+		!h.zeroWinSettling &&
+		h.gpuOpDepth == 0 &&
+		h.hostCallbackDepth == 0 &&
+		h.openingWinDepth == 0 &&
+		a.effectivePhase() == phaseIdle &&
+		!a.isVerifyReadOnly() &&
+		!a.isEngineBusyForSideEffects() &&
+		!a.hasAnyWindowOpeningOrClosing(h) &&
+		!a.hasAnyWindowInTx()
+}
+
+func (h *realAppHost) canDispatchErrorAtSafepoint() bool {
+	return h != nil &&
+		h.app != nil &&
+		h.canDispatchUIPumpAtSafepoint() &&
+		h.app.canDispatchOnErrorNow()
+}
+
+func (h *realAppHost) maybeEnqueueUIPumpAtSafepoint() {
+	if h == nil {
+		return
+	}
+	if h.canDispatchUIPumpAtSafepoint() && h.hasPendingUIPumpWork() {
+		h.enqueueUIPump()
+	}
+}
+
+func (h *realAppHost) maybeEnqueueUIPumpAtSafepointSafe() {
+	if h == nil {
+		return
+	}
+	_ = callRecover(h.maybeEnqueueUIPumpAtSafepoint)
 }
 
 func (h *realAppHost) requestZeroWindowSettle(quit bool, gen uint64) {
@@ -565,8 +621,14 @@ func (h *realAppHost) flushDeferredZeroWindowSettle() {
 		return
 	}
 	h.zeroWinSettling = true
+	completed := false
 	defer func() {
 		h.zeroWinSettling = false
+		if completed {
+			h.maybeEnqueueUIPumpAtSafepoint()
+		} else {
+			h.maybeEnqueueUIPumpAtSafepointSafe()
+		}
 	}()
 	h.releaseGPUAndRaster()
 	if req.state == zeroWinSettleReleaseAndQuit &&
@@ -575,6 +637,7 @@ func (h *realAppHost) flushDeferredZeroWindowSettle() {
 		h.winOpenGen == req.gen {
 		a.Quit()
 	}
+	completed = true
 }
 
 // reservePumpWakeLocked reserves a pump wake token while caller holds both
@@ -624,8 +687,28 @@ func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint6
 			h.retryPumpWakeOnce()
 		}
 	}()
-	plat.Post(h.drainUIPump)
+	fn := h.drainUIPumpFn
+	if fn == nil {
+		fn = h.drainUIPump
+	}
+	plat.Post(fn)
 	completed = true
+}
+
+func (h *realAppHost) enqueueRenderReceiptWake() {
+	if h == nil || h.app == nil {
+		return
+	}
+	a := h.app
+	a.postMu.Lock()
+	h.pumpMu.Lock()
+	h.pumpRenderDirty = true
+	disp := h.reservePumpWakeLocked(a.plat)
+	h.pumpMu.Unlock()
+	a.postMu.Unlock()
+	if disp.plat != nil {
+		h.dispatchPumpWake(disp.plat, disp.tok)
+	}
 }
 
 func (h *realAppHost) retryPumpWakeOnce() {
@@ -636,14 +719,14 @@ func (h *realAppHost) retryPumpWakeOnce() {
 	a.postMu.Lock()
 	hasWork := len(a.extPosts.queue) > 0
 	if !hasWork && a.isSameGoroutineAsCreator() {
-		hasWork = a.postScheduled || a.hasPendingPostWork()
+		hasWork = a.postScheduled || a.hasPendingPostWork() || h.hasPendingEffects()
 	}
+	h.pumpMu.Lock()
 	var disp pumpDispatch
-	if hasWork {
-		h.pumpMu.Lock()
+	if hasWork || h.pumpRenderDirty || h.pumpNeedsMore {
 		disp = h.reservePumpWakeLocked(a.plat)
-		h.pumpMu.Unlock()
 	}
+	h.pumpMu.Unlock()
 	a.postMu.Unlock()
 	if disp.plat != nil {
 		_ = callRecover(func() {
@@ -675,28 +758,34 @@ func (h *realAppHost) hasPendingUIPumpWork() bool {
 	a.postMu.Lock()
 	hasExt := len(a.extPosts.queue) > 0
 	a.postMu.Unlock()
-	if hasExt {
+	if hasExt || a.postScheduled || a.hasPendingPostWork() || h.hasPendingEffects() {
 		return true
 	}
-	return a.postScheduled || a.hasPendingPostWork()
+	h.pumpMu.Lock()
+	dirty := h.pumpRenderDirty || h.pumpNeedsMore
+	h.pumpMu.Unlock()
+	return dirty
 }
 
 func (h *realAppHost) finishDrainUIPumpStop() {
 	h.pumpMu.Lock()
 	h.pumpNeedsMore = false
+	h.pumpRenderDirty = false
 	h.pumpDraining = false
 	h.pumpMu.Unlock()
 }
 
 func (h *realAppHost) shouldContinueDrainUIPump() bool {
+	hasEffects := h.hasPendingEffects()
 	h.pumpMu.Lock()
 	if !h.pumpOpen {
 		h.pumpNeedsMore = false
+		h.pumpRenderDirty = false
 		h.pumpDraining = false
 		h.pumpMu.Unlock()
 		return false
 	}
-	if h.pumpNeedsMore {
+	if h.pumpNeedsMore || h.pumpRenderDirty || hasEffects {
 		h.pumpNeedsMore = false
 		h.pumpMu.Unlock()
 		return true
@@ -714,6 +803,7 @@ func (h *realAppHost) recoverPumpAfterPanic() {
 	h.pumpMu.Unlock()
 
 	if !open || h.isStopping() {
+		_ = h.cancelPendingEffectScreenshots()
 		return
 	}
 	h.retryPumpWakeOnce()
@@ -728,9 +818,9 @@ const maxPumpDrainPasses = 8
 func (h *realAppHost) yieldDrainUIPump() pumpDispatch {
 	a := h.app
 	a.postMu.Lock()
-	hasWork := len(a.extPosts.queue) > 0 || a.postScheduled || a.hasPendingPostWork()
+	hasWork := len(a.extPosts.queue) > 0 || a.postScheduled || a.hasPendingPostWork() || h.hasPendingEffects()
 	h.pumpMu.Lock()
-	more := h.pumpNeedsMore || hasWork
+	more := h.pumpNeedsMore || h.pumpRenderDirty || hasWork
 	h.pumpNeedsMore = false
 	h.pumpDraining = false
 	var disp pumpDispatch
@@ -752,12 +842,19 @@ func (h *realAppHost) drainUIPump() {
 		h.pumpMu.Unlock()
 		return
 	}
-	h.activeWakeToken = 0
 	if !h.pumpOpen {
+		h.activeWakeToken = 0
 		h.pumpNeedsMore = false
 		h.pumpMu.Unlock()
 		return
 	}
+	if h.syncWaitDepth > 0 {
+		h.activeWakeToken = 0
+		h.pumpNeedsMore = true
+		h.pumpMu.Unlock()
+		return
+	}
+	h.activeWakeToken = 0
 	h.pumpDraining = true
 	h.pumpMu.Unlock()
 
@@ -773,6 +870,20 @@ func (h *realAppHost) drainUIPump() {
 	var yieldDisp pumpDispatch
 	for passes := 0; ; {
 		if h.isStopping() {
+			_ = h.cancelPendingEffectScreenshots()
+			h.finishDrainUIPumpStop()
+			normalExit = true
+			return
+		}
+		h.pumpMu.Lock()
+		hasRenderDirty := h.pumpRenderDirty
+		h.pumpRenderDirty = false
+		h.pumpMu.Unlock()
+		if hasRenderDirty || h.hasPendingEffects() {
+			h.executor().drainReceipts(h, false)
+		}
+		if h.isStopping() {
+			_ = h.cancelPendingEffectScreenshots()
 			h.finishDrainUIPumpStop()
 			normalExit = true
 			return
@@ -797,6 +908,9 @@ func (h *realAppHost) drainUIPump() {
 		normalExit = true
 		h.flushDeferredZeroWindowSettle()
 		break
+	}
+	if h.isStopping() {
+		_ = h.cancelPendingEffectScreenshots()
 	}
 	if yieldDisp.plat != nil {
 		h.dispatchPumpWake(yieldDisp.plat, yieldDisp.tok)
@@ -841,31 +955,441 @@ func (h *realAppHost) releaseGPUAndRaster() {
 	}
 }
 
+func (h *realAppHost) showFatalDialog(err error) {
+	if h == nil || h.app == nil || err == nil {
+		return
+	}
+	if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+		if fmb, ok := plat.(platform.FatalMessageBox); ok {
+			h.hostCallbackDepth++
+			h.enterAgentBusy()
+			defer func() {
+				h.hostCallbackDepth--
+				h.leaveAgentBusy(false)
+			}()
+			fmb.ShowFatalMessage("Graphics Error", err.Error())
+		}
+	}
+}
+
+func (h *realAppHost) quitPlatformNow() {
+	if h == nil || h.app == nil {
+		return
+	}
+	if plat, permit := h.app.acquirePlatformOutbound(); permit == outboundNative {
+		plat.Quit()
+	}
+}
+
+func (h *realAppHost) cancelAllScreenshotsForFatal() any {
+	if h == nil {
+		return nil
+	}
+	var firstPanic any
+	firstPanic = mergePanic(firstPanic, h.executor().cancelPendingShotsForFatal())
+	for _, ex := range h.orphanedExecutors {
+		if ex != nil {
+			firstPanic = mergePanic(firstPanic, ex.cancelPendingShotsForFatal())
+		}
+	}
+	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
+	return firstPanic
+}
+
+func (h *realAppHost) popPendingEffect() renderEffect {
+	eff := h.pendingEffects[h.pendingEffectHead]
+	h.pendingEffects[h.pendingEffectHead] = renderEffect{}
+	h.pendingEffectHead++
+	if eff.hasBarrier && eff.wh != nil && eff.wh.pendingErrorBarrier > 0 {
+		eff.wh.pendingErrorBarrier--
+	}
+	return eff
+}
+
+func (h *realAppHost) cancelPendingEffectScreenshots() any {
+	if h == nil || h.pendingEffectHead >= len(h.pendingEffects) {
+		return nil
+	}
+	var firstPanic any
+	cancelErr := agentErrFromScreenshot(errScreenshotCanceled)
+	for h.pendingEffectHead < len(h.pendingEffects) {
+		eff := h.popPendingEffect()
+		if eff.kind != effectScreenshotDone || eff.ticket == nil {
+			continue
+		}
+		if eff.ticket.owner != nil {
+			eff.ticket.owner.removePendingShot(eff.ticket)
+		}
+		firstPanic = mergePanic(firstPanic, callRecover(func() {
+			eff.ticket.deliver(nil, cancelErr)
+		}))
+	}
+	h.pendingEffects = h.pendingEffects[:0]
+	h.pendingEffectHead = 0
+	return firstPanic
+}
+
 func (h *realAppHost) handleFatalGPUError(err error) {
-	if h == nil || h.fatalShown.Load() || h.isStopping() {
+	if h == nil || err == nil || h.fatalShown.Load() || h.isStopping() {
 		return
 	}
 	a := h.app
 	a.postMu.Lock()
-	h.fatalShown.Store(true)
+	alreadyShown := h.fatalShown.Swap(true)
+	if !alreadyShown {
+		h.fatalDialogActive = true
+	}
 	a.closeStoppingChLocked()
 	h.closePumpGateLocked()
 	h.clearZeroWindowSettleLocked()
 	a.postMu.Unlock()
-	if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-		if fmb, ok := plat.(platform.FatalMessageBox); ok {
-			h.hostCallbackDepth++
-			h.enterAgentBusy()
-			func() {
-				defer func() {
-					h.hostCallbackDepth--
-					h.leaveAgentBusy(false)
-				}()
-				fmb.ShowFatalMessage("Graphics Error", err.Error())
-			}()
+
+	var firstPanic any
+	defer func() {
+		p := recover()
+		a.postMu.Lock()
+		h.fatalDialogActive = false
+		h.fatalQuitPending = false
+		a.postMu.Unlock()
+		h.quitPlatformNow()
+		if merged := mergePanic(firstPanic, p); merged != nil {
+			panic(merged)
+		}
+	}()
+
+	firstPanic = mergePanic(firstPanic, h.cancelAllScreenshotsForFatal())
+	if !alreadyShown {
+		h.showFatalDialog(err)
+	}
+}
+
+func (h *realAppHost) drainReceiptBatchPhaseA(
+	receipts []renderReceipt,
+	isAbandoned func() bool,
+	onCountedClose func(),
+	terminal bool,
+	inSyncWait bool,
+) any {
+	var platCallbacksBuf [8]platCallbackItem
+	platCallbacks := platCallbacksBuf[:0]
+	var wakeBuf [8]*realWindowHost
+	wakes := wakeBuf[:0]
+
+	// Step A1: infallible UI-thread memory settlement and effect staging.
+	for i := range receipts {
+		r := &receipts[i]
+		abandoned := isAbandoned != nil && isAbandoned()
+		h.settleReceiptPhaseA1(r, abandoned, onCountedClose, terminal, inSyncWait, &platCallbacks, &wakes)
+	}
+
+	// Step A2: stack-local external platform callbacks isolated per item.
+	var firstPanic any
+	for i := range platCallbacks {
+		if isAbandoned != nil && isAbandoned() {
+			break
+		}
+		cb := platCallbacks[i]
+		if cb.presentFrame != nil && cb.pc != nil {
+			firstPanic = mergePanic(firstPanic, callRecover(func() {
+				cb.pc.CompletePresent(cb.presentFrame, cb.presented)
+			}))
+		}
+		if isAbandoned != nil && isAbandoned() {
+			break
+		}
+		if cb.releaseDestroy != nil {
+			firstPanic = mergePanic(firstPanic, callRecover(cb.releaseDestroy))
 		}
 	}
-	a.Quit()
+	if firstPanic != nil {
+		if terminal {
+			return firstPanic
+		}
+		panic(firstPanic)
+	}
+	if !terminal && !inSyncWait && !h.fatalBarrier {
+		for _, wh := range wakes {
+			if wh != nil && wh.isOpen() && wh.platVisible && !wh.isOccluded() {
+				wh.onNeedsFrame()
+			}
+		}
+	}
+	return nil
+}
+
+func (h *realAppHost) settleReceiptPhaseA1(
+	r *renderReceipt,
+	abandoned bool,
+	onCountedClose func(),
+	terminal bool,
+	inSyncWait bool,
+	platCallbacks *[]platCallbackItem,
+	wakes *[]*realWindowHost,
+) {
+	if r.sceneSlot >= 0 && r.leaseID != 0 && r.wh != nil && r.wh.win != nil {
+		r.wh.win.pipeline.render.unpin(r.sceneSlot, r.leaseID)
+		r.sceneSlot = -1
+		r.leaseID = 0
+		if r.kind == receiptScreenshotDone && r.shot != nil {
+			r.shot.sceneSlot = -1
+			r.shot.leaseID = 0
+		}
+	}
+	if r.wh != nil && r.submitGen > r.wh.lastAckedGen {
+		r.wh.lastAckedGen = r.submitGen
+	}
+	if r.closeLease != nil {
+		r.closeLease.settle(abandoned, onCountedClose, platCallbacks)
+	}
+	if !abandoned && r.presentFrame != nil && r.presentCtrl != nil {
+		*platCallbacks = append(*platCallbacks, platCallbackItem{
+			pc:           r.presentCtrl,
+			presentFrame: r.presentFrame,
+			presented:    r.presented,
+		})
+	} else {
+		r.presentFrame = nil
+	}
+
+	if r.kind == receiptScreenshotDone {
+		h.stageScreenshotReceipt(r, terminal)
+		return
+	}
+	if terminal || r.kind == receiptWindowClosed {
+		return
+	}
+	h.settleBusinessReceipt(r, inSyncWait, wakes)
+}
+
+func (h *realAppHost) stageScreenshotReceipt(r *renderReceipt, terminal bool) {
+	if r.shot == nil {
+		return
+	}
+	if !h.isStopping() && !r.shotCanceled {
+		if r.shot.owner != nil {
+			r.shot.owner.removePendingShot(r.shot)
+		}
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:    effectScreenshotDone,
+			ticket:  r.shot,
+			shotImg: r.shotImg,
+			shotErr: r.shotErr,
+		})
+		return
+	}
+	if !terminal {
+		if r.shot.owner != nil {
+			r.shot.owner.removePendingShot(r.shot)
+		}
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:    effectScreenshotDone,
+			ticket:  r.shot,
+			shotErr: errScreenshotCanceled,
+		})
+	}
+}
+
+func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, wakes *[]*realWindowHost) {
+	if r.kind == receiptSurfaceCreateFailed {
+		h.fatalBarrier = true
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:        effectSurfaceCreateFailed,
+			wh:          r.wh,
+			surfaceGen:  r.surfaceGen,
+			deviceEpoch: r.deviceEpoch,
+			err:         r.err,
+		})
+		return
+	}
+	if r.err != nil && isFatalRenderErr(r.err, r.fromConfigure) {
+		h.fatalBarrier = true
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:        effectFatalGPUError,
+			wh:          r.wh,
+			surfaceGen:  r.surfaceGen,
+			deviceEpoch: r.deviceEpoch,
+			err:         r.err,
+		})
+		return
+	}
+	wh := r.wh
+	if wh == nil || !wh.isOpen() || r.surfaceGen != wh.surfaceGen || r.deviceEpoch != h.currentDeviceEpoch() {
+		return
+	}
+	if r.kind == receiptFramePresented && r.presented && r.err == nil {
+		wh.skipStreak = 0
+	} else if r.kind == receiptFramePresented && !r.presented {
+		h.settleUnpresentedFrameReceipt(r, wh, inSyncWait, wakes)
+		return
+	}
+	if h.fatalBarrier {
+		return
+	}
+	if wh.pendingErrorBarrier > 0 {
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:           effectWindowVisual,
+			visualKind:     r.kind,
+			wh:             wh,
+			submitGen:      r.submitGen,
+			surfaceGen:     r.surfaceGen,
+			deviceEpoch:    r.deviceEpoch,
+			acquireStalled: r.acquireStalled,
+		})
+		return
+	}
+	wh.applyPresentedVisualState(r.kind, r.submitGen, r.acquireStalled, inSyncWait, wakes)
+}
+
+func (h *realAppHost) settleUnpresentedFrameReceipt(r *renderReceipt, wh *realWindowHost, inSyncWait bool, wakes *[]*realWindowHost) {
+	if r.submitGen == wh.submittedGen {
+		if errors.Is(r.err, gpu.ErrOccluded) || errors.Is(r.err, gpu.ErrRevoked) || errors.Is(r.err, gpu.ErrSkipped) {
+			wh.presentDirty |= presentDirtyFrame
+		}
+		if r.fromConfigure {
+			wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
+		}
+	}
+	if errors.Is(r.err, gpu.ErrOccluded) {
+		wh.skipStreak = 0
+		return
+	}
+	if errors.Is(r.err, gpu.ErrRevoked) {
+		wh.skipStreak = 0
+		h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch, inSyncWait, wakes)
+		return
+	}
+	if errors.Is(r.err, gpu.ErrSkipped) {
+		wh.skipStreak++
+		if wh.skipStreak <= maxConsecutiveSkipWake {
+			h.recordReceiptWake(wh, r.surfaceGen, r.deviceEpoch, inSyncWait, wakes)
+		}
+		return
+	}
+	if r.err == nil {
+		return
+	}
+	wh.pendingErrorBarrier++
+	h.pendingEffects = append(h.pendingEffects, renderEffect{
+		kind:        effectWindowError,
+		wh:          wh,
+		err:         r.err,
+		surfaceGen:  r.surfaceGen,
+		deviceEpoch: r.deviceEpoch,
+		hasBarrier:  true,
+	})
+}
+
+func (h *realAppHost) recordReceiptWake(wh *realWindowHost, surfaceGen, deviceEpoch uint64, inSyncWait bool, wakes *[]*realWindowHost) {
+	if h.fatalBarrier || !wh.platVisible || wh.isOccluded() {
+		return
+	}
+	if inSyncWait || wh.pendingErrorBarrier > 0 || wakes == nil {
+		h.pendingEffects = append(h.pendingEffects, renderEffect{
+			kind:        effectWindowWake,
+			wh:          wh,
+			surfaceGen:  surfaceGen,
+			deviceEpoch: deviceEpoch,
+		})
+		return
+	}
+	*wakes = append(*wakes, wh)
+}
+
+func (h *realAppHost) drainPendingEffects() {
+	if h == nil {
+		return
+	}
+	for h.pendingEffectHead < len(h.pendingEffects) {
+		eff := h.popPendingEffect()
+		if h.isStopping() {
+			if eff.kind == effectScreenshotDone && eff.ticket != nil {
+				if eff.ticket.owner != nil {
+					eff.ticket.owner.removePendingShot(eff.ticket)
+				}
+				_ = callRecover(func() {
+					eff.ticket.deliver(nil, agentErrFromScreenshot(errScreenshotCanceled))
+				})
+			}
+			continue
+		}
+		switch eff.kind {
+		case effectSurfaceCreateFailed, effectFatalGPUError:
+			h.commitFatalEffect(eff)
+		case effectScreenshotDone:
+			if eff.ticket != nil {
+				if eff.ticket.owner != nil {
+					eff.ticket.owner.removePendingShot(eff.ticket)
+				}
+				eff.ticket.deliver(eff.shotImg, agentErrFromScreenshot(eff.shotErr))
+			}
+		case effectWindowError, effectWindowWake, effectWindowVisual:
+			h.dispatchNonFatalEffect(eff)
+		}
+	}
+	if h.pendingEffectHead >= len(h.pendingEffects) {
+		h.pendingEffects = h.pendingEffects[:0]
+		h.pendingEffectHead = 0
+	}
+}
+
+func (h *realAppHost) dispatchNonFatalEffect(eff renderEffect) {
+	wh := eff.wh
+	if wh == nil || !wh.isOpen() || eff.surfaceGen != wh.surfaceGen || eff.deviceEpoch != h.currentDeviceEpoch() {
+		return
+	}
+	switch eff.kind {
+	case effectWindowError:
+		wh.win.reportWindowError(eff.err)
+	case effectWindowWake:
+		if wh.platVisible && !wh.isOccluded() {
+			wh.onNeedsFrame()
+		}
+	case effectWindowVisual:
+		wh.applyPresentedVisualState(eff.visualKind, eff.submitGen, eff.acquireStalled, false, nil)
+	case effectSurfaceCreateFailed, effectFatalGPUError, effectScreenshotDone:
+	}
+}
+
+func (h *realAppHost) commitFatalEffect(eff renderEffect) {
+	if h == nil || h.app == nil {
+		return
+	}
+	a := h.app
+	if eff.kind == effectSurfaceCreateFailed && h.terminalStartupErr == nil {
+		h.terminalStartupErr = eff.err
+	}
+	a.postMu.Lock()
+	alreadyShown := h.fatalShown.Swap(true)
+	if !alreadyShown {
+		h.fatalDialogActive = true
+	}
+	a.closeStoppingChLocked()
+	h.closePumpGateLocked()
+	h.clearZeroWindowSettleLocked()
+	a.postMu.Unlock()
+
+	var firstPanic any
+	defer func() {
+		p := recover()
+		a.postMu.Lock()
+		h.fatalDialogActive = false
+		h.fatalQuitPending = false
+		a.postMu.Unlock()
+		h.quitPlatformNow()
+		if merged := mergePanic(firstPanic, p); merged != nil {
+			panic(merged)
+		}
+	}()
+
+	firstPanic = mergePanic(firstPanic, h.cancelAllScreenshotsForFatal())
+	if eff.wh != nil && eff.wh.win != nil && !eff.wh.win.closed {
+		eff.wh.win.reportWindowError(eff.err)
+	} else {
+		a.recordAppError(eff.err)
+	}
+	if !alreadyShown {
+		h.showFatalDialog(eff.err)
+	}
 }
 
 func (a *App) hasAnyWindowOpeningOrClosing(h *realAppHost) bool {
@@ -895,6 +1419,7 @@ func (a *App) hasAnyWindowInTx() bool {
 func (a *App) canRunSyncShutdownNow(h *realAppHost) bool {
 	return h != nil &&
 		h.stopPhaseValue() < hostStopping &&
+		h.syncWaitDepth == 0 &&
 		!h.zeroWinSettling &&
 		!h.isPumpDraining() &&
 		h.gpuOpDepth == 0 &&
@@ -968,6 +1493,7 @@ func (h *realAppHost) shutdownSync() {
 	a.postHook = nil
 
 	firstPanic := h.closeAllWindowsForShutdown()
+	firstPanic = mergePanic(firstPanic, h.cancelPendingEffectScreenshots())
 	firstPanic = mergePanic(firstPanic, callRecover(h.releaseGPUAndRaster))
 	firstPanic = mergePanic(firstPanic, callRecover(func() {
 		a.closeAppInternal(true)
@@ -998,19 +1524,21 @@ func (ah *realAppHandler) Terminate() {
 	h := ah.host
 	a := ah.app
 	if h.stopPhaseValue() >= hostStopping {
-		a.Quit()
+		h.quitPlatformNow()
 		return
 	}
 	if !a.canRunSyncShutdownNow(h) {
 		// D4671 Fail-Safe Defer to Safepoint: tear down nothing on a busy stack,
 		// keep lifeState untouched, reject new posts, skip subsequent Surface.Render
 		// calls, and let top-level onPlatformShutdownHook complete canonical shutdownSync().
+		// OS Terminate bypasses the app-level fatalDialogActive Quit guard so
+		// system shutdown/termination is never blocked by an open error dialog.
 		h.requestDeferredTerminate()
-		a.Quit()
+		h.quitPlatformNow()
 		return
 	}
 	h.shutdownSync()
-	a.Quit()
+	h.quitPlatformNow()
 }
 
 func (ah *realAppHandler) Reopen(bool) bool {
@@ -1033,11 +1561,18 @@ func (a *App) Quit() {
 	if a == nil {
 		return
 	}
-	if h := a.host.Load(); h != nil {
-		if plat, permit := a.acquirePlatformOutbound(); permit == outboundNative {
-			plat.Quit()
-		}
+	h := a.host.Load()
+	if h == nil {
+		return
 	}
+	a.postMu.Lock()
+	if h.fatalDialogActive {
+		h.fatalQuitPending = true
+		a.postMu.Unlock()
+		return
+	}
+	a.postMu.Unlock()
+	h.quitPlatformNow()
 }
 
 // SetQuitOnLastWindowClosed configures whether closing the last real window

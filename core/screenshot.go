@@ -38,6 +38,14 @@ func isNilOffscreenRasterizer(r corebridge.OffscreenRasterizer) bool {
 	}
 }
 
+func (w *Window) presentedScreenshotScene() (*scene.Scene, error) {
+	sc := w.pipeline.render.presentedScene()
+	if sc == nil || sc.Width <= 0 || sc.Height <= 0 || (!w.pipeline.hasCommittedFrame && !w.pipeline.render.hasPresented) {
+		return nil, errNoPresentedFrame
+	}
+	return sc, nil
+}
+
 func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 	if w == nil || w.closed || w.pipeline == nil {
 		return nil, errHeadlessClosed
@@ -46,9 +54,9 @@ func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 	if w.app != nil && !w.app.isAlive() {
 		return nil, errHeadlessClosed
 	}
-	sc := w.pipeline.render.presentedScene()
-	if sc == nil || sc.Width <= 0 || sc.Height <= 0 || (!w.pipeline.hasCommittedFrame && !w.pipeline.render.hasPresented) {
-		return nil, errNoPresentedFrame
+	sc, err := w.presentedScreenshotScene()
+	if err != nil {
+		return nil, err
 	}
 	if w.offscreenRaster == nil {
 		if w.app == nil || w.app.offscreenRasterFactory == nil {
@@ -73,6 +81,40 @@ func (w *Window) screenshot(redactPrivate bool) (*image.RGBA, error) {
 		gr = w.app.fonts.sys
 	}
 	return w.offscreenRaster.RenderImage(target, gr)
+}
+
+func (w *Window) screenshotRealWindowForAgent(redactPrivate bool, done func(img *image.RGBA, err *corebridge.AgentError)) {
+	if done == nil {
+		return
+	}
+	if w == nil || w.closed || w.pipeline == nil || w.host == nil || w.host.appHost == nil {
+		done(nil, agentErrFromScreenshot(errHeadlessClosed))
+		return
+	}
+	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Screenshot")
+	h := w.host.appHost
+	if (w.app != nil && !w.app.isAlive()) || !w.host.isOpen() || h.isStopping() {
+		done(nil, agentErrFromScreenshot(errHeadlessClosed))
+		return
+	}
+	sc, err := w.presentedScreenshotScene()
+	if err != nil {
+		done(nil, agentErrFromScreenshot(err))
+		return
+	}
+	var target *scene.Scene
+	if redactPrivate {
+		target = sc.Redacted()
+	} else {
+		target = sc.RedactHostPrivate()
+	}
+	pinnedSlot := -1
+	var pinnedLease uint64
+	exec := h.executor()
+	if exec.isThreadedActive() && target == sc {
+		pinnedSlot, pinnedLease = w.pipeline.render.pinPresented()
+	}
+	exec.renderScreenshot(h, w.host, target, pinnedSlot, pinnedLease, done)
 }
 
 func (hc *headlessCore) Screenshot(redactPrivate bool) (*image.RGBA, error) {

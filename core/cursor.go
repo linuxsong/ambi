@@ -916,6 +916,7 @@ func (a *App) flushDirtyCursorsOnly() bool {
 	completed = true
 	if h := a.host.Load(); h != nil {
 		h.flushDeferredZeroWindowSettle()
+		h.maybeEnqueueUIPumpAtSafepoint()
 	}
 	return true
 }

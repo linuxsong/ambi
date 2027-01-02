@@ -986,13 +986,19 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
-      echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
+      echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)"
       ;;
     hello-missing)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     hello-skip)
       echo "    --- SKIP: TestHelloInWindow/agent (0.00s)"
@@ -1000,6 +1006,9 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     idle-missing)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
@@ -1012,6 +1021,9 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     onnextframe-skip)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
@@ -1019,6 +1031,9 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       echo "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
       echo "--- PASS: TestOnNextFrameInWindow (0.02s)"
@@ -1029,6 +1044,9 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow (0.01s)"
       ;;
@@ -1220,7 +1238,7 @@ esac
 `)
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\nPASS\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\nPASS\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.01s)\nPASS\n"
 
 	makeX11Repo := func(t *testing.T, e2eFiles ...string) string {
@@ -1983,7 +2001,7 @@ esac
 `)
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 	const onfPass = "--- PASS: TestOnNextFrameInWindow (0.01s)\n"
 	const wlOnfPass = "--- PASS: TestWaylandOnNextFrameInWindow (0.01s)\n"
 	const wlBackpressurePass = "--- PASS: TestWaylandBackpressure (0.01s)\n"

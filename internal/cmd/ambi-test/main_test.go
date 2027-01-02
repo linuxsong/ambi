@@ -5565,7 +5565,7 @@ fi
 printf 'GOOS=%s GOARCH=%s ARGS=%s\n' "${GOOS:-}" "${GOARCH:-}" "$*" >>"$MOCK_GO_LOG"
 exec "$MOCK_REAL_GO" "$@"
 `)
-		const e2eIdlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+		const e2eIdlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 		const e2eHelloPass = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n" + e2eIdlePass + "PASS\n"
 		e2eNoAKBaseEnv := append([]string{
 			"PATH=" + e2eNoAKMockBin + string(os.PathListSeparator) + h.mockBin + string(os.PathListSeparator) + os.Getenv("PATH"),

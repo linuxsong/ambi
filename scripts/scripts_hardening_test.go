@@ -121,7 +121,7 @@ exit 0
 	}
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.02s)\n"
 
 	scriptFiles := map[string][]byte{}
@@ -230,7 +230,7 @@ exit 0
 		},
 		{
 			name:    "idle_file_present_skip_exits_2",
-			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
+			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n",
 			wantRC:  2,
 			wantSub: "needs attention",
 		},
@@ -1315,7 +1315,7 @@ func TestContainerTestX11E2EHardContract(t *testing.T) {
 	stub("go", `printf '%s' "$MOCK_X11_OUT"`)
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 
 	cases := []struct {
 		name    string

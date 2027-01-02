@@ -178,7 +178,7 @@ func isRealWindowSettledForIdleProbe(w *Window) bool {
 	wh := w.host
 	p := w.pipeline
 	return wh.state == realWinOpen &&
-		wh.surfaceState != realSurfaceOpening &&
+		wh.surfaceState == realSurfaceReady &&
 		w.isQuiescentForAgent() &&
 		p != nil &&
 		!p.needsAnimationFrame() &&
@@ -218,7 +218,7 @@ func (*idleProbeController) QueryAppState() (idleprobe.AppState, error) {
 			return
 		}
 		st.WindowCount = len(a.windows)
-		settled := !h.hasPendingEffects() && h.executor().pendingAsyncCloses() == 0
+		settled := !h.hasPendingEffects() && h.pendingAsyncCloses() == 0 && !h.hasAbandonedExecutor()
 		visible := true
 		for _, w := range a.windows {
 			if !isRealWindowSettledForIdleProbe(w) {

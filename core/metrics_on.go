@@ -150,6 +150,7 @@ func (r *metricsRecorder) Drain() []frameMetrics {
 
 type renderMetricsSubmit struct {
 	submitID uint64
+	frameGen uint64
 	measure  bool
 	trace    bool
 	traceCtx context.Context
@@ -157,6 +158,7 @@ type renderMetricsSubmit struct {
 
 type renderMetricsReceipt struct {
 	submitID        uint64
+	frameGen        uint64
 	presentReturned time.Time
 	acquireDur      time.Duration
 	renderDur       time.Duration
@@ -487,25 +489,26 @@ func (w *Window) metricPreparePresentHandoff(visualStale bool) {
 	w.metricFrameHandoff()
 }
 
-func (w *Window) buildRenderMetricsSubmit(subID uint64) renderMetricsSubmit {
+func (w *Window) buildRenderMetricsSubmit(subID, frameGen uint64) renderMetricsSubmit {
 	s := &w.metrics
 	if s.cur.active == nil {
-		return renderMetricsSubmit{submitID: subID}
+		return renderMetricsSubmit{submitID: subID, frameGen: frameGen}
 	}
 	return renderMetricsSubmit{
 		submitID: subID,
+		frameGen: frameGen,
 		measure:  true,
 		trace:    s.cur.region != nil,
 		traceCtx: s.cur.taskCtx,
 	}
 }
 
-func (w *Window) metricPrepareInlineSubmit(subID uint64, visualStale bool) renderMetricsSubmit {
+func (w *Window) metricPrepareInlineSubmit(subID, frameGen uint64, visualStale bool) renderMetricsSubmit {
 	if w == nil {
-		return renderMetricsSubmit{submitID: subID}
+		return renderMetricsSubmit{submitID: subID, frameGen: frameGen}
 	}
 	w.metricPreparePresentHandoff(visualStale)
-	return w.buildRenderMetricsSubmit(subID)
+	return w.buildRenderMetricsSubmit(subID, frameGen)
 }
 
 func (w *Window) metricApplyInlineRenderTiming(rec renderMetricsReceipt) {
@@ -523,16 +526,26 @@ func (w *Window) metricInlineSurfaceSucceeded(rec renderMetricsReceipt) {
 	w.metricSurfaceSucceeded(rec.submitID, rec.presentReturned)
 }
 
-func (w *Window) metricPrepareAsyncSubmit(subID uint64, visualStale bool) renderMetricsSubmit {
+// metricSnapshotRenderSubmit builds a read-only renderMetricsSubmit snapshot
+// before L3 acceptance without mutating s.cur, handedOff, or committedInput.
+func (w *Window) metricSnapshotRenderSubmit(subID, frameGen uint64) renderMetricsSubmit {
 	if w == nil {
-		return renderMetricsSubmit{submitID: subID}
+		return renderMetricsSubmit{submitID: subID, frameGen: frameGen}
+	}
+	return w.buildRenderMetricsSubmit(subID, frameGen)
+}
+
+// metricCommitAsyncSubmit commits handoff and marks s.cur as asynchronously
+// submitted only after threadedRenderExecutor accepts the submission under L3.
+func (w *Window) metricCommitAsyncSubmit(subID uint64, visualStale bool) {
+	if w == nil {
+		return
 	}
 	w.metricPreparePresentHandoff(visualStale)
 	if w.metrics.cur.active != nil {
 		w.metrics.cur.asyncSubmitted = true
 		w.metrics.cur.asyncSubmitID = subID
 	}
-	return w.buildRenderMetricsSubmit(subID)
 }
 
 func (s *metricsState) findStagedByPendingReceipt(frameID uint64) *stagedFrameMetric {

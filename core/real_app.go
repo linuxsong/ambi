@@ -400,13 +400,32 @@ func (h *realAppHost) hasAbandonedExecutor() bool {
 	return false
 }
 
+// pendingAsyncCloses returns the total count of unsettled counted destroy
+// leases across the active executor and all orphaned executors so zero-window
+// settle and idle probe never drop lease accounting after executor abandonment.
+func (h *realAppHost) pendingAsyncCloses() int {
+	if h == nil {
+		return 0
+	}
+	active := h.executor()
+	total := active.pendingAsyncCloses()
+	for _, ex := range h.orphanedExecutors {
+		if ex != nil && ex != h.exec.impl {
+			total += ex.pendingAsyncCloses()
+		}
+	}
+	return total
+}
+
 func (h *realAppHost) isWindowsPlatform() bool {
 	return h != nil && (h.testForceWindowsSyncWndProc || isWindowsRuntimePlatform())
 }
 
 type abandonedFrameRef struct {
-	wh      *realWindowHost
-	frameID uint64
+	wh        *realWindowHost
+	frameID   uint64
+	presented bool
+	metrics   renderMetricsReceipt
 }
 
 type abandonedExecutorPlan struct {
@@ -498,7 +517,12 @@ func (h *realAppHost) detachAbandonedExecutorMemory(oldExec *threadedRenderExecu
 		r := &staleReceipts[i]
 		unpinReceiptScene(r)
 		if frameMetricsEnabled && r.kind == receiptFramePresented && r.wh != nil && r.frameID != 0 {
-			plan.abandonedFrames = append(plan.abandonedFrames, abandonedFrameRef{wh: r.wh, frameID: r.frameID})
+			plan.abandonedFrames = append(plan.abandonedFrames, abandonedFrameRef{
+				wh:        r.wh,
+				frameID:   r.frameID,
+				presented: r.presented && r.err == nil,
+				metrics:   r.metrics,
+			})
 		}
 	}
 	h.recordOrphanedExecutor(oldExec)
@@ -608,10 +632,19 @@ func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, re
 	}
 	if frameMetricsEnabled {
 		for _, f := range plan.abandonedFrames {
-			if f.wh != nil && f.wh.win != nil {
-				f.wh.win.metricAsyncFrameUnpresented(f.frameID, renderMetricsReceipt{}, false)
+			if f.wh == nil || f.wh.win == nil {
+				continue
 			}
+			if f.presented {
+				f.wh.win.metricAsyncFramePresented(f.frameID, f.metrics)
+				f.wh.win.profileFirstSubmitReceipt(f.metrics)
+				continue
+			}
+			f.wh.win.metricAsyncFrameUnpresented(f.frameID, f.metrics, false)
 		}
+	}
+	if reason != "" {
+		idleProbeRecordError(errors.New("core: " + reason))
 	}
 	// Mark windows bound to oldExec as orphaned BEFORE running external
 	// callbacks, skipping any window that already owns an inline surface.
@@ -945,7 +978,7 @@ func (h *realAppHost) isHostBusyForSideEffects() bool {
 func (h *realAppHost) canRunZeroWindowSettleNow() bool {
 	return h != nil &&
 		h.syncWaitDepth == 0 &&
-		h.executor().pendingAsyncCloses() == 0 &&
+		h.pendingAsyncCloses() == 0 &&
 		!h.isHostBusyForSideEffects() &&
 		h.app.effectivePhase() == phaseIdle
 }
@@ -1595,12 +1628,12 @@ func (h *realAppHost) settleFrameReceiptMetrics(r *renderReceipt, terminal bool)
 	if r.kind != receiptFramePresented || r.wh == nil || r.wh.win == nil {
 		return
 	}
-	if h.isReceiptPresentedForLiveWindow(r, terminal) {
-		if r.frameID != 0 {
+	if r.presented && r.err == nil {
+		if h.isReceiptPresentedForLiveWindow(r, terminal) && r.frameID != 0 {
 			r.wh.nextSubID = r.frameID
 		}
 		r.wh.win.metricAsyncFramePresented(r.frameID, r.metrics)
-		r.wh.win.profileFirstSubmitReceipt(r.frameGen, r.metrics)
+		r.wh.win.profileFirstSubmitReceipt(r.metrics)
 		return
 	}
 	r.wh.win.metricAsyncFrameUnpresented(r.frameID, r.metrics, false)

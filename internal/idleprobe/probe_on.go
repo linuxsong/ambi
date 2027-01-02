@@ -183,12 +183,19 @@ func DispatchFirstPresent() {
 	}
 }
 
-func resetForTest() {
-	state.active.Store(false)
-	resetCounters()
+// ResetFirstPresentForTest clears the process-wide first-presentation latch
+// and any pending OnFirstPresent callback for test isolation without altering
+// the registered controller.
+func ResetFirstPresentForTest() {
 	state.firstPresentSeen.Store(false)
 	state.firstPresentMu.Lock()
 	state.firstPresentNotify = nil
 	state.firstPresentMu.Unlock()
+}
+
+func resetForTest() {
+	state.active.Store(false)
+	resetCounters()
+	ResetFirstPresentForTest()
 	RegisterController(nil)
 }

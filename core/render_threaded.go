@@ -59,7 +59,6 @@ type renderSubmission struct {
 	leaseID               uint64
 	submitGen             uint64
 	frameID               uint64
-	frameGen              uint64
 	metrics               renderMetricsSubmit
 	surfaceGen            uint64
 	deviceEpoch           uint64
@@ -550,7 +549,7 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 	p := wh.win.pipeline
 	wh.win.metricResubmitStart(p.frameGen)
 	frameID := nextPresentationSubmitID()
-	metricsReq := wh.win.metricPrepareAsyncSubmit(frameID, p.render.visualStale)
+	metricsReq := wh.win.metricSnapshotRenderSubmit(frameID, p.frameGen)
 
 	sub := renderSubmission{
 		sc:                    sc,
@@ -558,7 +557,6 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 		leaseID:               leaseID,
 		submitGen:             subGen,
 		frameID:               frameID,
-		frameGen:              p.frameGen,
 		metrics:               metricsReq,
 		surfaceGen:            wh.surfaceGen,
 		physW:                 wh.physWidth,
@@ -604,6 +602,7 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 		exec.tryRetrySyncResizeInline(h, wh, sc, info)
 		return
 	}
+	wh.win.metricCommitAsyncSubmit(frameID, p.render.visualStale)
 	if hadReplaced {
 		exec.settleReplacedSubmission(wh, replaced, false, true)
 	}
@@ -1393,7 +1392,6 @@ func (exec *threadedRenderExecutor) retireSlotPendingLocked(slot *renderWindowSl
 		wh:           slot.wh,
 		submitGen:    p.submitGen,
 		frameID:      p.frameID,
-		frameGen:     p.frameGen,
 		surfaceGen:   p.surfaceGen,
 		deviceEpoch:  p.deviceEpoch,
 		sceneSlot:    p.sceneSlot,
@@ -1858,7 +1856,6 @@ func (exec *threadedRenderExecutor) executeFrame(chosen *renderWindowSlot, sub r
 		wh:             chosen.wh,
 		submitGen:      sub.submitGen,
 		frameID:        sub.frameID,
-		frameGen:       sub.frameGen,
 		metrics:        recMetrics,
 		surfaceGen:     sub.surfaceGen,
 		deviceEpoch:    sub.deviceEpoch,

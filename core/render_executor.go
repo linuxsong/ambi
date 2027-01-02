@@ -160,7 +160,6 @@ type renderReceipt struct {
 	wh             *realWindowHost
 	submitGen      uint64
 	frameID        uint64
-	frameGen       uint64
 	metrics        renderMetricsReceipt
 	surfaceGen     uint64
 	deviceEpoch    uint64
@@ -376,7 +375,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		p := wh.win.pipeline
 		wh.win.metricResubmitStart(p.frameGen)
 		subID = nextPresentationSubmitID()
-		req := wh.win.metricPrepareInlineSubmit(subID, p.render.visualStale)
+		req := wh.win.metricPrepareInlineSubmit(subID, p.frameGen, p.render.visualStale)
 		defer func() {
 			if !presented {
 				wh.win.metricSubmissionRejected()
@@ -440,7 +439,7 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 	wh.submittedGen = wh.presentGen
 	wh.lastAckedGen = wh.presentGen
 	idleProbeRecordWSIPresent()
-	wh.win.profileFirstSubmitReceipt(wh.win.pipeline.frameGen, rec)
+	wh.win.profileFirstSubmitReceipt(rec)
 	wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false)
 }
 

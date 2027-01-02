@@ -93,6 +93,9 @@ e2e_required=(
   TestIdleWindowZeroFrameAndZeroAlloc/inline
   TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control
   TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control
+  TestIdleWindowZeroFrameAndZeroAlloc/threaded
+  TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control
+  TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control
 )
 if [[ -f e2e/on_next_frame_test.go ]]; then
   e2e_parts+=(OnNextFrameInWindow)

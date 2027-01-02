@@ -27,14 +27,15 @@ func (*Window) metricFrameHandoff()                              {}
 func (*Window) metricPipelineFinish(bool)                        {}
 func (*Window) metricLap(metricPhase)                            {}
 func (*Window) metricResubmitStart(uint64)                       {}
-func (*Window) metricPrepareInlineSubmit(uint64, bool) renderMetricsSubmit {
+func (*Window) metricPrepareInlineSubmit(uint64, uint64, bool) renderMetricsSubmit {
 	return renderMetricsSubmit{}
 }
 func (*Window) metricApplyInlineRenderTiming(renderMetricsReceipt) {}
 func (*Window) metricInlineSurfaceSucceeded(renderMetricsReceipt)  {}
-func (*Window) metricPrepareAsyncSubmit(uint64, bool) renderMetricsSubmit {
+func (*Window) metricSnapshotRenderSubmit(uint64, uint64) renderMetricsSubmit {
 	return renderMetricsSubmit{}
 }
+func (*Window) metricCommitAsyncSubmit(uint64, bool)                           {}
 func (*Window) metricAsyncFramePresented(uint64, renderMetricsReceipt)         {}
 func (*Window) metricAsyncFrameUnpresented(uint64, renderMetricsReceipt, bool) {}
 func (*Window) metricSubmissionRejected()                                      {}

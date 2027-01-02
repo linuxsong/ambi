@@ -237,11 +237,7 @@ func (a *App) profileAttachWindow(w *Window, winStart time.Time) {
 	}
 }
 
-func (w *Window) profileFirstSubmitReceipt(gen uint64, rec renderMetricsReceipt) {
-	w.profileFirstSubmit(gen, rec.presentReturned)
-}
-
-func (w *Window) profileFirstSubmit(gen uint64, presentReturned time.Time) {
+func (w *Window) profileFirstSubmitReceipt(rec renderMetricsReceipt) {
 	if w == nil {
 		return
 	}
@@ -256,7 +252,12 @@ func (w *Window) profileFirstSubmit(gen uint64, presentReturned time.Time) {
 	}
 	var ff firstFrameStartupMetrics
 	s := &w.metrics
-	if s.cur.active != nil && (gen == 0 || s.cur.active.Gen == gen) {
+	gen := rec.frameGen
+	subID := rec.submitID
+	if s.cur.active != nil &&
+		s.cur.inlinePresented &&
+		(subID == 0 || s.cur.inlineSubmit.submitID == subID) &&
+		(gen == 0 || s.cur.active.Gen == gen) {
 		ff = captureFirstFrameMetrics(s.cur.rawStarted, s.cur.active)
 	} else if gen != 0 && s.lastPresentedGen == gen {
 		ff = s.lastPresentedMetrics
@@ -264,8 +265,8 @@ func (w *Window) profileFirstSubmit(gen uint64, presentReturned time.Time) {
 		ff = s.lastPresentedMetrics
 	}
 	submitTime := time.Now()
-	if !presentReturned.IsZero() && !presentReturned.Before(p.start) && (ff.started.IsZero() || !presentReturned.Before(ff.started)) {
-		submitTime = presentReturned
+	if !rec.presentReturned.IsZero() && !rec.presentReturned.Before(p.start) && (ff.started.IsZero() || !rec.presentReturned.Before(ff.started)) {
+		submitTime = rec.presentReturned
 	}
 	p.firstFrameStart = ff.started
 	p.firstSubmit = submitTime

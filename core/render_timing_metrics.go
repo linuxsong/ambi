@@ -14,7 +14,10 @@ type measuredRenderSurface interface {
 }
 
 func renderSurfaceFrame(surf renderSurface, sc *scene.Scene, raster scene.GlyphRasterizer, req renderMetricsSubmit) (renderMetricsReceipt, error) {
-	rec := renderMetricsReceipt{submitID: req.submitID}
+	rec := renderMetricsReceipt{
+		submitID: req.submitID,
+		frameGen: req.frameGen,
+	}
 	if !req.measure {
 		return rec, surf.Render(sc, raster)
 	}

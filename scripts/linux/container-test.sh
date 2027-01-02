@@ -703,7 +703,7 @@ run_group() {
               echo "container-test: TestIdleWindowZeroFrameAndZeroAlloc did not report PASS" >&2
               exit 1
             fi
-            for req_sub in inline inline-redraw-control inline-alloc-control; do
+            for req_sub in inline inline-redraw-control inline-alloc-control threaded threaded-redraw-control threaded-alloc-control; do
               if ! grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" /tmp/x11.log; then
                 echo "container-test: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS" >&2
                 exit 1

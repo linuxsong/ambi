@@ -233,6 +233,9 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
         --require TestIdleWindowZeroFrameAndZeroAlloc/inline
         --require TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control
         --require TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control
       )
     fi
     linux_strict_go_test "${strict_opts[@]}" \
@@ -265,6 +268,9 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
       --require TestIdleWindowZeroFrameAndZeroAlloc/inline \
       --require TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control \
       --require TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control \
       -- ${tags[@]+"${tags[@]}"} -v -run '^TestIdleWindowZeroFrameAndZeroAlloc$' ./e2e/
     if [[ -f e2e/on_next_frame_test.go ]]; then
       AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \

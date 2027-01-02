@@ -144,7 +144,7 @@ for req_sub in agent default-cold-start; do
   fi
 done
 idle_attention=0
-for req_sub in inline inline-redraw-control inline-alloc-control; do
+for req_sub in inline inline-redraw-control inline-alloc-control threaded threaded-redraw-control threaded-alloc-control; do
   if ! grep -qE -- "^[[:space:]]*--- (PASS|SKIP): TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$e2e_log"; then
     echo "mac-gui-check: missing TestIdleWindowZeroFrameAndZeroAlloc/$req_sub subtest result" >&2
     exit 1

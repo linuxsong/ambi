@@ -72,7 +72,10 @@ if [ "${1:-}" = "test" ]; then
         echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
         echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
         echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
-        echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
+        echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)"
       fi
       ;;
   esac
@@ -227,7 +230,7 @@ fi
 	})
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n"
 
 	t.Run("missing_e2e_dir_fails", func(t *testing.T) {
@@ -258,7 +261,10 @@ fi
 		idleSkip := helloPass +
 			"    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n" +
 			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n" +
-			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n"
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n"
 		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+idleSkip); rc != 2 {
 			t.Fatalf("idle skip rc=%d want 2 out=%q", rc, out)
 		}

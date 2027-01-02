@@ -1105,7 +1105,7 @@ run_job() {
 			[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go (log: $run_log)"
 			grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$result" ||
 				die "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM (log: $run_log)"
-			for req_sub in inline inline-redraw-control inline-alloc-control; do
+			for req_sub in inline inline-redraw-control inline-alloc-control threaded threaded-redraw-control threaded-alloc-control; do
 				grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
 					die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
 			done

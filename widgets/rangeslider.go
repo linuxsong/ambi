@@ -255,12 +255,24 @@ func newRangeSliderComp(ic *core.InitContext, props core.ReadSource[rangeSliderP
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
-		if (p.disabled || p.readOnly) && c.drag.active {
+		// Read the inherited state before testing the drag so the first run
+		// always subscribes to the Field environment.
+		readOnly := fieldReadOnly(cx, p.readOnly)
+		if (p.disabled || readOnly) && c.drag.active {
 			c.finishDrag(cx, &p, c.dragValues)
 		}
 		return nil
 	})
 	return c
+}
+
+// peekProps returns the current props with read-only resolved against the Field
+// environment of cx. Every event and effect path reads through it so an
+// inherited read-only state takes effect without rebuilding the component.
+func (c *rangeSliderComp) peekProps(cx *core.Cx) rangeSliderProps {
+	p := c.props.Peek()
+	p.readOnly = fieldReadOnly(cx, p.readOnly)
+	return p
 }
 
 func rangeThumbBounds(idx int, vals [2]float32, lo, hi, gap float32) (thumbLo, thumbHi float32) {
@@ -398,7 +410,7 @@ func (c *rangeSliderComp) emitThumbResult(cx *core.Cx, p *rangeSliderProps, cur 
 }
 
 func (c *rangeSliderComp) commitThumbDiscrete(cx *core.Cx, idx int, raw float32) {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return
 	}
@@ -425,7 +437,7 @@ func stepRangeThumbValue(cur [2]float32, idx int, lo, hi, step, gap float32, dir
 }
 
 func (c *rangeSliderComp) commitThumbStep(cx *core.Cx, idx, dir int, page bool) {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return
 	}
@@ -478,7 +490,7 @@ func (c *rangeSliderComp) focusThumbForReadOnlyPointer(cx *core.Cx, ev core.Poin
 }
 
 func (c *rangeSliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float32) bool {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		if c.drag.matchesPointer(ev) {
 			c.finishDrag(cx, &p, c.dragValues)
@@ -633,7 +645,7 @@ func (c *rangeSliderComp) buildThumb(
 			if ev.Modifiers != core.ModifierNone {
 				return false
 			}
-			cur := c.props.Peek()
+			cur := c.peekProps(ecx)
 			if cur.disabled || cur.readOnly {
 				return false
 			}
@@ -682,7 +694,7 @@ func (c *rangeSliderComp) buildThumb(
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
 			v, ok := parseSemanticFloat32(raw)
-			p := c.props.Peek()
+			p := c.peekProps(ecx)
 			if !ok || p.disabled || p.readOnly {
 				return false
 			}
@@ -695,6 +707,9 @@ func (c *rangeSliderComp) buildThumb(
 
 func (c *rangeSliderComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
+	fc := ReadFieldContext(cx)
+	p.readOnly = fieldReadOnly(cx, p.readOnly)
+	p.invalid = p.invalid || fc.Invalid
 	vals, lo, hi, _, gap := normalizeRangeState(&p)
 	knobSize, crossSize := sliderMetrics(cx.ControlSize())
 	fs := sliderFraction(vals[0], lo, hi)
@@ -743,6 +758,7 @@ func (c *rangeSliderComp) Build(cx *core.Cx) core.Element {
 	if p.hasLabel {
 		sem.Label(p.label)
 	}
+	fc.ApplyTo(sem, p.hasLabel)
 	return core.WithSemantics(sem.Build(), d)
 }
 

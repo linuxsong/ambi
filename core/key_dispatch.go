@@ -63,12 +63,9 @@ func unfocusedOverlayOrigin(t *treeStore, ovNode *RenderNode) *RenderNode {
 	return nil
 }
 
-func unfocusedRootOrigin(t *treeStore) *RenderNode {
+func unfocusedDocRootOrigin(t *treeStore) *RenderNode {
 	if t == nil {
 		return nil
-	}
-	if topModal := activeModalNode(t); topModal != nil {
-		return unfocusedOverlayOrigin(t, topModal)
 	}
 	cur := t.rootNode()
 	if !nodeEligibleForKeyInput(t, cur) {
@@ -78,6 +75,28 @@ func unfocusedRootOrigin(t *treeStore) *RenderNode {
 		cur = cur.children[0]
 	}
 	return cur
+}
+
+func unfocusedBaseOrigin(t *treeStore) *RenderNode {
+	if topModal := activeModalNode(t); topModal != nil {
+		return unfocusedOverlayOrigin(t, topModal)
+	}
+	return unfocusedDocRootOrigin(t)
+}
+
+func collectInteractiveTopOverlaysLIFO(t *treeStore, dst *[maxActiveOverlays]NodeID) []NodeID {
+	tops := dst[:0]
+	if t == nil {
+		return tops
+	}
+	for _, ovID := range slices.Backward(t.overlays) {
+		ovNode := t.arena.resolve(ovID)
+		ov := ovNode.overlayCold()
+		if ov != nil && ov.spec.layer == OverlayLayerTop && isOverlayInteractive(t, ovNode) {
+			tops = append(tops, ovID)
+		}
+	}
+	return tops
 }
 
 func (r *inputRouter) invokeNodeKeyDown(t *treeStore, n *RenderNode, ev KeyEvent) bool {
@@ -118,11 +137,49 @@ func keyActivatable(t *treeStore, n *RenderNode) bool {
 	return ic.onClick != nil || !isEmptyActionCall(ic.actionCall)
 }
 
-func nodeEligibleForActivation(t *treeStore, n *RenderNode, requireFocusEligible bool) bool {
+type activationFocusPolicy uint8
+
+const (
+	activationFocusAny activationFocusPolicy = iota
+	activationFocusRequired
+	activationFocusRef
+)
+
+func focusExclusionSources(n *RenderNode) (explicit, preserve bool) {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		explicit = explicit || cur.flags&flagOwnFocusExcluded != 0
+		if !cur.isOverlayHost() {
+			continue
+		}
+		ov := cur.overlayCold()
+		if ov == nil {
+			continue
+		}
+		preserve = preserve || ov.spec.preserveFocus
+		if ov.spec.modal {
+			return explicit, preserve
+		}
+	}
+	return explicit, preserve
+}
+
+func nodeInPreserveFocus(n *RenderNode) bool {
+	_, preserve := focusExclusionSources(n)
+	return preserve
+}
+
+func nodeEligibleForActivation(t *treeStore, n *RenderNode, policy activationFocusPolicy) bool {
 	if !nodeEligibleForKeyInput(t, n) || nodeActivationBlocked(n) {
 		return false
 	}
-	return !requireFocusEligible || n.flags&flagFocusExcluded == 0
+	if n.flags&flagFocusExcluded == 0 || policy == activationFocusAny {
+		return true
+	}
+	if policy != activationFocusRef {
+		return false
+	}
+	explicit, preserve := focusExclusionSources(n)
+	return preserve && !explicit
 }
 
 func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, startCommitGen uint64) bool {
@@ -139,21 +196,21 @@ func (r *inputRouter) activationStillValid(startHideGen, startDeactivateGen, sta
 }
 
 func (r *inputRouter) activateNode(t *treeStore, target *RenderNode) {
-	r.activateNodeCore(t, target, false)
+	r.activateNodeCore(t, target, activationFocusAny)
 }
 
-func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, requireFocusEligible bool) {
-	if err := r.activateNodeCoreWithError(t, target, requireFocusEligible); err != nil {
+func (r *inputRouter) activateNodeCore(t *treeStore, target *RenderNode, policy activationFocusPolicy) {
+	if err := r.activateNodeCoreWithError(t, target, policy); err != nil {
 		r.win.reportActionError(err)
 	}
 }
 
 func (r *inputRouter) activateNodeWithError(t *treeStore, target *RenderNode) error {
-	return r.activateNodeCoreWithError(t, target, false)
+	return r.activateNodeCoreWithError(t, target, activationFocusAny)
 }
 
-func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode, requireFocusEligible bool) error {
-	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, requireFocusEligible) || target.cold == nil || target.cold.interact == nil {
+func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode, policy activationFocusPolicy) error {
+	if t == nil || r.win == nil || !nodeEligibleForActivation(t, target, policy) || target.cold == nil || target.cold.interact == nil {
 		return nil
 	}
 	targetID := target.id
@@ -168,7 +225,7 @@ func (r *inputRouter) activateNodeCoreWithError(t *treeStore, target *RenderNode
 	if isEmptyActionCall(call) || !r.activationStillValid(startHideGen, startDeactivateGen, startCommitGen) {
 		return nil
 	}
-	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), requireFocusEligible) {
+	if !nodeEligibleForActivation(t, t.arena.resolve(targetID), policy) {
 		return nil
 	}
 	return r.win.dispatchDirect(targetID, call)
@@ -365,7 +422,7 @@ func (w *Window) dispatchKeyL2Activate(t *treeStore, focusedID NodeID, focusSeqB
 	if fn == nil || !keyActivatable(t, fn) || nodeActivationBlocked(fn) {
 		return true
 	}
-	w.input.activateNodeCore(t, fn, true)
+	w.input.activateNodeCore(t, fn, activationFocusRequired)
 	return true
 }
 
@@ -380,19 +437,17 @@ func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusSeqBef
 			}
 		}
 	}
-	var bubble []NodeID
-	var buf [nodeChainStackCap]NodeID
-	if len(focusedChain) > 0 {
-		bubble = focusedChain[:len(focusedChain)-1]
-	} else if !focusedID.Valid() {
-		origin := unfocusedRootOrigin(t)
-		if origin == nil {
-			return false
-		}
-		bubble = r.fillNodeChain(buf[:0], origin)
-	} else {
+	if !focusedID.Valid() {
+		return w.dispatchKeyL3BubbleUnfocused(t, ev)
+	}
+	if len(focusedChain) == 0 {
 		return false
 	}
+	return w.dispatchKeyL3BubbleChain(t, focusedChain[:len(focusedChain)-1], from, focusSeqBefore, ev)
+}
+
+func (w *Window) dispatchKeyL3BubbleChain(t *treeStore, bubble []NodeID, from *RenderNode, focusSeqBefore uint64, ev KeyEvent) bool {
+	r := &w.input
 	for _, id := range slices.Backward(bubble) {
 		n := r.resolveLiveKeyTarget(id)
 		if n == nil {
@@ -416,6 +471,38 @@ func (w *Window) dispatchKeyL3Bubble(t *treeStore, focusedID NodeID, focusSeqBef
 	return false
 }
 
+func (w *Window) dispatchKeyL3BubbleUnfocused(t *treeStore, ev KeyEvent) bool {
+	r := &w.input
+	var topBuf [maxActiveOverlays]NodeID
+	var chainBuf [nodeChainStackCap]NodeID
+	for _, ovID := range collectInteractiveTopOverlaysLIFO(t, &topBuf) {
+		if r.dispatchRevoked() {
+			return false
+		}
+		ovNode := t.arena.resolve(ovID)
+		if !isOverlayInteractive(t, ovNode) {
+			continue
+		}
+		origin := unfocusedOverlayOrigin(t, ovNode)
+		if origin == nil || origin.isOverlayHost() {
+			continue
+		}
+		chain := r.fillNodeChain(chainBuf[:0], origin)
+		if w.dispatchKeyL3BubbleChain(t, chain, nil, 0, ev) {
+			return true
+		}
+		if r.dispatchRevoked() {
+			return false
+		}
+	}
+	origin := unfocusedBaseOrigin(t)
+	if origin == nil {
+		return false
+	}
+	chain := r.fillNodeChain(chainBuf[:0], origin)
+	return w.dispatchKeyL3BubbleChain(t, chain, nil, 0, ev)
+}
+
 func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 	r := &w.input
 	if r.dispatchRevoked() || w.app == nil || len(w.app.bindings) == 0 {
@@ -436,7 +523,7 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 		if r.dispatchRevoked() {
 			return false
 		}
-		fromID := w.keyActionOriginID()
+		fromID := w.focusedKeyOriginID()
 		handled, err := w.dispatchIndirectInScope(fromID, call, activeModalNode(w.input.tree()))
 		if handled && err != nil {
 			w.reportActionError(err)
@@ -451,12 +538,9 @@ func (w *Window) dispatchKeyL4Bindings(ev KeyEvent) bool {
 	return false
 }
 
-func (w *Window) keyActionOriginID() NodeID {
+func (w *Window) focusedKeyOriginID() NodeID {
 	if fn := w.input.resolveLiveKeyTarget(w.focus.nodeID); fn != nil {
 		return fn.id
-	}
-	if origin := unfocusedRootOrigin(w.input.tree()); origin != nil {
-		return origin.id
 	}
 	return 0
 }
@@ -653,7 +737,7 @@ func modalScopeHasActionBindingMode(t *treeStore, modal *RenderNode, meta *actio
 		if !isOverlayInteractive(t, ovNode) {
 			continue
 		}
-		if isAttachedToModal(ovNode.overlayCold(), modal.id) && overlaySubtreeHasActionBindingMode(ovNode, meta, true, skipSemDisabled) {
+		if overlayInModalInteractionScope(ovNode.overlayCold(), modal.id) && overlaySubtreeHasActionBindingMode(ovNode, meta, true, skipSemDisabled) {
 			return true
 		}
 	}
@@ -680,13 +764,48 @@ func (w *Window) dispatchModalOverlayScope(t *treeStore, from *RenderNode, call 
 	return handled, err
 }
 
+func (w *Window) dispatchUnfocusedTopOverlaysMode(t *treeStore, call ActionCall, skipSemDisabled bool) (handled, blockedBySemDisabled bool, err error) {
+	var topBuf [maxActiveOverlays]NodeID
+	for _, ovID := range collectInteractiveTopOverlaysLIFO(t, &topBuf) {
+		if w.input.inActiveDispatchRevoked() {
+			return false, blockedBySemDisabled, nil
+		}
+		ovNode := t.arena.resolve(ovID)
+		if !isOverlayInteractive(t, ovNode) {
+			continue
+		}
+		origin := unfocusedOverlayOrigin(t, ovNode)
+		handled, blocked, err := w.dispatchNodeChainOnlyMode(origin, call, ovNode, skipSemDisabled)
+		blockedBySemDisabled = blockedBySemDisabled || blocked
+		if handled || w.input.inActiveDispatchRevoked() {
+			return handled, blockedBySemDisabled, err
+		}
+	}
+	return false, blockedBySemDisabled, nil
+}
+
 func (w *Window) dispatchModalOverlayScopeMode(t *treeStore, from *RenderNode, call ActionCall, modal *RenderNode, skipSemDisabled bool) (handled, blockedBySemDisabled bool, err error) {
 	enc := enclosingOverlay(from)
 	if enc == modal {
 		return w.dispatchNodeChainOnlyMode(from, call, modal, skipSemDisabled)
 	}
+	if top := enclosingActiveTopOverlay(from); top != nil && isOverlayInteractive(t, top) {
+		return w.dispatchNodeChainOnlyMode(from, call, top, skipSemDisabled)
+	}
 	if enc != nil && isOverlayInteractive(t, enc) && isAttachedToModal(enc.overlayCold(), modal.id) {
 		return w.dispatchAttachedOverlayChainMode(t, from, enc, call, modal, skipSemDisabled)
+	}
+	if from == nil {
+		topHandled, topBlocked, err := w.dispatchUnfocusedTopOverlaysMode(t, call, skipSemDisabled)
+		if topHandled || w.input.inActiveDispatchRevoked() {
+			return topHandled, topBlocked, err
+		}
+		modalOrigin := unfocusedOverlayOrigin(t, modal)
+		if modalOrigin == nil {
+			return false, topBlocked, nil
+		}
+		modalHandled, modalBlocked, err := w.dispatchNodeChainOnlyMode(modalOrigin, call, modal, skipSemDisabled)
+		return modalHandled, topBlocked || modalBlocked, err
 	}
 	origin := unfocusedOverlayOrigin(t, modal)
 	if origin == nil {
@@ -823,6 +942,34 @@ func (w *Window) dispatchDirect(fromID NodeID, call ActionCall) error {
 	return ErrNoHandler{Action: meta.name}
 }
 
+func (w *Window) dispatchDirectUnfocused(call ActionCall) error {
+	meta, ok := validActionCallMeta(call)
+	if !ok {
+		return errInvalidActionCall
+	}
+	if !w.actionDispatchReady() {
+		return ErrNoHandler{Action: meta.name}
+	}
+	t := w.pipeline.tree
+	handled, _, err := w.dispatchUnfocusedTopOverlaysMode(t, call, false)
+	if handled {
+		return err
+	}
+	if w.input.inActiveDispatchRevoked() {
+		return context.Canceled
+	}
+	if handled, err := w.dispatchNodeChainOnly(unfocusedBaseOrigin(t), call, nil); handled {
+		return err
+	}
+	if w.input.inActiveDispatchRevoked() {
+		return context.Canceled
+	}
+	if handled, err := w.dispatchAppActionHandler(call); handled {
+		return err
+	}
+	return ErrNoHandler{Action: meta.name}
+}
+
 func (w *Window) dispatchIndirectInScope(fromID NodeID, call ActionCall, modal *RenderNode) (bool, error) {
 	return w.dispatchIndirectInScopeMode(fromID, call, modal, false)
 }
@@ -838,7 +985,20 @@ func (w *Window) dispatchIndirectInScopeMode(fromID NodeID, call ActionCall, mod
 	t := w.pipeline.tree
 	from := t.arena.resolve(fromID)
 	if modal == nil {
+		var blockedBySemDisabled bool
+		if from == nil {
+			handled, blocked, err := w.dispatchUnfocusedTopOverlaysMode(t, call, skipSemDisabled)
+			if handled {
+				return true, err
+			}
+			blockedBySemDisabled = blocked
+			if w.input.inActiveDispatchRevoked() {
+				return false, nil
+			}
+			from = unfocusedDocRootOrigin(t)
+		}
 		handled, blocked, err := w.dispatchNodeChainOnlyMode(from, call, nil, skipSemDisabled)
+		blockedBySemDisabled = blockedBySemDisabled || blocked
 		if handled {
 			return true, err
 		}
@@ -848,7 +1008,7 @@ func (w *Window) dispatchIndirectInScopeMode(fromID NodeID, call ActionCall, mod
 		if handled, err := w.dispatchAppActionHandler(call); handled {
 			return true, err
 		}
-		if blocked {
+		if blockedBySemDisabled {
 			return false, errSemDisabledAction
 		}
 		return false, ErrNoHandler{Action: meta.name}
@@ -920,10 +1080,10 @@ func (w *Window) reportActionError(err error) {
 }
 
 // Dispatch invokes call directly starting from cx's live bound node (falling
-// back to the window's active key-action origin when cx has no live eligible
-// node) up through ancestors and then the App handler, without modal truncation
-// (D033). Dispatch returns any error synchronously to the caller and does not
-// report it to App.OnError or Headless.Errors() (D4666).
+// back to the focused key origin or unfocused overlay/document scopes when cx
+// has no live eligible node) up through ancestors and then the App handler,
+// without modal truncation (D033). Dispatch returns any error synchronously to
+// the caller and does not report it to App.OnError or Headless.Errors() (D4666).
 func (cx *Cx) Dispatch(call ActionCall) error {
 	if cx == nil {
 		return errInvalidActionCall
@@ -946,7 +1106,10 @@ func (cx *Cx) Dispatch(call ActionCall) error {
 	}
 	originID := cx.nodeID
 	if !originID.Valid() || !nodeEligibleForActionHandler(w.pipeline.tree.arena.resolve(originID)) {
-		originID = w.keyActionOriginID()
+		originID = w.focusedKeyOriginID()
+		if originID == 0 {
+			return w.dispatchDirectUnfocused(call)
+		}
 	}
 	return w.dispatchDirect(originID, call)
 }
@@ -955,8 +1118,9 @@ func (cx *Cx) Dispatch(call ActionCall) error {
 // (aligned with (*Ref).Focus and D4475 #2). It enforces UI-thread and writable
 // lifecycle phase guards via checkWindowStateWriteAllowed and is a safe no-op
 // when r or cx is nil, the window is nil/closed/hidden/inactive/dead/revoked,
-// r is unbound or bound only to another window, or the resolved node is dead,
-// focus-excluded, or activation-blocked.
+// r is unbound or bound only to another window, or the resolved node is dead
+// or activation-blocked. A node excluded by an explicit ExcludeFocus is a
+// no-op; exclusion caused only by an outer overlay's PreserveFocus is allowed.
 func (r *Ref) Activate(cx *Cx) {
 	if r == nil || cx == nil {
 		return
@@ -979,5 +1143,5 @@ func (r *Ref) Activate(cx *Cx) {
 	if !targetID.Valid() {
 		return
 	}
-	w.input.activateNodeCore(t, t.arena.resolve(targetID), true)
+	w.input.activateNodeCore(t, t.arena.resolve(targetID), activationFocusRef)
 }

@@ -3,8 +3,11 @@
 package d3d11native
 
 import (
+	"encoding/binary"
 	"fmt"
+	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -354,6 +357,171 @@ func clearAndPresentFrame(t *testing.T, dev *Device, surf webgpu.Surface, r, g, 
 	pst := dev.Present(surf)
 	dev.ReleaseTextureView(view)
 	return pst
+}
+
+func float16ToFloat32(bits uint16) float32 {
+	sign := 1.0
+	if bits&0x8000 != 0 {
+		sign = -1
+	}
+	exponent := (bits >> 10) & 0x1f
+	fraction := bits & 0x03ff
+	switch exponent {
+	case 0:
+		return float32(sign * math.Ldexp(float64(fraction), -24))
+	case 0x1f:
+		if fraction != 0 {
+			return float32(math.NaN())
+		}
+		return float32(sign * math.Inf(1))
+	default:
+		return float32(sign * math.Ldexp(float64(0x0400|fraction), int(exponent)-25))
+	}
+}
+
+func TestD3D11RealWindowScRGBRoundTripReadbackAndHandleLeak(t *testing.T) {
+	win, target := newRealTestWindow(t, 64, 64, false)
+	dev, report, err := OpenWithOptions(OpenOptions{
+		MaxInFlight: 2, ForceSoftware: true, SuppressDiagnosticPrint: true,
+	})
+	if err != nil {
+		t.Fatalf("OpenWithOptions(WARP): %v", err)
+	}
+	t.Cleanup(dev.Close)
+	if !report.UsedWARP {
+		t.Fatal("scRGB real-window test requires the WARP device")
+	}
+	surf, err := dev.CreateSurface(target)
+	if err != nil {
+		t.Fatalf("CreateSurface: %v", err)
+	}
+	t.Cleanup(func() { dev.ReleaseSurface(surf) })
+	caps := dev.SurfaceCapabilities(surf)
+	if !slices.Contains(caps.Formats, webgpu.TextureFormatRGBA16Float) ||
+		!slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+		t.Fatalf("real WARP surface lacks scRGB capabilities: %+v", caps)
+	}
+
+	cw, ch := win.clientSize()
+	hdr := defaultSurfaceCfg(cw, ch)
+	hdr.Format = webgpu.TextureFormatRGBA16Float
+	hdr.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	hdr.Usage = webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource
+	sdr := hdr
+	sdr.Format = webgpu.TextureFormatBGRA8Unorm
+	sdr.ColorSpace = webgpu.SurfaceColorSpaceSRGB
+	swapchainEverCreated.Store(true)
+	if err := dev.ConfigureSurfaceColor(surf, hdr); err != nil {
+		t.Fatalf("ConfigureSurfaceColor(scRGB): %v", err)
+	}
+
+	const bytesPerRow = 256
+	readback := dev.CreateBuffer(webgpu.BufferDescriptor{
+		Usage: webgpu.BufferUsageMapRead | webgpu.BufferUsageCopyDestination,
+		Size:  bytesPerRow,
+	})
+	if readback == 0 {
+		t.Fatalf("CreateBuffer(readback): %v", dev.Fault())
+	}
+	tex, status := dev.CurrentTexture(surf)
+	if status != webgpu.SurfaceStatusOptimal || tex == 0 {
+		t.Fatalf("CurrentTexture(scRGB) = (%d, %v)", tex, status)
+	}
+	view := dev.CreateTextureView(tex)
+	if view == 0 {
+		t.Fatalf("CreateTextureView(scRGB): %v", dev.Fault())
+	}
+	enc := dev.CreateCommandEncoder()
+	pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+		ColorAttachment: webgpu.RenderPassColorAttachment{
+			View:           view,
+			LoadOperation:  webgpu.LoadOperationClear,
+			StoreOperation: webgpu.StoreOperationStore,
+			ClearValue:     webgpu.Color{Red: 1.5, Green: 0.5, Blue: 0.25, Alpha: 1},
+		},
+	})
+	dev.EndRenderPass(pass)
+	dev.CopyTextureToBuffer(enc,
+		webgpu.TextureCopy{Texture: tex},
+		webgpu.BufferCopy{Buffer: readback, Layout: webgpu.TextureDataLayout{BytesPerRow: bytesPerRow, RowsPerImage: 1}},
+		webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1})
+	cmd := dev.Finish(enc)
+	if cmd == 0 {
+		t.Fatalf("Finish(scRGB clear+copy): %v", dev.Fault())
+	}
+	dev.Submit(cmd)
+	dev.ReleaseCommandBuffer(cmd)
+	var pixel []byte
+	dev.MapRead(readback, 0, 8, func(data []byte, err error) {
+		if err != nil {
+			t.Fatalf("MapRead(scRGB): %v", err)
+		}
+		pixel = append([]byte(nil), data...)
+	})
+	if len(pixel) != 8 {
+		t.Fatalf("scRGB readback length = %d, want 8", len(pixel))
+	}
+	want := [4]float64{1.5, 0.5, 0.25, 1}
+	for channel, expected := range want {
+		bits := binary.LittleEndian.Uint16(pixel[channel*2:])
+		got := float64(float16ToFloat32(bits))
+		if math.Abs(got-expected) > 0.001 {
+			t.Fatalf("pixel(0,0) channel %d = %g (FP16 %#04x), want %g", channel, got, bits, expected)
+		}
+	}
+	if status := dev.Present(surf); status != webgpu.SurfaceStatusOptimal {
+		t.Fatalf("Present(scRGB) = %v", status)
+	}
+	dev.ReleaseTextureView(view)
+	dev.ReleaseBuffer(readback)
+
+	configs := [2]webgpu.SurfaceConfiguration{sdr, hdr}
+	for range 2 {
+		for _, cfg := range configs {
+			if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+				t.Fatalf("warmup ConfigureSurfaceColor(%v): %v", cfg.Format, err)
+			}
+			if status := clearAndPresentFrame(t, dev, surf, 0.5, 0.25, 1.5); status != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("warmup Present(%v) = %v", cfg.Format, status)
+			}
+		}
+	}
+	dev.WaitIdle()
+	win.pump()
+	before := getProcessHandleCount(t)
+	var handlesAt10 uint32
+	const rounds = 40
+	for round := range rounds {
+		for _, cfg := range configs {
+			if err := dev.ConfigureSurfaceColor(surf, cfg); err != nil {
+				t.Fatalf("round %d ConfigureSurfaceColor(%v): %v", round, cfg.Format, err)
+			}
+			if status := clearAndPresentFrame(t, dev, surf, 0.5, 0.25, 1.5); status != webgpu.SurfaceStatusOptimal {
+				t.Fatalf("round %d Present(%v) = %v", round, cfg.Format, status)
+			}
+			if fault := dev.Fault(); fault != nil {
+				t.Fatalf("round %d device fault: %v", round, fault)
+			}
+		}
+		win.pump()
+		if (round+1)%10 == 0 {
+			dev.WaitIdle()
+			win.pump()
+			count := getProcessHandleCount(t)
+			if round+1 == 10 {
+				handlesAt10 = count
+			}
+			t.Logf("scRGB round %d/%d: osHandles=%d", round+1, rounds, count)
+		}
+	}
+	dev.WaitIdle()
+	win.pump()
+	after := getProcessHandleCount(t)
+	slopeDelta := int64(after) - int64(handlesAt10)
+	t.Logf("scRGB handle count: before=%d at10=%d after=%d slope(10->40)=%d", before, handlesAt10, after, slopeDelta)
+	if slopeDelta > 4 {
+		t.Fatalf("possible scRGB swapchain handle leak: at10=%d after=%d slope=%d", handlesAt10, after, slopeDelta)
+	}
 }
 
 func TestD3D11SurfaceRealWindowFullMatrix(t *testing.T) {

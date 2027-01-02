@@ -63,16 +63,20 @@ type overlayCold struct {
 
 // overlayPriorityKey snapshots the single strict weak ordering shared across
 // LIFO dismiss dispatch, Escape target selection, overlay focus stack order,
-// and DismissOnHidden draining: modalRank desc, attachedChild first, openSeq
-// desc, then declaration index desc.
+// and DismissOnHidden draining: layer desc, modalRank desc, attachedChild
+// first, openSeq desc, then declaration index desc.
 type overlayPriorityKey struct {
 	modalRank uint8
 	attached  bool
+	layer     OverlayLayer
 	openSeq   uint64
 	declIdx   int
 }
 
 func overlayPriorityKeyHigher(a, b overlayPriorityKey) bool {
+	if a.layer != b.layer {
+		return a.layer > b.layer
+	}
 	if a.modalRank != b.modalRank {
 		return a.modalRank > b.modalRank
 	}
@@ -83,6 +87,20 @@ func overlayPriorityKeyHigher(a, b overlayPriorityKey) bool {
 		return a.openSeq > b.openSeq
 	}
 	return a.declIdx > b.declIdx
+}
+
+func makeOverlayPriorityKey(ov *overlayCold, declIdx int) overlayPriorityKey {
+	if ov == nil {
+		return overlayPriorityKey{}
+	}
+	key := overlayPriorityKey{declIdx: declIdx}
+	key.layer = ov.spec.layer
+	key.openSeq = ov.openSeq
+	if key.layer != OverlayLayerTop {
+		key.modalRank = ov.modalRank
+		key.attached = ov.isAttachedChild()
+	}
+	return key
 }
 
 func snapshotOverlayPriorityKey(tx *presentRestartState, t *treeStore, ovNode *RenderNode, ov *overlayCold) overlayPriorityKey {
@@ -99,12 +117,7 @@ func snapshotOverlayPriorityKey(tx *presentRestartState, t *treeStore, ovNode *R
 	if ovNode != nil {
 		declIdx = slices.Index(order, ovNode.id)
 	}
-	return overlayPriorityKey{
-		modalRank: ov.modalRank,
-		attached:  ov.isAttachedChild(),
-		openSeq:   ov.openSeq,
-		declIdx:   declIdx,
-	}
+	return makeOverlayPriorityKey(ov, declIdx)
 }
 
 type hiddenDismissPhase uint8
@@ -859,7 +872,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 	if root == nil {
 		return true
 	}
-	if p.handleIndex.open && len(p.tree.overlays) > 0 {
+	if p.handleIndex.open && len(p.tree.overlayPlacedOrder) > 0 {
 		return false
 	}
 	hasVirtual := p.tree.virtualScrollCount > 0
@@ -869,13 +882,13 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 	if p.tree.overlayHostCount != len(p.tree.overlays) {
 		return false
 	}
-	multiOverlay := len(p.tree.overlays) > 1
+	multiOverlay := len(p.tree.overlayPlacedOrder) > 1
 	if multiOverlay && (ctx.mainLayoutsRan || ctx.vpChanged) {
 		return false
 	}
 	dirtyStyleCount := 0
 	hasCrossLayerDep := false
-	for i, id := range p.tree.overlays {
+	for i, id := range p.tree.overlayPlacedOrder {
 		ovNode := p.tree.arena.resolve(id)
 		if ovNode == nil || ovNode.flags&flagHidden != 0 {
 			return false
@@ -902,7 +915,7 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 		}
 		// Allow forward-ordered multi-overlay pure scrolling on the fast path;
 		// fall back to slow path when an overlay depends on a later sibling.
-		if anchor.hostOverlay != 0 && indexOfNodeID(p.tree.overlays[:i], anchor.hostOverlay) < 0 {
+		if anchor.hostOverlay != 0 && indexOfNodeID(p.tree.overlayPlacedOrder[:i], anchor.hostOverlay) < 0 {
 			return false
 		}
 		if ov.ovDirty&ovDirtyStyle != 0 || ov.pendingInhMask != 0 {
@@ -920,12 +933,12 @@ func (p *framePipeline) canRunOverlayFastPath(root *RenderNode, ctx *overlayRunC
 
 func (p *framePipeline) runOverlayFastPath(root *RenderNode, ctx *overlayRunCtx, st *presentRestartState) (bool, overlayPhaseResult, *fastPathPanic) {
 	p.ovScratch.resetFast()
-	if len(p.tree.overlays) == 0 {
+	if len(p.tree.overlayPlacedOrder) == 0 {
 		clearOverlaySubDirty(root)
 		return true, ctx.res, nil
 	}
-	multiOverlay := len(p.tree.overlays) > 1
-	for _, id := range p.tree.overlays {
+	multiOverlay := len(p.tree.overlayPlacedOrder) > 1
+	for _, id := range p.tree.overlayPlacedOrder {
 		ovNode := p.tree.arena.resolve(id)
 		ov := ovNode.overlayCold()
 		if ovNode == nil || ov == nil || ov.state != overlayActive || ovNode.flags&flagHidden != 0 {
@@ -1056,7 +1069,7 @@ func (p *framePipeline) runOverlaySlowPath(root *RenderNode, ctx *overlayRunCtx,
 			p.classifyRemainingOverlays(s, tx)
 		}
 
-		// Single atomic publication of tree.overlays in unified six-order.
+		// Single atomic publication of visual and placement overlay orders.
 		p.publishOverlayOrder(root, s, tx, ctx)
 		clearOverlaySubDirty(root)
 		p.restorePendingOverlayPostLayoutSubDirty()
@@ -2184,17 +2197,6 @@ func overlayLessByOpenSeqDecl(a, b *overlayCold, declA, declB int) bool {
 	return declA < declB
 }
 
-func overlayLessByUnifiedOrder(a, b *overlayCold, declA, declB int) bool {
-	if a.modalRank != b.modalRank {
-		return a.modalRank < b.modalRank
-	}
-	attA, attB := a.isAttachedChild(), b.isAttachedChild()
-	if attA != attB {
-		return !attA
-	}
-	return overlayLessByOpenSeqDecl(a, b, declA, declB)
-}
-
 func (p *framePipeline) computeOverlayModalHierarchy(s *overlayScratch, tx *presentRestartState) (count int, nodes [maxActiveOverlays]*RenderNode) {
 	count = min(len(s.dfs), maxActiveOverlays)
 	var prevOwner [maxActiveOverlays]NodeID
@@ -2286,7 +2288,7 @@ func (p *framePipeline) computeOverlayModalHierarchy(s *overlayScratch, tx *pres
 	// Step C.4: attach remaining overlays (suppressed modals & non-modals) to highest-rank reachable modal.
 	for i := range count {
 		ov := nodes[i].overlayCold()
-		if ov.isIndependentModal() {
+		if ov.isIndependentModal() || ov.spec.layer == OverlayLayerTop {
 			continue
 		}
 		var bestOwner NodeID
@@ -2367,20 +2369,29 @@ func (p *framePipeline) publishOverlayOrder(root *RenderNode, s *overlayScratch,
 		}
 		return
 	}
+	placed := p.tree.overlayPlacedOrder[:0]
+	for _, id := range s.placedOrder {
+		if slices.Contains(s.dfs, id) && !slices.Contains(placed, id) {
+			placed = append(placed, id)
+		}
+	}
+	p.tree.overlayPlacedOrder = placed
 	// Step B: assign monotonic openSeq to newly active overlays.
 	p.assignOverlayOpenSeqs(s)
 
 	// Step C: derive faultActive, modalRank, ownerModalID, and activeModalID.
 	count, nodes := p.computeOverlayModalHierarchy(s, tx)
 
-	// Step D: publish tree.overlays in unified six-order (modalRank, isAttachedChild, openSeq, declIdx).
+	// Step D: publish tree.overlays in the single priority-key order.
 	var sortedIdx [maxActiveOverlays]int
 	for i := range count {
 		ov := nodes[i].overlayCold()
+		key := makeOverlayPriorityKey(ov, i)
 		pos := i
 		for pos > 0 {
 			prev := sortedIdx[pos-1]
-			if !overlayLessByUnifiedOrder(ov, nodes[prev].overlayCold(), i, prev) {
+			prevKey := makeOverlayPriorityKey(nodes[prev].overlayCold(), prev)
+			if !overlayPriorityKeyHigher(prevKey, key) {
 				break
 			}
 			sortedIdx[pos] = prev
@@ -2457,7 +2468,9 @@ func (p *framePipeline) resolveOverlayHostStyle(n *RenderNode, parentCtx inherit
 	effDisabled := n.flags&flagOwnDisabled != 0 || (!ov.spec.modal && childCtx.disabled)
 	effStyleHidden := n.flags&flagOwnHidden != 0 || childCtx.hidden
 	effHidden := effStyleHidden || n.flags&flagCollapsed != 0
-	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 || (!ov.spec.modal && childCtx.focusExcluded)
+	effFocusExcluded := n.flags&flagOwnFocusExcluded != 0 ||
+		ov.spec.preserveFocus ||
+		(!ov.spec.modal && childCtx.focusExcluded)
 	updateFlag(&n.flags, flagPrivate, effPrivate)
 	updateFlag(&n.flags, flagDisabled, effDisabled)
 	updateFlag(&n.flags, flagStyleHidden, effStyleHidden)

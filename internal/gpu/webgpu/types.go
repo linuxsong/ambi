@@ -96,6 +96,19 @@ const (
 	SurfaceColorSpaceExtendedLinearSRGB
 )
 
+// IsValidSurfaceColorPair reports whether the format can encode the requested
+// surface color space. Backends may support a subset of these pairs.
+func IsValidSurfaceColorPair(format TextureFormat, cs SurfaceColorSpace) bool {
+	switch format {
+	case TextureFormatBGRA8Unorm, TextureFormatRGBA8Unorm:
+		return cs == SurfaceColorSpaceSRGB || cs == SurfaceColorSpaceDisplayP3
+	case TextureFormatRGBA16Float:
+		return cs == SurfaceColorSpaceExtendedLinearSRGB
+	default:
+		return false
+	}
+}
+
 // String returns the canonical lowercase surface color space name.
 func (c SurfaceColorSpace) String() string {
 	switch c {

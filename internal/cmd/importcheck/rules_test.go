@@ -1320,11 +1320,19 @@ func TestRulesMatrixTable(t *testing.T) {
 			},
 		},
 		{
+			name: "browser_js_allows_imagepolicy",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: gpuPkg + "/browser",
+				Imports:    []string{modPrefix + "/internal/imagepolicy"},
+			},
+		},
+		{
 			name:     "browser_rejects_gpu_root",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{gpuPkg}},
 			wantFail: true,
-			wantSub:  "browser backend uses stdlib, webgpu, platform and browser packages only",
+			wantSub:  "browser backend uses stdlib, webgpu, platform, imagepolicy and browser packages only",
 		},
 		{
 			name:     "browser_non_js_rejects_syscall_js_import",
@@ -1349,6 +1357,18 @@ func TestRulesMatrixTable(t *testing.T) {
 			},
 		},
 		{
+			name: "web_image_smoke_allows_imagepolicy_without_syscall_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/web-image-smoke",
+				Imports: []string{
+					"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser",
+					modPrefix + "/internal/platform", modPrefix + "/internal/scene",
+					modPrefix + "/internal/swrender", modPrefix + "/internal/imagepolicy",
+				},
+			},
+		},
+		{
 			name:     "web_gpu_smoke_rejects_syscall_js_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{"syscall/js"}},
@@ -1363,6 +1383,27 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
 		},
 		{
+			name:     "web_gpu_smoke_rejects_imagepolicy_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_image_smoke_rejects_syscall_js_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web-image-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_image_smoke_rejects_sha256_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Imports: []string{modPrefix + "/internal/sha256"}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256",
+		},
+		{
 			name:     "web_gpu_smoke_rejects_syscall_js_test_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", TestImports: []string{"syscall/js"}},
@@ -1374,14 +1415,14 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke may import gpu/browser",
 		},
 		{
 			name:     "non_allowlisted_rejects_browser_test_import",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/gpu", TestImports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke tests may import gpu/browser",
 		},
 		{
 			name:     "non_browser_rejects_syscall_js_on_js",
@@ -2068,6 +2109,20 @@ func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 			name:     "js_web_gpu_smoke_rejects_fips140",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Deps: []string{"crypto/internal/fips140/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_image_smoke_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_image_smoke_rejects_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Deps: []string{"crypto/internal/fips140/sha256"}},
 			wantFail: true,
 			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
 		},

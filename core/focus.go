@@ -389,7 +389,7 @@ func buildOverlayTabPlan(t *treeStore, plan *overlayTabPlan, modalFilter *Render
 		}
 		if modalFilter != nil {
 			ov := ovNode.overlayCold()
-			if ov == nil || !ov.isAttachedChild() || ov.ownerModalID != modalFilter.id {
+			if !overlayInModalInteractionScope(ov, modalFilter.id) {
 				continue
 			}
 		}
@@ -1382,11 +1382,24 @@ func enterNewOverlaysOnCommitPlan(
 	if newCount == 0 {
 		return stack, curFocus, curVisible
 	}
-	topID := stack[len(stack)-1].overlayID
-	if programmaticHandled || indexOfNodeID(newIDs[:newCount], topID) < 0 {
+	candidate := NodeID(0)
+	for _, entry := range slices.Backward(stack) {
+		node := tree.arena.resolve(entry.overlayID)
+		ov := node.overlayCold()
+		if ov == nil {
+			continue
+		}
+		isNew := indexOfNodeID(newIDs[:newCount], entry.overlayID) >= 0
+		if ov.spec.layer == OverlayLayerTop && (!isNew || !ov.spec.focusOnOpen) {
+			continue
+		}
+		candidate = entry.overlayID
+		break
+	}
+	if programmaticHandled || candidate == 0 || indexOfNodeID(newIDs[:newCount], candidate) < 0 {
 		return stack, curFocus, curVisible
 	}
-	topNode := tree.arena.resolve(topID)
+	topNode := tree.arena.resolve(candidate)
 	if !isOverlayFocusInteractive(tree, topNode) || !topNode.overlayCold().spec.focusOnOpen {
 		return stack, curFocus, curVisible
 	}

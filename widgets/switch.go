@@ -236,6 +236,12 @@ func (e *SwitchElement) Element() core.Element {
 		hasLabel:  e.hasLabel,
 	}
 	el := core.Func(func(cx *core.Cx) core.Element {
+		// Work on a per-build copy: the effective state derived from the Field
+		// environment must never leak into the frozen props captured by closures.
+		p := p
+		fc := ReadFieldContext(cx)
+		p.readOnly = fieldReadOnly(cx, p.readOnly)
+		p.invalid = p.invalid || fc.Invalid
 		m := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
 		cursor := core.CursorPointer
@@ -285,6 +291,7 @@ func (e *SwitchElement) Element() core.Element {
 		} else if p.text != "" {
 			sem.Label(p.text)
 		}
+		fc.ApplyTo(sem, p.hasLabel || p.text != "")
 		return core.WithSemantics(sem.Build(), d)
 	})
 	return applyShellIdentity(el, p.common.ident)

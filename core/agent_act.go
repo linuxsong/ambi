@@ -717,7 +717,7 @@ func (w *Window) invokeForAgent(req corebridge.AgentInvokeRequest) corebridge.Ag
 	w.withAgentDispatchScope(func(uint64) {
 		fromID := explicitFromID
 		if !fromID.Valid() {
-			fromID = w.keyActionOriginID()
+			fromID = w.focusedKeyOriginID()
 		}
 		handled, dispatchErr = w.dispatchIndirectInScopeMode(fromID, call, activeModalNode(w.input.tree()), true)
 	})

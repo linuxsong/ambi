@@ -61,6 +61,7 @@
     "IDCompositionDevice.CreateVisual": 7,
     "IDCompositionTarget.SetRoot": 3,
     "IDCompositionVisual.SetContent": 15,
+    "IDXGIAdapter1.EnumOutputs": 7,
     "IDXGIAdapter1.GetDesc1": 10,
     "IDXGIDevice.GetAdapter": 7,
     "IDXGIFactory.MakeWindowAssociation": 8,
@@ -70,6 +71,7 @@
     "IDXGIFactory4.EnumWarpAdapter": 27,
     "IDXGIFactory6.EnumAdapterByGpuPreference": 29,
     "IDXGIObject.GetParent": 6,
+    "IDXGIOutput6.GetDesc1": 27,
     "IDXGISwapChain.GetBuffer": 9,
     "IDXGISwapChain.GetFrameStatistics": 16,
     "IDXGISwapChain.GetLastPresentCount": 17,
@@ -77,6 +79,8 @@
     "IDXGISwapChain1.Present1": 22,
     "IDXGISwapChain2.GetFrameLatencyWaitableObject": 33,
     "IDXGISwapChain2.SetMaximumFrameLatency": 31,
+    "IDXGISwapChain3.CheckColorSpaceSupport": 37,
+    "IDXGISwapChain3.SetColorSpace1": 38,
     "IUnknown.QueryInterface": 0,
     "IUnknown.Release": 2
   },
@@ -277,6 +281,21 @@
         "Width": 8
       }
     },
+    "DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2": {
+      "size": 36,
+      "offsets": {
+        "activeColorMode": 32,
+        "bitsPerColorChannel": 28,
+        "colorEncoding": 24,
+        "value": 20
+      }
+    },
+    "DISPLAYCONFIG_SDR_WHITE_LEVEL": {
+      "size": 24,
+      "offsets": {
+        "SDRWhiteLevel": 20
+      }
+    },
     "DXGI_ADAPTER_DESC1": {
       "size": 312,
       "offsets": {
@@ -300,6 +319,17 @@
         "SyncGPUTime": 24,
         "SyncQPCTime": 16,
         "SyncRefreshCount": 8
+      }
+    },
+    "DXGI_OUTPUT_DESC1": {
+      "size": 152,
+      "offsets": {
+        "BitsPerColor": 96,
+        "ColorSpace": 100,
+        "MaxFullFrameLuminance": 144,
+        "MaxLuminance": 140,
+        "MinLuminance": 136,
+        "Monitor": 88
       }
     },
     "DXGI_PRESENT_PARAMETERS": {
@@ -355,23 +385,37 @@
     "IDCompositionVisual": "4d93059d-097b-4651-9a60-f0f25116e2f3",
     "IDXGIAdapter1": "29038f61-3839-4626-91fd-086879011a05",
     "IDXGIDevice": "54ec77fa-1377-44e6-8c32-88fd5f44c84c",
+    "IDXGIFactory1": "770aae78-f26f-4dba-a829-253c83d1b387",
     "IDXGIFactory2": "50c83a1c-e072-4c48-87b0-3630fa36a6d0",
     "IDXGIFactory4": "1bc6ea02-ef36-464f-bf0c-21ca39e5168a",
     "IDXGIFactory6": "c1b6694f-ff09-44a9-b03c-77900a0a1d17",
+    "IDXGIOutput": "ae02eedb-c735-4690-8d52-5a8dc20213aa",
+    "IDXGIOutput6": "068346e8-aaec-4b84-add7-137f513f77a1",
     "IDXGISwapChain1": "790a45f7-0d42-4876-983a-0a55cfe6f4aa",
     "IDXGISwapChain2": "a8be2ac4-199f-4946-b331-79599fb98de7",
+    "IDXGISwapChain3": "94d99bdb-f1f8-4ab0-b236-7da0170edab1",
     "IUnknown": "00000000-0000-0000-c000-000000000046"
   },
   "constants": {
     "D3D11_CREATE_DEVICE_BGRA_SUPPORT": 32,
     "D3D11_FEATURE_D3D11_OPTIONS": 5,
+    "D3D11_FORMAT_SUPPORT_DISPLAY": 524288,
     "D3D11_SDK_VERSION": 7,
     "D3DCOMPILE_OPTIMIZATION_LEVEL3": 32768,
     "D3DCOMPILER_STRIP_FLAGS_MASK": 11,
+    "DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR": 2,
+    "DISPLAYCONFIG_ADVANCED_COLOR_MODE_SDR": 0,
+    "DISPLAYCONFIG_ADVANCED_COLOR_MODE_WCG": 1,
+    "DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2": 15,
+    "DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL": 11,
+    "DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709": 1,
+    "DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020": 12,
+    "DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709": 0,
     "DXGI_ERROR_FRAME_STATISTICS_DISJOINT": 2289696779,
     "DXGI_MWA_NO_ALT_ENTER": 2,
     "DXGI_PRESENT_TEST": 1,
     "DXGI_STATUS_OCCLUDED": 142213121,
+    "DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT": 1,
     "DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT": 64
   }
 }

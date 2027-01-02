@@ -677,7 +677,9 @@ func (c *ruleChecker) checkGPURules(p *pkgInfo) {
 func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	ip := p.ImportPath
 	inBrowser := matchesTree(ip, gpuPkg+"/browser")
-	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isLegacySmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isImageSmoke := ip == modPrefix+"/internal/cmd/web-image-smoke"
+	isSmoke := isLegacySmoke || isImageSmoke
 	inWebPlat := matchesTree(ip, modPrefix+"/internal/platform/web")
 	isAmbiWeb := ip == modPrefix+"/internal/cmd/ambi-web"
 	isWebPlatSmoke := ip == modPrefix+"/internal/cmd/web-platform-smoke"
@@ -688,20 +690,26 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 			return isStdlib(imp) ||
 				imp == gpuPkg+"/webgpu" ||
 				imp == modPrefix+"/internal/platform" ||
+				imp == modPrefix+"/internal/imagepolicy" ||
 				matchesTree(imp, gpuPkg+"/browser")
-		}, "browser backend uses stdlib, webgpu, platform and browser packages only")
+		}, "browser backend uses stdlib, webgpu, platform, imagepolicy and browser packages only")
 	}
 	if isSmoke {
+		rule := "web-image-smoke uses stdlib (without syscall/js), gpu, webgpu, gpu/browser, platform, scene, swrender and imagepolicy only"
+		if isLegacySmoke {
+			rule = "web-gpu-smoke uses stdlib (without syscall/js), internal/sha256, gpu, webgpu, gpu/browser, platform, scene and swrender only"
+		}
 		c.onlyAllowed(p, func(imp string) bool {
 			return (isStdlib(imp) && imp != "syscall/js") ||
-				imp == modPrefix+"/internal/sha256" ||
+				(isLegacySmoke && imp == modPrefix+"/internal/sha256") ||
 				imp == gpuPkg ||
 				imp == gpuPkg+"/webgpu" ||
 				imp == gpuPkg+"/browser" ||
 				imp == modPrefix+"/internal/platform" ||
 				imp == modPrefix+"/internal/scene" ||
-				imp == modPrefix+"/internal/swrender"
-		}, "web-gpu-smoke uses stdlib (without syscall/js), internal/sha256, gpu, webgpu, gpu/browser, platform, scene and swrender only")
+				imp == modPrefix+"/internal/swrender" ||
+				(isImageSmoke && imp == modPrefix+"/internal/imagepolicy")
+		}, rule)
 	}
 	if inWebPlat {
 		c.onlyAllowedAll(p, func(imp string) bool {
@@ -740,10 +748,10 @@ func (c *ruleChecker) checkBrowserRules(p *pkgInfo) {
 	if !inBrowser && !isSmoke && !isAmbiWeb && !isWebPlatSmoke {
 		c.forbidImports(p, func(imp string) bool {
 			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser")
+		}, "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke may import gpu/browser")
 		c.forbidTestImports(p, func(imp string) bool {
 			return matchesTree(imp, gpuPkg+"/browser")
-		}, "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
+		}, "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke tests may import gpu/browser")
 	}
 	if !inWebPlat && !isAmbiWeb && !isWebPlatSmoke && !isWebGlyphSmoke {
 		c.forbidImports(p, func(imp string) bool {
@@ -1020,6 +1028,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	isTextRoot := ip == modPrefix+"/internal/text"
 	inText := matchesTree(ip, modPrefix+"/internal/text")
 	isSmoke := ip == modPrefix+"/internal/cmd/web-gpu-smoke"
+	isImageSmoke := ip == modPrefix+"/internal/cmd/web-image-smoke"
 	isWebGlyphSmoke := ip == modPrefix+"/internal/cmd/web-glyph-smoke"
 
 	if ip == sha256Pkg {
@@ -1051,6 +1060,7 @@ func (c *ruleChecker) checkSHA256AndWebCryptoRules(p *pkgInfo) {
 	if c.spec.target.goos == "js" && (matchesTree(ip, gpuPkg+"/browser") ||
 		matchesTree(ip, modPrefix+"/internal/platform/web") ||
 		isSmoke ||
+		isImageSmoke ||
 		isWebGlyphSmoke ||
 		ip == modPrefix+"/internal/cmd/web-platform-smoke") {
 		c.forbidDeps(p, isCryptoSHA256OrFIPS140, "js browser/web packages must not depend on crypto/sha256 or crypto/fips140")

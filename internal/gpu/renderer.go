@@ -382,11 +382,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 }
 
 func validateTargetColorSpace(format webgpu.TextureFormat, workingSpace webgpu.SurfaceColorSpace) error {
-	if format == webgpu.TextureFormatRGBA16Float && workingSpace == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
-		return nil
-	}
-	if (format == webgpu.TextureFormatRGBA8Unorm || format == webgpu.TextureFormatBGRA8Unorm) &&
-		(workingSpace == webgpu.SurfaceColorSpaceSRGB || workingSpace == webgpu.SurfaceColorSpaceDisplayP3) {
+	if webgpu.IsValidSurfaceColorPair(format, workingSpace) {
 		return nil
 	}
 	return fmt.Errorf("gpu: invalid render target format/working space pair: format %d with working space %d", format, workingSpace)

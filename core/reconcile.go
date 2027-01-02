@@ -2294,7 +2294,12 @@ func (t *treeStore) syncNodeStyle(n *RenderNode, chain styleChain, paint *PaintB
 	oldRS, oldHasRaw, oldRaw := snapshotNodePrevStyle(n, &oldScratch)
 	newRS, newHasRaw, newRaw := foldChainPreview(chain, &newScratch)
 	paintRemoved := c.paintBindings != nil && paint == nil
-	if paintChanged || declChanged || (!styleChainValueEqual(c.styleChain, chain) && (oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS))) {
+	// Nodes with a resolved dynStyle already hold their presented baseline in
+	// cold.dynStyle (untouched by replacing paintBindings), so only static-to-
+	// dynamic transitions need an eager Phase-1 COW snapshot in prevMap; dynamic
+	// nodes promote lazily on real visual changes via promoteSkipPaintDynEntryToPrevMap.
+	paintNeedsPrev := paintChanged && !n.hasResolvedDynStyle()
+	if paintNeedsPrev || declChanged || (!styleChainValueEqual(c.styleChain, chain) && (oldHasRaw != newHasRaw || oldRaw != newRaw || !eqResolvedStylePtr(oldRS, newRS))) {
 		t.recordPresentedPrevStyle(n, prevText, selfPrevTheme)
 	}
 

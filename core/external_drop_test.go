@@ -6,7 +6,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,46 +15,6 @@ import (
 	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/platform"
 )
-
-type extSpyFile struct {
-	name       string
-	mime       string
-	size       int64
-	path       string
-	closeCalls atomic.Int32
-	openCalls  atomic.Int32
-	pathCalls  atomic.Int32
-	onPath     func(call int32) string
-	closeErr   error
-	panicMsg   string
-	blockRead  chan struct{}
-}
-
-func (f *extSpyFile) Name() string     { return f.name }
-func (f *extSpyFile) MIMEType() string { return f.mime }
-func (f *extSpyFile) Size() int64      { return f.size }
-func (f *extSpyFile) Path() string {
-	n := f.pathCalls.Add(1)
-	if f.onPath != nil {
-		return f.onPath(n)
-	}
-	return f.path
-}
-func (f *extSpyFile) OpenRead() (io.ReadCloser, error) {
-	f.openCalls.Add(1)
-	if f.blockRead != nil {
-		<-f.blockRead
-	}
-	return nil, ErrUnsupported
-}
-func (f *extSpyFile) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
-func (f *extSpyFile) Close() error {
-	f.closeCalls.Add(1)
-	if f.panicMsg != "" {
-		panic(f.panicMsg)
-	}
-	return f.closeErr
-}
 
 func newExtTestHeadless(t *testing.T, root Element) (*headlessCore, *[]error, *sync.Mutex) {
 	t.Helper()
@@ -101,8 +60,8 @@ func TestExternalDropSingleOwnershipTokenOnAcceptNoDoubleClose(t *testing.T) {
 		})
 	hc, _, _ := newExtTestHeadless(t, root)
 
-	fileA := &extSpyFile{name: "a.txt", path: "/tmp/a.txt"}
-	fileB := &extSpyFile{name: "b.txt", path: "/tmp/b.txt"}
+	fileA := &spyFileHandle{name: "a.txt", path: "/tmp/a.txt"}
+	fileB := &spyFileHandle{name: "b.txt", path: "/tmp/b.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -139,7 +98,7 @@ func TestExternalDropPanicClosesHandlesOnceAndReturnsDropNoneToPlatform(t *testi
 		})
 	hc, errs, mu := newExtTestHeadless(t, root)
 
-	fileA := &extSpyFile{name: "p.txt", path: "/tmp/p.txt"}
+	fileA := &spyFileHandle{name: "p.txt", path: "/tmp/p.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -172,8 +131,8 @@ func TestExternalDropClosePanicStillReturnsDropNone(t *testing.T) {
 		})
 	hc, errs, mu := newExtTestHeadless(t, root)
 
-	fileBad := &extSpyFile{name: "bad.txt", path: "/tmp/bad.txt", panicMsg: "close boom"}
-	fileGood := &extSpyFile{name: "good.txt", path: "/tmp/good.txt"}
+	fileBad := &spyFileHandle{name: "bad.txt", path: "/tmp/bad.txt", panicOnClose: "close boom"}
+	fileGood := &spyFileHandle{name: "good.txt", path: "/tmp/good.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -218,7 +177,7 @@ func TestExternalDropFinalLeaveReentryAbortsBeforeOnDrop(t *testing.T) {
 	if op := hc.DragExternalAt(20, 20, uint16(DataFormatFiles), uint8(DropCopy), true); DropOperation(op) != DropCopy {
 		t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
 	}
-	fileA := &extSpyFile{name: "reentry.txt", path: "/tmp/reentry.txt"}
+	fileA := &spyFileHandle{name: "reentry.txt", path: "/tmp/reentry.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -366,7 +325,7 @@ func TestExternalDropRejectsEmptyAndNULFilePaths(t *testing.T) {
 		t.Fatalf("NUL path drop op = %v, want DragNone", op)
 	}
 	// 3. NUL byte in streaming FileHandle.Path() must be rejected and handle closed once.
-	badStream := &extSpyFile{name: "bad", path: "/tmp/stream\x00bad"}
+	badStream := &spyFileHandle{name: "bad", path: "/tmp/stream\x00bad"}
 	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -527,7 +486,7 @@ func TestExternalDropTwoLayerMixedFilesPolicy(t *testing.T) {
 		t.Fatalf("textOnly hover op = %v, want DropMove", DropOperation(op))
 	}
 	// Layer 2 (drop): Text-only target prunes Files (closing them) and still permits DropMove.
-	prunedFile := &extSpyFile{name: "pruned.txt", path: "/tmp/pruned.txt"}
+	prunedFile := &spyFileHandle{name: "pruned.txt", path: "/tmp/pruned.txt"}
 	if op := hc.DropExternalAt(20, 20, DataPackage{Text: "hi", hasText: true, Files: []FileHandle{prunedFile}}, uint8(DropMove), true); DropOperation(op) != DropMove {
 		t.Fatalf("textOnly drop op = %v, want DropMove", DropOperation(op))
 	}
@@ -550,7 +509,7 @@ func TestExternalDropTwoLayerMixedFilesPolicy(t *testing.T) {
 	if op := hc.DragExternalAt(20, 70, uint16(DataFormatText), uint8(DropMove), true); DropOperation(op) != DropMove {
 		t.Fatalf("mixed hover #2 with Move-only + Text = %v, want DropMove", DropOperation(op))
 	}
-	rejectedFile := &extSpyFile{name: "rej.txt", path: "/tmp/rej.txt"}
+	rejectedFile := &spyFileHandle{name: "rej.txt", path: "/tmp/rej.txt"}
 	if op := hc.DropExternalAt(20, 70, DataPackage{Text: "t", hasText: true, Files: []FileHandle{rejectedFile}}, uint8(DropMove), true); DropOperation(op) != DropNone {
 		t.Fatalf("mixed drop with Move-only + Files = %v, want DropNone", DropOperation(op))
 	}
@@ -662,7 +621,7 @@ func TestExternalDropPureStreamFileHandlesNotTreatedEmpty(t *testing.T) {
 	hc, _, _ := newExtTestHeadless(t, root)
 
 	// Pathless virtual stream handle (like Web File System Access) with empty ClipboardData.
-	streamOnly := &extSpyFile{name: "virtual.bin", mime: "application/octet-stream", size: 42}
+	streamOnly := &spyFileHandle{name: "virtual.bin", mime: "application/octet-stream", size: 42}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -695,7 +654,7 @@ func TestExternalDropValidatesBeforeCloningAndDedupsPaths(t *testing.T) {
 
 	// 1. Oversized ImageBytes fails ValidateReadableClipboardDataForFormats before cloning.
 	oversized := make([]byte, platform.MaxClipboardImageBytes+1)
-	streamH := &extSpyFile{name: "x.txt", path: "/tmp/x.txt"}
+	streamH := &spyFileHandle{name: "x.txt", path: "/tmp/x.txt"}
 	if op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -713,8 +672,8 @@ func TestExternalDropValidatesBeforeCloningAndDedupsPaths(t *testing.T) {
 	}
 
 	// 2. Duplicate cleaned paths across FileHandles and Data.Files are deduplicated (stream wins, dup closed).
-	dupStream := &extSpyFile{name: "dup.txt", path: "/tmp/sub/../dup.txt"}
-	dupStream2 := &extSpyFile{name: "dup2.txt", path: "/tmp/dup.txt"}
+	dupStream := &spyFileHandle{name: "dup.txt", path: "/tmp/sub/../dup.txt"}
+	dupStream2 := &spyFileHandle{name: "dup2.txt", path: "/tmp/dup.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -756,7 +715,7 @@ func TestExternalDropPartitionAndSliceTamperSafety(t *testing.T) {
 		})
 	hc, _, _ := newExtTestHeadless(t, root)
 
-	fileA := &extSpyFile{name: "tamper.txt", path: "/tmp/tamper.txt"}
+	fileA := &spyFileHandle{name: "tamper.txt", path: "/tmp/tamper.txt"}
 	customBytes := []byte{1, 2, 3}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
@@ -834,7 +793,7 @@ func TestExternalDragBusyDropRetiresHoverAndClearsFlag(t *testing.T) {
 
 	// Mark window busy during Drop -> must retire hover, clear flag, close files, defer Leave.
 	hc.win.pipeline.producingFrame = true
-	busyFile := &extSpyFile{name: "busy.txt", path: "/tmp/busy.txt"}
+	busyFile := &spyFileHandle{name: "busy.txt", path: "/tmp/busy.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -1190,7 +1149,7 @@ func TestExternalDropEventFormatsAndAllowedContract(t *testing.T) {
 	if op := hc.DragExternalAt(20, 20, uint16(offered), uint8(permitted), true); DropOperation(op) != DropMove {
 		t.Fatalf("textOnly re-hover op = %v, want DropMove", DropOperation(op))
 	}
-	prunedFile := &extSpyFile{name: "pruned.txt", path: "/tmp/pruned.txt"}
+	prunedFile := &spyFileHandle{name: "pruned.txt", path: "/tmp/pruned.txt"}
 	if op := hc.DropExternalAt(20, 20, DataPackage{Text: "hello", hasText: true, Files: []FileHandle{prunedFile}}, uint8(permitted), true); DropOperation(op) != DropMove {
 		t.Fatalf("textOnly drop op = %v, want DropMove", DropOperation(op))
 	}
@@ -1212,7 +1171,7 @@ func TestExternalDropEventFormatsAndAllowedContract(t *testing.T) {
 	if len(mixedHoverEvs) != 2 || mixedHoverEvs[0].Formats != offered || mixedHoverEvs[0].Allowed != permitted {
 		t.Fatalf("mixed hover events = %+v, want Formats=%v Allowed=%v", mixedHoverEvs, offered, permitted)
 	}
-	keptFile := &extSpyFile{name: "kept.txt", path: "/tmp/kept.txt"}
+	keptFile := &spyFileHandle{name: "kept.txt", path: "/tmp/kept.txt"}
 	if op := hc.DropExternalAt(20, 70, DataPackage{Text: "both", hasText: true, Files: []FileHandle{keptFile}}, uint8(permitted), true); DropOperation(op) != DropCopy {
 		t.Fatalf("mixed drop op = %v, want DropCopy", DropOperation(op))
 	}
@@ -1639,7 +1598,7 @@ func TestExternalDropConfirmedOpPreservesSourceAllowedAndConstrainsFinalOp(t *te
 	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
 		t.Fatalf("hover zoneA #2 op = %v, want DropMove", DropOperation(op))
 	}
-	rejFile := &extSpyFile{name: "rej.txt"}
+	rejFile := &spyFileHandle{name: "rej.txt"}
 	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -1658,7 +1617,7 @@ func TestExternalDropConfirmedOpPreservesSourceAllowedAndConstrainsFinalOp(t *te
 	if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
 		t.Fatalf("hover zoneA #3 op = %v, want DropMove", DropOperation(op))
 	}
-	rehitFile := &extSpyFile{name: "rehit.txt"}
+	rehitFile := &spyFileHandle{name: "rehit.txt"}
 	op = hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -1850,13 +1809,13 @@ func TestExternalDropStreamPathPanicReturnsDropNoneAndClosesPathHandles(t *testi
 		})
 	hc, errs, mu := newExtTestHeadless(t, root)
 
-	panicSpy := &extSpyFile{
+	panicSpy := &spyFileHandle{
 		name: "boom.txt",
 		onPath: func(int32) string {
 			panic("stream-path-boom")
 		},
 	}
-	otherSpy := &extSpyFile{name: "ok.txt"}
+	otherSpy := &spyFileHandle{name: "ok.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -1893,7 +1852,7 @@ func TestExternalDropStreamPathQueriedOnceNoTOCTOU(t *testing.T) {
 		})
 	hc, _, _ := newExtTestHeadless(t, root)
 
-	toctouSpy := &extSpyFile{
+	toctouSpy := &spyFileHandle{
 		name: "same.txt",
 		onPath: func(call int32) string {
 			if call > 1 {
@@ -1902,7 +1861,7 @@ func TestExternalDropStreamPathQueriedOnceNoTOCTOU(t *testing.T) {
 			return "/tmp/dir/../same.txt"
 		},
 	}
-	otherSpy := &extSpyFile{name: "other.txt", path: "/tmp/other.txt"}
+	otherSpy := &spyFileHandle{name: "other.txt", path: "/tmp/other.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -2118,7 +2077,7 @@ func TestExternalDropMoveOnlyFilesInnerBubblesToAncestorTextTarget(t *testing.T)
 
 	// 2. Drop {Text: "hello", Files: [spy]} at inner-files and inner-mixed under DropMove:
 	// bubbles to outer with DropMove, 0 inner drops, spy closed once.
-	spy1 := &extSpyFile{name: "a.txt", path: "/tmp/a.txt"}
+	spy1 := &spyFileHandle{name: "a.txt", path: "/tmp/a.txt"}
 	op := hc.DropExternalAt(30, 50, DataPackage{Text: "hello", hasText: true, Files: []FileHandle{spy1}}, uint8(DropMove), true)
 	if DropOperation(op) != DropMove || outerDrops != 1 || outerText != "hello" || outerOp != DropMove || outerFilesLen != 0 {
 		t.Fatalf("drop at inner-files: op=%v drops=%d text=%q outerOp=%v files=%d",
@@ -2132,7 +2091,7 @@ func TestExternalDropMoveOnlyFilesInnerBubblesToAncestorTextTarget(t *testing.T)
 	if op := hc.DragExternalAt(90, 50, uint16(DataFormatFiles|DataFormatText), uint8(DropMove), true); DropOperation(op) != DropMove {
 		t.Fatalf("hover inner-mixed under Files|Text + Move = %v, want DropMove", DropOperation(op))
 	}
-	spy2 := &extSpyFile{name: "b.txt", path: "/tmp/b.txt"}
+	spy2 := &spyFileHandle{name: "b.txt", path: "/tmp/b.txt"}
 	op = hc.DropExternalAt(90, 50, DataPackage{Text: "hello-mixed", hasText: true, Files: []FileHandle{spy2}}, uint8(DropMove), true)
 	if DropOperation(op) != DropMove || outerDrops != 2 || outerText != "hello-mixed" || outerOp != DropMove {
 		t.Fatalf("drop at inner-mixed: op=%v drops=%d text=%q outerOp=%v",
@@ -2146,7 +2105,7 @@ func TestExternalDropMoveOnlyFilesInnerBubblesToAncestorTextTarget(t *testing.T)
 	if op := hc.DragExternalAt(150, 50, uint16(DataFormatText), uint8(DropNone), true); DropOperation(op) != DropNone {
 		t.Fatalf("Allowed=DropNone hover = %v, want DropNone", DropOperation(op))
 	}
-	spy3 := &extSpyFile{name: "c.txt", path: "/tmp/c.txt"}
+	spy3 := &spyFileHandle{name: "c.txt", path: "/tmp/c.txt"}
 	if op := hc.DropExternalAt(30, 50, DataPackage{Text: "none", hasText: true, Files: []FileHandle{spy3}}, uint8(DropNone), true); DropOperation(op) != DropNone {
 		t.Fatalf("Allowed=DropNone drop = %v, want DropNone", DropOperation(op))
 	}
@@ -2323,7 +2282,7 @@ func TestExternalDropConfirmedOpBubblesAndRechecksMatchAllowed(t *testing.T) {
 		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropMove {
 			t.Fatalf("hover outer op = %v, want DropMove", DropOperation(op))
 		}
-		spyFile := &extSpyFile{name: "ignored.txt"}
+		spyFile := &spyFileHandle{name: "ignored.txt"}
 		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 			Kind:        platform.ExternalDragDrop,
 			X:           20,
@@ -2378,7 +2337,7 @@ func TestExternalDropConfirmedOpBubblesAndRechecksMatchAllowed(t *testing.T) {
 		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy|DropMove), true); DropOperation(op) != DropCopy {
 			t.Fatalf("hover zoneA op = %v, want DropCopy", DropOperation(op))
 		}
-		spyFile := &extSpyFile{name: "recheck.txt"}
+		spyFile := &spyFileHandle{name: "recheck.txt"}
 		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 			Kind:        platform.ExternalDragDrop,
 			X:           20,
@@ -2533,14 +2492,14 @@ func TestExternalDropStreamPathReentryAbortsBeforeConsuming(t *testing.T) {
 	if op := hc.DragExternalAt(20, 20, uint16(DataFormatFiles), uint8(DropCopy), true); DropOperation(op) != DropCopy {
 		t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
 	}
-	reenterSpy := &extSpyFile{
+	reenterSpy := &spyFileHandle{
 		name: "reenter.txt",
 		onPath: func(int32) string {
 			hc.win.hide()
 			return "/tmp/reenter.txt"
 		},
 	}
-	peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+	peerSpy := &spyFileHandle{name: "peer.txt", path: "/tmp/peer.txt"}
 	op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 		Kind:        platform.ExternalDragDrop,
 		X:           20,
@@ -2793,14 +2752,14 @@ func TestExternalDropAbortsWhenDropSeqAdvancesMidReentry(t *testing.T) {
 			t.Fatalf("hover op = %v, want DropCopy", DropOperation(op))
 		}
 		seqBefore := hc.win.input.extDrag.dropSeq
-		reenterSpy := &extSpyFile{
+		reenterSpy := &spyFileHandle{
 			name: "seq-leave.txt",
 			onPath: func(int32) string {
 				hc.LeaveExternalDrag()
 				return "/tmp/seq-leave.txt"
 			},
 		}
-		peerSpy := &extSpyFile{name: "peer.txt", path: "/tmp/peer.txt"}
+		peerSpy := &spyFileHandle{name: "peer.txt", path: "/tmp/peer.txt"}
 		op := hc.win.deliverExternalDrag(platform.ExternalDragEvent{
 			Kind:        platform.ExternalDragDrop,
 			X:           20,

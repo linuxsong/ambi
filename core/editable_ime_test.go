@@ -71,19 +71,12 @@ func (h imePlanHandler) TextRectRangeFor(session uint64, start, end int) (platfo
 	return h.w.imeTextRectRangeFor(session, start, end)
 }
 
-func newIMEHeadless(t *testing.T, root Element, w, h float32) *headlessCore {
+func newIMEHeadless(t *testing.T, root Element, w, h float32, opts ...testCoreOption) *headlessCore {
 	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    true,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	return hc
+	allOpts := make([]testCoreOption, 0, len(opts)+1)
+	allOpts = append(allOpts, withSize(w, h))
+	allOpts = append(allOpts, opts...)
+	return newTestCore(t, root, allOpts...)
 }
 
 func focusEditableByID(t *testing.T, hc *headlessCore, id string) NodeID {
@@ -1131,6 +1124,7 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 	}
 
 	modalOpen := NewState(true)
+	faultState := NewTextFieldState("")
 	dismissed := 0
 	hcFault := newIMEHeadless(t, Func(func(cx *Cx) Element {
 		if !modalOpen.Get(cx) {
@@ -1147,7 +1141,7 @@ func TestIMESecureZeroPlaintextDarwinIMECommitAndL0Guard(t *testing.T) {
 					func(*Cx) Element { panic("modal boom") },
 					func(error, func()) Element {
 						return EditableText(EditableTextSpec{
-							State:      NewTextFieldState(""),
+							State:      faultState,
 							LineLimits: SingleLine(),
 						}).ID("fault_ed").Style(NewStyle().Width(180).Height(32).Build())
 					},

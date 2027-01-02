@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"io"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -51,26 +50,6 @@ func (p *actTestPlatform) OfferActivationToken(token string) {
 	if fn != nil {
 		fn(token)
 	}
-}
-
-type spyActivationFile struct {
-	name       string
-	closeCalls atomic.Int32
-	panicClose string
-}
-
-func (f *spyActivationFile) Name() string                       { return f.name }
-func (f *spyActivationFile) MIMEType() string                   { return "text/plain" }
-func (f *spyActivationFile) Size() int64                        { return 0 }
-func (f *spyActivationFile) Path() string                       { return "" }
-func (f *spyActivationFile) OpenRead() (io.ReadCloser, error)   { return nil, ErrUnsupported }
-func (f *spyActivationFile) OpenWrite() (io.WriteCloser, error) { return nil, ErrUnsupported }
-func (f *spyActivationFile) Close() error {
-	f.closeCalls.Add(1)
-	if f.panicClose != "" {
-		panic(f.panicClose)
-	}
-	return nil
 }
 
 func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) {
@@ -217,7 +196,7 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 	t.Run("offer_activation_token_reentrancy_and_panic_merge_and_unwind", func(t *testing.T) {
 		// Path 1: OfferActivationToken calls OnActivation(nil) -> suppresses delivery and closes files.
 		hc1 := newAsyncTestHeadless(t, Div().ID("tok1"), nil)
-		f1 := &spyActivationFile{name: "f1"}
+		f1 := &spyFileHandle{name: "f1", mime: "text/plain"}
 		p1 := &actTestPlatform{
 			onOfferToken: func(string) { hc1.app.OnActivation(nil) },
 		}
@@ -253,7 +232,7 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 		// Path 3: OfferActivationToken closes App -> stops delivery and closes files.
 		app3 := NewApp()
 		hc3 := newHeadlessCore(corebridge.HeadlessConfig{App: app3, Root: Div().ID("tok3")})
-		f3 := &spyActivationFile{name: "f3"}
+		f3 := &spyFileHandle{name: "f3", mime: "text/plain"}
 		p3 := &actTestPlatform{
 			onOfferToken: func(string) { app3.closeApp() },
 		}
@@ -284,7 +263,7 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 		// Path 5: OfferActivationToken panic + file Close panic mergePanic propagates first panic,
 		// and onActivationPumpUnwind reschedules pump for remaining event.
 		hc5 := newAsyncTestHeadless(t, Div().ID("tok5"), nil)
-		fPanic := &spyActivationFile{name: "fp", panicClose: "close-panic"}
+		fPanic := &spyFileHandle{name: "fp", mime: "text/plain", panicOnClose: "close-panic"}
 		first := true
 		p5 := &actTestPlatform{
 			onOfferToken: func(string) {
@@ -326,7 +305,7 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 		// Unregister after seen drops queued events and propagates cleanup panic.
 		hcUnreg := newAsyncTestHeadless(t, Div().ID("unreg"), nil)
 		hcUnreg.app.OnActivation(func(ActivationEvent) {})
-		fDrop := &spyActivationFile{name: "fdrop", panicClose: "unreg-close-panic"}
+		fDrop := &spyFileHandle{name: "fdrop", mime: "text/plain", panicOnClose: "unreg-close-panic"}
 		hcUnreg.Activate(corebridge.ActivationEventDTO{Kind: uint8(ActivationFiles), Files: []any{fDrop}})
 		var unregPanic any
 		func() {
@@ -348,14 +327,14 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 		hc.app.OnError(func(err error) { errs = append(errs, err) })
 
 		// Invalid kind, non-FileHandle, and nil FileHandle rejected without closing valid siblings.
-		validSibling := &spyActivationFile{name: "sib"}
+		validSibling := &spyFileHandle{name: "sib", mime: "text/plain"}
 		if hc.Activate(corebridge.ActivationEventDTO{Kind: 99, Files: []any{validSibling}}) {
 			t.Fatal("invalid Kind must return false")
 		}
 		if hc.Activate(corebridge.ActivationEventDTO{Kind: uint8(ActivationFiles), Files: []any{validSibling, "not-a-file"}}) {
 			t.Fatal("non-FileHandle must return false")
 		}
-		if hc.Activate(corebridge.ActivationEventDTO{Kind: uint8(ActivationFiles), Files: []any{validSibling, (*spyActivationFile)(nil)}}) {
+		if hc.Activate(corebridge.ActivationEventDTO{Kind: uint8(ActivationFiles), Files: []any{validSibling, (*spyFileHandle)(nil)}}) {
 			t.Fatal("typed-nil FileHandle must return false")
 		}
 		if validSibling.closeCalls.Load() != 0 {
@@ -369,7 +348,7 @@ func TestActivationUnifiedFIFO1024CapBridgeUnwindAndTwoPhaseFiles(t *testing.T) 
 			}
 		}
 		// 1025th headless Activate rejects and leaves caller file UNCLOSED.
-		callerOverflowFile := &spyActivationFile{name: "overflow"}
+		callerOverflowFile := &spyFileHandle{name: "overflow", mime: "text/plain"}
 		if hc.Activate(corebridge.ActivationEventDTO{Kind: uint8(ActivationFiles), Files: []any{callerOverflowFile}}) {
 			t.Fatal("1025th Activate must return false")
 		}

@@ -340,8 +340,10 @@ func (c *Context) evictGlyphsMode(sc *scene.Scene, bucketizer scene.GlyphToneBuc
 			})
 			g.e.x, g.e.y, g.placed = int32(x), int32(y), true
 		}
-		if err := c.redrawAtlas(); err != nil {
-			return err
+		if len(c.glyphData) > 0 {
+			if err := c.redrawAtlas(); err != nil {
+				return err
+			}
 		}
 	}
 	a.packer = packer

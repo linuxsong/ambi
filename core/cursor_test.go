@@ -464,8 +464,10 @@ func TestCursorStaticPointerLiveHoverOverlayAndComputedCheck(t *testing.T) {
 		// 2. Active overlay structural/layout dirty DOES defer cursor until frame commits.
 		ovNode := w.pipeline.tree.arena.resolve(w.pipeline.tree.overlays[0])
 		ov := ovNode.overlayCold()
+		root := w.pipeline.tree.rootNode()
+		hadSubDirtyOverlay := root.dirty&subDirtyOverlay != 0
 		ov.ovDirty |= ovDirtyLayout
-		w.pipeline.tree.rootNode().dirty |= subDirtyOverlay
+		root.dirty |= subDirtyOverlay
 		if !w.pipeline.hasUncommittedStructureOrThemeForCursor() {
 			t.Fatal("expected ovDirtyLayout to defer cursor resolution")
 		}
@@ -475,7 +477,11 @@ func TestCursorStaticPointerLiveHoverOverlayAndComputedCheck(t *testing.T) {
 			t.Fatal("expected ovNode inhDirtyMask to defer cursor resolution")
 		}
 		ovNode.setInhDirtyMask(0)
-		w.pipeline.tree.rootNode().dirty &^= subDirtyOverlay
+		// Preserve any subDirtyOverlay bubbled by step 1's pointer hover so the
+		// next Frame()'s clearOverlaySubDirty(root) walks down to descendants.
+		if !hadSubDirtyOverlay {
+			root.dirty &^= subDirtyOverlay
+		}
 
 		// 3. Non-modal overlay under Disabled(true) ancestor DOES inherit disabled -> blocks EditableText CursorText.
 		isModal.Set(false)
@@ -1794,8 +1800,10 @@ func TestCursorFSMReentryCrossWindowAndAllSafeExits(t *testing.T) {
 		}
 		// Inactive & dead overlay entries skipped by hasActiveOverlayCursorDirty; root dirtyLayout defers.
 		ovNode := hcEdge.win.pipeline.tree.arena.resolve(hcEdge.win.pipeline.tree.overlays[0])
+		edgeRoot := hcEdge.win.pipeline.tree.rootNode()
+		hadEdgeSubDirtyOverlay := edgeRoot.dirty&subDirtyOverlay != 0
 		ovNode.overlayCold().state = overlayInactive
-		hcEdge.win.pipeline.tree.rootNode().dirty |= subDirtyOverlay
+		edgeRoot.dirty |= subDirtyOverlay
 		if hcEdge.win.pipeline.hasUncommittedStructureOrThemeForCursor() {
 			t.Fatal("inactive overlay must not report cursor dirty")
 		}
@@ -1805,7 +1813,9 @@ func TestCursorFSMReentryCrossWindowAndAllSafeExits(t *testing.T) {
 		}
 		ovNode.flags &^= flagDead
 		ovNode.overlayCold().state = overlayActive
-		hcEdge.win.pipeline.tree.rootNode().dirty &^= subDirtyOverlay
+		if !hadEdgeSubDirtyOverlay {
+			edgeRoot.dirty &^= subDirtyOverlay
+		}
 		hcEdge.win.pipeline.tree.rootNode().dirty |= dirtyLayout
 		if !hcEdge.win.pipeline.hasUncommittedStructureOrThemeForCursor() {
 			t.Fatal("root dirtyLayout must defer cursor resolution")

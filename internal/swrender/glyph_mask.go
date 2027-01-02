@@ -59,6 +59,7 @@ func compileGlyph(
 	}
 	whole, sub := scene.SnapGlyphX(g.X)
 	k := g.Key
+	k.Size = scene.SnapGlyphSize(g.Key.Size)
 	k.SubX = sub
 	if bucketizer != nil && bucketizer.GlyphToneBuckets(k.Face) {
 		k.Tone = glyphTone(g.Color)

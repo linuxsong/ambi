@@ -1259,7 +1259,7 @@ func TestCanvasNonOracleDelayAndOracleCommittedTapeDrift(t *testing.T) {
 		t.Parallel()
 		var anim Animated[float32]
 		failSecond := NewState(false)
-		hc := newAnimManualHeadless(t, Func(func(cx *Cx) Element {
+		hc := newTestCore(t, Func(func(cx *Cx) Element {
 			anim.AnimateTo(cx, 100, Timing{}.Duration(100*time.Millisecond).Delay(80*time.Millisecond).Ease(Linear))
 			return Column(
 				Canvas(func(p *Painter) {
@@ -1281,7 +1281,7 @@ func TestCanvasNonOracleDelayAndOracleCommittedTapeDrift(t *testing.T) {
 					},
 				),
 			)
-		}), true)
+		}), withSize(320, 200), withVerifyIncremental(true))
 		hc.Settle()
 		assertVerifyClean(t, hc)
 

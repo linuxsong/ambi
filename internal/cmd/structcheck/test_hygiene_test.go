@@ -505,7 +505,7 @@ func helperMatrix(t *testing.T, subs []*testing.T, subMap map[string]*testing.T,
 		nt.Run("R1_named_result_testing", func(sub *testing.T) {})
 		return nt
 	}
-	// Typed testing containers (slice/map/chan params & local vars, index, recv).
+	// Typed testing containers (slice/map/chan params, make/append, direct index/recv, comma-ok var).
 	for _, s := range subs {
 		s.Run("R1_range_param_slice", func(sub *testing.T) {})
 	}
@@ -518,14 +518,45 @@ func helperMatrix(t *testing.T, subs []*testing.T, subMap map[string]*testing.T,
 	localSubs := subs[:1]
 	firstSub := localSubs[0]
 	firstSub.Run("R1_index_testing_slice", func(sub *testing.T) {})
+	subs[0].Run("R1_direct_index_run", func(sub *testing.T) {})
+	madeSlice := make([]*testing.T, 1)
+	madeSlice = append(madeSlice, t)
+	madeSlice[0].Run("R1_make_slice_run", func(sub *testing.T) {})
+	madeMap := make(map[string]*testing.T)
+	if ms, ok := madeMap["a"]; ok {
+		ms.Run("R1_make_map_run", func(sub *testing.T) {})
+	}
+	madeCh := make(chan *testing.T, 1)
+	for mc := range madeCh {
+		mc.Run("R1_make_chan_range", func(sub *testing.T) {})
+	}
 	if fromCh, ok := <-subCh; ok {
 		fromCh.Run("R1_recv_testing_chan", func(sub *testing.T) {})
 	}
-	// Parallel short-var-decl evaluates all RHS against pre-declaration scope.
+	var varFromCh, _ = <-madeCh
+	varFromCh.Run("R1_var_comma_ok_chan", func(sub *testing.T) {})
+	if asserted, ok := tv.(*testing.T); ok {
+		asserted.Run("R1_type_assert_testing", func(sub *testing.T) {})
+	}
+	// Negative: range key on slice shadows outer t with int; comma-ok 2nd value shadows t with bool.
+	for t := range subs {
+		_ = t
+	}
+	{
+		if _, t := <-subCh; t {
+			_ = t
+		}
+	}
+	// Parallel short-var-decl and parallel var evaluate all RHS against pre-declaration scope.
 	{
 		t, sub := fakeRunner{}, t
 		t.Run("R1_parallel_shadowed_fake", func() {})
 		sub.Run("R1_parallel_rhs_testing", func(inner *testing.T) {})
+	}
+	{
+		var t, sub = fakeRunner{}, t
+		t.Run("R1_parallel_var_fake", func() {})
+		sub.Run("R1_parallel_var_testing", func(inner *testing.T) {})
 	}
 	{
 		other := fakeRunner{}
@@ -534,6 +565,12 @@ func helperMatrix(t *testing.T, subs []*testing.T, subMap map[string]*testing.T,
 			t.Run("R1_swapped_fake", func() {})
 			other.Run("R1_swapped_testing", func(inner *testing.T) {})
 		}
+	}
+}
+
+func variadicHelper(subs ...*testing.T) {
+	for _, s := range subs {
+		s.Run("R1_variadic_testing", func(sub *testing.T) {})
 	}
 }
 
@@ -566,6 +603,7 @@ func TestScrollBase(t *testing.T) {
 			"R1_range_shadowed",
 			"R1_typeswitch_shadowed",
 			"R1_parallel_shadowed_fake",
+			"R1_parallel_var_fake",
 			"R1_swapped_fake",
 		} {
 			if strings.Contains(stdout, ignored) {
@@ -586,9 +624,17 @@ func TestScrollBase(t *testing.T) {
 			"helperMatrix/R1_range_param_map",
 			"helperMatrix/R1_range_param_chan",
 			"helperMatrix/R1_index_testing_slice",
+			"helperMatrix/R1_direct_index_run",
+			"helperMatrix/R1_make_slice_run",
+			"helperMatrix/R1_make_map_run",
+			"helperMatrix/R1_make_chan_range",
 			"helperMatrix/R1_recv_testing_chan",
+			"helperMatrix/R1_var_comma_ok_chan",
+			"helperMatrix/R1_type_assert_testing",
 			"helperMatrix/R1_parallel_rhs_testing",
+			"helperMatrix/R1_parallel_var_testing",
 			"helperMatrix/R1_swapped_testing",
+			"variadicHelper/R1_variadic_testing",
 			"suiteHelper.runSuite/R1_method_helper",
 			"callbackFactory/R1_missed_closure",
 		} {
@@ -667,6 +713,13 @@ func newDupBeforeLaterShadow(t *testing.T) {
 	_ = cb
 }
 
+func newDupAfterRangeShadow(t *testing.T) {
+	for _, cb := range []fakeOther{{}} {
+		cb.NewHeadless()
+	}
+	cb.NewHeadless()
+}
+
 func newShadowedBridgeHelper(t *testing.T) {
 	cb := fakeOther{}
 	cb.NewHeadless()
@@ -736,7 +789,7 @@ func newExternalHeadless(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("T3 warnings must not fail CLI: code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
 		}
-		for _, want := range []string{"T3-harness", "newDupHeadless", "newDupBridgeHeadless", "newDupAfterBlockShadow", "newDupBeforeLaterShadow", "T3-fake", "bigLocalFake", "5 warning(s), 0 failure(s)"} {
+		for _, want := range []string{"T3-harness", "newDupHeadless", "newDupBridgeHeadless", "newDupAfterBlockShadow", "newDupBeforeLaterShadow", "newDupAfterRangeShadow", "T3-fake", "bigLocalFake", "6 warning(s), 0 failure(s)"} {
 			if !strings.Contains(stdout, want) {
 				t.Errorf("stdout missing %q:\n%s", want, stdout)
 			}

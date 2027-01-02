@@ -507,6 +507,10 @@ const (
 	symTestingChan // chan *testing.T
 )
 
+// symShadowed marks any locally shadowed identifier when lexicalScopeWalker
+// runs in T3 headless-wrapper detection mode (non-zero sentinel).
+const symShadowed = symTesting
+
 func classifyTypeExpr(expr ast.Expr) symKind {
 	if expr == nil {
 		return symOther
@@ -517,15 +521,19 @@ func classifyTypeExpr(expr ast.Expr) symKind {
 	}
 	switch t := expr.(type) {
 	case *ast.ArrayType:
-		if isTestingRunReceiverType(t.Elt) {
+		if isTestingRunReceiverType(ast.Unparen(t.Elt)) {
+			return symTestingSeq
+		}
+	case *ast.Ellipsis:
+		if isTestingRunReceiverType(ast.Unparen(t.Elt)) {
 			return symTestingSeq
 		}
 	case *ast.MapType:
-		if isTestingRunReceiverType(t.Value) {
+		if isTestingRunReceiverType(ast.Unparen(t.Value)) {
 			return symTestingSeq
 		}
 	case *ast.ChanType:
-		if isTestingRunReceiverType(t.Value) {
+		if isTestingRunReceiverType(ast.Unparen(t.Value)) {
 			return symTestingChan
 		}
 	}
@@ -542,7 +550,9 @@ func classifyValueExpr(expr ast.Expr, vars map[string]symKind) symKind {
 	case *ast.CompositeLit:
 		return classifyTypeExpr(e.Type)
 	case *ast.SliceExpr:
-		return classifyValueExpr(e.X, vars)
+		if classifyValueExpr(e.X, vars) == symTestingSeq {
+			return symTestingSeq
+		}
 	case *ast.IndexExpr:
 		if classifyValueExpr(e.X, vars) == symTestingSeq {
 			return symTesting
@@ -550,6 +560,19 @@ func classifyValueExpr(expr ast.Expr, vars map[string]symKind) symKind {
 	case *ast.UnaryExpr:
 		if e.Op == token.ARROW && classifyValueExpr(e.X, vars) == symTestingChan {
 			return symTesting
+		}
+	case *ast.TypeAssertExpr:
+		if e.Type != nil {
+			return classifyTypeExpr(e.Type)
+		}
+	case *ast.CallExpr:
+		if id, ok := e.Fun.(*ast.Ident); ok && len(e.Args) >= 1 {
+			switch id.Name {
+			case "make":
+				return classifyTypeExpr(e.Args[0])
+			case "append":
+				return classifyValueExpr(e.Args[0], vars)
+			}
 		}
 	}
 	return symOther
@@ -760,12 +783,16 @@ func (w *lexicalScopeWalker) walkDeclStmt(n *ast.DeclStmt, scope lexicalScope) {
 			w.walkExprs(sp.Values, scope)
 			explicitKind := classifyTypeExpr(sp.Type)
 			rhsKinds := make([]symKind, len(sp.Names))
-			for i := range sp.Names {
-				if sp.Type != nil {
+			if sp.Type != nil {
+				for i := range sp.Names {
 					rhsKinds[i] = explicitKind
-				} else if len(sp.Names) == len(sp.Values) {
-					rhsKinds[i] = classifyValueExpr(sp.Values[i], scope.vars)
 				}
+			} else if len(sp.Names) == len(sp.Values) {
+				for i, val := range sp.Values {
+					rhsKinds[i] = classifyValueExpr(val, scope.vars)
+				}
+			} else if len(sp.Values) == 1 && len(sp.Names) == 2 {
+				rhsKinds[0] = classifyValueExpr(sp.Values[0], scope.vars)
 			}
 			for i, id := range sp.Names {
 				w.bindExpr(scope, id, rhsKinds[i], false)
@@ -911,8 +938,7 @@ func isTestingRunCall(fun ast.Expr, testingIdents map[string]symKind) bool {
 	if !ok || sel.Sel.Name != "Run" {
 		return false
 	}
-	recv, ok := sel.X.(*ast.Ident)
-	return ok && testingIdents[recv.Name] == symTesting
+	return classifyValueExpr(sel.X, testingIdents) == symTesting
 }
 
 func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
@@ -921,7 +947,7 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 	}
 	shadowed := make(map[string]symKind)
 	for _, name := range allFuncScopeNames(nil, fn.Type) {
-		shadowed[name] = symTesting
+		shadowed[name] = symShadowed
 	}
 	callsHeadless := false
 	w := &lexicalScopeWalker{
@@ -931,7 +957,7 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 				return
 			}
 			scope.frame[name] = true
-			scope.vars[name] = symTesting
+			scope.vars[name] = symShadowed
 		},
 		onCall: func(call *ast.CallExpr, scope lexicalScope) bool {
 			if isDirectHeadlessCall(call.Fun, cbAliases, scope.vars) {

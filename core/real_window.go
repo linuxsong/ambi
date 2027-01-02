@@ -559,6 +559,8 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	if !w.requestCloseTree() {
 		return false
 	}
+	w.ime.pendingActivate = false
+	w.meta.modalFlags &^= winModalHideCascadePending
 	committed := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {

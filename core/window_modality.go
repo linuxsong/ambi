@@ -97,6 +97,7 @@ const (
 	winModalRollbackClose                                      // bit 7: failed-open rollback propagating to subtree children
 	winModalDeferredClose                                      // bit 8: parent window itself awaits closing children before closing
 	winModalDeferredCloseOwnedApp                              // bit 9: deferred headless root close also owns and closes App
+	winModalHideCascadePending                                 // bit 10: Window.Hide() cascade has not yet finished hiding children
 
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
@@ -650,9 +651,11 @@ func (a *App) reconcileWindowsAtSafepoint() {
 			if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
 				w.convergeHiddenByParentSubtree()
 				changed = true
-			} else if w.effectiveHidden() && w.hasVisibleChildForParentHide() {
+			} else if w.needsParentHideCascade() {
 				w.hideSubtreeByParent()
 				changed = true
+			} else if w.effectiveHidden() && w.meta.modalFlags&winModalHideCascadePending != 0 {
+				w.meta.modalFlags &^= winModalHideCascadePending
 			}
 		}
 		a.syncModalState()
@@ -660,11 +663,16 @@ func (a *App) reconcileWindowsAtSafepoint() {
 			if w == nil || w.closed {
 				continue
 			}
-			if w.syncNativeVisibilityUnderBarrier() {
+			// A non-panicking callback inside syncNativeVisibilityUnderBarrier may have
+			// explicitly called w.Activate() while w.ime.convergeDepth > 0; honor it via
+			// flushNativeLifecycle rather than silently clearing pendingActivate.
+			if w.ime.pendingActivate {
+				w.flushNativeLifecycle()
 				changed = true
-			} else if w.ime.nativeVisDirty || w.ime.pendingActivate {
+			} else if w.syncNativeVisibilityUnderBarrier() {
+				changed = true
+			} else if w.ime.nativeVisDirty {
 				w.ime.nativeVisDirty = false
-				w.ime.pendingActivate = false
 			}
 		}
 		if !changed && !a.modal.reconcileDirty() && !a.modal.syncDirty() {
@@ -1489,6 +1497,12 @@ func (w *Window) hasVisibleChildForParentHide() bool {
 	return false
 }
 
+func (w *Window) needsParentHideCascade() bool {
+	return w != nil && !w.closed && w.effectiveHidden() &&
+		w.meta.modalFlags&winModalHideCascadePending != 0 &&
+		w.hasVisibleChildForParentHide()
+}
+
 func (c *Window) hideChildByParent() {
 	c.ime.nativeVisDirty = true
 	c.ime.pendingActivate = false
@@ -1513,6 +1527,9 @@ func (c *Window) hideChildByParent() {
 func (w *Window) hideSubtreeByParent() {
 	snap := w.collectVisibleSubtreePostOrder()
 	if len(snap) == 0 {
+		if w != nil && !w.closed {
+			w.meta.modalFlags &^= winModalHideCascadePending
+		}
 		return
 	}
 	for _, c := range snap {
@@ -1527,12 +1544,18 @@ func (w *Window) hideSubtreeByParent() {
 	}()
 	for _, c := range snap {
 		if w.closed || !w.effectiveHidden() {
+			if !w.closed {
+				w.meta.modalFlags &^= winModalHideCascadePending
+			}
 			return
 		}
 		if c.closed || c.effectiveHidden() || c.meta.modalFlags&winModalHiddenByParent == 0 {
 			continue
 		}
 		c.hideChildByParent()
+	}
+	if !w.closed {
+		w.meta.modalFlags &^= winModalHideCascadePending
 	}
 }
 

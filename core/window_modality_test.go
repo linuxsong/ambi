@@ -1983,7 +1983,7 @@ func TestRealHostSetModalBlockedOrderAndFilePanelUnion(t *testing.T) {
 			fws["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
 				if dirtyOnce && scope == platform.ModalBlockNone {
 					dirtyOnce = false
-					a.syncModalState() // reentrant call marks modalSyncDirty=true
+					a.syncModalState() // reentrant call sets a.modal.syncDirty()
 				}
 			}
 			m.Close()
@@ -3948,7 +3948,7 @@ func TestModalCloseDeferralRollbackAndHeadlessActivation(t *testing.T) {
 					util.closed, p.closed, len(a.windows))
 			}
 			if !a.modal.syncDirty() {
-				t.Fatal("secondary sync panic during rollback must leave modalSyncDirty and schedule safepoint")
+				t.Fatal("secondary sync panic during rollback must leave a.modal.syncDirty() and schedule safepoint")
 			}
 			fws["P"].onSetScope = nil
 			plat.drainPosts()
@@ -4041,17 +4041,17 @@ func TestModalCloseDeferralRollbackAndHeadlessActivation(t *testing.T) {
 			}
 		}
 		if !app.modal.syncDirty() {
-			t.Fatal("secondary syncModalState panic during headless rollback must set modalSyncDirty")
+			t.Fatal("secondary syncModalState panic during headless rollback must set app.modal.syncDirty()")
 		}
 		app.syncModalState()
 		if app.modal.syncDirty() {
-			t.Fatal("follow-up syncModalState did not clear modalSyncDirty")
+			t.Fatal("follow-up syncModalState did not clear app.modal.syncDirty()")
 		}
 	})
 
 	t.Run("headless_hide_activate_reversal_presents_blocked_and_unblocked", func(t *testing.T) {
 		// (a) Headless P reverses Hide -> Activate while modal-blocked by M:
-		// P becomes visible+blocked+inactive and focuses blocker M at flushPendingNativeWindowOp.
+		// P becomes visible+blocked+inactive and focuses blocker M at flushNativeLifecycle.
 		app1 := NewApp()
 		defer app1.closeApp()
 
@@ -4584,7 +4584,7 @@ func TestModalDeferredParentClosePanicAndSyncRecovery(t *testing.T) {
 
 		// (b) Parent P with hidden-by-parent modal child M reverses Hide -> Activate at
 		// lifeDepth == 0 (inside OnPointerCancel during drainPost): P defers activation
-		// until flushPendingNativeWindowOp restores M so P never flickers Active(true).
+		// until flushNativeLifecycle restores M so P never flickers Active(true).
 		app2 := NewApp()
 		defer app2.closeApp()
 		var p2 *headlessCore
@@ -6111,6 +6111,615 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatalf("runWithPlatform(safepoint U1->U2): %v", err)
+		}
+	})
+}
+
+func TestModalOutboundBarrierCascadeAndSafepointBounds(t *testing.T) {
+	t.Run("parent_visible_child_restore_show_and_sync_panics_heal_via_safepoint", func(t *testing.T) {
+		// (a) Parent P is already natively visible (nativeHidden == false); P.show() restores
+		// hiddenByParent children C1/C2, and C1.ShowWithoutActivating panics inside
+		// flushNativeLifecycle. Unwind must issue zero further native calls and schedule
+		// safepoint which reveals both C1 and C2 cleanly.
+		plat1 := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws1 := map[string]*fakeModalScopeWindow{}
+		plat1.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat1, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws1[opts.Title] = fw
+			return fw, nil
+		}
+		app1 := NewApp()
+		err := app1.runWithPlatform(plat1, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c1, err := a.OpenWindow(WindowOptions{Title: "C1", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			c2, err := a.OpenWindow(WindowOptions{Title: "C2", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			p.Hide()
+			// Simulate P already natively visible so P itself has needsNativeVisibilitySync()==false
+			// when flushNativeLifecycle unwinds after C1's ShowWithoutActivating panics.
+			p.ime.nativeHidden = false
+			fws1["C1"].showNoActCnt = 0
+			fws1["C2"].showNoActCnt = 0
+			fws1["C1"].onShowNoActivate = func(_ *fakeModalScopeWindow) {
+				panic("child_show_no_act_boom")
+			}
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				p.show()
+			}()
+			if pv != "child_show_no_act_boom" {
+				t.Fatalf("P.show child reveal panic = %v, want child_show_no_act_boom", pv)
+			}
+			if fws1["C2"].showNoActCnt != 0 || !c1.ime.nativeVisUnknown || !a.modal.reconcileDirty() || !a.modal.syncDirty() || !a.modal.safepointSched() {
+				t.Fatalf("post-panic state = (c2Show=%d c1Unknown=%v rec=%v sync=%v sched=%v), want 0/true/true/true/true",
+					fws1["C2"].showNoActCnt, c1.ime.nativeVisUnknown, a.modal.reconcileDirty(), a.modal.syncDirty(), a.modal.safepointSched())
+			}
+			fws1["C1"].onShowNoActivate = nil
+			plat1.drainPosts()
+			if !c1.Visible() || !c2.Visible() || c1.ime.nativeHidden || c1.ime.nativeVisUnknown || c2.ime.nativeHidden || c2.ime.nativeVisUnknown || fws1["C2"].showNoActCnt != 1 {
+				t.Fatalf("safepoint did not reveal C1/C2 cleanly: C1(vis=%v,nh=%v,unk=%v) C2(vis=%v,nh=%v,unk=%v,show=%d)",
+					c1.Visible(), c1.ime.nativeHidden, c1.ime.nativeVisUnknown, c2.Visible(), c2.ime.nativeHidden, c2.ime.nativeVisUnknown, fws1["C2"].showNoActCnt)
+			}
+			if a.modal.reconcileDirty() || a.modal.syncDirty() {
+				t.Fatalf("safepoint left dirty modal flags: rec=%v sync=%v", a.modal.reconcileDirty(), a.modal.syncDirty())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(child show panic): %v", err)
+		}
+
+		// (b) Parent P (already natively visible) undergoes Hide()->Activate() reversal inside
+		// child C1's OnDismiss, then syncModalState panics inside flushNativeLifecycle before
+		// presenting restored C1. Unwind must set reconcileDirty+syncDirty, emit zero native
+		// calls, and safepoint must reveal C1 and clean all flags.
+		plat2 := newFakeRealPlatform()
+		fws2 := map[string]*fakeModalScopeWindow{}
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws2[opts.Title] = fw
+			return fw, nil
+		}
+		app2 := NewApp()
+		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			var p *Window
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c1OvOpen := NewState(true)
+			reversed := false
+			c1, err := a.OpenWindow(WindowOptions{
+				Title: "C1", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+			}, Func(func(cx *Cx) Element {
+				var ov Element
+				if c1OvOpen.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							c1OvOpen.Set(false)
+							if !reversed {
+								reversed = true
+								p.Activate()
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(60).Height(30).Build())
+						},
+					})
+				}
+				return Column(Div(), ov)
+			}))
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			fws2["C1"].h.Frame(platform.FrameInfo{})
+			fws2["C1"].h.FocusChanged(true)
+			fws2["P"].activateCnt = 0
+			fws2["C1"].showNoActCnt = 0
+			armSyncPanic := false
+			fws2["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
+				if scope == platform.ModalBlockNone {
+					// After C1 hides and unblocks P, arm panic for the re-block sync on C1 restore.
+					armSyncPanic = true
+					return
+				}
+				if armSyncPanic && scope != platform.ModalBlockNone {
+					armSyncPanic = false
+					panic("flush_restore_sync_modal_boom")
+				}
+			}
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				p.Hide()
+			}()
+			if pv != "flush_restore_sync_modal_boom" {
+				t.Fatalf("Hide->Activate sync panic = %v, want flush_restore_sync_modal_boom", pv)
+			}
+			if !p.Visible() || !c1.Visible() || fws2["C1"].showNoActCnt != 0 || fws2["P"].activateCnt != 0 {
+				t.Fatalf("unwind emitted native calls: P(vis=%v,act=%d) C1(vis=%v,show=%d)",
+					p.Visible(), fws2["P"].activateCnt, c1.Visible(), fws2["C1"].showNoActCnt)
+			}
+			if !a.modal.reconcileDirty() || !a.modal.syncDirty() || !a.modal.safepointSched() {
+				t.Fatalf("flushNativeLifecycle panic did not mark safepoint dirty: rec=%v sync=%v sched=%v",
+					a.modal.reconcileDirty(), a.modal.syncDirty(), a.modal.safepointSched())
+			}
+			fws2["P"].onSetScope = nil
+			plat2.drainPosts()
+			if !c1.Visible() || c1.ime.nativeHidden || c1.ime.nativeVisUnknown || fws2["C1"].showNoActCnt != 1 || !p.isModalBlocked() {
+				t.Fatalf("safepoint did not reveal C1 and re-block P: C1(vis=%v,nh=%v,unk=%v,show=%d) pBlocked=%v",
+					c1.Visible(), c1.ime.nativeHidden, c1.ime.nativeVisUnknown, fws2["C1"].showNoActCnt, p.isModalBlocked())
+			}
+			if a.modal.reconcileDirty() || a.modal.syncDirty() {
+				t.Fatalf("safepoint left dirty flags: rec=%v sync=%v", a.modal.reconcileDirty(), a.modal.syncDirty())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(Hide->Activate sync panic): %v", err)
+		}
+	})
+
+	t.Run("focus_modal_blocker_blocked_target_panic_and_reentrant_hide", func(t *testing.T) {
+		basePlat := newFakeRealPlatform()
+		fdPlat := &modalFileDialogPlatform{fakeRealPlatform: basePlat}
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		basePlat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: basePlat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+		var pendingCB func([]string, error)
+		fdPlat.onOpenFilesCB = func(cb func([]string, error)) { pendingCB = cb }
+
+		app := NewApp()
+		err := app.runWithPlatform(fdPlat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			m1, err := a.OpenWindow(WindowOptions{
+				Title: "M1", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+			}, Div())
+			if err != nil {
+				t.Fatalf("open M1: %v", err)
+			}
+			// Attach an active file panel to M1 so M1 itself is modal-blocked while remaining
+			// P's topmost blocker, exercising focusModalBlocker's target.isModalBlocked() branch.
+			a.OpenFiles(context.Background(), OpenFileOptions{Parent: m1}, func([]FileHandle, error) {})
+			if pendingCB == nil || !m1.isModalBlocked() {
+				t.Fatalf("precondition failed: pendingCB=%v m1Blocked=%v", pendingCB != nil, m1.isModalBlocked())
+			}
+
+			// (a) Panic inside target.dispatchNativeActivate(): sets nativeVisUnknown and schedules safepoint.
+			fws["M1"].showNoActCnt = 0
+			fws["M1"].onActivate = func(_ *fakeModalScopeWindow) {
+				panic("blocker_activate_boom")
+			}
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				p.Activate()
+			}()
+			if pv != "blocker_activate_boom" {
+				t.Fatalf("focusModalBlocker panic = %v, want blocker_activate_boom", pv)
+			}
+			if !m1.ime.nativeVisUnknown || !a.modal.reconcileDirty() || !a.modal.syncDirty() || !a.modal.safepointSched() {
+				t.Fatalf("focusModalBlocker panic post-state = (unk=%v rec=%v sync=%v sched=%v), want all true",
+					m1.ime.nativeVisUnknown, a.modal.reconcileDirty(), a.modal.syncDirty(), a.modal.safepointSched())
+			}
+			fws["M1"].onActivate = nil
+			basePlat.drainPosts()
+			if m1.ime.nativeVisUnknown || m1.ime.nativeHidden || fws["M1"].showNoActCnt != 1 {
+				t.Fatalf("safepoint did not heal M1 after blocker Activate panic: unk=%v nh=%v showNoAct=%d",
+					m1.ime.nativeVisUnknown, m1.ime.nativeHidden, fws["M1"].showNoActCnt)
+			}
+
+			// (b) Re-entrant M1.Hide() inside target.dispatchNativeActivate(): held behind
+			// convergeDepth barrier during Activate, then flushed cleanly once Activate returns.
+			fws["M1"].hideCnt = 0
+			hideCntInside := -1
+			depthInside := 0
+			fws["M1"].onActivate = func(_ *fakeModalScopeWindow) {
+				fws["M1"].onActivate = nil
+				depthInside = m1.ime.convergeDepth
+				m1.Hide()
+				hideCntInside = fws["M1"].hideCnt
+			}
+			p.Activate()
+			if depthInside == 0 || hideCntInside != 0 {
+				t.Fatalf("re-entrant Hide during focusModalBlocker Activate interleaved: depth=%d hideInside=%d",
+					depthInside, hideCntInside)
+			}
+			if m1.Visible() || fws["M1"].hideCnt != 1 || !m1.ime.nativeHidden || m1.ime.nativeVisUnknown {
+				t.Fatalf("post-Activate deferred Hide did not flush cleanly: vis=%v hideCnt=%d nh=%v unk=%v",
+					m1.Visible(), fws["M1"].hideCnt, m1.ime.nativeHidden, m1.ime.nativeVisUnknown)
+			}
+			pendingCB(nil, ErrCanceled)
+			basePlat.drainPosts()
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("restored_child_show_without_activating_reentrant_hide_defers_until_return", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{Title: "C", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			p.Hide()
+			fws["P"].activateCnt = 0
+			fws["C"].hideCnt = 0
+			hideInside := -1
+			depthInside := 0
+			fws["C"].onShowNoActivate = func(_ *fakeModalScopeWindow) {
+				fws["C"].onShowNoActivate = nil
+				depthInside = c.ime.convergeDepth
+				c.Hide()
+				hideInside = fws["C"].hideCnt
+			}
+			p.Activate()
+			if depthInside == 0 || hideInside != 0 {
+				t.Fatalf("re-entrant child Hide interleaved during ShowWithoutActivating: depth=%d hideInside=%d",
+					depthInside, hideInside)
+			}
+			if c.Visible() || fws["C"].hideCnt != 1 || !c.ime.nativeHidden || c.ime.nativeVisUnknown {
+				t.Fatalf("deferred child Hide did not settle after ShowWithoutActivating returned: vis=%v hideCnt=%d nh=%v unk=%v",
+					c.Visible(), fws["C"].hideCnt, c.ime.nativeHidden, c.ime.nativeVisUnknown)
+			}
+			if !p.Visible() || fws["P"].activateCnt != 1 {
+				t.Fatalf("parent P did not finish Activate: vis=%v act=%d", p.Visible(), fws["P"].activateCnt)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("safepoint_exhausts_reconcile_steps_and_defers_reentrant_callbacks", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			// (a) Re-entrant Activate inside safepoint Hide and re-entrant Hide inside safepoint
+			// ShowWithoutActivating are both guarded by convergeDepth > 0 and honored on the next pass.
+			w1, err := a.OpenWindow(WindowOptions{Title: "W1"}, Div())
+			if err != nil {
+				t.Fatalf("open W1: %v", err)
+			}
+			w2, err := a.OpenWindow(WindowOptions{Title: "W2"}, Div())
+			if err != nil {
+				t.Fatalf("open W2: %v", err)
+			}
+			w1.Hide()
+			w1.ime.nativeHidden = false
+			fws["W1"].activateCnt = 0
+			fws["W1"].hideCnt = 0
+			w1DepthInside := 0
+			w1ActInside := -1
+			fws["W1"].onHide = func(_ *fakeModalScopeWindow) {
+				fws["W1"].onHide = nil
+				w1DepthInside = w1.ime.convergeDepth
+				w1.Activate()
+				w1ActInside = fws["W1"].activateCnt
+			}
+
+			w2.ime.nativeHidden = true
+			fws["W2"].showNoActCnt = 0
+			fws["W2"].hideCnt = 0
+			w2DepthInside := 0
+			w2HideInside := -1
+			fws["W2"].onShowNoActivate = func(_ *fakeModalScopeWindow) {
+				fws["W2"].onShowNoActivate = nil
+				w2DepthInside = w2.ime.convergeDepth
+				w2.Hide()
+				w2HideInside = fws["W2"].hideCnt
+			}
+
+			a.modal.setReconcileDirty()
+			a.scheduleModalSyncSafepoint()
+			plat.drainPosts()
+			if w1DepthInside == 0 || w1ActInside != 0 || !w1.Visible() || fws["W1"].activateCnt != 1 || w1.ime.pendingActivate {
+				t.Fatalf("safepoint W1 re-entrant Activate mismatch: depth=%d actInside=%d vis=%v act=%d pendAct=%v",
+					w1DepthInside, w1ActInside, w1.Visible(), fws["W1"].activateCnt, w1.ime.pendingActivate)
+			}
+			if w2DepthInside == 0 || w2HideInside != 0 || w2.Visible() || fws["W2"].hideCnt != 1 || !w2.ime.nativeHidden {
+				t.Fatalf("safepoint W2 re-entrant Hide mismatch: depth=%d hideInside=%d vis=%v hide=%d nh=%v",
+					w2DepthInside, w2HideInside, w2.Visible(), fws["W2"].hideCnt, w2.ime.nativeHidden)
+			}
+
+			// (b) Exhausting maxIMELifecycleConvergeItr (16) iterations in reconcileWindowsAtSafepoint
+			// marks reconcileDirty+syncDirty and reschedules a continuation safepoint without
+			// incrementing safepointConsecPanics.
+			wLoop, err := a.OpenWindow(WindowOptions{Title: "WLoop"}, Div())
+			if err != nil {
+				t.Fatalf("open WLoop: %v", err)
+			}
+			wLoop.Hide()
+			wLoop.ime.nativeHidden = false
+			flipsRemaining := maxIMELifecycleConvergeItr
+			fws["WLoop"].onHide = func(_ *fakeModalScopeWindow) {
+				if flipsRemaining > 0 {
+					flipsRemaining--
+					wLoop.show()
+				}
+			}
+			fws["WLoop"].onShowNoActivate = func(_ *fakeModalScopeWindow) {
+				if flipsRemaining > 0 {
+					flipsRemaining--
+					wLoop.Hide()
+				}
+			}
+			a.modal.setReconcileDirty()
+			a.scheduleModalSyncSafepoint()
+			// Drain only the first posted safepoint turn (drainPosts loops until queue empty,
+			// so run one turn by letting the 16 flips exhaust the first turn and converge on turn 2).
+			plat.drainPosts()
+			if flipsRemaining != 0 || a.modal.reconcileDirty() || a.modal.syncDirty() || a.modal.safepointConsecPanics != 0 {
+				t.Fatalf("16-step safepoint continuation did not settle: flipsRem=%d rec=%v sync=%v consec=%d",
+					flipsRemaining, a.modal.reconcileDirty(), a.modal.syncDirty(), a.modal.safepointConsecPanics)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("window_close_clears_pending_activate_on_deferred_parent_and_resets_circuit_breaker", func(t *testing.T) {
+		// (a) Deferred parent P receives nested Activate then Close during child close:
+		// Window.Close() clears pendingActivate so flushing P's lifecycle never activates P.
+		plat1 := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws1 := map[string]*fakeModalScopeWindow{}
+		plat1.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat1, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws1[opts.Title] = fw
+			return fw, nil
+		}
+		app1 := NewApp()
+		err := app1.runWithPlatform(plat1, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{Title: "C", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			checked := false
+			fws1["P"].activateCnt = 0
+			_, err = a.OpenWindow(WindowOptions{
+				Title:  "GC",
+				Parent: c,
+				OnClosed: func() {
+					checked = true
+					p.ime.convergeDepth++
+					p.Activate()
+					p.Close()
+					p.ime.convergeDepth--
+					p.flushNativeLifecycle()
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open GC: %v", err)
+			}
+			c.Close()
+			plat1.drainPosts()
+			if !checked || fws1["P"].activateCnt != 0 || !p.closed || !c.closed {
+				t.Fatalf("deferred parent Close leaked Activate: checked=%v pAct=%d pClosed=%v cClosed=%v",
+					checked, fws1["P"].activateCnt, p.closed, c.closed)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(deferred close clears pendingActivate): %v", err)
+		}
+
+		// (b) Closing the faulting modal window resets the 4-panic circuit breaker budget
+		// and restarts safepoint reconciliation cleanly.
+		plat2 := newFakeRealPlatform()
+		fws2 := map[string]*fakeModalScopeWindow{}
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws2[opts.Title] = fw
+			return fw, nil
+		}
+		app2 := NewApp()
+		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			m, err := a.OpenWindow(WindowOptions{
+				Title: "M", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+			}, Div())
+			if err != nil {
+				t.Fatalf("open M: %v", err)
+			}
+			boomEnabled := true
+			fws2["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
+				if boomEnabled && scope == platform.ModalBlockNone {
+					panic("close_reset_breaker_boom")
+				}
+			}
+			var pvInit any
+			func() {
+				defer func() { pvInit = recover() }()
+				m.Hide()
+			}()
+			if pvInit != "close_reset_breaker_boom" {
+				t.Fatalf("initial M.Hide panic = %v, want close_reset_breaker_boom", pvInit)
+			}
+			for tick := range maxModalSafepointPanicRetries {
+				var pv any
+				func() {
+					defer func() { pv = recover() }()
+					plat2.drainPosts()
+				}()
+				if pv != "close_reset_breaker_boom" {
+					t.Fatalf("tick %d panic = %v, want close_reset_breaker_boom", tick, pv)
+				}
+			}
+			if a.modal.safepointConsecPanics != maxModalSafepointPanicRetries || a.modal.safepointSched() {
+				t.Fatalf("circuit breaker did not pause: consec=%d sched=%v",
+					a.modal.safepointConsecPanics, a.modal.safepointSched())
+			}
+			boomEnabled = false
+			m.Close()
+			plat2.drainPosts()
+			if a.modal.safepointConsecPanics != 0 || a.modal.syncDirty() || a.modal.reconcileDirty() || p.isModalBlocked() {
+				t.Fatalf("Window.Close did not reset circuit breaker and heal P: consec=%d sync=%v rec=%v pBlocked=%v",
+					a.modal.safepointConsecPanics, a.modal.syncDirty(), a.modal.reconcileDirty(), p.isModalBlocked())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform(close resets breaker): %v", err)
+		}
+	})
+
+	t.Run("hidden_parent_independent_activated_child_survives_unrelated_safepoint", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{Title: "C", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			other, err := a.OpenWindow(WindowOptions{Title: "Other"}, Div())
+			if err != nil {
+				t.Fatalf("open Other: %v", err)
+			}
+
+			// Hide P normally (clears winModalHideCascadePending), then explicitly activate C
+			// so C is a legitimate independently visible child under hidden parent P.
+			p.Hide()
+			if p.meta.modalFlags&winModalHideCascadePending != 0 || c.Visible() {
+				t.Fatalf("normal P.Hide must clear hideCascadePending and hide C: pFlags=%v cVis=%v",
+					p.meta.modalFlags, c.Visible())
+			}
+			c.Activate()
+			if p.Visible() || !c.Visible() || c.meta.modalFlags&winModalHiddenByParent != 0 {
+				t.Fatalf("explicit C.Activate under hidden P failed: pVis=%v cVis=%v cFlags=%v",
+					p.Visible(), c.Visible(), c.meta.modalFlags)
+			}
+			fws["C"].hideCnt = 0
+
+			// Trigger an unrelated panic on Other to run reconcileWindowsAtSafepoint.
+			other.Hide()
+			other.pipeline.enqueuePostEvent(func() {
+				panic("unrelated_other_show_boom")
+			})
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				other.Activate()
+			}()
+			if pv != "unrelated_other_show_boom" {
+				t.Fatalf("Other.Activate panic = %v, want unrelated_other_show_boom", pv)
+			}
+			if !a.modal.reconcileDirty() || !a.modal.safepointSched() {
+				t.Fatalf("expected safepoint scheduled after unrelated panic: rec=%v sched=%v",
+					a.modal.reconcileDirty(), a.modal.safepointSched())
+			}
+			plat.drainPosts()
+			if !c.Visible() || c.ime.nativeHidden || fws["C"].hideCnt != 0 {
+				t.Fatalf("unrelated safepoint wrongly hid independently visible child C: vis=%v nh=%v hideCnt=%d",
+					c.Visible(), c.ime.nativeHidden, fws["C"].hideCnt)
+			}
+			if !other.Visible() || other.ime.nativeHidden || a.modal.reconcileDirty() || a.modal.syncDirty() {
+				t.Fatalf("safepoint did not settle unrelated Other: vis=%v nh=%v rec=%v sync=%v",
+					other.Visible(), other.ime.nativeHidden, a.modal.reconcileDirty(), a.modal.syncDirty())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
 		}
 	})
 }

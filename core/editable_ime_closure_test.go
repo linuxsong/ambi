@@ -569,7 +569,9 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 			wantHidden:  true,
 			wantHideCnt: 1,
 		},
-		// The Hide that sets the case up and the one queued behind Activate.
+		// The setup Hide leaves the native visibility mirror hidden; the Hide queued
+		// behind Activate settles before any native show runs, so declarative
+		// reconciliation elides a redundant second native Hide.
 		"activate_then_hide": {
 			exit: func(w *Window, _ *imeSpyRealWindow) {
 				w.Hide()
@@ -577,7 +579,7 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 				w.Activate()
 			},
 			wantHidden:  true,
-			wantHideCnt: 2,
+			wantHideCnt: 1,
 		},
 		"hide_then_queued_activate": {
 			exit:      func(w *Window, _ *imeSpyRealWindow) { w.Hide() },
@@ -598,6 +600,8 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 			wantHidden:  true,
 			wantHideCnt: 1,
 		},
+		// Repeated Hide is idempotent once the native visibility mirror is hidden,
+		// whereas Activate retains edge raise/focus semantics on every explicit call.
 		"repeated_hide_and_activate": {
 			exit: func(w *Window, _ *imeSpyRealWindow) {
 				w.Hide()
@@ -605,7 +609,7 @@ func TestIMEReentrantVisibilityKeepsNativeInSync(t *testing.T) {
 				w.Activate()
 				w.Activate()
 			},
-			wantHideCnt: 2,
+			wantHideCnt: 1,
 			wantRaise:   2,
 		},
 	}

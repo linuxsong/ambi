@@ -602,8 +602,21 @@ func TestWindowModalityStructSizes(t *testing.T) {
 	if !found {
 		t.Fatal("App.modal field not found")
 	}
+	if got := unsafe.Sizeof(windowIMEState{}); got != 736 {
+		t.Fatalf("sizeof(windowIMEState) = %d, want 736", got)
+	}
+	if got, ptr := unsafe.Sizeof(Window{}), typePtrData(reflect.TypeFor[Window]()); got != 7472 || ptr != 7392 {
+		t.Fatalf("Window size/ptrdata = %d/%d, want 7472/7392", got, ptr)
+	}
 	if modalField.Offset < wantAppPtrData {
 		t.Fatalf("App.modal offset %d < ptrdata %d; must stay in pointer-free tail", modalField.Offset, wantAppPtrData)
+	}
+	guardSize := unsafe.Sizeof(threadGuard{})
+	if wantAppSize := 1256 + guardSize; unsafe.Sizeof(App{}) != wantAppSize {
+		t.Fatalf("sizeof(App) = %d, want %d (threadGuard=%d)", unsafe.Sizeof(App{}), wantAppSize, guardSize)
+	}
+	if wantModalOffset := 1244 + guardSize; unsafe.Offsetof(App{}.modal) != wantModalOffset {
+		t.Fatalf("offsetof(App.modal) = %d, want %d (threadGuard=%d)", unsafe.Offsetof(App{}.modal), wantModalOffset, guardSize)
 	}
 }
 

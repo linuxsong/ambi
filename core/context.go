@@ -423,6 +423,7 @@ type App struct {
 	host                   atomic.Pointer[realAppHost]
 	fonts                  appFontState
 	sysOps                 atomic.Pointer[appSystemOps]
+	appProfile             //nolint:unused // populated under ambi_metrics build tag.
 	sysEnv                 atomic.Pointer[appSystemEnv]
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
@@ -1321,10 +1322,7 @@ func (a *App) schedulePost(unwinding bool) {
 					panic(r)
 				}
 				hookErr := fmt.Errorf("core: postHook panic during unwind: %v", r)
-				a.errLedger.record(hookErr)
-				if !a.hasHeadlessWindow() {
-					_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", hookErr)
-				}
+				a.recordDirectTerminalError(hookErr)
 			}
 		}()
 		a.invokePostHook()
@@ -1355,10 +1353,7 @@ func (a *App) schedulePost(unwinding bool) {
 		env.outboxPostScheduled = false
 	}
 	termErr := fmt.Errorf("core: effect flush depth exceeded %d", maxEffectFlushDepth)
-	a.errLedger.record(termErr)
-	if !a.hasHeadlessWindow() {
-		_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
-	}
+	a.recordDirectTerminalError(termErr)
 	a.flushDirtyCursors()
 }
 

@@ -351,18 +351,27 @@ func TestRealWindowPointerPhase15FieldsAndScrollFilter(t *testing.T) {
 	err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
 		var gotEvents []PointerEvent
 		var gotWheels []WheelEvent
-		w, err := a.OpenWindow(WindowOptions{Width: 300, Height: 200}, Div().Style(NewStyle().Width(300).Height(200).Build()).
+		var gotPointerInputAt time.Time
+		var gotScrollInputAt time.Time
+		var w *Window
+		var err error
+		w, err = a.OpenWindow(WindowOptions{Width: 300, Height: 200}, Div().Style(NewStyle().Width(300).Height(200).Build()).
 			OnPointer(func(_ *Cx, ev PointerEvent) bool {
 				gotEvents = append(gotEvents, ev)
+				if ev.Phase == PointerDown {
+					gotPointerInputAt = realHostInputTime(w)
+				}
 				return true
 			}).
 			OnWheel(func(_ *Cx, ev WheelEvent) bool {
 				gotWheels = append(gotWheels, ev)
+				gotScrollInputAt = realHostInputTime(w)
 				return true
 			}))
 		if err != nil {
 			return err
 		}
+		enableTestInputLatencyMetrics(w)
 		fw.h.Frame(platform.FrameInfo{})
 
 		t0 := time.Unix(1700000000, 123456)
@@ -425,11 +434,11 @@ func TestRealWindowPointerPhase15FieldsAndScrollFilter(t *testing.T) {
 		if !foundCancel {
 			t.Fatalf("missing mapped PointerCancel (PointerID=7) in %+v", gotEvents)
 		}
-		if !w.host.lastInputTime.Equal(t0) {
-			t.Fatalf("lastInputTime = %v, want %v", w.host.lastInputTime, t0)
+		if frameMetricsEnabled && !gotPointerInputAt.Equal(t0) {
+			t.Fatalf("pointer input time = %v, want %v", gotPointerInputAt, t0)
 		}
 
-		// Scroll filters Pinch and (0, 0), delivers valid deltas with NoteInputTime.
+		// Scroll filters Pinch and (0, 0), delivers valid deltas with native input time.
 		fw.h.Scroll(platform.ScrollEvent{X: 10, Y: 10, Pinch: true, Magnify: 0.2})
 		fw.h.Scroll(platform.ScrollEvent{X: 10, Y: 10, DX: 0, DY: 0})
 		t1 := t0.Add(5 * time.Millisecond)
@@ -437,8 +446,8 @@ func TestRealWindowPointerPhase15FieldsAndScrollFilter(t *testing.T) {
 		if len(gotWheels) != 1 || gotWheels[0].Delta != (Point{X: -4, Y: 12}) || gotWheels[0].Modifiers != ModifierShift {
 			t.Fatalf("scroll filter/mapping mismatch: %+v", gotWheels)
 		}
-		if !w.host.lastInputTime.Equal(t1) {
-			t.Fatalf("scroll lastInputTime = %v, want %v", w.host.lastInputTime, t1)
+		if frameMetricsEnabled && !gotScrollInputAt.Equal(t1) {
+			t.Fatalf("scroll input time = %v, want %v", gotScrollInputAt, t1)
 		}
 		return nil
 	})

@@ -12,6 +12,8 @@
 # Set AMBI_X11_GPU=1 to also run the wgpu/lavapipe surface smoke test
 # (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
 # Set AMBI_X11_ONLY_WM=1 to skip pass 1 and run only the Openbox WM tests.
+# Set AMBI_ALLOW_FILTERED_E2E=1 to allow filtered ./e2e runs without requiring
+# full Hello/Idle PASS assertions (default: fail-closed, always enforce full e2e).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck source=scripts/lib/linux-test-helpers.sh
@@ -94,8 +96,115 @@ if [[ ${AMBI_X11_GPU:-} == 1 ]]; then
   export AMBI_WGPU_LIB=${AMBI_WGPU_LIB:-${WGPU_NATIVE_LIB:-}}
 fi
 [[ $# -gt 0 ]] || set -- -v
+pkg_pattern_matches_e2e() {
+  AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 AMBI_PKG_PWD=$(pwd) AMBI_PKG_RPWD=$(pwd -P) awk '
+  function clean_path(p, is_abs,    n, raw, i, seg, depth, parts, out) {
+    n = split(p, raw, "/")
+    depth = 0
+    for (i = 1; i <= n; i++) {
+      seg = raw[i]
+      if (seg == "" || seg == ".") continue
+      if (seg == "..") {
+        if (depth > 0 && parts[depth] != "..") {
+          depth--
+        } else if (!is_abs) {
+          parts[++depth] = ".."
+        }
+        continue
+      }
+      parts[++depth] = seg
+    }
+    if (depth == 0) return is_abs ? "/" : "."
+    out = parts[1]
+    for (i = 2; i <= depth; i++) out = out "/" parts[i]
+    return is_abs ? "/" out : out
+  }
+  function pattern_to_re(norm,    trailing, re, len, i, c) {
+    trailing = 0
+    if (length(norm) >= 4 && substr(norm, length(norm) - 3) == "/...") {
+      trailing = 1
+      norm = substr(norm, 1, length(norm) - 4)
+    }
+    re = ""
+    len = length(norm)
+    for (i = 1; i <= len; ) {
+      if (substr(norm, i, 3) == "...") {
+        re = re ".*"
+        i += 3
+        continue
+      }
+      c = substr(norm, i, 1)
+      if (index("\\^$.*+?()[]{}|", c) > 0) re = re "\\" c
+      else re = re c
+      i++
+    }
+    if (trailing) re = re "(/.*)?"
+    return "^" re "$"
+  }
+  BEGIN {
+    pat = ENVIRON["AMBI_PKG_PAT"]
+    mod = ENVIRON["AMBI_PKG_MOD"]
+    if (pat == "") exit 1
+    is_abs = (substr(pat, 1, 1) == "/")
+    if (!is_abs) {
+      gsub(/\\/, "/", pat)
+      if (substr(pat, 1, 1) == "/") is_abs = 1
+    }
+    is_local = (!is_abs && (pat == "." || pat == ".." || substr(pat, 1, 2) == "./" || substr(pat, 1, 3) == "../"))
+    clean = clean_path(pat, is_abs)
+    if (!is_abs && !is_local && (clean == "all" || clean == "work")) exit 0
+    if (is_abs || is_local) {
+      roots[1] = clean_path(ENVIRON["AMBI_PKG_PWD"], 1)
+      roots[2] = clean_path(ENVIRON["AMBI_PKG_RPWD"], 1)
+      for (r = 1; r <= 2; r++) {
+        root = roots[r]
+        if (root == "" || root == "/") continue
+        if (is_local) {
+          abs_pat = (clean == ".") ? root : clean_path(root "/" clean, 1)
+        } else {
+          abs_pat = clean
+        }
+        re = pattern_to_re(abs_pat)
+        if ((root "/e2e") ~ re) exit 0
+      }
+      exit 1
+    }
+    re = pattern_to_re(clean)
+    if ("e2e" ~ re) exit 0
+    if (mod != "" && (mod "/e2e") ~ re) exit 0
+    if ("github.com/linuxsong/ambi/e2e" ~ re) exit 0
+    exit 1
+  }'
+}
+
 if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
   # AMBI_X11_PKGS selects other packages, e.g. ./e2e with AMBI_GUI_TESTS=1.
+  pkgs_include_e2e=0
+  if [[ -n ${AMBI_X11_PKGS:-} ]]; then
+    x11_module=""
+    if [[ -f go.mod ]]; then
+      x11_module=$(awk '/^module[[:space:]]+/ {print $2; exit}' go.mod)
+    fi
+    x11_module=${x11_module:-github.com/linuxsong/ambi}
+    for pkg_tok in $AMBI_X11_PKGS; do
+      if pkg_pattern_matches_e2e "$pkg_tok" "$x11_module"; then
+        pkgs_include_e2e=1
+      fi
+    done
+    if ((!pkgs_include_e2e)) && [[ -f go.mod ]]; then
+      # shellcheck disable=SC2086
+      x11_list=$(go list ${tags[@]+"${tags[@]}"} -- $AMBI_X11_PKGS 2>/dev/null || true)
+      if grep -Fqx -- "$x11_module/e2e" <<<"$x11_list"; then
+        pkgs_include_e2e=1
+      fi
+    fi
+  fi
+  if ((pkgs_include_e2e)); then
+    if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+      echo "x11-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+      exit 1
+    fi
+  fi
   pass1_log="$work/x11-pass1.log"
   if [[ -n ${AMBI_X11_PKGS:-} ]]; then
     extra_pkgs=()
@@ -111,22 +220,58 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
       echo "x11-test: AMBI_X11_PKGS resolved to no packages" >&2
       exit 1
     fi
-    linux_strict_go_test --prefix x11-test --log "$pass1_log" \
-      --skip-msg "required tests skipped in $AMBI_X11_PKGS" \
+    strict_opts=(
+      --prefix x11-test
+      --log "$pass1_log"
+      --skip-msg "required tests skipped in $AMBI_X11_PKGS"
+    )
+    if ((pkgs_include_e2e)) && [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
+      strict_opts+=(
+        --require TestHelloInWindow/agent
+        --require TestHelloInWindow/default-cold-start
+        --require TestIdleWindowZeroFrameAndZeroAlloc
+        --require TestIdleWindowZeroFrameAndZeroAlloc/inline
+        --require TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control
+        --require TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control
+        --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control
+      )
+    fi
+    linux_strict_go_test "${strict_opts[@]}" \
       -- ${tags[@]+"${tags[@]}"} "$@" ${extra_pkgs[@]+"${extra_pkgs[@]}"}
+    if ((pkgs_include_e2e)) && [[ ${AMBI_ALLOW_FILTERED_E2E:-0} == 1 ]]; then
+      if ! grep -qE '^[[:space:]]*--- PASS: ' "$pass1_log"; then
+        echo "x11-test: filtered e2e run reported no PASS lines" >&2
+        exit 1
+      fi
+    fi
     exit 0
   fi
   linux_run_go_test_logged --prefix x11-test --log "$pass1_log" --no-v \
     -- ${tags[@]+"${tags[@]}"} "$@" ./internal/platform/x11/
   if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
-    if [[ -f e2e/hello_window_test.go ]]; then
-      AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
-        linux_strict_go_test --prefix x11-test --log "$work/x11-hello.log" \
-        --skip-msg "TestHelloInWindow reported SKIP or no tests" \
-        --require TestHelloInWindow/agent \
-        --require TestHelloInWindow/default-cold-start \
-        -- ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/
+    if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then
+      echo "x11-test: missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)" >&2
+      exit 1
     fi
+    AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
+      linux_strict_go_test --prefix x11-test --log "$work/x11-hello.log" \
+      --skip-msg "TestHelloInWindow reported SKIP or no tests" \
+      --require TestHelloInWindow/agent \
+      --require TestHelloInWindow/default-cold-start \
+      -- ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/
+    AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
+      linux_strict_go_test --prefix x11-test --log "$work/x11-idle.log" \
+      --skip-msg "TestIdleWindowZeroFrameAndZeroAlloc reported SKIP or no tests" \
+      --require TestIdleWindowZeroFrameAndZeroAlloc \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/inline \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control \
+      --require TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control \
+      -- ${tags[@]+"${tags[@]}"} -v -run '^TestIdleWindowZeroFrameAndZeroAlloc$' ./e2e/
     if [[ -f e2e/on_next_frame_test.go ]]; then
       AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 \
         linux_strict_go_test --prefix x11-test --log "$work/x11-on-next-frame.log" \

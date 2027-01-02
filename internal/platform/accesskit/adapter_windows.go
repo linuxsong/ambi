@@ -330,6 +330,7 @@ func (a *WindowsAdapter) HandleWMGetObject(wParam, lParam uintptr) (uintptr, boo
 	if a.handle == 0 || a.leaseBusy() || a.building || !isHandledWMGetObjectID(lParam) {
 		return 0, false
 	}
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	if !a.active && a.focusDirty {
 		// In State::Inactive this updates the stored focus bit and returns no
 		// events, ensuring initial Tree creation observes the current focus.
@@ -500,6 +501,7 @@ func (a *WindowsAdapter) prepareUpdate() (stagedTreeUpdate, bool) {
 }
 
 func dispatchWindowsAction(l *Library, request *nativeActionRequest, token uintptr) uintptr {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	entry, live := windowsAdapterTokens.Load(token)
 	if !live {
 		if request != nil && l != nil && l.common.actionRequestFree != nil {

@@ -70,6 +70,9 @@
 #   AMBI_VM_TEST_ARGS        extra test binary flags, e.g. "-test.run TestX";
 #                            cmd.exe reads them: quote | & < > ^, as in
 #                            '-test.run "A|B"'
+#   AMBI_ALLOW_FILTERED_E2E=1  allow filtered ./e2e runs without requiring full
+#                            Hello/Idle/OnNextFrame PASS assertions (default:
+#                            fail-closed, always enforce full e2e assertions)
 #   AMBI_LOAD_TESTS=1        also run the e2e load tests (D1170), with
 #                            AMBI_LOAD_DURATION and AMBI_LOAD_STARTUPS
 #                            passed on; their output comes back with the
@@ -567,16 +570,119 @@ merge_go_tags() {
 	printf '%s\n' "$out"
 }
 
+# pkg_pattern_matches_e2e reports whether a Go package pattern matches the e2e
+# package under Go's search.CleanPatterns + search.MatchPattern semantics.
+pkg_pattern_matches_e2e() {
+	AMBI_PKG_PAT=$1 AMBI_PKG_MOD=$2 AMBI_PKG_PWD=$(pwd) AMBI_PKG_RPWD=$(pwd -P) awk '
+	function clean_path(p, is_abs,    n, raw, i, seg, depth, parts, out) {
+		n = split(p, raw, "/")
+		depth = 0
+		for (i = 1; i <= n; i++) {
+			seg = raw[i]
+			if (seg == "" || seg == ".") continue
+			if (seg == "..") {
+				if (depth > 0 && parts[depth] != "..") {
+					depth--
+				} else if (!is_abs) {
+					parts[++depth] = ".."
+				}
+				continue
+			}
+			parts[++depth] = seg
+		}
+		if (depth == 0) return is_abs ? "/" : "."
+		out = parts[1]
+		for (i = 2; i <= depth; i++) out = out "/" parts[i]
+		return is_abs ? "/" out : out
+	}
+	function pattern_to_re(norm,    trailing, re, len, i, c) {
+		trailing = 0
+		if (length(norm) >= 4 && substr(norm, length(norm) - 3) == "/...") {
+			trailing = 1
+			norm = substr(norm, 1, length(norm) - 4)
+		}
+		re = ""
+		len = length(norm)
+		for (i = 1; i <= len; ) {
+			if (substr(norm, i, 3) == "...") {
+				re = re ".*"
+				i += 3
+				continue
+			}
+			c = substr(norm, i, 1)
+			if (index("\\^$.*+?()[]{}|", c) > 0) re = re "\\" c
+			else re = re c
+			i++
+		}
+		if (trailing) re = re "(/.*)?"
+		return "^" re "$"
+	}
+	BEGIN {
+		pat = ENVIRON["AMBI_PKG_PAT"]
+		mod = ENVIRON["AMBI_PKG_MOD"]
+		if (pat == "") exit 1
+		is_abs = (substr(pat, 1, 1) == "/")
+		if (!is_abs) {
+			gsub(/\\/, "/", pat)
+			if (substr(pat, 1, 1) == "/") is_abs = 1
+		}
+		is_local = (!is_abs && (pat == "." || pat == ".." || substr(pat, 1, 2) == "./" || substr(pat, 1, 3) == "../"))
+		clean = clean_path(pat, is_abs)
+		if (!is_abs && !is_local && (clean == "all" || clean == "work")) exit 0
+		if (is_abs || is_local) {
+			roots[1] = clean_path(ENVIRON["AMBI_PKG_PWD"], 1)
+			roots[2] = clean_path(ENVIRON["AMBI_PKG_RPWD"], 1)
+			for (r = 1; r <= 2; r++) {
+				root = roots[r]
+				if (root == "" || root == "/") continue
+				if (is_local) {
+					abs_pat = (clean == ".") ? root : clean_path(root "/" clean, 1)
+				} else {
+					abs_pat = clean
+				}
+				re = pattern_to_re(abs_pat)
+				if ((root "/e2e") ~ re) exit 0
+			}
+			exit 1
+		}
+		re = pattern_to_re(clean)
+		if ("e2e" ~ re) exit 0
+		if (mod != "" && (mod "/e2e") ~ re) exit 0
+		if ("github.com/linuxsong/ambi/e2e" ~ re) exit 0
+		exit 1
+	}'
+}
+
 build_job() {
 	local job=$work/job/ambi-job list path pkgdir rel exe f module files app base idx
 	local webview_dir=third_party/webview2/windows-amd64 accesskit_dir=third_party/accesskit/windows-amd64
 	local dll= webview_dll= accesskit_dll= wgpu_src= accesskit_src= webview_src=
+	local require_e2e=0 pkg_arg
+	module=$(go list -m 2>/dev/null || awk '/^module[[:space:]]+/ {print $2; exit}' go.mod 2>/dev/null || echo "github.com/linuxsong/ambi")
+	for pkg_arg in "$@"; do
+		if pkg_pattern_matches_e2e "$pkg_arg" "$module"; then
+			require_e2e=1
+		fi
+	done
+	if ((require_e2e)); then
+		[[ -d e2e && -f e2e/hello_window_test.go && -f e2e/idle_window_test.go ]] ||
+			die "missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)"
+	fi
 	list=$(GOOS=windows GOARCH="$vm_arch" go list ${go_tags[@]+"${go_tags[@]}"} -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}	{{.Dir}}{{end}}' "$@" | sed '/^$/d')
 	[[ $list ]] || die "no test files in $*"
-	module=$(go list -m)
-	local has_e2e=0
-	if grep -q "^$module/e2e	" <<<"$list"; then
+	local has_e2e=0 list_pkgs
+	list_pkgs=$(cut -f1 <<<"$list")
+	if grep -Fqx -- "$module/e2e" <<<"$list_pkgs"; then
 		has_e2e=1
+	fi
+	if ((has_e2e)); then
+		[[ -d e2e && -f e2e/hello_window_test.go && -f e2e/idle_window_test.go ]] ||
+			die "missing required e2e suite (e2e/, e2e/hello_window_test.go, e2e/idle_window_test.go)"
+	fi
+	if ((require_e2e)); then
+		((has_e2e == 1)) || die "e2e package missing from target list $*"
+	fi
+	if ((has_e2e)); then
 		[[ $vm_arch == amd64 ]] || die "AMBI_VM_ARCH=$vm_arch does not support e2e (requires x64 native DLLs)"
 		if [[ -d e2e/testdata/packaged ]]; then
 			[[ $vm_accesskit == 1 ]] || die "AMBI_VM_ACCESSKIT=0 does not support e2e (packaged fixture currently requires accesskit.dll)"
@@ -699,12 +805,16 @@ build_job() {
 					variant_tag=ambi_dev
 					;;
 				metrics)
+					[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go for metrics scan"
 					variant_pattern='(^|[^A-Za-z0-9_])buildMetrics\(t, "[^"]+"'
 					variant_tag=ambi_metrics
 					;;
 				esac
 				# shellcheck disable=SC2086 # file names without spaces
 				e2e_apps=$(cd e2e && { grep -ho -E "$variant_pattern" $files || true; } | sed -E 's/.*"(.*)"/\1/' | sort -u)
+				if [[ $variant_name == metrics ]] && ! grep -qx 'e2e/testdata/idleprobe' <<<"$e2e_apps"; then
+					die "e2e metrics helper scan missing required e2e/testdata/idleprobe"
+				fi
 				merged_tags=$(merge_go_tags "${AMBI_VM_GO_TAGS:-}" "$variant_tag")
 				for app in $e2e_apps; do
 					if ((${#e2e_pids[@]} >= max_build_jobs)); then
@@ -973,34 +1083,40 @@ run_job() {
 	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
 		die "forbidden SKIP detected in required suite (log: $run_log)"
 	fi
-	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
-		local req_sub
+	if grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
 		if grep -qE '^[[:space:]]*--- SKIP: TestHelloInWindow(/|[[:space:]]|\(|$)' "$result"; then
 			die "TestHelloInWindow skipped in Windows VM (log: $run_log)"
 		fi
-		for req_sub in agent default-cold-start; do
-			grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
-				die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
-		done
-		if [[ -f e2e/idle_window_test.go ]]; then
-			if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
-				die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
+		if grep -qE '^[[:space:]]*--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc(/|[[:space:]]|\(|$)' "$result"; then
+			die "TestIdleWindowZeroFrameAndZeroAlloc skipped in Windows VM (log: $run_log)"
+		fi
+		if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
+			die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
+		fi
+		if [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
+			local req_sub
+			if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+				die "required tests did not run (log: $run_log)"
 			fi
-			for req_sub in inline inline-redraw-control inline-alloc-control; do
+			for req_sub in agent default-cold-start; do
+				grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$result" ||
+					die "TestHelloInWindow/$req_sub did not report PASS in Windows VM (log: $run_log)"
+			done
+			[[ -f e2e/idle_window_test.go ]] || die "missing required e2e/idle_window_test.go (log: $run_log)"
+			grep -qE '^--- PASS: TestIdleWindowZeroFrameAndZeroAlloc \(' "$result" ||
+				die "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM (log: $run_log)"
+			for req_sub in inline inline-redraw-control inline-alloc-control threaded threaded-redraw-control threaded-alloc-control; do
 				grep -qE "^[[:space:]]*--- PASS: TestIdleWindowZeroFrameAndZeroAlloc/$req_sub([[:space:]]|\\(|$)" "$result" ||
 					die "TestIdleWindowZeroFrameAndZeroAlloc/$req_sub did not report PASS in Windows VM (log: $run_log)"
 			done
-		fi
-		if [[ -f e2e/on_next_frame_test.go ]]; then
-			if grep -qE '^[[:space:]]*--- SKIP: TestOnNextFrameInWindow(/|[[:space:]]|\(|$)' "$result"; then
-				die "TestOnNextFrameInWindow skipped in Windows VM (log: $run_log)"
+			if [[ -f e2e/on_next_frame_test.go ]]; then
+				grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
+					die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
 			fi
-			grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$result" ||
-				die "TestOnNextFrameInWindow did not report PASS in Windows VM (log: $run_log)"
 		fi
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $run_log)"
-	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+	if [[ -z ${AMBI_VM_TEST_ARGS:-} ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
 		die "required tests did not run (log: $run_log)"
 	fi
 	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then

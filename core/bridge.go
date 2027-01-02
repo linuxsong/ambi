@@ -84,6 +84,7 @@ func (a *App) signalHeadlessExtWake() {
 	}
 	select {
 	case a.extWakeCh <- struct{}{}:
+		idleProbeRecordPostWakeup()
 	default:
 	}
 }
@@ -937,6 +938,7 @@ func closeWindowResourcesCollectPanic(w *Window) any {
 	merged = mergePanic(merged, callRecover(func() { _, _, _, _ = w.clearEnvValuesSilent() }))
 	merged = mergePanic(merged, callRecover(w.closeCanvasResources))
 	merged = mergePanic(merged, callRecover(w.closeScreenshot))
+	merged = mergePanic(merged, callRecover(func() { w.metricFlushPending() }))
 	merged = mergePanic(merged, callRecover(w.timers.closeAll))
 	merged = mergePanic(merged, callRecover(w.async.cancelAllTasks))
 	if w.pipeline != nil {

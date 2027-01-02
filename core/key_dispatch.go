@@ -245,6 +245,7 @@ func (w *Window) dispatchKeySync(ev KeyEvent, fallbackText string, textInputCand
 		ok := r.pushFrontPendingInput(in)
 		return false, true, ok
 	}
+	w.metricKeyReclassify(ev)
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
 	prevKind := r.enterInputDispatchWithKind(inputKindKey, 0, PointerMouse, 0, PointerButtonNone)

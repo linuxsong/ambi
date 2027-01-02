@@ -58,6 +58,7 @@ const (
 	effectWindowWake
 	effectWindowVisual
 	effectScreenshotDone
+	effectIdleProbeFirstPresent
 )
 
 type shotReleasePolicy uint8
@@ -158,6 +159,8 @@ type renderReceipt struct {
 	kind           receiptKind
 	wh             *realWindowHost
 	submitGen      uint64
+	frameID        uint64
+	metrics        renderMetricsReceipt
 	surfaceGen     uint64
 	deviceEpoch    uint64
 	sceneSlot      int
@@ -309,6 +312,8 @@ func (inlineRenderExecutor) renderScreenshot(
 func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Scene, raster scene.GlyphRasterizer) {
 	var cfgErr error
 	var renderErr error
+	var subID uint64
+	var rec renderMetricsReceipt
 	presented := false
 	aborted := false
 	skippedNoPres := false
@@ -367,8 +372,16 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 			wh.presentDirty &^= presentDirtySurfaceConfig
 		}
 
-		wh.nextSubID++
-		subID := wh.nextSubID
+		p := wh.win.pipeline
+		wh.win.metricResubmitStart(p.frameGen)
+		subID = nextPresentationSubmitID()
+		req := wh.win.metricPrepareInlineSubmit(subID, p.frameGen, p.render.visualStale)
+		defer func() {
+			if !presented {
+				wh.win.metricSubmissionRejected()
+			}
+		}()
+
 		surf.SetNextPresentation(pf)
 		surf.SetNextFrame(subID)
 		var stallSurf acquireStallSurface
@@ -388,9 +401,11 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 				wh.presentDirty |= presentDirtyFrame
 			}
 		}()
-		renderErr = renderSurfaceFrame(surf, sc, raster)
+		rec, renderErr = renderSurfaceFrame(surf, sc, raster, req)
+		wh.win.metricApplyInlineRenderTiming(rec)
 		if renderErr == nil {
 			presented = true
+			wh.win.metricInlineSurfaceSucceeded(rec)
 			if stallSurf != nil {
 				acquireStalled = stallSurf.AcquireStalled()
 			}
@@ -418,10 +433,13 @@ func (inlineRenderExecutor) configureAndPresent(wh *realWindowHost, sc *scene.Sc
 		wh.handleRenderError(renderErr, false)
 		return
 	}
+	wh.nextSubID = subID
 	wh.skipStreak = 0
 	wh.presentGen++
 	wh.submittedGen = wh.presentGen
 	wh.lastAckedGen = wh.presentGen
+	idleProbeRecordWSIPresent()
+	wh.win.profileFirstSubmitReceipt(rec)
 	wh.applyPresentedVisualState(receiptFramePresented, wh.presentGen, acquireStalled, false)
 }
 

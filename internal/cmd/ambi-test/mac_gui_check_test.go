@@ -69,6 +69,13 @@ if [ "${1:-}" = "test" ]; then
         echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
         echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
         echo "--- PASS: TestHelloInWindow (0.02s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+        echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
+        echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)"
       fi
       ;;
   esac
@@ -116,7 +123,7 @@ fi
 		return repo
 	}
 
-	runIn := func(t *testing.T, repo string, forceE2E bool, extraEnv ...string) (int, string, string) {
+	runIn := func(t *testing.T, repo string, extraEnv ...string) (int, string, string) {
 		t.Helper()
 		callLog := filepath.Join(t.TempDir(), "calls.log")
 		cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repo, "scripts", "mac-gui-check.sh"))
@@ -126,8 +133,7 @@ fi
 			if strings.HasPrefix(e, "AMBI_WGPU_LIB=") ||
 				strings.HasPrefix(e, "AMBI_ACCESSKIT_LIB=") ||
 				strings.HasPrefix(e, "AMBI_GPU_TEST_BACKEND=") ||
-				strings.HasPrefix(e, "AMBI_MAC_WGPU=") ||
-				strings.HasPrefix(e, "AMBI_MAC_GUI_FORCE_E2E=") {
+				strings.HasPrefix(e, "AMBI_MAC_WGPU=") {
 				continue
 			}
 			env = append(env, e)
@@ -137,9 +143,6 @@ fi
 			"NATIVE="+bin,
 			"CALL_LOG="+callLog,
 		)
-		if forceE2E {
-			env = append(env, "AMBI_MAC_GUI_FORCE_E2E=1")
-		}
 		env = append(env, extraEnv...)
 		cmd.Env = env
 		out, runErr := cmd.CombinedOutput()
@@ -155,10 +158,10 @@ fi
 		return rc, string(out), string(rawCalls)
 	}
 
-	baseRepo := makeRepo(t, false)
+	baseRepo := makeRepo(t, true, "hello_window_test.go", "idle_window_test.go")
 	run := func(t *testing.T, extraEnv ...string) (int, string, string) {
 		t.Helper()
-		return runIn(t, baseRepo, true, extraEnv...)
+		return runIn(t, baseRepo, extraEnv...)
 	}
 
 	t.Run("invalid_value", func(t *testing.T) {
@@ -227,40 +230,59 @@ fi
 	})
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n"
+
+	t.Run("missing_e2e_dir_fails", func(t *testing.T) {
+		t.Parallel()
+		repo := makeRepo(t, false)
+		if rc, out, calls := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1"); rc != 1 || !strings.Contains(out, "missing required e2e suite") || strings.Contains(calls, "./e2e/") {
+			t.Fatalf("missing e2e dir rc=%d out=%q calls=%q", rc, out, calls)
+		}
+	})
+
+	t.Run("missing_idle_file_fails", func(t *testing.T) {
+		t.Parallel()
+		repo := makeRepo(t, true, "hello_window_test.go")
+		if rc, out, calls := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1"); rc != 1 || !strings.Contains(out, "missing required e2e suite") || strings.Contains(calls, "./e2e/") {
+			t.Fatalf("missing idle file rc=%d out=%q calls=%q", rc, out, calls)
+		}
+	})
 
 	t.Run("layered_idle_file_gating", func(t *testing.T) {
 		t.Parallel()
-		repo := makeRepo(t, true, "idle_window_test.go")
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass); rc != 1 || !strings.Contains(out, "missing TestIdleWindowZeroFrameAndZeroAlloc/inline subtest result") {
+		repo := makeRepo(t, true, "hello_window_test.go", "idle_window_test.go")
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass); rc != 1 || !strings.Contains(out, "missing TestIdleWindowZeroFrameAndZeroAlloc/inline subtest result") {
 			t.Fatalf("idle missing rc=%d out=%q", rc, out)
 		}
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass+idlePass); rc != 0 {
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass+idlePass); rc != 0 {
 			t.Fatalf("idle pass rc=%d out=%q", rc, out)
 		}
 		idleSkip := helloPass +
 			"    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n" +
 			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n" +
-			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n"
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+idleSkip); rc != 2 {
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n" +
+			"    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n"
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+idleSkip); rc != 2 {
 			t.Fatalf("idle skip rc=%d want 2 out=%q", rc, out)
 		}
 	})
 
 	t.Run("layered_onf_file_gating", func(t *testing.T) {
 		t.Parallel()
-		repo := makeRepo(t, true, "on_next_frame_test.go")
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass); rc != 1 || !strings.Contains(out, "missing TestOnNextFrameInWindow/inline subtest result") {
+		repo := makeRepo(t, true, "hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go")
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass+idlePass); rc != 1 || !strings.Contains(out, "missing TestOnNextFrameInWindow/inline subtest result") {
 			t.Fatalf("onf missing rc=%d out=%q", rc, out)
 		}
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass+onfPass); rc != 0 {
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+helloPass+idlePass+onfPass); rc != 0 {
 			t.Fatalf("onf pass rc=%d out=%q", rc, out)
 		}
-		onfSkip := helloPass +
+		onfSkip := helloPass + idlePass +
 			"    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n" +
 			"    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n"
-		if rc, out, _ := runIn(t, repo, false, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+onfSkip); rc != 2 {
+		if rc, out, _ := runIn(t, repo, "AMBI_WGPU_LIB="+bin, "MOCK_MISSING_ACCESSKIT=1", "MOCK_E2E_LOG="+onfSkip); rc != 2 {
 			t.Fatalf("onf skip rc=%d want 2 out=%q", rc, out)
 		}
 	})

@@ -121,7 +121,7 @@ exit 0
 	}
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.02s)\n"
 
 	scriptFiles := map[string][]byte{}
@@ -133,10 +133,14 @@ exit 0
 		scriptFiles[rel] = data
 	}
 
-	makeFixtureRepo := func(t *testing.T, e2eFiles ...string) string {
+	makeFixtureRepo := func(t *testing.T, withE2EDir bool, e2eFiles ...string) string {
 		t.Helper()
 		repo := t.TempDir()
-		for _, sub := range []string{"scripts/lib", "internal/platform/darwin", "e2e"} {
+		dirs := []string{"scripts/lib", "internal/platform/darwin"}
+		if withE2EDir {
+			dirs = append(dirs, "e2e")
+		}
+		for _, sub := range dirs {
 			if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(sub)), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -146,132 +150,140 @@ exit 0
 				t.Fatal(err)
 			}
 		}
-		for _, f := range e2eFiles {
-			if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
-				t.Fatal(err)
+		if withE2EDir {
+			for _, f := range e2eFiles {
+				if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		return repo
 	}
 
+	defaultE2EFiles := []string{"hello_window_test.go", "idle_window_test.go"}
+
 	cases := []struct {
-		name      string
-		e2eFiles  []string
-		gpuLog    string
-		darwinLog string
-		e2eLog    string
-		wantRC    int
-		wantSub   string
+		name       string
+		omitE2EDir bool
+		e2eFiles   []string
+		gpuLog     string
+		darwinLog  string
+		e2eLog     string
+		wantRC     int
+		wantSub    string
 	}{
 		{
 			name:     "unknown_e2e_skip_not_downgraded_by_idle_attention",
-			e2eFiles: []string{"idle_window_test.go", "on_next_frame_test.go"},
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
 			e2eLog:   helloPass + "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n" + onfPass,
 			wantRC:   1,
 			wantSub:  "unexpected skip in ./e2e/",
 		},
 		{
 			name:     "allowed_e2e_skips_without_padding_or_duration",
-			e2eFiles: []string{"on_next_frame_test.go"},
-			e2eLog:   helloPass + "--- SKIP: TestLoadSmoke\n--- SKIP: TestInjectPointer/scroll\n" + onfPass,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
+			e2eLog:   helloPass + idlePass + "--- SKIP: TestLoadSmoke\n--- SKIP: TestInjectPointer/scroll\n" + onfPass,
 			wantRC:   0,
 		},
 		{
-			name:   "hello_only_without_idle_or_onf_files_passes",
-			e2eLog: helloPass,
-			wantRC: 0,
+			name:       "missing_e2e_dir_fails",
+			omitE2EDir: true,
+			e2eLog:     helloPass + idlePass,
+			wantRC:     1,
+			wantSub:    "missing required e2e suite",
+		},
+		{
+			name:     "missing_idle_file_fails",
+			e2eFiles: []string{"hello_window_test.go"},
+			e2eLog:   helloPass + idlePass,
+			wantRC:   1,
+			wantSub:  "missing required e2e suite",
 		},
 		{
 			name:    "hello_missing_subtest_fails",
-			e2eLog:  "    --- PASS: TestHelloInWindow/agent (0.01s)\n",
+			e2eLog:  "    --- PASS: TestHelloInWindow/agent (0.01s)\n" + idlePass,
 			wantRC:  1,
 			wantSub: "missing TestHelloInWindow/default-cold-start PASS result",
 		},
 		{
-			name:     "hello_skip_fails_and_not_downgraded",
-			e2eFiles: []string{"idle_window_test.go"},
-			e2eLog:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
-			wantRC:   1,
-			wantSub:  "unexpected skip in ./e2e/",
-		},
-		{
-			name:    "idle_skip_without_idle_file_fails",
-			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n",
+			name:    "hello_skip_fails_and_not_downgraded",
+			e2eLog:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
 			wantRC:  1,
 			wantSub: "unexpected skip in ./e2e/",
 		},
 		{
 			name:    "onf_skip_without_onf_file_fails",
-			e2eLog:  helloPass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n",
+			e2eLog:  helloPass + idlePass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n",
 			wantRC:  1,
 			wantSub: "unexpected skip in ./e2e/",
 		},
 		{
-			name:     "idle_file_present_all_pass",
-			e2eFiles: []string{"idle_window_test.go"},
-			e2eLog:   helloPass + idlePass,
-			wantRC:   0,
+			name:   "idle_file_present_all_pass",
+			e2eLog: helloPass + idlePass,
+			wantRC: 0,
 		},
 		{
-			name:     "idle_file_present_missing_subtest_fails",
-			e2eFiles: []string{"idle_window_test.go"},
-			e2eLog:   helloPass + "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n",
-			wantRC:   1,
-			wantSub:  "missing TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control subtest result",
+			name:    "idle_file_present_missing_subtest_fails",
+			e2eLog:  helloPass + "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n",
+			wantRC:  1,
+			wantSub: "missing TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control subtest result",
 		},
 		{
-			name:     "idle_file_present_skip_exits_2",
-			e2eFiles: []string{"idle_window_test.go"},
-			e2eLog:   helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
-			wantRC:   2,
-			wantSub:  "needs attention",
+			name:    "idle_file_present_skip_exits_2",
+			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n",
+			wantRC:  2,
+			wantSub: "needs attention",
 		},
 		{
 			name:     "onf_file_present_missing_subtest_fails",
-			e2eFiles: []string{"on_next_frame_test.go"},
-			e2eLog:   helloPass + "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
+			e2eLog:   helloPass + idlePass + "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n",
 			wantRC:   1,
 			wantSub:  "missing TestOnNextFrameInWindow/threaded subtest result",
 		},
 		{
 			name:     "onf_file_present_skip_exits_2",
-			e2eFiles: []string{"on_next_frame_test.go"},
-			e2eLog:   helloPass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
+			e2eLog:   helloPass + idlePass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
 			wantRC:   2,
 			wantSub:  "needs attention",
 		},
 		{
 			name:    "unexpected_gpu_skip_fails",
 			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
-			e2eLog:  helloPass,
+			e2eLog:  helloPass + idlePass,
 			wantRC:  1,
 			wantSub: "unexpected skip in ./internal/gpu/...",
 		},
 		{
 			name:    "gpu_unavailable_in_gpu_log_fails",
 			gpuLog:  "    render_test.go:45: gpu unavailable: no GPU adapter\n",
-			e2eLog:  helloPass,
+			e2eLog:  helloPass + idlePass,
 			wantRC:  1,
 			wantSub: "check-no-gpu-skip:",
 		},
 		{
 			name:      "gpu_unavailable_in_darwin_log_fails",
 			darwinLog: "    gpu_smoke_darwin_test.go:28: gpu unavailable: wgpu-native unavailable\n",
-			e2eLog:    helloPass,
+			e2eLog:    helloPass + idlePass,
 			wantRC:    1,
 			wantSub:   "check-no-gpu-skip:",
 		},
 		{
 			name:      "darwin_opt_in_skip_is_allowed",
 			darwinLog: "--- SKIP: TestSomeOptIn (0.01s)\n",
-			e2eLog:    helloPass,
+			e2eLog:    helloPass + idlePass,
 			wantRC:    0,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			repo := makeFixtureRepo(t, tc.e2eFiles...)
+			files := tc.e2eFiles
+			if files == nil && !tc.omitE2EDir {
+				files = defaultE2EFiles
+			}
+			repo := makeFixtureRepo(t, !tc.omitE2EDir, files...)
 			cmd := exec.Command("bash", filepath.Join(repo, "scripts", "mac-gui-check.sh"))
 			cmd.Dir = repo
 			cmd.Env = append(os.Environ(),
@@ -321,9 +333,9 @@ func TestProfileSelfcheck(t *testing.T) {
 		t.Fatalf("profile-selfcheck.sh assignment does not pin DefaultBenchstat %q", wantBenchstat)
 	}
 
-	// Build a temporary repo fixture so the script runs past the examples/hello and core/profile_on.go early exit.
+	// Build a temporary repo fixture with the required hello, core, and idleprobe targets.
 	repo := t.TempDir()
-	for _, d := range []string{"scripts", "examples/hello", "core", "ui"} {
+	for _, d := range []string{"scripts", "examples/hello", "core", "e2e/testdata/idleprobe"} {
 		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(d)), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -331,19 +343,28 @@ func TestProfileSelfcheck(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, "core", "profile_on.go"), []byte("//go:build ambi_metrics\n\npackage core\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(repo, "e2e", "testdata", "idleprobe", "main.go"), []byte("//go:build ambi_metrics\n\npackage main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(repo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	commonSyms := []string{
-		"ui.nextPresentationSubmitSeq",
+		"core.nextPresentationSubmitSeq",
 		"gpu.(*renderPresentationGuard).",
 	}
 	metricsOnlySyms := []string{
-		"ui.(*profileSession).writeFrame",
-		"ui.appendStartupInfo",
-		"ui.idleProbeNotePresentReceipt",
-		"ui.appendInputMetrics",
+		"core.(*profileSession).writeFrame",
+		"core.appendStartupInfo",
+		"core.appendInputMetrics",
+		"core.idleProbeNotePresent",
+		"idleprobe.DispatchFirstPresent",
+		"gpu.(*Surface).RenderMeasured",
+	}
+	idleprobeSyms := []string{
+		"core.(*idleProbeController).QueryAppState",
+		"idleprobe.SnapshotNow",
 	}
 	if runtime.GOOS == "darwin" {
 		commonSyms = append(commonSyms,
@@ -354,10 +375,12 @@ func TestProfileSelfcheck(t *testing.T) {
 		)
 		if runtime.GOARCH == "arm64" {
 			metricsOnlySyms = append(metricsOnlySyms, "runlooptrace.InterceptSendEvent")
+			idleprobeSyms = append(idleprobeSyms, "darwin.CurrentOSThreadID")
 		}
 	}
 	defaultNM := strings.Join(commonSyms, "\n") + "\n"
-	metricsNM := strings.Join(append(commonSyms, metricsOnlySyms...), "\n") + "\n"
+	metricsNM := strings.Join(append(append([]string{}, commonSyms...), metricsOnlySyms...), "\n") + "\n"
+	idleprobeNM := strings.Join(idleprobeSyms, "\n") + "\n"
 
 	stubBin := t.TempDir()
 	goStub := filepath.Join(stubBin, "go")
@@ -375,11 +398,17 @@ case "$1" in
     ;;
   tool)
     if [[ ${2:-} == nm ]]; then
-      if [[ ${3:-} == *.metrics ]]; then
-        printf '%s' "$MOCK_NM_METRICS"
-      else
-        printf '%s' "$MOCK_NM_DEFAULT"
-      fi
+      case "${3:-}" in
+        */idleprobe.metrics)
+          printf '%s' "$MOCK_NM_IDLEPROBE"
+          ;;
+        *.metrics)
+          printf '%s' "$MOCK_NM_METRICS"
+          ;;
+        *)
+          printf '%s' "$MOCK_NM_DEFAULT"
+          ;;
+      esac
     fi
     ;;
   test)
@@ -420,7 +449,7 @@ esac
 		return strings.Join([]string{
 			"goos: " + runtime.GOOS,
 			"goarch: " + runtime.GOARCH,
-			"pkg: github.com/linuxsong/ambi/ui",
+			"pkg: github.com/linuxsong/ambi/core",
 			"                   │   default    │                metrics                │",
 			"                   │    sec/op    │    sec/op      vs base                │",
 			secRow,
@@ -434,6 +463,9 @@ esac
 
 	cases := []struct {
 		name          string
+		defaultNM     string
+		metricsNM     string
+		idleprobeNM   string
 		benchstatOut  string
 		benchstatFail bool
 		recAllocs     string
@@ -510,16 +542,57 @@ esac
 			wantRC:        1,
 			wantSub:       "benchstat failed",
 		},
+		{
+			name:         "fail_default_links_current_os_thread_id",
+			defaultNM:    defaultNM + "core.currentOSThreadID\n",
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "links profiling or idle-probe code",
+		},
+		{
+			name:         "fail_metrics_lacks_idleprobe_note_present",
+			metricsNM:    strings.ReplaceAll(metricsNM, "core.idleProbeNotePresent\n", ""),
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "lacks required symbol",
+		},
+		{
+			name:         "fail_idleprobe_lacks_query_app_state",
+			idleprobeNM:  strings.ReplaceAll(idleprobeNM, "core.(*idleProbeController).QueryAppState\n", ""),
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "lacks required symbol",
+		},
+		{
+			name:         "fail_idleprobe_lacks_snapshot_now",
+			idleprobeNM:  strings.ReplaceAll(idleprobeNM, "idleprobe.SnapshotNow\n", ""),
+			failOnGoTest: true,
+			wantRC:       1,
+			wantSub:      "lacks required symbol",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := exec.Command("bash", "scripts/profile-selfcheck.sh", "1")
 			cmd.Dir = repo
+			defNM := defaultNM
+			if tc.defaultNM != "" {
+				defNM = tc.defaultNM
+			}
+			metNM := metricsNM
+			if tc.metricsNM != "" {
+				metNM = tc.metricsNM
+			}
+			idleNM := idleprobeNM
+			if tc.idleprobeNM != "" {
+				idleNM = tc.idleprobeNM
+			}
 			env := []string{
 				"PATH=" + stubBin + string(os.PathListSeparator) + os.Getenv("PATH"),
-				"MOCK_NM_DEFAULT=" + defaultNM,
-				"MOCK_NM_METRICS=" + metricsNM,
+				"MOCK_NM_DEFAULT=" + defNM,
+				"MOCK_NM_METRICS=" + metNM,
+				"MOCK_NM_IDLEPROBE=" + idleNM,
 				"MOCK_BENCHSTAT_OUT=" + tc.benchstatOut,
 				"MOCK_REC_ALLOCS=" + tc.recAllocs,
 			}
@@ -550,12 +623,15 @@ esac
 		})
 	}
 
-	t.Run("skip_early_when_core_profile_on_missing", func(t *testing.T) {
+	t.Run("fail_when_core_profile_on_missing", func(t *testing.T) {
 		noProfileRepo := t.TempDir()
-		for _, d := range []string{"scripts", "examples/hello"} {
+		for _, d := range []string{"scripts", "examples/hello", "e2e/testdata/idleprobe"} {
 			if err := os.MkdirAll(filepath.Join(noProfileRepo, filepath.FromSlash(d)), 0o755); err != nil {
 				t.Fatal(err)
 			}
+		}
+		if err := os.WriteFile(filepath.Join(noProfileRepo, "e2e", "testdata", "idleprobe", "main.go"), []byte("//go:build ambi_metrics\n\npackage main\n"), 0o644); err != nil {
+			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(noProfileRepo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
 			t.Fatal(err)
@@ -568,11 +644,40 @@ esac
 		cmd.Dir = noProfileRepo
 		cmd.Env = append(os.Environ(), "PATH="+failGoDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("expected early exit 0 without core/profile_on.go, got err=%v\n%s", err, out)
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+			t.Fatalf("expected exit 1 without core/profile_on.go, got err=%v\n%s", err, out)
 		}
 		if !strings.Contains(string(out), "core/profile_on.go") {
-			t.Fatalf("expected skip message mentioning core/profile_on.go, got:\n%s", out)
+			t.Fatalf("expected error message mentioning core/profile_on.go, got:\n%s", out)
+		}
+	})
+
+	t.Run("fail_when_idleprobe_fixture_missing", func(t *testing.T) {
+		noIdleRepo := t.TempDir()
+		for _, d := range []string{"scripts", "examples/hello", "core"} {
+			if err := os.MkdirAll(filepath.Join(noIdleRepo, filepath.FromSlash(d)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(noIdleRepo, "core", "profile_on.go"), []byte("//go:build ambi_metrics\n\npackage core\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(noIdleRepo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failGoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(failGoDir, "go"), []byte("#!/usr/bin/env bash\necho unexpected go invocation >&2\nexit 99\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "scripts/profile-selfcheck.sh", "1")
+		cmd.Dir = noIdleRepo
+		cmd.Env = append(os.Environ(), "PATH="+failGoDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 {
+			t.Fatalf("expected exit 1 without e2e/testdata/idleprobe/main.go, got err=%v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "e2e/testdata/idleprobe/main.go") {
+			t.Fatalf("expected error message mentioning e2e/testdata/idleprobe/main.go, got:\n%s", out)
 		}
 	})
 }
@@ -1172,6 +1277,122 @@ fi
 			cmd.Env = append(os.Environ(), "WT="+wt, "CDPATH_TRAP="+cdpathTrap)
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("native-deps failure tests failed under %s: %v\n%s", shell, err, out)
+			}
+		})
+	}
+}
+
+func TestContainerTestX11E2EHardContract(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("linux", "container-test.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := string(data)
+	if strings.Contains(script, "if [[ -d e2e ]]; then") {
+		t.Fatal("container-test.sh must not gate ./e2e/ behind [[ -d e2e ]]")
+	}
+
+	const startMarker = "            if [[ ! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go ]]; then"
+	const endMarker = "            ;;\n          loads)"
+	startIdx := strings.Index(script, startMarker)
+	endIdx := strings.Index(script, endMarker)
+	if startIdx < 0 || endIdx <= startIdx {
+		t.Fatal("could not locate x11 e2e check block in scripts/linux/container-test.sh")
+	}
+	block := script[startIdx:endIdx]
+	if !strings.Contains(block, "x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/ ./e2e/)") {
+		t.Fatalf("x11 block does not unconditionally include ./e2e/:\n%s", block)
+	}
+
+	stubBin := t.TempDir()
+	stub := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(stubBin, name), []byte("#!/usr/bin/env bash\nset -euo pipefail\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stub("dbus-run-session", `shift; exec "$@"`)
+	stub("xvfb-run", `while [[ $# -gt 0 ]]; do case "$1" in -a) shift ;; -s) shift 2 ;; *) break ;; esac; done; exec "$@"`)
+	stub("go", `printf '%s' "$MOCK_X11_OUT"`)
+
+	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
+
+	cases := []struct {
+		name    string
+		files   []string
+		out     string
+		wantRC  int
+		wantSub string
+	}{
+		{
+			name:    "missing_e2e_dir_fails",
+			out:     helloPass + idlePass,
+			wantRC:  1,
+			wantSub: "missing required e2e suite",
+		},
+		{
+			name:    "missing_idle_file_fails",
+			files:   []string{"hello_window_test.go"},
+			out:     helloPass + idlePass,
+			wantRC:  1,
+			wantSub: "missing required e2e suite",
+		},
+		{
+			name:    "missing_idle_parent_pass_fails",
+			files:   []string{"hello_window_test.go", "idle_window_test.go"},
+			out:     helloPass + "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
+			wantRC:  1,
+			wantSub: "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS",
+		},
+		{
+			name:    "missing_idle_subtest_fails",
+			files:   []string{"hello_window_test.go", "idle_window_test.go"},
+			out:     helloPass + "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.02s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n",
+			wantRC:  1,
+			wantSub: "TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control did not report PASS",
+		},
+		{
+			name:   "full_suite_pass",
+			files:  []string{"hello_window_test.go", "idle_window_test.go"},
+			out:    helloPass + idlePass + "PASS\n",
+			wantRC: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			if len(tc.files) > 0 {
+				if err := os.MkdirAll(filepath.Join(repo, "e2e"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range tc.files {
+					if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			tmpLog := filepath.Join(t.TempDir(), "x11.log")
+			runBlock := strings.ReplaceAll(block, "/tmp/x11.log", tmpLog)
+			cmd := exec.Command("bash", "-euo", "pipefail", "-c", runBlock)
+			cmd.Dir = repo
+			cmd.Env = append(os.Environ(),
+				"PATH="+stubBin+string(os.PathListSeparator)+os.Getenv("PATH"),
+				"MOCK_X11_OUT="+tc.out,
+			)
+			out, err := cmd.CombinedOutput()
+			gotRC := 0
+			if err != nil {
+				if cmd.ProcessState == nil {
+					t.Fatalf("x11 block failed to start: %v", err)
+				}
+				gotRC = cmd.ProcessState.ExitCode()
+			}
+			if gotRC != tc.wantRC {
+				t.Fatalf("rc=%d, want %d\n%s", gotRC, tc.wantRC, out)
+			}
+			if tc.wantSub != "" && !strings.Contains(string(out), tc.wantSub) {
+				t.Fatalf("output missing %q:\n%s", tc.wantSub, out)
 			}
 		})
 	}

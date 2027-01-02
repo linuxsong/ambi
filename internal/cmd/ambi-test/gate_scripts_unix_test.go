@@ -399,8 +399,18 @@ esac
 					t.Fatalf("default unexpectedly forced %q:\n%s", forbidden, dLog)
 				}
 			}
-			if !strings.Contains(dLog, "if [[ -d e2e ]]; then") || strings.Contains(dLog, "./internal/platform/x11/ ./internal/platform/sni/ ./e2e/") {
-				t.Fatalf("container script did not guard ./e2e/ with [[ -d e2e ]]:\n%s", dLog)
+			if strings.Contains(dLog, "if [[ -d e2e ]]; then") {
+				t.Fatalf("container script must not guard ./e2e/ with [[ -d e2e ]]:\n%s", dLog)
+			}
+			for _, want := range []string{
+				"! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go",
+				"x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/ ./e2e/)",
+				"--- PASS: TestIdleWindowZeroFrameAndZeroAlloc",
+				"inline inline-redraw-control inline-alloc-control",
+			} {
+				if !strings.Contains(dLog, want) {
+					t.Fatalf("container script missing %q:\n%s", want, dLog)
+				}
 			}
 		})
 	}
@@ -426,7 +436,8 @@ esac
 			"AMBI_REQUIRE_ATSPI_CONSTANTS=1",
 			"./internal/platform/atspi/",
 			"./internal/platform/linuxdesktop/",
-			"if [[ -d e2e ]]; then",
+			"! -d e2e || ! -f e2e/hello_window_test.go || ! -f e2e/idle_window_test.go",
+			"x11_pkgs=(./internal/platform/x11/ ./internal/platform/sni/ ./e2e/)",
 		} {
 			if !strings.Contains(dLog, want) {
 				t.Fatalf("mode=0 missing %q:\n%s", want, dLog)
@@ -879,7 +890,7 @@ exit 1
 			t.Fatal(err)
 		}
 	}
-	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repo, "scripts", "windows", "vm-test.sh"))
+	cmd := exec.CommandContext(t.Context(), "bash", filepath.Join(repo, "scripts", "windows", "vm-test.sh"), "./a/...", "./b/...", "./c/...", "./d/...")
 	cmd.Env = append(os.Environ(),
 		"PATH="+filepath.Join(mockBin, "bin")+":"+os.Getenv("PATH"),
 		"AMBI_VM_ACCEL=hvf",
@@ -972,13 +983,32 @@ elif [ "$4" = "./e2e/" ]; then
     pass|accesskit-missing|outer-env-isolated|ambi-metrics-fail|native-ambi-metrics-fail)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
       echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
+      echo "--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)"
       ;;
     hello-missing)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     hello-skip)
       echo "    --- SKIP: TestHelloInWindow/agent (0.00s)"
       echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     idle-missing)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
@@ -991,10 +1021,19 @@ elif [ "$4" = "./e2e/" ]; then
       echo "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
       echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       ;;
     onnextframe-skip)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
       echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       echo "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)"
       echo "--- PASS: TestOnNextFrameInWindow (0.02s)"
@@ -1002,6 +1041,12 @@ elif [ "$4" = "./e2e/" ]; then
     onnextframe-missing)
       echo "    --- PASS: TestHelloInWindow/agent (0.01s)"
       echo "    --- PASS: TestHelloInWindow/default-cold-start (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)"
+      echo "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)"
       echo "    --- PASS: TestOnNextFrameInWindow (0.01s)"
       ;;
@@ -1020,10 +1065,14 @@ fi
 		}
 		scriptSources[rel] = data
 	}
-	makeMacFixture := func(t *testing.T, e2eFiles ...string) string {
+	makeMacFixture := func(t *testing.T, withE2EDir bool, e2eFiles ...string) string {
 		t.Helper()
 		repo := t.TempDir()
-		for _, sub := range []string{"scripts/lib", "internal/platform/darwin", "e2e"} {
+		dirs := []string{"scripts/lib", "internal/platform/darwin"}
+		if withE2EDir {
+			dirs = append(dirs, "e2e")
+		}
+		for _, sub := range dirs {
 			if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(sub)), 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -1033,16 +1082,21 @@ fi
 				t.Fatal(err)
 			}
 		}
-		for _, f := range e2eFiles {
-			if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
-				t.Fatal(err)
+		if withE2EDir {
+			for _, f := range e2eFiles {
+				if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		return filepath.Join(repo, "scripts", "mac-gui-check.sh")
 	}
 
+	defaultMacE2E := []string{"hello_window_test.go", "idle_window_test.go"}
+
 	for _, tc := range []struct {
 		mode                string
+		omitE2EDir          bool
 		e2eFiles            []string
 		want                int
 		omitAccessKit       bool
@@ -1055,6 +1109,8 @@ fi
 		wantE2E             bool
 	}{
 		{mode: "pass", want: 0, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "missing-e2e-dir", omitE2EDir: true, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: false},
+		{mode: "missing-idle-file", e2eFiles: []string{"hello_window_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: false},
 		{mode: "hello-missing", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "hello-skip", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "accesskit-missing", want: 0, omitAccessKit: true, wantTestSkip: true, wantNativeMetrics: true, wantE2E: true},
@@ -1062,16 +1118,20 @@ fi
 		{mode: "outer-env-isolated", want: 0, outerAK: "1", wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "native-ambi-metrics-fail", want: 1, wantTestSkip: true, wantNativeMetrics: true},
 		{mode: "ambi-metrics-fail", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true},
-		{mode: "idle-missing", e2eFiles: []string{"idle_window_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
-		{mode: "idle", e2eFiles: []string{"idle_window_test.go"}, want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
-		{mode: "onnextframe-skip", e2eFiles: []string{"on_next_frame_test.go"}, want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
-		{mode: "onnextframe-missing", e2eFiles: []string{"on_next_frame_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "idle-missing", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "idle", want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-skip", e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"}, want: 2, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
+		{mode: "onnextframe-missing", e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"}, want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true, wantAccessKitMetric: true, wantE2E: true},
 		{mode: "-test.list", want: 1},
 		{mode: "-test.skip", want: 1, wantTestSkip: true},
 		{mode: "-test.run", want: 1, wantTestSkip: true, wantTestRun: true, wantNativeMetrics: true},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
-			scriptPath := makeMacFixture(t, tc.e2eFiles...)
+			files := tc.e2eFiles
+			if files == nil && !tc.omitE2EDir {
+				files = defaultMacE2E
+			}
+			scriptPath := makeMacFixture(t, !tc.omitE2EDir, files...)
 			callLog := filepath.Join(t.TempDir(), "calls.log")
 			env := []string{
 				"AMBI_WGPU_LIB=" + bin,
@@ -1134,9 +1194,39 @@ func TestX11ScriptLayeredE2E(t *testing.T) {
 	writeScript(t, stubDir, "xauth", `exit 0`)
 	writeScript(t, stubDir, "xdpyinfo", `exit 0`)
 	writeScript(t, stubDir, "go", `printf '%s\n' "$*" >>"$GO_LOG"
+if [[ $1 == list ]]; then
+  if [[ -n ${MOCK_GO_LIST_FILE:-} ]]; then
+    cat "$MOCK_GO_LIST_FILE"
+  elif [[ -n ${MOCK_GO_LIST_OUT:-} ]]; then
+    printf '%s\n' "$MOCK_GO_LIST_OUT"
+  fi
+  exit 0
+fi
+if [[ -n ${MOCK_PASS1_OUT:-} ]]; then
+  verbose=0
+  for a in "$@"; do
+    case "$a" in
+      -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
+        verbose=1
+        ;;
+      -v=false|--v=false|-test.v=false|--test.v=false)
+        verbose=0
+        ;;
+    esac
+  done
+  if ((verbose)); then
+    printf '%s' "$MOCK_PASS1_OUT"
+  else
+    grep -Ev '^[[:space:]]*(=== RUN|--- (PASS|SKIP):)' <<<"$MOCK_PASS1_OUT" || true
+  fi
+  exit 0
+fi
 case "$*" in
   *"^TestHelloInWindow$"*)
     printf '%s' "${MOCK_HELLO_OUT:-}"
+    ;;
+  *"^TestIdleWindowZeroFrameAndZeroAlloc$"*)
+    printf '%s' "${MOCK_IDLE_OUT:-}"
     ;;
   *"^TestOnNextFrameInWindow$"*)
     printf '%s' "${MOCK_ONF_OUT:-}"
@@ -1148,6 +1238,7 @@ esac
 `)
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\nPASS\n"
 	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.01s)\nPASS\n"
 
 	makeX11Repo := func(t *testing.T, e2eFiles ...string) string {
@@ -1182,61 +1273,96 @@ esac
 		name      string
 		e2eFiles  []string
 		helloOut  string
+		idleOut   string
 		onfOut    string
 		wantRC    int
 		wantHello bool
+		wantIdle  bool
 		wantONF   bool
 	}{
 		{
-			name:   "no_e2e_files_skips_both",
-			wantRC: 0,
+			name:   "missing_e2e_dir_fails",
+			wantRC: 1,
 		},
 		{
-			name:      "hello_only_passes",
-			e2eFiles:  []string{"hello_window_test.go"},
+			name:     "missing_idle_file_fails",
+			e2eFiles: []string{"hello_window_test.go"},
+			wantRC:   1,
+		},
+		{
+			name:      "hello_and_idle_pass",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
 			helloOut:  helloPass,
+			idleOut:   idlePass,
 			wantRC:    0,
 			wantHello: true,
+			wantIdle:  true,
 		},
 		{
-			name:      "hello_only_missing_subtest_fails",
-			e2eFiles:  []string{"hello_window_test.go"},
+			name:      "hello_missing_subtest_fails",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
 			helloOut:  "    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
+			idleOut:   idlePass,
 			wantRC:    1,
 			wantHello: true,
 		},
 		{
-			name:      "hello_only_skip_fails",
-			e2eFiles:  []string{"hello_window_test.go"},
+			name:      "hello_skip_fails",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
 			helloOut:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			idleOut:   idlePass,
 			wantRC:    1,
 			wantHello: true,
 		},
 		{
-			name:      "hello_and_onf_both_run",
-			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			name:      "idle_missing_subtest_fails",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
 			helloOut:  helloPass,
+			idleOut:   "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.01s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+			wantIdle:  true,
+		},
+		{
+			name:      "idle_skip_fails",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			helloOut:  helloPass,
+			idleOut:   "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.00s)\nPASS\n",
+			wantRC:    1,
+			wantHello: true,
+			wantIdle:  true,
+		},
+		{
+			name:      "hello_idle_and_onf_all_run",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
+			helloOut:  helloPass,
+			idleOut:   idlePass,
 			onfOut:    onfPass,
 			wantRC:    0,
 			wantHello: true,
+			wantIdle:  true,
 			wantONF:   true,
 		},
 		{
 			name:      "onf_missing_pass_fails",
-			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
 			helloOut:  helloPass,
+			idleOut:   idlePass,
 			onfOut:    "    --- SKIP: TestOnNextFrameInWindow/inline (0.00s)\nPASS\n",
 			wantRC:    1,
 			wantHello: true,
+			wantIdle:  true,
 			wantONF:   true,
 		},
 		{
 			name:      "onf_deep_nested_skip_fails",
-			e2eFiles:  []string{"hello_window_test.go", "on_next_frame_test.go"},
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go", "on_next_frame_test.go"},
 			helloOut:  helloPass,
+			idleOut:   idlePass,
 			onfOut:    "        --- SKIP: TestOnNextFrameInWindow/inline/leaf (0.00s)\n" + onfPass,
 			wantRC:    1,
 			wantHello: true,
+			wantIdle:  true,
 			wantONF:   true,
 		},
 	}
@@ -1252,6 +1378,7 @@ esac
 				"AMBI_X11_OPENBOX=0",
 				"GO_LOG="+goLog,
 				"MOCK_HELLO_OUT="+tc.helloOut,
+				"MOCK_IDLE_OUT="+tc.idleOut,
 				"MOCK_ONF_OUT="+tc.onfOut,
 			)
 			raw, _ := os.ReadFile(goLog)
@@ -1259,8 +1386,510 @@ esac
 			if got := strings.Contains(calls, "^TestHelloInWindow$"); got != tc.wantHello {
 				t.Fatalf("hello run=%v want %v\ncalls:\n%s", got, tc.wantHello, calls)
 			}
+			if got := strings.Contains(calls, "^TestIdleWindowZeroFrameAndZeroAlloc$"); got != tc.wantIdle {
+				t.Fatalf("idle run=%v want %v\ncalls:\n%s", got, tc.wantIdle, calls)
+			}
 			if got := strings.Contains(calls, "^TestOnNextFrameInWindow$"); got != tc.wantONF {
 				t.Fatalf("onf run=%v want %v\ncalls:\n%s", got, tc.wantONF, calls)
+			}
+		})
+	}
+
+	largeGoListFile := filepath.Join(t.TempDir(), "go-list-large.txt")
+	var largeListBuf strings.Builder
+	largeListBuf.WriteString("example.com/custom/e2e\n")
+	for i := range 4000 {
+		largeListBuf.WriteString("example.com/custom/internal/pkg")
+		largeListBuf.WriteString(strconv.Itoa(i))
+		largeListBuf.WriteByte('\n')
+	}
+	if err := os.WriteFile(largeGoListFile, []byte(largeListBuf.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pkgsCases := []struct {
+		name           string
+		pkgs           string
+		goMod          string
+		withNativeDeps bool
+		e2eFiles       []string
+		args           []string
+		extraEnv       []string
+		pass1Out       string
+		wantRC         int
+		wantGoSub      string
+		forbidGoRun    bool
+	}{
+		{
+			name:      "pkgs_e2e_timeout_auto_verbose_passes",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-timeout", "5m"},
+			pass1Out:  helloPass + idlePass,
+			wantRC:    0,
+			wantGoSub: "-v -timeout 5m ./e2e",
+		},
+		{
+			name:     "pkgs_e2e_run_flag_without_opt_in_enforces_idle_pass",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-run=^TestHelloInWindow$"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_complex_flags_without_opt_in_enforces_idle_pass",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-skip", "TestOther", "-cpuprofile", "-run=foo"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_quoted_goflags_without_opt_in_enforces_idle_pass",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-timeout", "5m"},
+			extraEnv: []string{`GOFLAGS="-tags=foo -run=bar"`},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_allows_hello_only",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestHelloInWindow$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  helloPass,
+			wantRC:    0,
+			wantGoSub: "-v -run=^TestHelloInWindow$ ./e2e",
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_still_rejects_skip",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestHelloInWindow$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "    --- SKIP: TestHelloInWindow/agent (0.00s)\nPASS\n",
+			wantRC:    1,
+			wantGoSub: "-v -run=^TestHelloInWindow$ ./e2e",
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_rejects_zero_pass_lines",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestCustom$", "-v=false"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "PASS\n",
+			wantRC:    1,
+			wantGoSub: "-v -run=^TestCustom$ -v=false ./e2e",
+		},
+		{
+			name:      "pkgs_e2e_allow_filtered_opt_in_allows_any_nonempty_pass_line",
+			e2eFiles:  []string{"hello_window_test.go", "idle_window_test.go"},
+			args:      []string{"-run=^TestCustom$"},
+			extraEnv:  []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out:  "--- PASS: TestCustom (0.01s)\nPASS\n",
+			wantRC:    0,
+			wantGoSub: "-v -run=^TestCustom$ ./e2e",
+		},
+		{
+			name:     "pkgs_e2e_allow_filtered_opt_in_verbose_false_suppresses_pass_but_fails_when_unfiltered",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-v=false"},
+			pass1Out: helloPass + idlePass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_unfiltered_missing_idle_fails",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-timeout", "5m"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:        "pkgs_e2e_missing_e2e_dir_fails",
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_e2e_missing_idle_file_fails",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_full_module_e2e_missing_idle_fails",
+			pkgs:        "github.com/linuxsong/ambi/e2e",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_full_module_wildcard_missing_e2e_dir_fails",
+			pkgs:        "github.com/linuxsong/ambi/...",
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:        "pkgs_ellipsis_missing_e2e_dir_fails",
+			pkgs:        "...",
+			args:        []string{"-timeout", "5m"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:     "pkgs_full_module_e2e_unfiltered_missing_idle_pass_fails",
+			pkgs:     "github.com/linuxsong/ambi/e2e",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-timeout", "5m"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:        "pkgs_go_list_expanded_e2e_missing_idle_fails",
+			pkgs:        "./core/../e2e",
+			goMod:       "module example.com/custom\n\ngo 1.24\n",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			extraEnv:    []string{"MOCK_GO_LIST_OUT=example.com/custom/e2e"},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:           "pkgs_wildcard_e2e_suffix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_wildcard_e2_prefix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./e2...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_module_e2_prefix_with_sibling_pkg_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps example.com/custom/e2...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:        "pkgs_go_list_large_output_e2e_first_avoids_sigpipe",
+			pkgs:        "./alias_target",
+			goMod:       "module example.com/custom\n\ngo 1.24\n",
+			e2eFiles:    []string{"hello_window_test.go"},
+			args:        []string{"-timeout", "5m"},
+			extraEnv:    []string{"MOCK_GO_LIST_FILE=" + largeGoListFile},
+			pass1Out:    helloPass + idlePass,
+			wantRC:      1,
+			forbidGoRun: true,
+		},
+		{
+			name:           "pkgs_cleaned_all_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_dot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/.",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_double_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all//",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_all_dotdot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps all/../all",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_meta_work_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps work",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_work_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps work/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_work_dot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps work/.",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_work_double_slash_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps work//",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_cleaned_work_dotdot_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps work/../work",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_backslash_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           `./internal/nativedeps .\e2e...`,
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_backslash_e2_wildcard_missing_e2e_dir_fails",
+			pkgs:           `./internal/nativedeps .\e2...`,
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_repo_abs_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps <REPO_ABS>/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_parent_traversal_e2e_wildcard_missing_e2e_dir_fails",
+			pkgs:           "./internal/nativedeps ./../<REPO_BASE>/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			extraEnv:       []string{"MOCK_GO_LIST_OUT=example.com/custom/internal/nativedeps"},
+			pass1Out:       "PASS\n",
+			wantRC:         1,
+			forbidGoRun:    true,
+		},
+		{
+			name:           "pkgs_local_dot_all_not_treated_as_e2e",
+			pkgs:           "./all",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_local_dot_all_slash_not_treated_as_e2e",
+			pkgs:           "./all/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_local_dot_work_not_treated_as_e2e",
+			pkgs:           "./work",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_local_dot_work_slash_not_treated_as_e2e",
+			pkgs:           "./work/",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_wildcard_work_suffix_not_treated_as_e2e",
+			pkgs:           "work...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_wildcard_work_subtree_not_treated_as_e2e",
+			pkgs:           "work/...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_nested_local_wildcard_e2e_not_treated_as_root_e2e",
+			pkgs:           "./.../e2e",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_root_abs_e2e_not_treated_as_repo_e2e",
+			pkgs:           "/e2e",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+		{
+			name:           "pkgs_outside_abs_e2e_wildcard_not_treated_as_repo_e2e",
+			pkgs:           "/nonexistent/other/e2e...",
+			goMod:          "module example.com/custom\n\ngo 1.24\n",
+			withNativeDeps: true,
+			args:           []string{"-timeout", "5m"},
+			pass1Out:       "PASS\n",
+			wantRC:         0,
+			wantGoSub:      "test -p 1",
+		},
+	}
+
+	for _, tc := range pkgsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			scriptPath := makeX11Repo(t, tc.e2eFiles...)
+			repoDir := filepath.Dir(filepath.Dir(filepath.Dir(scriptPath)))
+			if tc.goMod != "" {
+				if err := os.WriteFile(filepath.Join(repoDir, "go.mod"), []byte(tc.goMod), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.withNativeDeps {
+				ndDir := filepath.Join(repoDir, "internal", "nativedeps")
+				if err := os.MkdirAll(ndDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(ndDir, "stub.go"), []byte("package nativedeps\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pkgs := tc.pkgs
+			if pkgs == "" {
+				pkgs = "./e2e"
+			}
+			pkgs = strings.ReplaceAll(pkgs, "<REPO_ABS>", repoDir)
+			pkgs = strings.ReplaceAll(pkgs, "<REPO_BASE>", filepath.Base(repoDir))
+			goLog := filepath.Join(t.TempDir(), "go.log")
+			cmdArgs := append([]string{scriptPath}, tc.args...)
+			cmd := exec.CommandContext(t.Context(), "bash", cmdArgs...)
+			env := []string{
+				"PATH=" + stubDir + ":" + os.Getenv("PATH"),
+				"TMPDIR=" + stubDir,
+				"AMBI_X11_PKGS=" + pkgs,
+				"AMBI_X11_OPENBOX=0",
+				"GO_LOG=" + goLog,
+				"MOCK_PASS1_OUT=" + tc.pass1Out,
+			}
+			env = append(env, tc.extraEnv...)
+			cmd.Env = env
+			out, err := cmd.CombinedOutput()
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != tc.wantRC {
+				t.Fatalf("x11-test.sh %v: err=%v want rc=%d\n%s", tc.args, err, tc.wantRC, out)
+			}
+			if tc.wantRC == 0 && strings.Contains(string(out), "missing required e2e suite") {
+				t.Fatalf("non-e2e pattern unexpectedly triggered e2e guard:\n%s", out)
+			}
+			raw, _ := os.ReadFile(goLog)
+			calls := string(raw)
+			if tc.forbidGoRun && strings.Contains(calls, "test -p 1") {
+				t.Fatalf("unexpected go test invocation for missing e2e suite:\n%s", calls)
+			}
+			if tc.wantGoSub != "" && !strings.Contains(calls, tc.wantGoSub) {
+				t.Fatalf("go calls missing %q:\n%s", tc.wantGoSub, calls)
 			}
 		})
 	}
@@ -1372,7 +2001,7 @@ esac
 `)
 
 	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
-	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/threaded-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.06s)\n"
 	const onfPass = "--- PASS: TestOnNextFrameInWindow (0.01s)\n"
 	const wlOnfPass = "--- PASS: TestWaylandOnNextFrameInWindow (0.01s)\n"
 	const wlBackpressurePass = "--- PASS: TestWaylandBackpressure (0.01s)\n"
@@ -1427,41 +2056,39 @@ esac
 		wantScale2Test bool
 	}{
 		{
-			name:    "no_e2e_dir_skips",
+			name:    "no_e2e_dir_fails",
 			withE2E: false,
-			wantRC:  0,
+			wantRC:  1,
 		},
 		{
-			name:     "hello_only_passes",
+			name:     "missing_idle_file_fails",
 			withE2E:  true,
 			e2eFiles: []string{"hello_window_test.go"},
-			e2eOut:   helloPass,
-			wantRC:   0,
-			wantRun:  "^Test(HelloInWindow)$",
-		},
-		{
-			name:     "hello_only_missing_subtest_fails",
-			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go"},
-			e2eOut:   "    --- PASS: TestHelloInWindow/agent (0.01s)\nPASS\n",
 			wantRC:   1,
-			wantRun:  "^Test(HelloInWindow)$",
 		},
 		{
-			name:     "hello_only_skip_fails",
+			name:     "hello_missing_subtest_fails",
 			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go"},
-			e2eOut:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\nPASS\n",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   "    --- PASS: TestHelloInWindow/agent (0.01s)\n" + idlePass + "PASS\n",
 			wantRC:   1,
-			wantRun:  "^Test(HelloInWindow)$",
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
+		},
+		{
+			name:     "hello_skip_fails",
+			withE2E:  true,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n" + idlePass + "PASS\n",
+			wantRC:   1,
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
 		},
 		{
 			name:     "hello_deep_nested_skip_fails",
 			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go"},
-			e2eOut:   "        --- SKIP: TestHelloInWindow/agent/sub (0.00s)\n" + helloPass,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			e2eOut:   "        --- SKIP: TestHelloInWindow/agent/sub (0.00s)\n" + helloPass + idlePass,
 			wantRC:   1,
-			wantRun:  "^Test(HelloInWindow)$",
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
 		},
 		{
 			name:     "hello_plus_idle_passes",
@@ -1480,37 +2107,37 @@ esac
 			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc)$",
 		},
 		{
-			name:           "wayland_linux_only_passes",
+			name:           "wayland_linux_passes",
 			withE2E:        true,
-			e2eFiles:       []string{"hello_window_test.go", "wayland_linux_test.go"},
-			e2eOut:         helloPass + wlBackpressurePass + wlDesktopPass,
+			e2eFiles:       []string{"hello_window_test.go", "idle_window_test.go", "wayland_linux_test.go"},
+			e2eOut:         helloPass + idlePass + wlBackpressurePass + wlDesktopPass,
 			wantRC:         0,
-			wantRun:        "^Test(HelloInWindow|Wayland(Backpressure|DesktopServices))$",
+			wantRun:        "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|Wayland(Backpressure|DesktopServices))$",
 			wantScale2Test: true,
 		},
 		{
 			name:     "wayland_linux_missing_desktop_services_pass_fails",
 			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go", "wayland_linux_test.go"},
-			e2eOut:   helloPass + wlBackpressurePass,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "wayland_linux_test.go"},
+			e2eOut:   helloPass + idlePass + wlBackpressurePass,
 			wantRC:   1,
-			wantRun:  "^Test(HelloInWindow|Wayland(Backpressure|DesktopServices))$",
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|Wayland(Backpressure|DesktopServices))$",
 		},
 		{
-			name:     "wayland_tray_panel_only_passes",
+			name:     "wayland_tray_panel_passes",
 			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go", "wayland_tray_panel_linux_test.go"},
-			e2eOut:   helloPass + wlTrayPass,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "wayland_tray_panel_linux_test.go"},
+			e2eOut:   helloPass + idlePass + wlTrayPass,
 			wantRC:   0,
-			wantRun:  "^Test(HelloInWindow|WaylandTrayPanelReopen)$",
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|WaylandTrayPanelReopen)$",
 		},
 		{
 			name:     "wayland_tray_panel_missing_pass_fails",
 			withE2E:  true,
-			e2eFiles: []string{"hello_window_test.go", "wayland_tray_panel_linux_test.go"},
-			e2eOut:   helloPass,
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go", "wayland_tray_panel_linux_test.go"},
+			e2eOut:   helloPass + idlePass,
 			wantRC:   1,
-			wantRun:  "^Test(HelloInWindow|WaylandTrayPanelReopen)$",
+			wantRun:  "^Test(HelloInWindow|IdleWindowZeroFrameAndZeroAlloc|WaylandTrayPanelReopen)$",
 		},
 		{
 			name:           "all_layers_enabled",

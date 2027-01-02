@@ -173,6 +173,7 @@ type realAppHost struct {
 	gpu     gpuBackend
 	raster  *text.GlyphRasterizer
 	exec    renderExecutorHandle
+	startup startupTimeline
 
 	deviceEpoch        uint64
 	orphanedExecutors  []renderExecutor
@@ -219,16 +220,19 @@ type realAppHost struct {
 // runs setup once the platform event loop is ready, and blocks until the
 // application quits.
 func Run(opts AppOptions, setup func(app *App) error) error {
+	tl := noteRunEnter()
 	a := NewApp()
 	if opts.Identity != (AppIdentity{}) {
 		a.ensureSysOps().identity = opts.Identity
 	}
+	tl.notePlatformStart()
 	plat, err := openDefaultPlatform()
 	if err != nil {
 		a.closeApp()
 		return err
 	}
-	return a.runWithPlatform(plat, nil, setup)
+	tl.notePlatformEnd()
+	return a.runWithPlatformStartup(plat, nil, renderExecAuto, setup, tl)
 }
 
 func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory, setup func(app *App) error) error {
@@ -236,6 +240,13 @@ func (a *App) runWithPlatform(plat platform.Platform, openGPU gpuBackendFactory,
 }
 
 func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackendFactory, mode renderExecMode, setup func(app *App) error) error {
+	tl := noteRunEnter()
+	tl.notePlatformStart()
+	tl.notePlatformEnd()
+	return a.runWithPlatformStartup(plat, openGPU, mode, setup, tl)
+}
+
+func (a *App) runWithPlatformStartup(plat platform.Platform, openGPU gpuBackendFactory, mode renderExecMode, setup func(app *App) error, tl startupTimeline) error {
 	if a == nil {
 		return errAppClosed
 	}
@@ -257,6 +268,7 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	h := &realAppHost{
 		app:         a,
 		openGPU:     openGPU,
+		startup:     tl,
 		deviceEpoch: 1,
 		pumpOpen:    true,
 	}
@@ -266,9 +278,11 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	a.postMu.Lock()
 	a.host.Store(h)
 	a.postMu.Unlock()
+	idleProbeRegisterApp(a)
 
 	normalExit := false
 	defer func() {
+		idleProbeUnregisterApp(a)
 		a.postMu.Lock()
 		h.closePumpGateLocked()
 		if !normalExit {
@@ -281,6 +295,14 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	}()
 
 	a.attachPlatform(plat)
+	if shouldPreinitFontsForProfile() {
+		_, _ = a.ensureFontsWithLocale(true, fontLocaleRequest{})
+		h.startup.noteFontEnd()
+	}
+	a.startProfile()
+	a.profileAttachStartup(h.startup)
+	defer func() { a.stopProfile() }()
+
 	plat.SetAppHandler(&realAppHandler{app: a, host: h})
 	if sc, ok := plat.(platform.ShutdownCoordinator); ok {
 		sc.SetShutdownHook(h.onPlatformShutdownHook)
@@ -289,6 +311,7 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 
 	var setupErr error
 	runErr := plat.Run(func() {
+		a.profileReady()
 		// Drain posts enqueued before plat.Run attached.
 		h.drainUIPump()
 		if setup != nil {
@@ -307,6 +330,7 @@ func (a *App) runWithPlatformWithMode(plat platform.Platform, openGPU gpuBackend
 	if h.stopPhaseValue() < hostStopping {
 		h.shutdownSync()
 	}
+	a.stopProfile()
 	h.closePumpGate()
 	normalExit = true
 	if setupErr != nil {
@@ -380,12 +404,20 @@ func (h *realAppHost) isWindowsPlatform() bool {
 	return h != nil && (h.testForceWindowsSyncWndProc || isWindowsRuntimePlatform())
 }
 
+type abandonedFrameRef struct {
+	wh        *realWindowHost
+	frameID   uint64
+	presented bool
+	metrics   renderMetricsReceipt
+}
+
 type abandonedExecutorPlan struct {
-	pinned         []abandonedSlotPin
-	boundWins      []*realWindowHost
-	abandonedSurfs []renderSurface
-	canCloseSig    bool
-	loopDone       bool
+	pinned          []abandonedSlotPin
+	boundWins       []*realWindowHost
+	abandonedSurfs  []renderSurface
+	abandonedFrames []abandonedFrameRef
+	canCloseSig     bool
+	loopDone        bool
 }
 
 func (h *realAppHost) recordOrphanedExecutor(oldExec *threadedRenderExecutor) {
@@ -431,11 +463,21 @@ func (h *realAppHost) detachAbandonedExecutorMemory(oldExec *threadedRenderExecu
 		}
 		if slot.wh != nil {
 			plan.boundWins = append(plan.boundWins, slot.wh)
-			if slot.hasPending && slot.pending.sceneSlot >= 0 {
-				plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
+			if slot.hasPending {
+				if slot.pending.sceneSlot >= 0 {
+					plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.pending.sceneSlot})
+				}
+				if frameMetricsEnabled && slot.pending.frameID != 0 {
+					plan.abandonedFrames = append(plan.abandonedFrames, abandonedFrameRef{wh: slot.wh, frameID: slot.pending.frameID})
+				}
 			}
-			if slot.inFlight && slot.inFlightSub.sceneSlot >= 0 {
-				plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
+			if slot.inFlight {
+				if slot.inFlightSub.sceneSlot >= 0 {
+					plan.pinned = append(plan.pinned, abandonedSlotPin{wh: slot.wh, slotIdx: slot.inFlightSub.sceneSlot})
+				}
+				if frameMetricsEnabled && slot.inFlightSub.frameID != 0 {
+					plan.abandonedFrames = append(plan.abandonedFrames, abandonedFrameRef{wh: slot.wh, frameID: slot.inFlightSub.frameID})
+				}
 			}
 		}
 		if slot.surf != nil {
@@ -455,7 +497,16 @@ func (h *realAppHost) detachAbandonedExecutorMemory(oldExec *threadedRenderExecu
 
 	oldExec.watchdog.stop()
 	for i := range staleReceipts {
-		unpinReceiptScene(&staleReceipts[i])
+		r := &staleReceipts[i]
+		unpinReceiptScene(r)
+		if frameMetricsEnabled && r.kind == receiptFramePresented && r.wh != nil && r.frameID != 0 {
+			plan.abandonedFrames = append(plan.abandonedFrames, abandonedFrameRef{
+				wh:        r.wh,
+				frameID:   r.frameID,
+				presented: r.presented && r.err == nil,
+				metrics:   r.metrics,
+			})
+		}
 	}
 	h.recordOrphanedExecutor(oldExec)
 	return plan
@@ -561,6 +612,22 @@ func (h *realAppHost) orphanThreadedExecutor(oldExec *threadedRenderExecutor, re
 		if p.wh != nil && p.wh.win != nil {
 			p.wh.win.pipeline.render.markSlotAbandoned(p.slotIdx)
 		}
+	}
+	if frameMetricsEnabled {
+		for _, f := range plan.abandonedFrames {
+			if f.wh == nil || f.wh.win == nil {
+				continue
+			}
+			if f.presented {
+				f.wh.win.metricAsyncFramePresented(f.frameID, f.metrics)
+				f.wh.win.profileFirstSubmitReceipt(f.metrics)
+				continue
+			}
+			f.wh.win.metricAsyncFrameUnpresented(f.frameID, f.metrics, false)
+		}
+	}
+	if reason != "" {
+		idleProbeRecordError(errors.New("core: " + reason))
 	}
 	// Mark windows bound to oldExec as orphaned BEFORE running external
 	// callbacks, skipping any window that already owns an inline surface.
@@ -1069,6 +1136,7 @@ func (h *realAppHost) dispatchPumpWakeInternal(plat platform.Platform, tok uint6
 			h.retryPumpWakeOnce()
 		}
 	}()
+	idleProbeRecordPostWakeup()
 	fn := h.drainUIPumpFn
 	if fn == nil {
 		fn = h.drainUIPump
@@ -1530,6 +1598,30 @@ func (h *realAppHost) drainReceiptBatchPhaseA(
 	return nil
 }
 
+func (h *realAppHost) isReceiptPresentedForLiveWindow(r *renderReceipt, terminal bool) bool {
+	return !terminal &&
+		r.presented &&
+		r.err == nil &&
+		r.wh.isOpenOrOpening() &&
+		r.surfaceGen == r.wh.surfaceGen &&
+		r.deviceEpoch == h.currentDeviceEpoch()
+}
+
+func (h *realAppHost) settleFrameReceiptMetrics(r *renderReceipt, terminal bool) {
+	if r.kind != receiptFramePresented || r.wh == nil || r.wh.win == nil {
+		return
+	}
+	if r.presented && r.err == nil {
+		if h.isReceiptPresentedForLiveWindow(r, terminal) && r.frameID != 0 {
+			r.wh.nextSubID = r.frameID
+		}
+		r.wh.win.metricAsyncFramePresented(r.frameID, r.metrics)
+		r.wh.win.profileFirstSubmitReceipt(r.metrics)
+		return
+	}
+	r.wh.win.metricAsyncFrameUnpresented(r.frameID, r.metrics, false)
+}
+
 func (h *realAppHost) settleReceiptPhaseA1(
 	r *renderReceipt,
 	exec *threadedRenderExecutor,
@@ -1541,6 +1633,7 @@ func (h *realAppHost) settleReceiptPhaseA1(
 	if r.wh != nil && r.submitGen > r.wh.lastAckedGen {
 		r.wh.lastAckedGen = r.submitGen
 	}
+	h.settleFrameReceiptMetrics(r, terminal)
 	var offThreadOwner platform.OffThreadSurfaceOwner
 	if r.kind == receiptWindowClosed && r.closeLease != nil && !abandoned && r.wh != nil && r.wh.offThreadSurface {
 		r.wh.offThreadSurface = false
@@ -1786,6 +1879,8 @@ func (h *realAppHost) drainPendingEffects() {
 				}
 				eff.ticket.deliver(eff.shotImg, agentErrFromScreenshot(eff.shotErr))
 			}
+		case effectIdleProbeFirstPresent:
+			idleProbeDispatchFirstPresent(h.app)
 		case effectWindowError, effectWindowWake, effectWindowVisual:
 			h.dispatchNonFatalEffect(eff)
 		}
@@ -1810,7 +1905,7 @@ func (h *realAppHost) dispatchNonFatalEffect(eff renderEffect) {
 		}
 	case effectWindowVisual:
 		wh.applyPresentedVisualState(eff.visualKind, eff.submitGen, eff.acquireStalled, false)
-	case effectSurfaceCreateFailed, effectFatalGPUError, effectScreenshotDone:
+	case effectSurfaceCreateFailed, effectFatalGPUError, effectScreenshotDone, effectIdleProbeFirstPresent:
 	}
 }
 
@@ -1996,6 +2091,7 @@ func (ah *realAppHandler) QuitRequested() {
 	if ah == nil || ah.app == nil {
 		return
 	}
+	idleProbeRecordExternal(idleExtAppLifecycle)
 	ah.app.Quit()
 }
 
@@ -2024,6 +2120,7 @@ func (ah *realAppHandler) Terminate() {
 }
 
 func (ah *realAppHandler) Reopen(bool) bool {
+	idleProbeRecordExternal(idleExtAppLifecycle)
 	return false
 }
 

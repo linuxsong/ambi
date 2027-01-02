@@ -58,6 +58,8 @@ type renderSubmission struct {
 	sceneSlot             int
 	leaseID               uint64
 	submitGen             uint64
+	frameID               uint64
+	metrics               renderMetricsSubmit
 	surfaceGen            uint64
 	deviceEpoch           uint64
 	permitGen             uint64
@@ -445,7 +447,7 @@ func (exec *threadedRenderExecutor) revokeWindow(wh *realWindowHost) {
 	}
 	exec.mu.Unlock()
 	if hadPending {
-		exec.settleReplacedSubmission(wh, retired, true)
+		exec.settleReplacedSubmission(wh, retired, true, false)
 	}
 }
 
@@ -461,7 +463,7 @@ func (exec *threadedRenderExecutor) permitWindow(wh *realWindowHost) {
 	exec.mu.Unlock()
 }
 
-func retireSubmissionMemory(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
+func retireSubmissionMemory(wh *realWindowHost, sub renderSubmission, restoreDirty, replacedByNewer bool) {
 	if sub.sceneSlot >= 0 && sub.leaseID != 0 && wh != nil && wh.win != nil {
 		wh.win.pipeline.render.unpin(sub.sceneSlot, sub.leaseID)
 	}
@@ -474,10 +476,13 @@ func retireSubmissionMemory(wh *realWindowHost, sub renderSubmission, restoreDir
 			wh.presentDirty |= presentDirtySurfaceConfig
 		}
 	}
+	if wh != nil && wh.win != nil && sub.frameID != 0 {
+		wh.win.metricAsyncFrameUnpresented(sub.frameID, renderMetricsReceipt{}, replacedByNewer)
+	}
 }
 
-func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost, sub renderSubmission, restoreDirty bool) {
-	retireSubmissionMemory(wh, sub, restoreDirty)
+func (exec *threadedRenderExecutor) settleReplacedSubmission(wh *realWindowHost, sub renderSubmission, restoreDirty, replacedByNewer bool) {
+	retireSubmissionMemory(wh, sub, restoreDirty, replacedByNewer)
 	if !exec.isAbandonedOrTimedOut() && sub.presentFrame != nil && sub.presentCtrl != nil {
 		sub.presentCtrl.CompletePresent(sub.presentFrame, false)
 	}
@@ -541,11 +546,18 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 	wh.submittedGen = subGen
 	sceneSlot, leaseID := wh.win.pipeline.render.pinPresented()
 
+	p := wh.win.pipeline
+	wh.win.metricResubmitStart(p.frameGen)
+	frameID := nextPresentationSubmitID()
+	metricsReq := wh.win.metricSnapshotRenderSubmit(frameID, p.frameGen)
+
 	sub := renderSubmission{
 		sc:                    sc,
 		sceneSlot:             sceneSlot,
 		leaseID:               leaseID,
 		submitGen:             subGen,
+		frameID:               frameID,
+		metrics:               metricsReq,
 		surfaceGen:            wh.surfaceGen,
 		physW:                 wh.physWidth,
 		physH:                 wh.physHeight,
@@ -586,12 +598,13 @@ func (exec *threadedRenderExecutor) submitFrame(h *realAppHost, wh *realWindowHo
 	exec.mu.Unlock()
 
 	if !accepted {
-		exec.settleReplacedSubmission(wh, sub, true)
+		exec.settleReplacedSubmission(wh, sub, true, false)
 		exec.tryRetrySyncResizeInline(h, wh, sc, info)
 		return
 	}
+	wh.win.metricCommitAsyncSubmit(frameID, p.render.visualStale)
 	if hadReplaced {
-		exec.settleReplacedSubmission(wh, replaced, false)
+		exec.settleReplacedSubmission(wh, replaced, false, true)
 	}
 	if info.SyncResize {
 		exec.waitSyncResize(h, wh, subGen)
@@ -704,7 +717,7 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		}
 		exec.mu.Unlock()
 		if hadPending {
-			retireSubmissionMemory(wh, retired, false)
+			retireSubmissionMemory(wh, retired, false, false)
 		}
 		return
 	}
@@ -729,7 +742,7 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 			exec.asyncCloses++
 		}
 		if hadPending {
-			exec.settleReplacedSubmission(wh, retired, false)
+			exec.settleReplacedSubmission(wh, retired, false, false)
 		}
 		return
 	}
@@ -752,7 +765,7 @@ func (exec *threadedRenderExecutor) closeWindowAsync(wh *realWindowHost, lease *
 		exec.asyncCloses++
 	}
 	if hadPending {
-		exec.settleReplacedSubmission(wh, retired, false)
+		exec.settleReplacedSubmission(wh, retired, false, false)
 	}
 	if exec.host != nil {
 		exec.host.enqueueRenderReceiptWake()
@@ -777,7 +790,7 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 		}
 		exec.mu.Unlock()
 		if hadPending {
-			retireSubmissionMemory(wh, retired, false)
+			retireSubmissionMemory(wh, retired, false, false)
 		}
 		return false, nil
 	}
@@ -803,7 +816,7 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	exec.mu.Unlock()
 
 	if hadPending {
-		retireSubmissionMemory(wh, retired, false)
+		retireSubmissionMemory(wh, retired, false, false)
 	}
 	deliverRetired := func() {
 		if !hadPending || exec.isAbandonedOrTimedOut() || retired.presentFrame == nil || retired.presentCtrl == nil {
@@ -1378,6 +1391,7 @@ func (exec *threadedRenderExecutor) retireSlotPendingLocked(slot *renderWindowSl
 		kind:         receiptFramePresented,
 		wh:           slot.wh,
 		submitGen:    p.submitGen,
+		frameID:      p.frameID,
 		surfaceGen:   p.surfaceGen,
 		deviceEpoch:  p.deviceEpoch,
 		sceneSlot:    p.sceneSlot,
@@ -1812,12 +1826,13 @@ func (exec *threadedRenderExecutor) executeFrame(chosen *renderWindowSlot, sub r
 	var renderErr error
 	var presented bool
 	var acquireStalled bool
+	var recMetrics renderMetricsReceipt
 	if exec.needsNativeScope {
 		withRenderThreadAutoreleasePool(func() {
-			presented, acquireStalled, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
+			presented, acquireStalled, recMetrics, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
 		})
 	} else {
-		presented, acquireStalled, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
+		presented, acquireStalled, recMetrics, cfgErr, renderErr = exec.executeFrameBody(chosen, surf, sub)
 	}
 	exec.watchdog.markIdle()
 
@@ -1840,6 +1855,8 @@ func (exec *threadedRenderExecutor) executeFrame(chosen *renderWindowSlot, sub r
 		kind:           receiptFramePresented,
 		wh:             chosen.wh,
 		submitGen:      sub.submitGen,
+		frameID:        sub.frameID,
+		metrics:        recMetrics,
 		surfaceGen:     sub.surfaceGen,
 		deviceEpoch:    sub.deviceEpoch,
 		sceneSlot:      sub.sceneSlot,
@@ -1859,9 +1876,9 @@ func (exec *threadedRenderExecutor) executeFrameBody(
 	chosen *renderWindowSlot,
 	surf renderSurface,
 	sub renderSubmission,
-) (presented, acquireStalled bool, cfgErr, renderErr error) {
+) (presented, acquireStalled bool, recMetrics renderMetricsReceipt, cfgErr, renderErr error) {
 	if surf == nil || !chosen.frameValidFn() {
-		return false, false, nil, gpu.ErrRevoked
+		return false, false, renderMetricsReceipt{}, nil, gpu.ErrRevoked
 	}
 	vs, _ := surf.(validatingSurface)
 	as, _ := surf.(acquireStallSurface)
@@ -1881,24 +1898,28 @@ func (exec *threadedRenderExecutor) executeFrameBody(
 			vs.SetNextValidator(nil)
 		}
 		if cfgErr != nil {
-			return false, false, cfgErr, nil
+			return false, false, renderMetricsReceipt{}, cfgErr, nil
 		}
 		chosen.configured = true
 		chosen.configuredW = sub.physW
 		chosen.configuredH = sub.physH
 	}
 	if !chosen.frameValidFn() {
-		return false, false, nil, gpu.ErrRevoked
+		return false, false, renderMetricsReceipt{}, nil, gpu.ErrRevoked
+	}
+	frameID := sub.frameID
+	if frameID == 0 {
+		frameID = sub.submitGen
 	}
 	surf.SetNextPresentation(sub.presentFrame)
-	surf.SetNextFrame(sub.submitGen)
+	surf.SetNextFrame(frameID)
 	if as != nil && sub.acquireStallThreshold > 0 {
 		as.SetAcquireStallThreshold(sub.acquireStallThreshold)
 	}
 	if vs != nil {
 		vs.SetNextValidator(chosen.frameValidFn)
 	}
-	renderErr = renderSurfaceFrame(surf, sub.sc, exec.raster)
+	recMetrics, renderErr = renderSurfaceFrame(surf, sub.sc, exec.raster, sub.metrics)
 	if vs != nil {
 		vs.SetNextValidator(nil)
 	}
@@ -1907,11 +1928,12 @@ func (exec *threadedRenderExecutor) executeFrameBody(
 	}
 	if renderErr == nil {
 		presented = true
+		idleProbeRecordWSIPresent()
 		if as != nil {
 			acquireStalled = as.AcquireStalled()
 		}
 	}
-	return presented, acquireStalled, nil, renderErr
+	return presented, acquireStalled, recMetrics, nil, renderErr
 }
 
 type stopTeardownAction uint8

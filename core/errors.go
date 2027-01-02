@@ -226,7 +226,21 @@ func (w *Window) reportWindowError(err error) {
 	}
 }
 
+func (a *App) recordDirectTerminalError(err error) {
+	if a == nil || err == nil {
+		return
+	}
+	idleProbeRecordError(err)
+	a.errLedger.record(err)
+	if !a.hasHeadlessWindow() {
+		_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)
+	}
+}
+
 func (a *App) dispatchError(err error) {
+	if !errors.Is(err, ErrInvalidInput) {
+		idleProbeRecordError(err)
+	}
 	if a.onError == nil {
 		if !a.hasHeadlessWindow() {
 			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", err)
@@ -284,10 +298,7 @@ func (a *App) flushPendingOnErrors() {
 		a.pendingOnErrors = a.pendingOnErrors[:0]
 		a.pendingOnErrorDropped = 0
 		termErr := fmt.Errorf("core: OnError queue/budget (%d) exceeded; %d error(s) dropped", maxOnErrorDrainPerTurn, totalDropped)
-		a.errLedger.record(termErr)
-		if !a.hasHeadlessWindow() {
-			_, _ = fmt.Fprintln(a.stderrWriter(), "ambi:", termErr)
-		}
+		a.recordDirectTerminalError(termErr)
 	}
 	completed = true
 }

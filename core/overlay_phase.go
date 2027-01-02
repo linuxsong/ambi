@@ -767,10 +767,16 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		}
 		p.resolveComposingEditable(root, st)
 		p.processEditableCaretReveals(root, st)
+		if !p.verifyOnly && p.win != nil {
+			p.win.metricLap(metricPhaseLayout)
+		}
 		st.vpChanged = false
 		viewport := Rect{Width: st.width, Height: st.height}
 		forceSummary := st.forceSummary && !st.oracleSummaryDone
 		p.runSummaryPhase(root, st.baseTheme, viewport, forceSummary)
+		if !p.verifyOnly && p.win != nil {
+			p.win.metricLap(metricPhaseSummarize)
+		}
 		if st.trackOracle {
 			st.oracleSummaryDone = true
 		}
@@ -790,7 +796,11 @@ func (p *framePipeline) runPresentStagesStaged(st *presentRestartState) *RenderN
 		p.layoutResetInPaint = false
 		p.overlayUnmountedInPaint = false
 		p.focusWithinClearedInPaint = false
-		if !p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st) {
+		paintRestart := p.runPaintPhaseTx(root, st.baseTheme, st.width, st.height, st.scale, st)
+		if !p.verifyOnly && p.win != nil {
+			p.win.metricLap(metricPhasePaint)
+		}
+		if !paintRestart {
 			return p.tree.rootNode()
 		}
 		p.rollbackEditableCaretRevealRound(st)

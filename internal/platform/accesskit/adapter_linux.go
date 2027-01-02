@@ -623,6 +623,7 @@ func buildUnixUpdate(token uintptr) uintptr {
 }
 
 func dispatchUnixAction(l *Library, request *nativeActionRequest, token uintptr) {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	entry, live := unixAdapterTokens.Load(token)
 	if !live {
 		if l != nil && l.common.actionRequestFree != nil {

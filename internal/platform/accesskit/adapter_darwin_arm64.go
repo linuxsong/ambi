@@ -458,6 +458,7 @@ func buildUpdate(l *Library, token uintptr) uintptr {
 }
 
 func handleAction(l *Library, request *nativeActionRequest, token uintptr) {
+	platform.NoteExternalEvent(platform.ExternalEventAccessibility)
 	// The adapter or pending event queue keeps this token registered for
 	// the lifetime of the native context that can call back.
 	a := adapters.byToken[token]

@@ -454,6 +454,29 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if phaseField.Offset < wantAppPtrData {
 		t.Fatalf("App.exclusivePhase offset %d < ptrdata %d; must remain in pointer-free tail", phaseField.Offset, wantAppPtrData)
 	}
+	if got := unsafe.Sizeof(timerQueue{}); got != 224 {
+		t.Fatalf("sizeof(timerQueue) = %d, want 224 (+0 B)", got)
+	}
+	if !frameMetricsEnabled {
+		for _, tc := range []struct {
+			name string
+			size uintptr
+		}{
+			{"appProfile", unsafe.Sizeof(appProfile{})},
+			{"metricsState", unsafe.Sizeof(metricsState{})},
+			{"renderMetricsSubmit", unsafe.Sizeof(renderMetricsSubmit{})},
+			{"renderMetricsReceipt", unsafe.Sizeof(renderMetricsReceipt{})},
+			{"pendingInputMetric", unsafe.Sizeof(pendingInputMetric{})},
+			{"savedActiveFrame", unsafe.Sizeof(savedActiveFrame{})},
+			{"savedInputState", unsafe.Sizeof(savedInputState{})},
+			{"preflushSuspendToken", unsafe.Sizeof(preflushSuspendToken{})},
+			{"wallInFlightState", unsafe.Sizeof(wallInFlightState{})},
+		} {
+			if tc.size != 0 {
+				t.Fatalf("sizeof(%s) = %d in default build, want 0", tc.name, tc.size)
+			}
+		}
+	}
 	tree := newTreeStore(NewApp())
 	pipe := newFramePipeline(tree, nil)
 	pipe.runSyncFrame(Div().Disabled(true), 200, 100, 1)

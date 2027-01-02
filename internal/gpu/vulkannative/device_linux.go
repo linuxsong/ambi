@@ -27,6 +27,10 @@ type deviceWSICaps struct {
 	hasSwapchainColorspace bool
 }
 
+func (c deviceWSICaps) supportsWaylandHDRSwapchain() bool {
+	return c.hasSwapchain && c.hasWaylandWSI && c.hasSwapchainColorspace
+}
+
 var nextDeviceEpoch atomic.Uint64
 
 type deviceCloseState uint32
@@ -211,6 +215,9 @@ func newVulkanDevice(
 	supportsRGBA16Float := selected.snap.rgba16FloatSupported()
 	if supportsRGBA16Float {
 		rpCap += 2
+		if wsiCaps.supportsWaylandHDRSwapchain() {
+			rpCap++
+		}
 	}
 	d := &Device{
 		epoch:               nextDeviceEpoch.Add(1),
@@ -298,6 +305,11 @@ func (d *Device) initDeviceObjectsLocked() error {
 	}
 	if d.supportsRGBA16Float {
 		d.initOptionalRGBA16FloatRenderPassesLocked(layouts)
+	}
+	if d.supportsRGBA16Float && d.wsiCaps.supportsWaylandHDRSwapchain() {
+		if rp, rpErr := d.vkCreateRenderPassTemplateLocked(vkFormatR16G16B16A16Sfloat, vkImageLayoutPresentSrcKHR); rpErr == nil {
+			d.renderPasses[renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: vkImageLayoutPresentSrcKHR}] = rp
+		}
 	}
 	return nil
 }

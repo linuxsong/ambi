@@ -212,6 +212,7 @@ const (
 
 	vkColorSpaceSRGBNonlinearKHR      uint32 = 0
 	vkColorSpaceDisplayP3NonlinearEXT uint32 = 1000104001
+	vkColorSpaceExtendedSRGBLinearEXT uint32 = 1000104002
 	vkPresentModeImmediateKHR         uint32 = 0
 	vkPresentModeMailboxKHR           uint32 = 1
 	vkPresentModeFIFOKHR              uint32 = 2

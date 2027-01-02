@@ -3,7 +3,9 @@
 package vulkannative
 
 import (
+	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -13,10 +15,16 @@ import (
 )
 
 const (
-	vkColorSpaceDisplayP3LinearEXT    uint32 = 1000104003
-	vkColorSpaceExtendedSRGBLinearEXT uint32 = 1000104002
-	vkColorSpacePassThroughEXT        uint32 = 1000104013
+	vkColorSpaceDisplayP3LinearEXT uint32 = 1000104003
+	vkColorSpacePassThroughEXT     uint32 = 1000104013
 )
+
+const rgba16FloatRequiredFeatures = vkFormatFeatureSampledImageBit |
+	vkFormatFeatureSampledImageFilterLinearBit |
+	vkFormatFeatureColorAttachmentBit |
+	vkFormatFeatureColorAttachmentBlendBit |
+	vkFormatFeatureTransferSrcBit |
+	vkFormatFeatureTransferDstBit
 
 func newFakeWaylandP3Vulkan() *fakeVulkanState {
 	f := newFakeWaylandWSIVulkan()
@@ -28,6 +36,41 @@ func newFakeWaylandP3Vulkan() *fakeVulkanState {
 		{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
 	}
 	return f
+}
+
+func newFakeWaylandHDRVulkan() *fakeVulkanState {
+	f := newFakeWaylandP3Vulkan()
+	f.formatFeaturesHook = func(format uint32) uint32 {
+		if format == vkFormatR16G16B16A16Sfloat {
+			return rgba16FloatRequiredFeatures
+		}
+		return vkFormatFeatureSampledImageBit
+	}
+	f.surfaceFormats = append(f.surfaceFormats, vkSurfaceFormatKHR{
+		format:     vkFormatR16G16B16A16Sfloat,
+		colorSpace: vkColorSpaceExtendedSRGBLinearEXT,
+	})
+	return f
+}
+
+func decodeFloat16ForTest(bits uint16) float32 {
+	sign := 1.0
+	if bits&0x8000 != 0 {
+		sign = -1.0
+	}
+	exponent := (bits >> 10) & 0x1f
+	fraction := bits & 0x03ff
+	switch exponent {
+	case 0:
+		return float32(sign * math.Ldexp(float64(fraction), -24))
+	case 0x1f:
+		if fraction != 0 {
+			return float32(math.NaN())
+		}
+		return float32(sign * math.Inf(1))
+	default:
+		return float32(sign * math.Ldexp(float64(0x0400|fraction), int(exponent)-25))
+	}
 }
 
 func TestSwapchainColorspaceExtensionNegotiation(t *testing.T) {
@@ -1350,6 +1393,619 @@ func TestTryRecoverSurfacePreservesDisplayP3(t *testing.T) {
 	}
 }
 
+func TestSurfaceCapabilitiesExtendedLinearSRGBMatrix(t *testing.T) {
+	t.Run("format_and_colorspace_filtering_matrix", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			raw         []vkSurfaceFormatKHR
+			wantFormats []webgpu.TextureFormat
+			wantCS      []webgpu.SurfaceColorSpace
+		}{
+			{
+				name: "eight_bit_srgb_p3_and_hdr16f",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{
+					webgpu.TextureFormatBGRA8Unorm,
+					webgpu.TextureFormatRGBA8Unorm,
+					webgpu.TextureFormatRGBA16Float,
+				},
+				wantCS: []webgpu.SurfaceColorSpace{
+					webgpu.SurfaceColorSpaceSRGB,
+					webgpu.SurfaceColorSpaceDisplayP3,
+					webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+				},
+			},
+			{
+				name: "srgb_only_without_p3_plus_hdr16f",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{
+					webgpu.TextureFormatBGRA8Unorm,
+					webgpu.TextureFormatRGBA16Float,
+				},
+				wantCS: []webgpu.SurfaceColorSpace{
+					webgpu.SurfaceColorSpaceSRGB,
+					webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+				},
+			},
+			{
+				name: "asymmetric_eight_bit_with_hdr16f",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{
+					webgpu.TextureFormatBGRA8Unorm,
+					webgpu.TextureFormatRGBA16Float,
+				},
+				wantCS: []webgpu.SurfaceColorSpace{
+					webgpu.SurfaceColorSpaceSRGB,
+					webgpu.SurfaceColorSpaceDisplayP3,
+					webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+				},
+			},
+			{
+				name: "hdr16f_only_without_srgb_fail_closed",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: nil,
+				wantCS:      nil,
+			},
+			{
+				name: "hdr16f_and_p3_without_srgb_fail_closed",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: nil,
+				wantCS:      nil,
+			},
+			{
+				name: "cross_family_noise_filtered",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+					{format: vkFormatR8G8B8A8Unorm, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+					{format: vkFormatUndefined, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceDisplayP3NonlinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpacePassThroughEXT},
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceDisplayP3LinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{webgpu.TextureFormatBGRA8Unorm},
+				wantCS:      []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB},
+			},
+			{
+				name: "duplicate_hdr16f_entries_deduplicated",
+				raw: []vkSurfaceFormatKHR{
+					{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+					{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+				},
+				wantFormats: []webgpu.TextureFormat{
+					webgpu.TextureFormatBGRA8Unorm,
+					webgpu.TextureFormatRGBA16Float,
+				},
+				wantCS: []webgpu.SurfaceColorSpace{
+					webgpu.SurfaceColorSpaceSRGB,
+					webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandHDRVulkan()
+				fake.surfaceFormats = tc.raw
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				caps := dev.SurfaceCapabilities(surf)
+				if !slices.Equal(caps.Formats, tc.wantFormats) || !slices.Equal(caps.ColorSpaces, tc.wantCS) {
+					t.Fatalf("caps = (formats=%v cs=%v), want (%v, %v)",
+						caps.Formats, caps.ColorSpaces, tc.wantFormats, tc.wantCS)
+				}
+			})
+		}
+	})
+
+	t.Run("device_and_surface_gates_block_hdr16f", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			build  func() *fakeVulkanState
+			target platform.SurfaceTarget
+		}{
+			{
+				name: "x11_surface_on_dual_wsi_hdr_device",
+				build: func() *fakeVulkanState {
+					fake := newFakeWaylandHDRVulkan()
+					fake.instanceExts = append(fake.instanceExts, vkKhrXlibSurfaceName)
+					return fake
+				},
+				target: testXlibTarget(),
+			},
+			{
+				name: "missing_colorspace_extension",
+				build: func() *fakeVulkanState {
+					fake := newFakeWaylandWSIVulkan()
+					fake.formatFeaturesHook = func(format uint32) uint32 {
+						if format == vkFormatR16G16B16A16Sfloat {
+							return rgba16FloatRequiredFeatures
+						}
+						return vkFormatFeatureSampledImageBit
+					}
+					fake.surfaceFormats = []vkSurfaceFormatKHR{
+						{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+						{format: vkFormatR16G16B16A16Sfloat, colorSpace: vkColorSpaceExtendedSRGBLinearEXT},
+					}
+					return fake
+				},
+				target: testWaylandTarget(),
+			},
+			{
+				name: "missing_offscreen_rgba16float",
+				build: func() *fakeVulkanState {
+					fake := newFakeWaylandP3Vulkan()
+					fake.surfaceFormats = append(fake.surfaceFormats, vkSurfaceFormatKHR{
+						format:     vkFormatR16G16B16A16Sfloat,
+						colorSpace: vkColorSpaceExtendedSRGBLinearEXT,
+					})
+					return fake
+				},
+				target: testWaylandTarget(),
+			},
+			{
+				name: "missing_present_16f_render_pass_template",
+				build: func() *fakeVulkanState {
+					fake := newFakeWaylandHDRVulkan()
+					fake.createRenderPassHook = func(format, finalLayout uint32) int32 {
+						if format == vkFormatR16G16B16A16Sfloat && finalLayout == vkImageLayoutPresentSrcKHR {
+							return vkErrorFormatNotSupported
+						}
+						return vkSuccess
+					}
+					return fake
+				},
+				target: testWaylandTarget(),
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := tc.build()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(tc.target)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+
+				caps := dev.SurfaceCapabilities(surf)
+				if slices.Contains(caps.Formats, webgpu.TextureFormatRGBA16Float) ||
+					slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+					t.Fatalf("%s leaked HDR16F caps: %+v", tc.name, caps)
+				}
+				err = dev.ConfigureSurfaceColor(surf, webgpu.SurfaceConfiguration{
+					Format:     webgpu.TextureFormatRGBA16Float,
+					Usage:      webgpu.TextureUsageRenderAttachment,
+					Width:      64,
+					Height:     48,
+					AlphaMode:  webgpu.AlphaModeOpaque,
+					ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+				})
+				if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+					t.Fatalf("%s ConfigureSurfaceColor(HDR16F) err = %v, want ErrSurfaceConfigRejected", tc.name, err)
+				}
+				if dev.Fault() != nil || dev.DeviceLost() {
+					t.Fatalf("%s poisoned device: fault=%v lost=%v", tc.name, dev.Fault(), dev.DeviceLost())
+				}
+			})
+		}
+	})
+
+	t.Run("dynamic_hdr_formats_never_latched_unsupported", func(t *testing.T) {
+		fake := newFakeWaylandHDRVulkan()
+		// Initially advertise only sRGB; later add HDR16F without recreating device/surface.
+		fake.surfaceFormats = []vkSurfaceFormatKHR{
+			{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+		}
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+
+		hdrCfg := webgpu.SurfaceConfiguration{
+			Format:     webgpu.TextureFormatRGBA16Float,
+			Usage:      webgpu.TextureUsageRenderAttachment,
+			Width:      64,
+			Height:     48,
+			AlphaMode:  webgpu.AlphaModeOpaque,
+			ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+		}
+		if caps := dev.SurfaceCapabilities(surf); slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+			t.Fatalf("unexpected initial HDR caps: %+v", caps)
+		}
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || dev.Fault() != nil {
+			t.Fatalf("initial HDR reject = (%v, fault=%v)", err, dev.Fault())
+		}
+
+		// Driver starts advertising HDR16F -> immediately discoverable and configurable.
+		fake.surfaceFormats = append(fake.surfaceFormats, vkSurfaceFormatKHR{
+			format:     vkFormatR16G16B16A16Sfloat,
+			colorSpace: vkColorSpaceExtendedSRGBLinearEXT,
+		})
+		caps := dev.SurfaceCapabilities(surf)
+		if !slices.Contains(caps.Formats, webgpu.TextureFormatRGBA16Float) ||
+			!slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB) {
+			t.Fatalf("HDR caps not refreshed dynamically: %+v", caps)
+		}
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil || dev.Fault() != nil {
+			t.Fatalf("HDR configure after dynamic enable = (%v, fault=%v)", err, dev.Fault())
+		}
+	})
+}
+
+func TestSurfaceExtendedLinearSRGBSwitchRollbackRecoveryAndBPP(t *testing.T) {
+	srgbCfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatBGRA8Unorm,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      64,
+		Height:     48,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceSRGB,
+	}
+	p3Cfg := srgbCfg
+	p3Cfg.ColorSpace = webgpu.SurfaceColorSpaceDisplayP3
+	hdrCfg := webgpu.SurfaceConfiguration{
+		Format:     webgpu.TextureFormatRGBA16Float,
+		Usage:      webgpu.TextureUsageRenderAttachment,
+		Width:      80,
+		Height:     60,
+		AlphaMode:  webgpu.AlphaModeOpaque,
+		ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+	}
+
+	t.Run("bidirectional_switch_and_cross_family_rejections", func(t *testing.T) {
+		fake := newFakeWaylandHDRVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+
+		steps := []struct {
+			cfg     webgpu.SurfaceConfiguration
+			wantFmt uint32
+			wantCS  uint32
+			wantBPP uint64
+		}{
+			{srgbCfg, vkFormatB8G8R8A8Unorm, vkColorSpaceSRGBNonlinearKHR, 4},
+			{hdrCfg, vkFormatR16G16B16A16Sfloat, vkColorSpaceExtendedSRGBLinearEXT, 8},
+			{p3Cfg, vkFormatB8G8R8A8Unorm, vkColorSpaceDisplayP3NonlinearEXT, 4},
+			{hdrCfg, vkFormatR16G16B16A16Sfloat, vkColorSpaceExtendedSRGBLinearEXT, 8},
+			{srgbCfg, vkFormatB8G8R8A8Unorm, vkColorSpaceSRGBNonlinearKHR, 4},
+		}
+		for i, st := range steps {
+			if err := dev.ConfigureSurfaceColor(surf, st.cfg); err != nil || dev.Fault() != nil {
+				t.Fatalf("step %d ConfigureSurfaceColor = (%v, fault=%v)", i, err, dev.Fault())
+			}
+			lastInfo := fake.observedSwapchainInfos[len(fake.observedSwapchainInfos)-1]
+			if s.activeBundle == nil ||
+				s.activeBundle.format != st.cfg.Format ||
+				s.activeBundle.vkFormat != st.wantFmt ||
+				s.activeBundle.bpp != st.wantBPP ||
+				s.activeBundle.colorSpace != st.cfg.ColorSpace ||
+				s.activeBundle.vkColorSpace != st.wantCS ||
+				lastInfo.imageFormat != st.wantFmt ||
+				lastInfo.imageColorSpace != st.wantCS {
+				t.Fatalf("step %d bundle/info mismatch: bundle=%+v info=%+v", i, s.activeBundle, lastInfo)
+			}
+		}
+
+		// Switch back to HDR and verify cross-family mismatches reject with zero side effects.
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil {
+			t.Fatal(err)
+		}
+		prevBundle := s.activeBundle
+		destroysBefore := fake.destroySwapchainCalls
+		for _, bad := range []webgpu.SurfaceConfiguration{
+			{Format: webgpu.TextureFormatBGRA8Unorm, ColorSpace: webgpu.SurfaceColorSpaceExtendedLinearSRGB, Usage: webgpu.TextureUsageRenderAttachment, Width: 80, Height: 60, AlphaMode: webgpu.AlphaModeOpaque},
+			{Format: webgpu.TextureFormatRGBA16Float, ColorSpace: webgpu.SurfaceColorSpaceSRGB, Usage: webgpu.TextureUsageRenderAttachment, Width: 80, Height: 60, AlphaMode: webgpu.AlphaModeOpaque},
+			{Format: webgpu.TextureFormatRGBA16Float, ColorSpace: webgpu.SurfaceColorSpaceDisplayP3, Usage: webgpu.TextureUsageRenderAttachment, Width: 80, Height: 60, AlphaMode: webgpu.AlphaModeOpaque},
+		} {
+			if err := dev.ConfigureSurfaceColor(surf, bad); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) ||
+				errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) ||
+				dev.Fault() != nil || s.activeBundle != prevBundle || fake.destroySwapchainCalls != destroysBefore {
+				t.Fatalf("cross-family reject violated invariant for (%v,%v): err=%v fault=%v sameBundle=%v destroys=%d/%d",
+					bad.Format, bad.ColorSpace, err, dev.Fault(), s.activeBundle == prevBundle, fake.destroySwapchainCalls, destroysBefore)
+			}
+		}
+	})
+
+	t.Run("bidirectional_switch_failure_rollback", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			from    webgpu.SurfaceConfiguration
+			to      webgpu.SurfaceConfiguration
+			wantFmt uint32
+			wantCS  uint32
+			wantBPP uint64
+		}{
+			{"srgb_to_hdr16f_rollback_srgb", srgbCfg, hdrCfg, vkFormatB8G8R8A8Unorm, vkColorSpaceSRGBNonlinearKHR, 4},
+			{"p3_to_hdr16f_rollback_p3", p3Cfg, hdrCfg, vkFormatB8G8R8A8Unorm, vkColorSpaceDisplayP3NonlinearEXT, 4},
+			{"hdr16f_to_srgb_rollback_hdr16f", hdrCfg, srgbCfg, vkFormatR16G16B16A16Sfloat, vkColorSpaceExtendedSRGBLinearEXT, 8},
+			{"hdr16f_to_p3_rollback_hdr16f", hdrCfg, p3Cfg, vkFormatR16G16B16A16Sfloat, vkColorSpaceExtendedSRGBLinearEXT, 8},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := newFakeWaylandHDRVulkan()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.Close()
+				surf, err := dev.CreateSurface(testWaylandTarget())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer dev.ReleaseSurface(surf)
+				if err := dev.ConfigureSurfaceColor(surf, tc.from); err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				fake.createSwapchainHook = func() int32 {
+					calls++
+					if calls == 1 {
+						return vkErrorOutOfDeviceMemory
+					}
+					return vkSuccess
+				}
+				err = dev.ConfigureSurfaceColor(surf, tc.to)
+				fake.createSwapchainHook = nil
+				s := dev.handles[uint64(surf)].(*surfaceRes)
+				if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || errors.Is(err, webgpu.ErrSurfaceConfigRecoveryFailed) {
+					t.Fatalf("%s err = %v, want ErrSurfaceConfigRejected", tc.name, err)
+				}
+				if dev.Fault() != nil || dev.DeviceLost() || s.state != surfaceReady || s.activeBundle == nil ||
+					s.activeBundle.format != tc.from.Format || s.activeBundle.vkFormat != tc.wantFmt ||
+					s.activeBundle.bpp != tc.wantBPP || s.activeBundle.colorSpace != tc.from.ColorSpace ||
+					s.activeBundle.vkColorSpace != tc.wantCS {
+					t.Fatalf("%s rollback state mismatch: fault=%v state=%d bundle=%+v",
+						tc.name, dev.Fault(), s.state, s.activeBundle)
+				}
+			})
+		}
+
+		// Initial unconfigured HDR16F failure rejects cleanly and unconfigures without device fault.
+		fake := newFakeWaylandHDRVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+		fake.createSwapchainHook = func() int32 { return vkErrorOutOfDeviceMemory }
+		err = dev.ConfigureSurfaceColor(surf, hdrCfg)
+		fake.createSwapchainHook = nil
+		if !errors.Is(err, webgpu.ErrSurfaceConfigRejected) || dev.Fault() != nil || s.configured || s.state != surfaceUnconfigured {
+			t.Fatalf("initial HDR16F fail mismatch: err=%v fault=%v configured=%v state=%d", err, dev.Fault(), s.configured, s.state)
+		}
+	})
+
+	t.Run("recover_preserves_and_revokes_hdr16f", func(t *testing.T) {
+		fake := newFakeWaylandHDRVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil {
+			t.Fatal(err)
+		}
+		tex, st := dev.CurrentTexture(surf)
+		if tex == 0 || st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("initial HDR16F CurrentTexture = (%d, %d)", tex, st)
+		}
+		cmd := recordMinimalDrawCmd(t, dev, tex, hdrCfg.Format)
+		dev.Submit(cmd)
+		dev.ReleaseCommandBuffer(cmd)
+		fake.failQueuePresent = vkErrorOutOfDateKHR
+		if pst := dev.Present(surf); pst != webgpu.SurfaceStatusOutdated {
+			t.Fatalf("Present OUT_OF_DATE = %d, want Outdated", pst)
+		}
+		dev.ReleaseTexture(tex)
+		fake.failQueuePresent = vkSuccess
+
+		scBefore := len(fake.observedSwapchainInfos)
+		tex2, st2 := dev.CurrentTexture(surf)
+		if tex2 == 0 || st2 != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("recovered HDR16F CurrentTexture = (%d, %d)", tex2, st2)
+		}
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+		if len(fake.observedSwapchainInfos) != scBefore+1 ||
+			fake.observedSwapchainInfos[scBefore].imageFormat != vkFormatR16G16B16A16Sfloat ||
+			fake.observedSwapchainInfos[scBefore].imageColorSpace != vkColorSpaceExtendedSRGBLinearEXT ||
+			s.activeBundle == nil || s.activeBundle.bpp != 8 ||
+			s.activeBundle.format != webgpu.TextureFormatRGBA16Float ||
+			s.activeBundle.colorSpace != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+			t.Fatalf("tryRecoverSurfaceLocked lost HDR16F: bundle=%+v infos=%+v", s.activeBundle, fake.observedSwapchainInfos)
+		}
+		dev.ReleaseTexture(tex2)
+
+		// Revoke HDR16F from driver formats -> recovery marks surfaceLost without faulting device.
+		fake.surfaceFormats = []vkSurfaceFormatKHR{
+			{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+		}
+		s.state = surfaceNeedRecreate
+		tex3, st3 := dev.CurrentTexture(surf)
+		if tex3 != 0 || st3 != webgpu.SurfaceStatusLost || s.state != surfaceLost || dev.Fault() != nil {
+			t.Fatalf("HDR16F withdrawal on recovery = (tex=%d st=%d state=%d fault=%v), want Lost without fault",
+				tex3, st3, s.state, dev.Fault())
+		}
+	})
+
+	t.Run("same_shape_hdr16f_revocation_degrades_to_surface_lost", func(t *testing.T) {
+		fake := newFakeWaylandHDRVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil {
+			t.Fatal(err)
+		}
+		s := dev.handles[uint64(surf)].(*surfaceRes)
+		destroysBefore := fake.destroySwapchainCalls
+
+		fake.surfaceFormats = []vkSurfaceFormatKHR{
+			{format: vkFormatB8G8R8A8Unorm, colorSpace: vkColorSpaceSRGBNonlinearKHR},
+		}
+		resizedHDR := hdrCfg
+		resizedHDR.Width = 128
+		resizedHDR.Height = 96
+		if err := dev.ConfigureSurfaceColor(surf, resizedHDR); err != nil {
+			t.Fatalf("same-shape HDR16F revocation err = %v, want nil", err)
+		}
+		if dev.Fault() != nil || dev.DeviceLost() || s.state != surfaceLost || s.activeBundle != nil ||
+			fake.destroySwapchainCalls != destroysBefore+1 {
+			t.Fatalf("same-shape HDR16F revocation mismatch: fault=%v lost=%v state=%d bundle=%v destroys=%d/%d",
+				dev.Fault(), dev.DeviceLost(), s.state, s.activeBundle, fake.destroySwapchainCalls, destroysBefore+1)
+		}
+	})
+
+	t.Run("hdr16f_swapchain_bpp8_copy_stride_and_alignment", func(t *testing.T) {
+		fake := newFakeWaylandHDRVulkan()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.Close()
+		surf, err := dev.CreateSurface(testWaylandTarget())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dev.ReleaseSurface(surf)
+
+		copyHDRCfg := hdrCfg
+		copyHDRCfg.Usage = webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource
+		if err := dev.ConfigureSurfaceColor(surf, copyHDRCfg); err != nil {
+			t.Fatal(err)
+		}
+		tex, st := dev.CurrentTexture(surf)
+		if tex == 0 || st != webgpu.SurfaceStatusOptimal {
+			t.Fatalf("CurrentTexture = (%d, %d)", tex, st)
+		}
+		texRes := dev.handles[uint64(tex)].(*imageRes)
+		if texRes.bpp != 8 || texRes.vkFormat != vkFormatR16G16B16A16Sfloat {
+			t.Fatalf("acquired HDR16F texture bpp=%d vkFormat=%d, want (8, %d)",
+				texRes.bpp, texRes.vkFormat, vkFormatR16G16B16A16Sfloat)
+		}
+
+		// Valid 8-byte aligned offset and 256-byte row pitch -> bufferRowLength = 256 / 8 = 32 texels.
+		readBuf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  520,
+		})
+		defer dev.ReleaseBuffer(readBuf)
+		fake.observedCopyRegions = nil
+		enc := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(
+			enc,
+			webgpu.TextureCopy{Texture: tex},
+			webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{Offset: 8, BytesPerRow: 256, RowsPerImage: 2}},
+			webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1},
+		)
+		cmd := dev.Finish(enc)
+		dev.ReleaseCommandEncoder(enc)
+		if cmd == 0 || dev.Fault() != nil {
+			t.Fatalf("valid 8-bpp CopyTextureToBuffer failed: cmd=%d fault=%v", cmd, dev.Fault())
+		}
+		dev.ReleaseCommandBuffer(cmd)
+		if len(fake.observedCopyRegions) != 1 || fake.observedCopyRegions[0].bufferRowLength != 32 || fake.observedCopyRegions[0].bufferOffset != 8 {
+			t.Fatalf("observed CopyImageToBuffer = %+v, want bufferRowLength=32 bufferOffset=8", fake.observedCopyRegions)
+		}
+
+		// Offset=4 is 4-byte aligned (would pass bpp=4) but MUST fail for bpp=8.
+		encBadOff := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(
+			encBadOff,
+			webgpu.TextureCopy{Texture: tex},
+			webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{Offset: 4, BytesPerRow: 256, RowsPerImage: 1}},
+			webgpu.Extent3D{Width: 1, Height: 1, DepthOrArrayLayers: 1},
+		)
+		dev.ReleaseCommandEncoder(encBadOff)
+		if dev.Fault() == nil {
+			t.Fatal("expected CopyTextureToBuffer to reject 4-byte offset on 8-bpp RGBA16Float swapchain")
+		}
+		resetDeviceHealthyForTest(dev)
+
+		// Width=33 requires 33*8=264 > 256 bytes per row (would pass bpp=4 with 132 <= 256) and MUST fail.
+		encBadRow := dev.CreateCommandEncoder()
+		dev.CopyTextureToBuffer(
+			encBadRow,
+			webgpu.TextureCopy{Texture: tex},
+			webgpu.BufferCopy{Buffer: readBuf, Layout: webgpu.TextureDataLayout{BytesPerRow: 256, RowsPerImage: 1}},
+			webgpu.Extent3D{Width: 33, Height: 1, DepthOrArrayLayers: 1},
+		)
+		dev.ReleaseCommandEncoder(encBadRow)
+		if dev.Fault() == nil {
+			t.Fatal("expected CopyTextureToBuffer to reject 256-byte row pitch for 33-texel 8-bpp row")
+		}
+		resetDeviceHealthyForTest(dev)
+		dev.ReleaseTexture(tex)
+	})
+}
+
 // TestSurfaceWaylandColorManagementCoexistenceAndP3 exercises real Wayland
 // wp_color_management_output_v1 alongside Mesa Lavapipe Vulkan WSI on the same
 // wl_surface, proving zero surface_exists protocol errors and zero validation errors.
@@ -1402,12 +2058,17 @@ func TestSurfaceWaylandColorManagementCoexistenceAndP3(t *testing.T) {
 	if os.Getenv("AMBI_REQUIRE_VK_DISPLAY_P3") == "1" && !slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceDisplayP3) {
 		t.Fatalf("Display P3 missing from Wayland surface caps with AMBI_REQUIRE_VK_DISPLAY_P3=1: %+v", caps)
 	}
+	hasHDR := slices.Contains(caps.Formats, webgpu.TextureFormatRGBA16Float) &&
+		slices.Contains(caps.ColorSpaces, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+	if os.Getenv("AMBI_REQUIRE_VK_HDR") == "1" && !hasHDR {
+		t.Fatalf("RGBA16Float/ExtendedLinearSRGB missing from Wayland surface caps with AMBI_REQUIRE_VK_HDR=1: %+v", caps)
+	}
 
 	var w, h int
 	postVKNativeWaylandUI(t, p, func() {
 		w, h = sizer.BufferSize()
 	})
-	presentOnce := func(fmtChoice webgpu.TextureFormat) {
+	presentCustom := func(build func(tex webgpu.Texture) webgpu.CommandBuffer) {
 		t.Helper()
 		pf := waitPreparedWaylandFrame(t, p, presCtrl)
 		presented := false
@@ -1420,7 +2081,7 @@ func TestSurfaceWaylandColorManagementCoexistenceAndP3(t *testing.T) {
 		if tex == 0 || (st != webgpu.SurfaceStatusOptimal && st != webgpu.SurfaceStatusSuboptimal) {
 			t.Fatalf("CurrentTexture = (%d, %d)", tex, st)
 		}
-		cmd := recordMinimalDrawCmd(t, dev, tex, fmtChoice)
+		cmd := build(tex)
 		dev.Submit(cmd)
 		dev.ReleaseCommandBuffer(cmd)
 		pf.BeforePresent()
@@ -1430,6 +2091,12 @@ func TestSurfaceWaylandColorManagementCoexistenceAndP3(t *testing.T) {
 			t.Fatalf("Present = %d", pst)
 		}
 		presented = true
+	}
+	presentOnce := func(fmtChoice webgpu.TextureFormat) {
+		t.Helper()
+		presentCustom(func(tex webgpu.Texture) webgpu.CommandBuffer {
+			return recordMinimalDrawCmd(t, dev, tex, fmtChoice)
+		})
 	}
 
 	fmtChoice := caps.Formats[0]
@@ -1462,14 +2129,107 @@ func TestSurfaceWaylandColorManagementCoexistenceAndP3(t *testing.T) {
 		presentOnce(fmtChoice)
 	}
 
-	// Verify RGBA16Float is rejected cleanly without poisoning shared Device or breaking wl_surface.
-	badCfg := srgbCfg
-	badCfg.Format = webgpu.TextureFormatRGBA16Float
-	badCfg.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
-	if err := dev.ConfigureSurfaceColor(surf, badCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
-		t.Fatalf("RGBA16Float err = %v, want ErrSurfaceConfigRejected", err)
+	hdrCfg := srgbCfg
+	hdrCfg.Format = webgpu.TextureFormatRGBA16Float
+	hdrCfg.ColorSpace = webgpu.SurfaceColorSpaceExtendedLinearSRGB
+	if hasHDR {
+		// 1. Pure RenderAttachment HDR16F presentation exercises the 16F PresentSrcKHR template.
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); err != nil {
+			t.Fatalf("ConfigureSurfaceColor(HDR16F) failed: %v", err)
+		}
+		for range 2 {
+			presentOnce(webgpu.TextureFormatRGBA16Float)
+		}
+
+		// 2. RenderAttachment|CopySource HDR16F clear with out-of-range linear values and 8-byte FP16 readback.
+		hdrCopyCfg := hdrCfg
+		hdrCopyCfg.Usage = webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource
+		if err := dev.ConfigureSurfaceColor(surf, hdrCopyCfg); err != nil {
+			t.Fatalf("ConfigureSurfaceColor(HDR16F copy) failed: %v", err)
+		}
+		const bytesPerRow = 256
+		readBuf := dev.CreateBuffer(webgpu.BufferDescriptor{
+			Usage: webgpu.BufferUsageCopyDestination | webgpu.BufferUsageMapRead,
+			Size:  bytesPerRow * 2,
+		})
+		if readBuf == 0 {
+			t.Fatalf("CreateBuffer(HDR16F readback) failed: %v", dev.Fault())
+		}
+		t.Cleanup(func() {
+			if readBuf != 0 {
+				dev.ReleaseBuffer(readBuf)
+				readBuf = 0
+			}
+		})
+
+		presentCustom(func(tex webgpu.Texture) webgpu.CommandBuffer {
+			view := dev.CreateTextureView(tex)
+			if view == 0 {
+				t.Fatalf("CreateTextureView(HDR16F) failed: %v", dev.Fault())
+			}
+			enc := dev.CreateCommandEncoder()
+			pass := dev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+				ColorAttachment: webgpu.RenderPassColorAttachment{
+					View:           view,
+					LoadOperation:  webgpu.LoadOperationClear,
+					StoreOperation: webgpu.StoreOperationStore,
+					ClearValue:     webgpu.Color{Red: 1.5, Green: -0.25, Blue: 0.5, Alpha: 1.0},
+				},
+			})
+			dev.EndRenderPass(pass)
+			dev.CopyTextureToBuffer(
+				enc,
+				webgpu.TextureCopy{Texture: tex},
+				webgpu.BufferCopy{
+					Buffer: readBuf,
+					Layout: webgpu.TextureDataLayout{BytesPerRow: bytesPerRow, RowsPerImage: 2},
+				},
+				webgpu.Extent3D{Width: 2, Height: 2, DepthOrArrayLayers: 1},
+			)
+			cmd := dev.Finish(enc)
+			dev.ReleaseCommandEncoder(enc)
+			dev.ReleaseTextureView(view)
+			if cmd == 0 {
+				t.Fatalf("Finish(HDR16F clear+copy) failed: %v", dev.Fault())
+			}
+			return cmd
+		})
+
+		var readData []byte
+		var mapErr error
+		dev.MapRead(readBuf, 0, bytesPerRow*2, func(b []byte, err error) {
+			mapErr = err
+			readData = append([]byte(nil), b...)
+		})
+		if mapErr != nil || len(readData) != bytesPerRow*2 {
+			t.Fatalf("MapRead(HDR16F) = (len=%d, err=%v)", len(readData), mapErr)
+		}
+		want := [4]float64{1.5, -0.25, 0.5, 1.0}
+		for _, off := range []int{0, 8, bytesPerRow, bytesPerRow + 8} {
+			for ch, expected := range want {
+				bits := binary.LittleEndian.Uint16(readData[off+ch*2:])
+				got := float64(decodeFloat16ForTest(bits))
+				if math.Abs(got-expected) > 0.001 {
+					t.Fatalf("HDR16F readback offset=%d ch=%d got=%g (FP16 %#04x), want %g",
+						off, ch, got, bits, expected)
+				}
+			}
+		}
+		dev.ReleaseBuffer(readBuf)
+		readBuf = 0
+
+		// 3. Switch back to sRGB on the same wl_surface cleanly.
+		if err := dev.ConfigureSurfaceColor(surf, srgbCfg); err != nil {
+			t.Fatalf("ConfigureSurfaceColor(HDR16F back to sRGB) failed: %v", err)
+		}
+		presentOnce(fmtChoice)
+	} else {
+		// Without HDR support, RGBA16Float/ExtendedLinearSRGB is rejected cleanly without poisoning Device.
+		if err := dev.ConfigureSurfaceColor(surf, hdrCfg); !errors.Is(err, webgpu.ErrSurfaceConfigRejected) {
+			t.Fatalf("RGBA16Float err = %v, want ErrSurfaceConfigRejected", err)
+		}
+		presentOnce(fmtChoice)
 	}
-	presentOnce(fmtChoice)
 
 	dev.ReleaseSurface(surf)
 	dev.Close()

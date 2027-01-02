@@ -403,6 +403,178 @@ func TestOptionalRGBA16FloatRenderPassInitialization(t *testing.T) {
 			dev.Close()
 		})
 	}
+
+	newWaylandHDRFake := func() *fakeVulkanState {
+		fake := newFakeWaylandWSIVulkan()
+		fake.instanceExts = append(fake.instanceExts, vkExtSwapchainColorspaceName)
+		fake.formatFeaturesHook = func(format uint32) uint32 {
+			if format == vkFormatR16G16B16A16Sfloat {
+				return required
+			}
+			return vkFormatFeatureSampledImageBit
+		}
+		return fake
+	}
+	present16Key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: vkImageLayoutPresentSrcKHR}
+
+	t.Run("wayland_present_template_success_and_destroy", func(t *testing.T) {
+		fake := newWaylandHDRFake()
+		dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !dev.supportsRGBA16Float || len(dev.renderPasses) != 11 {
+			t.Fatalf("RGBA16Float Wayland HDR initialization=(%v,%d), want (true,11)", dev.supportsRGBA16Float, len(dev.renderPasses))
+		}
+		if dev.renderPasses[present16Key] == 0 {
+			t.Fatalf("missing RGBA16Float PresentSrcKHR render pass template")
+		}
+		dev.Close()
+		handle := fake.createdRenderPasses[present16Key]
+		if handle == 0 || countDestroys(fake, handle) != 1 {
+			t.Fatalf("present render pass handle=%d destroys=%d, want exactly one", handle, countDestroys(fake, handle))
+		}
+		for _, layout := range layouts {
+			key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: layout}
+			offHandle := fake.createdRenderPasses[key]
+			if offHandle == 0 || countDestroys(fake, offHandle) != 1 {
+				t.Fatalf("offscreen render pass %+v handle=%d destroys=%d, want exactly one", key, offHandle, countDestroys(fake, offHandle))
+			}
+		}
+	})
+
+	for _, tc := range []struct {
+		name   string
+		result int32
+	}{
+		{"wayland_present_failure_format_not_supported", vkErrorFormatNotSupported},
+		{"wayland_present_failure_out_of_device_memory", vkErrorOutOfDeviceMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newWaylandHDRFake()
+			fake.createRenderPassHook = func(format, finalLayout uint32) int32 {
+				if format == vkFormatR16G16B16A16Sfloat && finalLayout == vkImageLayoutPresentSrcKHR {
+					return tc.result
+				}
+				return vkSuccess
+			}
+			dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+			if err != nil {
+				t.Fatalf("optional RGBA16Float present render pass blocked Open: %v", err)
+			}
+			if !dev.supportsRGBA16Float || len(dev.renderPasses) != 10 || dev.Fault() != nil {
+				t.Fatalf("present template failure degraded offscreen RGBA16Float: (%v,%d,%v), want (true,10,nil)",
+					dev.supportsRGBA16Float, len(dev.renderPasses), dev.Fault())
+			}
+			if _, ok := dev.renderPasses[present16Key]; ok {
+				t.Fatalf("failed RGBA16Float present render pass left map entry")
+			}
+			tex16 := dev.CreateTexture(webgpu.TextureDescriptor{
+				Usage:  webgpu.TextureUsageRenderAttachment,
+				Format: webgpu.TextureFormatRGBA16Float,
+				Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+			})
+			if tex16 == 0 || dev.Fault() != nil {
+				t.Fatalf("offscreen RGBA16Float texture failed after present template failure: (%d,%v)", tex16, dev.Fault())
+			}
+			dev.ReleaseTexture(tex16)
+			dev.Close()
+			for _, layout := range layouts {
+				key := renderPassKey{format: vkFormatR16G16B16A16Sfloat, finalLayout: layout}
+				offHandle := fake.createdRenderPasses[key]
+				if offHandle == 0 || countDestroys(fake, offHandle) != 1 {
+					t.Fatalf("offscreen render pass %+v handle=%d destroys=%d, want exactly one", key, offHandle, countDestroys(fake, offHandle))
+				}
+			}
+		})
+	}
+
+	t.Run("present_template_capability_gates", func(t *testing.T) {
+		gateCases := []struct {
+			name     string
+			build    func() *fakeVulkanState
+			wantLen  int
+			want16F  bool
+			wantSeen bool
+		}{
+			{
+				name: "xlib_only_with_colorspace_skips_present_16f",
+				build: func() *fakeVulkanState {
+					fake := newFakeWSIVulkan()
+					fake.instanceExts = append(fake.instanceExts, vkExtSwapchainColorspaceName)
+					fake.formatFeaturesHook = func(format uint32) uint32 {
+						if format == vkFormatR16G16B16A16Sfloat {
+							return required
+						}
+						return vkFormatFeatureSampledImageBit
+					}
+					return fake
+				},
+				wantLen: 10,
+				want16F: true,
+			},
+			{
+				name: "wayland_without_colorspace_skips_present_16f",
+				build: func() *fakeVulkanState {
+					fake := newFakeWaylandWSIVulkan()
+					fake.formatFeaturesHook = func(format uint32) uint32 {
+						if format == vkFormatR16G16B16A16Sfloat {
+							return required
+						}
+						return vkFormatFeatureSampledImageBit
+					}
+					return fake
+				},
+				wantLen: 10,
+				want16F: true,
+			},
+			{
+				name: "wayland_without_swapchain_skips_present_16f",
+				build: func() *fakeVulkanState {
+					fake := newWaylandHDRFake()
+					fake.physDevices[2].extensions = nil
+					return fake
+				},
+				wantLen: 8,
+				want16F: true,
+			},
+			{
+				name: "offscreen_16f_failure_skips_present_16f",
+				build: func() *fakeVulkanState {
+					fake := newWaylandHDRFake()
+					fake.createRenderPassHook = func(format, finalLayout uint32) int32 {
+						if format == vkFormatR16G16B16A16Sfloat && finalLayout == vkImageLayoutColorAttachmentOptimal {
+							return vkErrorFormatNotSupported
+						}
+						return vkSuccess
+					}
+					return fake
+				},
+				wantLen: 8,
+				want16F: false,
+			},
+		}
+		for _, tc := range gateCases {
+			t.Run(tc.name, func(t *testing.T) {
+				fake := tc.build()
+				dev, _, err := openFakeWSIDevice(t, fake, OpenOptions{}, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if dev.supportsRGBA16Float != tc.want16F || len(dev.renderPasses) != tc.wantLen {
+					t.Fatalf("%s: supportsRGBA16Float=%v len=%d, want (%v,%d)",
+						tc.name, dev.supportsRGBA16Float, len(dev.renderPasses), tc.want16F, tc.wantLen)
+				}
+				if _, ok := dev.renderPasses[present16Key]; ok {
+					t.Fatalf("%s unexpectedly installed present 16F template", tc.name)
+				}
+				if _, seen := fake.createdRenderPasses[present16Key]; seen != tc.wantSeen {
+					t.Fatalf("%s created present 16F template = %v, want %v", tc.name, seen, tc.wantSeen)
+				}
+				dev.Close()
+			})
+		}
+	})
 }
 
 func TestSurfaceCreateCapsAndConfigure(t *testing.T) {

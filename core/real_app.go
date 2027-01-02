@@ -1186,7 +1186,7 @@ func (w *Window) activateNested(permit outboundPermit) {
 	if w.closed || w.isHiddenTarget() {
 		return
 	}
-	if w.app != nil && w.app.syncingModal {
+	if w.app != nil && (w.app.syncingModal || wasHidden || wasPendingHide) {
 		w.app.modalSyncDirty = true
 	}
 	if permit == outboundNative || permit == outboundHeadless {
@@ -1208,6 +1208,9 @@ func (w *Window) activateNested(permit outboundPermit) {
 		if w.meta.geometry.tuple.state == WindowStateMinimized ||
 			len(w.meta.geometry.headlessReqs) > 0 {
 			w.enqueueHeadlessStateReq(headlessReqRestore)
+		}
+		if w.ime.lifeDepth == 0 && w.hasReachableChildHiddenByParent() {
+			return
 		}
 		if !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
 			w.setActive(true)
@@ -1269,11 +1272,15 @@ func (w *Window) Hide() {
 		w.ime.pendingNativeOp = imeNativeOpHide
 	}
 	completed := false
+	var syncPanic any
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
 		if completed {
-			w.flushPendingNativeWindowOp()
+			flushPanic := callRecover(w.flushPendingNativeWindowOp)
+			if merged := mergePanic(syncPanic, flushPanic); merged != nil {
+				panic(merged)
+			}
 		} else if w.ime.convergeDepth == 0 {
 			w.ime.pendingNativeOp = imeNativeOpNone
 		}
@@ -1283,7 +1290,7 @@ func (w *Window) Hide() {
 	if !w.closed && w.effectiveHidden() {
 		w.hideSubtreeByParent()
 		if !w.closed && w.effectiveHidden() && w.app != nil {
-			w.app.syncModalState()
+			syncPanic = callRecover(w.app.syncModalState)
 		}
 	}
 	completed = true

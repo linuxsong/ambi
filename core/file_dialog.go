@@ -377,16 +377,20 @@ func (w *Window) isBlockedByModalFilePanel() bool {
 	return w.app.hasUnownedModalFilePanel() || w.app.hasActiveFilePanelForParent(w)
 }
 
-func (a *App) removeFilePanel(target *activeFilePanel) {
+func (a *App) detachFilePanel(target *activeFilePanel) bool {
 	if a == nil || target == nil {
-		return
+		return false
 	}
 	idx := slices.Index(a.filePanels, target)
 	if idx < 0 {
-		return
+		return false
 	}
 	a.filePanels = slices.Delete(a.filePanels, idx, idx+1)
-	if !a.canAcceptWindow() {
+	return true
+}
+
+func (a *App) removeFilePanel(target *activeFilePanel) {
+	if !a.detachFilePanel(target) || !a.canAcceptWindow() {
 		return
 	}
 	a.syncModalState()
@@ -885,10 +889,16 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		entry.stopWatch = nil
 	}
 	entry.cancelPanel()
-	a.removeFilePanel(entry)
+	var syncPanic any
+	if a.detachFilePanel(entry) && a.canAcceptWindow() {
+		syncPanic = callRecover(a.syncModalState)
+	}
 
 	// 3. Silence ONLY on whole-App shutdown (D4474 #2).
 	if !a.canAcceptWindow() || cause == cancelByAppClose {
+		if syncPanic != nil {
+			panic(syncPanic)
+		}
 		return
 	}
 	releaseAndDeliverErr := func(err error) {
@@ -896,15 +906,15 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 			tr.releaseQueuedWith(closeFilesIgnoredErr)
 		})
 		if !a.canAcceptWindow() {
-			if closePanic != nil {
-				panic(closePanic)
+			if finalPanic := mergePanic(syncPanic, closePanic); finalPanic != nil {
+				panic(finalPanic)
 			}
 			return
 		}
 		deliverPanic := callRecover(func() {
 			a.deliverFileDialogResult(entry, nil, err)
 		})
-		if finalPanic := mergePanic(closePanic, deliverPanic); finalPanic != nil {
+		if finalPanic := mergePanic(syncPanic, mergePanic(closePanic, deliverPanic)); finalPanic != nil {
 			panic(finalPanic)
 		}
 	}
@@ -923,7 +933,12 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	}
 	if !a.canAcceptWindow() {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByAppClose))
-		tr.releaseQueuedWith(closeFilesIgnoredErr)
+		closePanic := callRecover(func() {
+			tr.releaseQueuedWith(closeFilesIgnoredErr)
+		})
+		if finalPanic := mergePanic(syncPanic, closePanic); finalPanic != nil {
+			panic(finalPanic)
+		}
 		return
 	}
 	if (entry.callerCtx != nil && entry.callerCtx.Err() != nil) ||
@@ -935,7 +950,12 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 		return
 	}
 	out, _ := tr.handOff(dedupFileHandles)
-	a.deliverFileDialogResult(entry, out, nil)
+	deliverPanic := callRecover(func() {
+		a.deliverFileDialogResult(entry, out, nil)
+	})
+	if finalPanic := mergePanic(syncPanic, deliverPanic); finalPanic != nil {
+		panic(finalPanic)
+	}
 }
 
 func (a *App) deliverFileDialogResult(entry *activeFilePanel, files []FileHandle, err error) {

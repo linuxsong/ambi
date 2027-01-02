@@ -926,7 +926,11 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 		ownsApp: ownsApp,
 		win:     win,
 	}
-	win.closeSelf = func() { hc.closeInternal(false) }
+	win.closeSelf = func() {
+		owns := win.meta.modalFlags&winModalDeferredCloseOwnedApp != 0
+		win.meta.modalFlags &^= winModalDeferredCloseOwnedApp
+		hc.closeInternal(owns)
+	}
 	app.postMu.Lock()
 	win.async.countedDrainable = true
 	app.drainableWinCount++
@@ -1022,9 +1026,6 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 		defer func() {
 			win.meta.modalFlags &^= winModalClosingTree
 			if !committed && !win.closed {
-				if !deferredByChild {
-					win.meta.modalFlags &^= winModalDeferredClose
-				}
 				if win.meta.modalFlags&winModalUnblockingForClose != 0 {
 					win.meta.modalFlags &^= winModalUnblockingForClose
 					if app != nil {
@@ -1032,9 +1033,16 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 						app.scheduleModalSyncSafepoint()
 					}
 				}
+				if !deferredByChild {
+					app.drainDeferredParentClosesSafe()
+				}
 			}
 		}()
 		if hasClosingChild := win.closeChildrenPostOrder(rollback); hasClosingChild && !rollback {
+			win.meta.modalFlags |= winModalDeferredClose
+			if closeOwnedApp {
+				win.meta.modalFlags |= winModalDeferredCloseOwnedApp
+			}
 			deferredByChild = true
 			return
 		}
@@ -1060,7 +1068,6 @@ func (hc *headlessCore) closeForCloseRequest() {
 		return
 	}
 	committed := false
-	completed := false
 	win.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		win.meta.modalFlags &^= winModalClosingTree
@@ -1072,11 +1079,10 @@ func (hc *headlessCore) closeForCloseRequest() {
 					app.scheduleModalSyncSafepoint()
 				}
 			}
-			win.resumeDeferredParentCloseOnAbort(completed)
+			app.drainDeferredParentClosesSafe()
 		}
 	}()
 	if !win.closeChildrenForHeadlessCloseRequest(hc) {
-		completed = true
 		return
 	}
 	win.meta.modalFlags |= winModalUnblockingForClose
@@ -1084,11 +1090,9 @@ func (hc *headlessCore) closeForCloseRequest() {
 		app.syncModalState()
 	}
 	if hc.closed || win.closed {
-		completed = true
 		return
 	}
 	committed = true
-	completed = true
 	hc.commitCloseDestroy(hc.ownsApp, false)
 }
 
@@ -1243,14 +1247,21 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 			} else {
 				app.wakeWindowsWithPendingSideEffectsSafe()
 			}
-			if !hooks.deferModalPostClose && !outerPanicking && merged == nil && !hooks.closeOwnedApp && app.canAcceptWindow() {
-				merged = mergePanic(merged, callRecover(func() {
-					app.runDeferredParentClose(postClose.deferredCloseParent)
-					if !isRollback {
-						app.closeRemainingUtilityWindows(postClose.wasPrimary)
-						app.restoreModalFocusAfterClose(postClose.restoreParent)
+			if !hooks.deferModalPostClose && !hooks.closeOwnedApp && app.canAcceptWindow() {
+				if !outerPanicking && merged == nil {
+					merged = mergePanic(merged, callRecover(func() {
+						app.drainDeferredParentCloses()
+						if !isRollback {
+							app.closeRemainingUtilityWindows(postClose.wasPrimary)
+							app.restoreModalFocusAfterClose(postClose.restoreParent)
+						}
+					}))
+					if merged != nil {
+						app.drainDeferredParentClosesSafe()
 					}
-				}))
+				} else {
+					app.drainDeferredParentClosesSafe()
+				}
 			}
 		}
 		if hooks.afterFinalize != nil {

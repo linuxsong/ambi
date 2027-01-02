@@ -372,6 +372,9 @@ func (wh *realWindowHost) abortOpening(pw platform.Window, hasSurface bool) any 
 	wh.rollbackInProgress = true
 	defer func() {
 		wh.state = realWinClosed
+		if wh.win != nil {
+			wh.win.app.drainDeferredParentClosesSafe()
+		}
 		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	var firstPanic any
@@ -405,6 +408,9 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 	defer func() {
 		wh.state = realWinClosed
+		if wh.win != nil {
+			wh.win.app.drainDeferredParentClosesSafe()
+		}
 		wh.appHost.requestZeroWindowSettle(false, wh.appHost.winOpenGen)
 	}()
 	// Surface-first release before closing native window and destroying core tree.
@@ -555,7 +561,6 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 		return false
 	}
 	committed := false
-	completed := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		w.meta.modalFlags &^= winModalClosingTree
@@ -567,11 +572,10 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 					w.app.scheduleModalSyncSafepoint()
 				}
 			}
-			w.resumeDeferredParentCloseOnAbort(completed)
+			w.app.drainDeferredParentClosesSafe()
 		}
 	}()
 	if !w.closeChildrenForCloseRequest(wh) {
-		completed = true
 		return false
 	}
 	w.meta.modalFlags |= winModalUnblockingForClose
@@ -579,11 +583,9 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 		w.app.syncModalState()
 	}
 	if w.closed || wh.state != realWinOpen {
-		completed = true
 		return false
 	}
 	committed = true
-	completed = true
 	return true
 }
 
@@ -635,6 +637,12 @@ func (wh *realWindowHost) handleClosed() {
 	var postClose modalPostCloseState
 	finishClosed := func(unwinding bool) {
 		wh.state = realWinClosed
+		postCloseDone := false
+		defer func() {
+			if !postCloseDone {
+				a.drainDeferredParentClosesSafe()
+			}
+		}()
 		if unwinding || priorPanic != nil {
 			return
 		}
@@ -655,7 +663,7 @@ func (wh *realWindowHost) handleClosed() {
 				completedOnClosed = true
 			}()
 		}
-		if postClose.deferredCloseParent != nil || !wh.rollbackInProgress {
+		if a.hasDeferredParentClose() || !wh.rollbackInProgress {
 			func() {
 				h.hostCallbackDepth++
 				h.enterAgentBusy()
@@ -666,7 +674,7 @@ func (wh *realWindowHost) handleClosed() {
 				}()
 				tok := pushActiveUIApp(a)
 				defer popActiveUIApp(tok)
-				a.runDeferredParentClose(postClose.deferredCloseParent)
+				a.drainDeferredParentCloses()
 				if !wh.rollbackInProgress {
 					a.closeRemainingUtilityWindows(postClose.wasPrimary)
 					a.restoreModalFocusAfterClose(postClose.restoreParent)
@@ -675,6 +683,7 @@ func (wh *realWindowHost) handleClosed() {
 				completedPostClose = true
 			}()
 		}
+		postCloseDone = true
 
 		// Zero-window GPU release & quit-on-last only after all reentrant callbacks
 		// and active resource leases, re-verifying len(a.windows) == 0, !h.isStopping(),

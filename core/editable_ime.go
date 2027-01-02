@@ -1734,6 +1734,9 @@ func (w *Window) setDesiredActive(active bool) {
 	}
 	if w.headless && !active &&
 		(w.ime.pendingNativeOp == imeNativeOpActivate || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate) {
+		if w.app != nil {
+			w.app.modalSyncDirty = true
+		}
 		w.ime.pendingNativeOp = imeNativeOpNone
 	}
 	if w.ime.lifeDepth == 0 {
@@ -1879,7 +1882,7 @@ func (w *Window) flushPendingNativeWindowOp() {
 			return
 		}
 	}
-	if !w.effectiveHidden() && op != imeNativeOpHide && op != imeNativeOpNone && w.app != nil {
+	if !w.effectiveHidden() && w.app != nil && ((op != imeNativeOpHide && op != imeNativeOpNone) || w.app.modalSyncDirty) {
 		w.app.syncModalState()
 		if w.closed || w.effectiveHidden() {
 			return

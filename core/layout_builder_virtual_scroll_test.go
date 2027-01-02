@@ -146,7 +146,8 @@ func TestOracleComparesLBLimitedScopes(t *testing.T) {
 	mainPipe := newFramePipeline(newTreeStore(app), nil)
 	refPipe := newFramePipeline(newTreeStore(app), nil)
 	refLive := refPipe.tree.arena.alloc().id
-	const mainLive, mainDead NodeID = 101, 102
+	mainLive, mainUnmapped := mainPipe.tree.arena.alloc().id, mainPipe.tree.arena.alloc().id
+	mainDead := mainUnmapped + 1000
 	mainToRef := map[NodeID]NodeID{mainLive: refLive}
 	mainPipe.lb.frameEpoch, refPipe.lb.frameEpoch = 5, 5
 	for _, tc := range []struct {
@@ -161,6 +162,7 @@ func TestOracleComparesLBLimitedScopes(t *testing.T) {
 		{name: "reference scope that died", ref: map[NodeID]uint64{refLive + 1000: 5}},
 		{name: "main tree only", main: map[NodeID]uint64{0: 5}, wantErr: true},
 		{name: "main scope only", main: map[NodeID]uint64{mainLive: 5}, wantErr: true},
+		{name: "live main scope without a reference node", main: map[NodeID]uint64{mainUnmapped: 5}, wantErr: true},
 		{name: "reference tree only", ref: map[NodeID]uint64{0: 5}, wantErr: true},
 		{name: "reference scope only", ref: map[NodeID]uint64{refLive: 5}, wantErr: true},
 	} {

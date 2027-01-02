@@ -2915,8 +2915,10 @@ func compareLBLimitedScopes(mainPipe, refPipe *framePipeline, mainToRef map[Node
 		}
 		if mainID == 0 {
 			limited[0] = 0
-		} else if refID, live := mainToRef[mainID]; live {
+		} else if refID, mapped := mainToRef[mainID]; mapped {
 			limited[refID] = mainID
+		} else if mainPipe.tree.arena.resolve(mainID) != nil {
+			return mismatchf("LayoutBuilder scope main=%d hit the iteration limit but has no reference node", mainID)
 		}
 	}
 	for refID, epoch := range refPipe.lb.limitEpochs {

@@ -172,6 +172,41 @@ func TestConstraintsAreNotRounded(t *testing.T) {
 	}
 }
 
+// Moving a box must not change what it is told, whatever pixel it lands on.
+func TestConstraintsIgnorePosition(t *testing.T) {
+	for _, direction := range []Direction{DirectionLTR, DirectionRTL} {
+		for _, scale := range []float32{1, 1.25, 1.5, 1.75} {
+			spacerStyle := func(width float32) Style {
+				return mkStyle(func(s *Style) { s.Size, s.FlexShrink = lengthSize(width, 20), 0 })
+			}
+			tree := NewTree()
+			inner, _ := observedBox(tree, fixedLeaf{w: 30, h: 10}, func(s *Style) { s.FlexGrow, s.FlexBasis = 1, Length(0) })
+			outer := tree.NewNode(mkStyle(func(s *Style) {
+				s.Direction, s.Size, s.FlexShrink = direction, lengthSize(101.7, 50.3), 0
+				s.Padding.Left, s.Padding.Right = Length(3.3), Length(5.1)
+			}), inner)
+			tree.ObserveConstraints(outer, true)
+			spacer := tree.NewNode(spacerStyle(0))
+			root := tree.NewNode(mkStyle(func(s *Style) { s.Direction, s.Size = direction, lengthSize(400, 100) }), spacer, outer)
+
+			var wantOuter, wantInner ObservedConstraints
+			for step, width := range []float32{0, 33.3, 47.7, 61.1, 0} {
+				tree.SetStyle(spacer, spacerStyle(width))
+				mustComputeObs(t, tree, root, maxContentAvailable(), Options{RoundingScale: scale})
+				gotOuter, gotInner := tree.ObservedConstraints(outer), tree.ObservedConstraints(inner)
+				if step == 0 {
+					wantOuter, wantInner = gotOuter, gotInner
+					assertObs(t, "outer", gotOuter, 93.3, 93.3, 50.3, 50.3, true)
+					assertObs(t, "inner", gotInner, 93.3, 93.3, 50.3, 50.3, true)
+				} else if gotOuter != wantOuter || gotInner != wantInner {
+					t.Errorf("direction %v scale %v spacer %v: %+v and %+v, want %+v and %+v",
+						direction, scale, width, gotOuter, gotInner, wantOuter, wantInner)
+				}
+			}
+		}
+	}
+}
+
 func TestConstraintsAfterAnotherObserverLeaves(t *testing.T) {
 	for _, test := range []struct {
 		name  string

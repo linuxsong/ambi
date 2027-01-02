@@ -14,6 +14,9 @@ func TestMatchProcessTestFilename(t *testing.T) {
 		"core/virtual_scroll_d4720_test.go",
 		"core/virtual_scroll_d_4720_test.go",
 		"core/scrollD4720_test.go",
+		"core/scroll-r1_test.go",
+		"core/scroll-D4720_test.go",
+		"core/scroll.phase3b_test.go",
 		"core/scroll_U_P1Focus_test.go",
 		"core/scroll_U_P3Focus_test.go",
 		"core/d4720_smoke_test.go",
@@ -57,6 +60,7 @@ func TestMatchProcessTestFilename(t *testing.T) {
 		"internal/gpu/gpu_smoke_darwin_test.go",
 		"internal/gpu/r8_mask_upload_test.go",
 		"internal/gpu/render_r8_sampling_test.go",
+		"internal/gpu/rendering_r8_sampling_test.go",
 		"internal/gpu/glyph_atlas_r8_test.go",
 		"internal/paint/r8_blend_test.go",
 		"internal/swrender/r8_blit_test.go",
@@ -124,6 +128,7 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		"TestScrollWheelZeroAllocs",
 		"TestGlyphAtlasR8MaskUpload",
 		"TestRenderR8Sampling",
+		"TestRenderingR8Sampling",
 		"TestR8BlendAlpha",
 		"TestR8BlitRow",
 		"TestDisplayP3ColorConversion",
@@ -478,6 +483,28 @@ func helperMatrix(t *testing.T) {
 	}
 	// Outer t is restored after inner shadowing blocks exit.
 	t.Run("R2_after_block_shadow", func(sub *testing.T) {})
+	// Same-block short redeclaration preserves *testing.T type per Go spec.
+	t, ok := t, true
+	_ = ok
+	t.Run("R1_redeclared_testing", func(sub *testing.T) {})
+	// Aliasing, typed range, single-type *testing.T switch, var *testing.T, and named result.
+	alias := t
+	alias.Run("R1_alias_testing", func(sub *testing.T) {})
+	for _, rt := range []*testing.T{t} {
+		rt.Run("R1_range_testing", func(sub *testing.T) {})
+	}
+	var tv any = t
+	switch st := tv.(type) {
+	case *testing.T:
+		st.Run("R1_typeswitch_testing", func(sub *testing.T) {})
+	}
+	var vt *testing.T = t
+	vt.Run("R1_var_testing", func(sub *testing.T) {})
+	_ = func() (nt *testing.T) {
+		nt = t
+		nt.Run("R1_named_result_testing", func(sub *testing.T) {})
+		return nt
+	}
 }
 
 func callbackFactory() func(*testing.T) {
@@ -517,6 +544,12 @@ func TestScrollBase(t *testing.T) {
 			"helperMatrix/U_P1_overflow",
 			"helperMatrix/r2_nested_bug",
 			"helperMatrix/R2_after_block_shadow",
+			"helperMatrix/R1_redeclared_testing",
+			"helperMatrix/R1_alias_testing",
+			"helperMatrix/R1_range_testing",
+			"helperMatrix/R1_typeswitch_testing",
+			"helperMatrix/R1_var_testing",
+			"helperMatrix/R1_named_result_testing",
 			"suiteHelper.runSuite/R1_method_helper",
 			"callbackFactory/R1_missed_closure",
 		} {
@@ -616,6 +649,11 @@ func newShadowedNamedResultHelper(t *testing.T) (cb fakeOther) {
 	return cb
 }
 
+func newShadowedLocalTypeHelper(t *testing.T) {
+	type newHeadlessCore int
+	_ = newHeadlessCore(0)
+}
+
 func ExportedHelper(t *testing.T) {
 	newHeadlessCore()
 }
@@ -664,7 +702,7 @@ func newExternalHeadless(t *testing.T) {
 				t.Errorf("stdout missing %q:\n%s", want, stdout)
 			}
 		}
-		for _, unwanted := range []string{"newExistingHeadless", "newShadowedBridgeHelper", "newShadowedCoreHelper", "newShadowedRangeHelper", "newShadowedNamedResultHelper", "ExportedHelper", "newBenchHelper", "newNonBridgeHelper", "newClosureOnlyHelper", "newExternalHeadless"} {
+		for _, unwanted := range []string{"newExistingHeadless", "newShadowedBridgeHelper", "newShadowedCoreHelper", "newShadowedRangeHelper", "newShadowedNamedResultHelper", "newShadowedLocalTypeHelper", "ExportedHelper", "newBenchHelper", "newNonBridgeHelper", "newClosureOnlyHelper", "newExternalHeadless"} {
 			if strings.Contains(stdout, unwanted) {
 				t.Errorf("stdout unexpectedly warned on %q:\n%s", unwanted, stdout)
 			}

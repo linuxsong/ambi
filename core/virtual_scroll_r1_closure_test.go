@@ -2014,18 +2014,31 @@ func TestVirtualScrollOracleRowSubDeps(t *testing.T) {
 	if got := unattached.canonicalVerifyDep(); got != unattached {
 		t.Fatalf("unattached selectorKeyNode normalized to %p, want self %p", got, unattached)
 	}
-	mSub.deps = append(append([]depRecord(nil), savedMain...), depRecord{dep: unattached, version: 0})
+	mSub.deps = append(append([]depRecord(nil), savedMain...), depRecord{dep: unattached, version: selBucketVer})
 	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
 		t.Fatal("expected error when unattached selectorKeyNode is present in main deps")
 	}
 	mSub.deps = savedMain
 
-	// Conflicting versions for the same canonicalized selector key must fail instead of silently overwriting.
-	mSub.deps = append(append([]depRecord(nil), savedMain...), depRecord{dep: selBucket, version: selBucketVer + 77})
-	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil {
-		t.Fatal("expected error for duplicate canonicalized dep with conflicting version")
+	// Conflicting versions for two distinct attached buckets that fold onto the
+	// same canonical selector key must fail via the duplicate-conflict check even
+	// when placed BEFORE the valid record (where a silent last-write-wins map
+	// overwrite would mask the conflict and return nil).
+	chainedAttached := &selectorKeyNode[int]{parent: selBucket.parent, key: selBucket.key, special: selBucket.special, attached: true}
+	if got := chainedAttached.canonicalVerifyDep(); got != selBucket.canonicalVerifyDep() {
+		t.Fatalf("attached same-key bucket canonicalVerifyDep = %p, want %p", got, selBucket.canonicalVerifyDep())
+	}
+	mSub.deps = append([]depRecord{{dep: chainedAttached, version: selBucketVer + 77}}, savedMain...)
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil || !strings.Contains(err.Error(), "duplicate normalized dep conflict") {
+		t.Fatalf("main side: expected duplicate normalized dep conflict error, got %v", err)
 	}
 	mSub.deps = savedMain
+
+	rSub.deps = append([]depRecord{{dep: chainedAttached, version: selBucketVer + 77}}, saved...)
+	if err := compareNormalizedRowSub("vs", 0, mSub, rSub, mainVS, refVS, mainToRef); err == nil || !strings.Contains(err.Error(), "duplicate normalized dep conflict") {
+		t.Fatalf("ref side: expected duplicate normalized dep conflict error, got %v", err)
+	}
+	rSub.deps = saved
 }
 
 func TestVirtualScrollR1D3612BranchCoverage(t *testing.T) {

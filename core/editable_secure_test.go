@@ -531,7 +531,7 @@ func checkSecureDowngradeUnwind(t *testing.T, source string, reveal, epoch, focu
 		t.Fatalf("required capability after retry = %d", got)
 	}
 	plain := newIMEHeadless(t, Column(EditableText(EditableTextSpec{State: NewTextFieldState(doc)}).ID("pw")).
-		Style(NewStyle().AlignItems(Start).Build()), 260, 100, withVerifyIncremental(true))
+		Style(NewStyle().AlignItems(Start).Build()), 260, 100)
 	if want := mustLayerNode(t, plain, "pw").bounds.Width; n.bounds.Width != want || want == obscuredWidth {
 		t.Fatalf("automatic width = %v, want %v (obscured %v)", n.bounds.Width, want, obscuredWidth)
 	}

@@ -114,8 +114,8 @@ var graphicsR8Context = map[string]bool{
 }
 
 var graphicsRenderContext = map[string]bool{
-	"render": true, "renderer": true, "gpu": true, "paint": true,
-	"swrender": true, "shader": true, "shaders": true,
+	"render": true, "renderer": true, "rendering": true, "gpu": true,
+	"paint": true, "swrender": true, "shader": true, "shaders": true,
 }
 
 var strongBezierContext = map[string]bool{
@@ -238,7 +238,7 @@ func matchProcessTestFilename(relPath string) (string, bool) {
 		return "", false
 	}
 	stem := strings.TrimSuffix(base, "_test.go")
-	tokens := splitIdentTokens(stem)
+	tokens := splitSubtestTokens(stem)
 	for i, raw := range tokens {
 		tok := strings.ToLower(raw)
 		if reason, hit := matchCommonProcessToken(tokens, i, raw, tok); hit {
@@ -440,7 +440,7 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 				methodCounts[recvName]++
 				enclosing = recvName + "." + fn.Name.Name
 			}
-			collectSubtestLiterals(fset, enclosing, fn.Body, testingParamNames(fn.Type), s)
+			collectSubtestLiterals(fset, enclosing, fn.Recv, fn.Type, fn.Body, s)
 			continue
 		}
 		line := fset.Position(fn.Pos()).Line
@@ -448,10 +448,10 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 		if isGoTestFunc(fn) {
 			s.testFuncs = append(s.testFuncs, testFuncLoc{name: name, line: line})
 			s.testFuncSet[name] = true
-			collectSubtestLiterals(fset, name, fn.Body, testingParamNames(fn.Type), s)
+			collectSubtestLiterals(fset, name, nil, fn.Type, fn.Body, s)
 			continue
 		}
-		collectSubtestLiterals(fset, name, fn.Body, testingParamNames(fn.Type), s)
+		collectSubtestLiterals(fset, name, nil, fn.Type, fn.Body, s)
 		if isHeadlessHelperWrapper(fn, cbAliases) {
 			s.headlessWrappers = append(s.headlessWrappers, testFuncLoc{name: name, line: line})
 			s.headlessWrapperSet[name] = true
@@ -498,21 +498,29 @@ func isGoTestFunc(fn *ast.FuncDecl) bool {
 	return strings.HasPrefix(fn.Name.Name, "Test")
 }
 
-func testingParamNames(ft *ast.FuncType) map[string]bool {
-	names := make(map[string]bool)
-	if ft == nil || ft.Params == nil {
-		return names
+func testingFieldListNames(fl *ast.FieldList, out map[string]bool) {
+	if fl == nil {
+		return
 	}
-	for _, field := range ft.Params.List {
+	for _, field := range fl.List {
 		if !isTestingRunReceiverType(field.Type) {
 			continue
 		}
 		for _, id := range field.Names {
 			if id != nil && id.Name != "_" {
-				names[id.Name] = true
+				out[id.Name] = true
 			}
 		}
 	}
+}
+
+func testingScopeNames(ft *ast.FuncType) map[string]bool {
+	names := make(map[string]bool)
+	if ft == nil {
+		return names
+	}
+	testingFieldListNames(ft.Params, names)
+	testingFieldListNames(ft.Results, names)
 	return names
 }
 
@@ -531,47 +539,85 @@ func fieldListNames(fl *ast.FieldList) []string {
 	return names
 }
 
-func allFuncScopeNames(ft *ast.FuncType) []string {
+func allFuncScopeNames(recv *ast.FieldList, ft *ast.FuncType) []string {
+	names := fieldListNames(recv)
 	if ft == nil {
-		return nil
+		return names
 	}
-	names := fieldListNames(ft.Params)
+	names = append(names, fieldListNames(ft.Params)...)
 	return append(names, fieldListNames(ft.Results)...)
 }
 
-func cloneScope(outer map[string]bool) map[string]bool {
-	if outer == nil {
-		return make(map[string]bool)
-	}
-	return maps.Clone(outer)
+type lexicalScope struct {
+	vars  map[string]bool
+	frame map[string]bool
 }
 
-func nextClosureTestingScope(outer map[string]bool, ft *ast.FuncType) map[string]bool {
-	nested := cloneScope(outer)
-	for _, name := range allFuncScopeNames(ft) {
-		delete(nested, name)
+func cloneBoolMap(in map[string]bool) map[string]bool {
+	if in == nil {
+		return make(map[string]bool)
 	}
-	maps.Copy(nested, testingParamNames(ft))
-	return nested
+	return maps.Clone(in)
+}
+
+func newBlockScope(outer lexicalScope) lexicalScope {
+	return lexicalScope{
+		vars:  cloneBoolMap(outer.vars),
+		frame: make(map[string]bool),
+	}
+}
+
+func newFuncRootScope(recv *ast.FieldList, ft *ast.FuncType, vars map[string]bool) lexicalScope {
+	frame := make(map[string]bool)
+	for _, name := range allFuncScopeNames(recv, ft) {
+		frame[name] = true
+	}
+	return lexicalScope{
+		vars:  cloneBoolMap(vars),
+		frame: frame,
+	}
+}
+
+func nextClosureTestingScope(outer lexicalScope, ft *ast.FuncType) lexicalScope {
+	nestedVars := cloneBoolMap(outer.vars)
+	for _, name := range allFuncScopeNames(nil, ft) {
+		delete(nestedVars, name)
+	}
+	maps.Copy(nestedVars, testingScopeNames(ft))
+	return newFuncRootScope(nil, ft, nestedVars)
+}
+
+func isTestingSliceExpr(expr ast.Expr) bool {
+	lit, ok := expr.(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	arr, ok := lit.Type.(*ast.ArrayType)
+	return ok && isTestingRunReceiverType(arr.Elt)
+}
+
+func isTrackedIdent(expr ast.Expr, vars map[string]bool) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && vars[id.Name]
 }
 
 // lexicalScopeWalker traverses a Go function body in lexical declaration order
-// with block-scoped symbol shadowing.
+// with block-scoped symbol shadowing and Go same-block redeclaration semantics.
 type lexicalScopeWalker struct {
 	enterFuncLit bool
-	onCall       func(call *ast.CallExpr, scope map[string]bool) bool
-	onClosure    func(outer map[string]bool, ft *ast.FuncType) map[string]bool
-	bindIdent    func(scope map[string]bool, name string)
+	onCall       func(call *ast.CallExpr, scope lexicalScope) bool
+	onClosure    func(outer lexicalScope, ft *ast.FuncType) lexicalScope
+	bindIdent    func(scope lexicalScope, name string, isTesting bool, redeclAllowed bool)
 	stopped      bool
 }
 
-func (w *lexicalScopeWalker) bindExpr(scope map[string]bool, expr ast.Expr) {
+func (w *lexicalScopeWalker) bindExpr(scope lexicalScope, expr ast.Expr, isTesting, redeclAllowed bool) {
 	if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
-		w.bindIdent(scope, id.Name)
+		w.bindIdent(scope, id.Name, isTesting, redeclAllowed)
 	}
 }
 
-func (w *lexicalScopeWalker) walkStmts(stmts []ast.Stmt, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkStmts(stmts []ast.Stmt, scope lexicalScope) {
 	for _, stmt := range stmts {
 		if w.stopped {
 			return
@@ -580,7 +626,7 @@ func (w *lexicalScopeWalker) walkStmts(stmts []ast.Stmt, scope map[string]bool) 
 	}
 }
 
-func (w *lexicalScopeWalker) walkExprs(exprs []ast.Expr, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkExprs(exprs []ast.Expr, scope lexicalScope) {
 	for _, expr := range exprs {
 		if w.stopped {
 			return
@@ -589,13 +635,13 @@ func (w *lexicalScopeWalker) walkExprs(exprs []ast.Expr, scope map[string]bool) 
 	}
 }
 
-func (w *lexicalScopeWalker) walkNode(node ast.Node, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkNode(node ast.Node, scope lexicalScope) {
 	if node == nil || w.stopped {
 		return
 	}
 	switch n := node.(type) {
 	case *ast.BlockStmt:
-		w.walkStmts(n.List, cloneScope(scope))
+		w.walkStmts(n.List, newBlockScope(scope))
 	case *ast.AssignStmt:
 		w.walkAssignStmt(n, scope)
 	case *ast.DeclStmt:
@@ -611,18 +657,18 @@ func (w *lexicalScopeWalker) walkNode(node ast.Node, scope map[string]bool) {
 	case *ast.TypeSwitchStmt:
 		w.walkTypeSwitchStmt(n, scope)
 	case *ast.SelectStmt:
-		w.walkNode(n.Body, cloneScope(scope))
+		w.walkNode(n.Body, newBlockScope(scope))
 	case *ast.CaseClause:
-		caseScope := cloneScope(scope)
+		caseScope := newBlockScope(scope)
 		w.walkExprs(n.List, caseScope)
 		w.walkStmts(n.Body, caseScope)
 	case *ast.CommClause:
-		commScope := cloneScope(scope)
+		commScope := newBlockScope(scope)
 		w.walkNode(n.Comm, commScope)
 		w.walkStmts(n.Body, commScope)
 	case *ast.FuncLit:
-		if w.enterFuncLit {
-			w.walkNode(n.Body, w.onClosure(scope, n.Type))
+		if w.enterFuncLit && n.Body != nil {
+			w.walkStmts(n.Body.List, w.onClosure(scope, n.Type))
 		}
 	case *ast.CallExpr:
 		if !w.onCall(n, scope) {
@@ -636,56 +682,63 @@ func (w *lexicalScopeWalker) walkNode(node ast.Node, scope map[string]bool) {
 	}
 }
 
-func (w *lexicalScopeWalker) walkAssignStmt(n *ast.AssignStmt, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkAssignStmt(n *ast.AssignStmt, scope lexicalScope) {
 	w.walkExprs(n.Rhs, scope)
 	if n.Tok != token.DEFINE {
 		w.walkExprs(n.Lhs, scope)
 		return
 	}
-	for _, lhs := range n.Lhs {
-		w.bindExpr(scope, lhs)
+	sameLen := len(n.Lhs) == len(n.Rhs)
+	for i, lhs := range n.Lhs {
+		isTesting := sameLen && isTrackedIdent(n.Rhs[i], scope.vars)
+		w.bindExpr(scope, lhs, isTesting, true)
 	}
 }
 
-func (w *lexicalScopeWalker) walkDeclStmt(n *ast.DeclStmt, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkDeclStmt(n *ast.DeclStmt, scope lexicalScope) {
 	gen, ok := n.Decl.(*ast.GenDecl)
 	if !ok {
 		return
 	}
 	for _, spec := range gen.Specs {
-		vs, ok := spec.(*ast.ValueSpec)
-		if !ok {
-			continue
-		}
-		w.walkExprs(vs.Values, scope)
-		for _, id := range vs.Names {
-			w.bindExpr(scope, id)
+		switch sp := spec.(type) {
+		case *ast.ValueSpec:
+			w.walkExprs(sp.Values, scope)
+			explicitTesting := sp.Type != nil && isTestingRunReceiverType(sp.Type)
+			sameLen := sp.Type == nil && len(sp.Names) == len(sp.Values)
+			for i, id := range sp.Names {
+				isTesting := explicitTesting || (sameLen && isTrackedIdent(sp.Values[i], scope.vars))
+				w.bindExpr(scope, id, isTesting, false)
+			}
+		case *ast.TypeSpec:
+			w.bindExpr(scope, sp.Name, false, false)
+			w.walkNode(sp.Type, scope)
 		}
 	}
 }
 
-func (w *lexicalScopeWalker) walkIfStmt(n *ast.IfStmt, scope map[string]bool) {
-	ifScope := cloneScope(scope)
+func (w *lexicalScopeWalker) walkIfStmt(n *ast.IfStmt, scope lexicalScope) {
+	ifScope := newBlockScope(scope)
 	w.walkNode(n.Init, ifScope)
 	w.walkNode(n.Cond, ifScope)
 	w.walkNode(n.Body, ifScope)
 	w.walkNode(n.Else, ifScope)
 }
 
-func (w *lexicalScopeWalker) walkForStmt(n *ast.ForStmt, scope map[string]bool) {
-	forScope := cloneScope(scope)
+func (w *lexicalScopeWalker) walkForStmt(n *ast.ForStmt, scope lexicalScope) {
+	forScope := newBlockScope(scope)
 	w.walkNode(n.Init, forScope)
 	w.walkNode(n.Cond, forScope)
 	w.walkNode(n.Post, forScope)
 	w.walkNode(n.Body, forScope)
 }
 
-func (w *lexicalScopeWalker) walkRangeStmt(n *ast.RangeStmt, scope map[string]bool) {
-	rangeScope := cloneScope(scope)
+func (w *lexicalScopeWalker) walkRangeStmt(n *ast.RangeStmt, scope lexicalScope) {
+	rangeScope := newBlockScope(scope)
 	w.walkNode(n.X, rangeScope)
 	if n.Tok == token.DEFINE {
-		w.bindExpr(rangeScope, n.Key)
-		w.bindExpr(rangeScope, n.Value)
+		w.bindExpr(rangeScope, n.Key, false, true)
+		w.bindExpr(rangeScope, n.Value, isTestingSliceExpr(n.X), true)
 	} else {
 		w.walkNode(n.Key, rangeScope)
 		w.walkNode(n.Value, rangeScope)
@@ -693,15 +746,15 @@ func (w *lexicalScopeWalker) walkRangeStmt(n *ast.RangeStmt, scope map[string]bo
 	w.walkNode(n.Body, rangeScope)
 }
 
-func (w *lexicalScopeWalker) walkSwitchStmt(n *ast.SwitchStmt, scope map[string]bool) {
-	swScope := cloneScope(scope)
+func (w *lexicalScopeWalker) walkSwitchStmt(n *ast.SwitchStmt, scope lexicalScope) {
+	swScope := newBlockScope(scope)
 	w.walkNode(n.Init, swScope)
 	w.walkNode(n.Tag, swScope)
 	w.walkNode(n.Body, swScope)
 }
 
-func (w *lexicalScopeWalker) walkTypeSwitchStmt(n *ast.TypeSwitchStmt, scope map[string]bool) {
-	swScope := cloneScope(scope)
+func (w *lexicalScopeWalker) walkTypeSwitchStmt(n *ast.TypeSwitchStmt, scope lexicalScope) {
+	swScope := newBlockScope(scope)
 	w.walkNode(n.Init, swScope)
 	var boundLHS ast.Expr
 	if assign, ok := n.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
@@ -721,14 +774,15 @@ func (w *lexicalScopeWalker) walkTypeSwitchStmt(n *ast.TypeSwitchStmt, scope map
 			w.walkNode(stmt, swScope)
 			continue
 		}
-		caseScope := cloneScope(swScope)
+		caseScope := newBlockScope(swScope)
 		w.walkExprs(cc.List, caseScope)
-		w.bindExpr(caseScope, boundLHS)
+		caseIsTesting := len(cc.List) == 1 && isTestingRunReceiverType(cc.List[0])
+		w.bindExpr(caseScope, boundLHS, caseIsTesting, false)
 		w.walkStmts(cc.Body, caseScope)
 	}
 }
 
-func (w *lexicalScopeWalker) walkChildren(node ast.Node, scope map[string]bool) {
+func (w *lexicalScopeWalker) walkChildren(node ast.Node, scope lexicalScope) {
 	ast.Inspect(node, func(child ast.Node) bool {
 		if child == nil || w.stopped {
 			return false
@@ -741,18 +795,26 @@ func (w *lexicalScopeWalker) walkChildren(node ast.Node, scope map[string]bool) 
 	})
 }
 
-func collectSubtestLiterals(fset *token.FileSet, enclosing string, body *ast.BlockStmt, testingIdents map[string]bool, s *testFileSummary) {
+func collectSubtestLiterals(fset *token.FileSet, enclosing string, recv *ast.FieldList, ft *ast.FuncType, body *ast.BlockStmt, s *testFileSummary) {
 	if body == nil {
 		return
 	}
 	w := &lexicalScopeWalker{
 		enterFuncLit: true,
 		onClosure:    nextClosureTestingScope,
-		bindIdent: func(scope map[string]bool, name string) {
-			delete(scope, name)
+		bindIdent: func(scope lexicalScope, name string, isTesting, redeclAllowed bool) {
+			if redeclAllowed && scope.frame[name] {
+				return
+			}
+			scope.frame[name] = true
+			if isTesting {
+				scope.vars[name] = true
+			} else {
+				delete(scope.vars, name)
+			}
 		},
-		onCall: func(call *ast.CallExpr, scope map[string]bool) bool {
-			if len(scope) == 0 || len(call.Args) != 2 || !isTestingRunCall(call.Fun, scope) {
+		onCall: func(call *ast.CallExpr, scope lexicalScope) bool {
+			if len(scope.vars) == 0 || len(call.Args) != 2 || !isTestingRunCall(call.Fun, scope.vars) {
 				return true
 			}
 			lit, ok := call.Args[0].(*ast.BasicLit)
@@ -769,7 +831,7 @@ func collectSubtestLiterals(fset *token.FileSet, enclosing string, body *ast.Blo
 			return true
 		},
 	}
-	w.walkNode(body, cloneScope(testingIdents))
+	w.walkStmts(body.List, newFuncRootScope(recv, ft, testingScopeNames(ft)))
 }
 
 func isTestingRunCall(fun ast.Expr, testingIdents map[string]bool) bool {
@@ -786,24 +848,28 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 		return false
 	}
 	shadowed := make(map[string]bool)
-	for _, name := range allFuncScopeNames(fn.Type) {
+	for _, name := range allFuncScopeNames(nil, fn.Type) {
 		shadowed[name] = true
 	}
 	callsHeadless := false
 	w := &lexicalScopeWalker{
 		enterFuncLit: false,
-		bindIdent: func(scope map[string]bool, name string) {
-			scope[name] = true
+		bindIdent: func(scope lexicalScope, name string, _, redeclAllowed bool) {
+			if redeclAllowed && scope.frame[name] {
+				return
+			}
+			scope.frame[name] = true
+			scope.vars[name] = true
 		},
-		onCall: func(call *ast.CallExpr, scope map[string]bool) bool {
-			if isDirectHeadlessCall(call.Fun, cbAliases, scope) {
+		onCall: func(call *ast.CallExpr, scope lexicalScope) bool {
+			if isDirectHeadlessCall(call.Fun, cbAliases, scope.vars) {
 				callsHeadless = true
 				return false
 			}
 			return true
 		},
 	}
-	w.walkNode(fn.Body, shadowed)
+	w.walkStmts(fn.Body.List, newFuncRootScope(nil, fn.Type, shadowed))
 	return callsHeadless
 }
 

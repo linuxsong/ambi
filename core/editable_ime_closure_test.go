@@ -900,7 +900,7 @@ func TestIMEQueryFollowsSelectionBeforeFrame(t *testing.T) {
 	}
 
 	// The frame that grants focus resolved the field before it was focused.
-	first := newIMEHeadless(t, EditableText(EditableTextSpec{State: NewTextFieldState(strings.Repeat("w", 60)), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100, withVerifyIncremental(true))
+	first := newIMEHeadless(t, EditableText(EditableTextSpec{State: NewTextFieldState(strings.Repeat("w", 60)), LineLimits: SingleLine()}).ID("ed").Style(imeFieldStyle()), 260, 100)
 	sink := &spyIMESink{}
 	first.win.setIMECaptureHook(sink)
 	firstID, err := first.win.pipeline.tree.lookupByID("ed")

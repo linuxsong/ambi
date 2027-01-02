@@ -565,6 +565,7 @@ func (t *treeStore) collectLiveReachableAndRepairTopology() (map[NodeID]struct{}
 		}
 		root.addInhDirtyMask(inhAll)
 		t.markDirty(root, root.dirty|dirtyStyle|dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+		t.markRestoredSubtreeReconcileDirty(root)
 	}
 	return reachable, order
 }
@@ -602,7 +603,45 @@ func (t *treeStore) repairParentChildMismatches(reachable map[NodeID]struct{}, m
 		ch := m.child
 		ch.addInhDirtyMask(inhAll)
 		t.markDirty(ch, ch.dirty|restoreDirtyFlags)
+		t.markRestoredSubtreeReconcileDirty(ch)
 		t.markRebuildOwnerDirty(m.parent)
+	}
+}
+
+// markRestoredSubtreeReconcileDirty invalidates same-layer build subscribers
+// and deferred reconcile hosts within a node whose parentPtr was restored after
+// a failed cross-parent migration, ensuring the next recovery frame re-reads
+// restored Environment/Theme scopes instead of keeping stale failed-branch deps.
+func (t *treeStore) markRestoredSubtreeReconcileDirty(n *RenderNode) {
+	if n == nil || n.flags&flagDead != 0 {
+		return
+	}
+	switch n.kind {
+	case kindComponent, kindFunc, kindErrorBoundary:
+		if n.cold != nil && n.cold.buildSub != nil {
+			n.cold.buildSub.state = computedDirty
+		}
+		t.markDirty(n, dirtyReconcile)
+		if n.kind == kindComponent {
+			t.scheduleMigratedScopeEffects(n)
+		}
+	case kindOverlay:
+		if ov := n.overlayCold(); ov != nil {
+			ov.pendingParentMigrated = true
+			ov.ovDirty |= ovDirtyContent
+		}
+		t.markOverlaySubDirty(n)
+		return
+	case kindVirtualScroll:
+		if vc := n.virtualCold(); vc != nil {
+			vc.specDirty = true
+		}
+		t.markDirty(n, dirtyPostLayout)
+		return
+	default:
+	}
+	for _, ch := range n.children {
+		t.markRestoredSubtreeReconcileDirty(ch)
 	}
 }
 

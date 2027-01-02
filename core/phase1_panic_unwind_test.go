@@ -2629,3 +2629,373 @@ func TestPhase1PanicUnwind_LiveEditableSwapPreservedAcrossPrePONRFaults(t *testi
 		}
 	})
 }
+
+// Covers invalidating same-layer buildSub/dirtyReconcile, scope-reading Effects,
+// and deferred reconcile hosts (Overlay/VirtualScroll) when a GlobalKey node or
+// root has its parentPtr restored after a failed cross-scope migration.
+func TestPhase1PanicUnwind_RestoredMigrationInvalidatesSubtreeScopesAndDeferredHosts(t *testing.T) {
+	t.Parallel()
+
+	t.Run("top_level_component_restored_across_env_and_theme", func(t *testing.T) {
+		t.Parallel()
+		envKey := NewEnvironmentKey("default")
+		gk := NewGlobalKey()
+		attemptMove := NewState(false)
+		envA := NewState("env-A-1")
+		themeA := NewState(LightTheme())
+		darkTh := DarkTheme()
+
+		var lastBuildEnv string
+		var lastBuildThemeDark bool
+		var lastEffectEnv string
+		var effectRuns int
+
+		makeMigratingComp := func() Element {
+			return Mount(func(ic *InitContext) *probeComp {
+				Effect(ic, func(ecx *Cx) func() {
+					effectRuns++
+					lastEffectEnv = ReadEnvironment(ecx, envKey)
+					return nil
+				})
+				return &probeComp{
+					name: "env-comp",
+					buildFn: func(bcx *Cx) Element {
+						v := ReadEnvironment(bcx, envKey)
+						th := bcx.Theme()
+						lastBuildEnv = v
+						lastBuildThemeDark = th != nil && th.Background == darkTh.Background
+						label := v + "|light"
+						if lastBuildThemeDark {
+							label = v + "|dark"
+						}
+						return Text(label).ID("env-comp-label")
+					},
+				}
+			}).GlobalKey(gk).ID("env-comp")
+		}
+
+		root := Func(func(cx *Cx) Element {
+			if !attemptMove.Get(cx) {
+				return Row(
+					Text("left-idle"),
+					WithTheme(themeA.Get(cx), WithEnvironment(envKey, envA.Get(cx), Div(makeMigratingComp()).ID("box-a"))),
+				)
+			}
+			// Uncommitted orphan Div under a different Environment and Theme steals gk,
+			// completes Build + commitRecord against envB/darkTh, then sibling panics.
+			return Row(
+				WithTheme(darkTh, WithEnvironment(envKey, "env-B-orphan", Div(makeMigratingComp()).ID("box-b"))),
+				Func(func(*Cx) Element { panic("env-move-boom") }),
+			)
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		compNode := findNodeByID(pipe.tree.rootNode(), "env-comp")
+		if compNode == nil || compNode.cold == nil || compNode.cold.buildSub == nil {
+			t.Fatalf("env-comp missing after frame 1")
+		}
+		if lastBuildEnv != "env-A-1" || lastBuildThemeDark || lastEffectEnv != "env-A-1" {
+			t.Fatalf("frame 1 scope mismatch: buildEnv=%q dark=%v effectEnv=%q",
+				lastBuildEnv, lastBuildThemeDark, lastEffectEnv)
+		}
+
+		// Frame 2: migrate comp into uncommitted BoxB (env-B-orphan / darkTh), then panic.
+		attemptMove.Set(true)
+		expectPanicString(t, "env-move-boom", hc.Frame)
+
+		// During failed frame Build saw env-B-orphan, but unwind must restore parentPtr to
+		// BoxA and mark buildSub/dirtyReconcile dirty so recovery frame re-reads BoxA.
+		if lastBuildEnv != "env-B-orphan" || !lastBuildThemeDark {
+			t.Fatalf("expected failed frame to have built under BoxB scope, got env=%q dark=%v",
+				lastBuildEnv, lastBuildThemeDark)
+		}
+		if compNode.dirty&dirtyReconcile == 0 || compNode.cold.buildSub.state != computedDirty {
+			t.Fatalf("restored component not invalidated: dirty=%v subState=%v",
+				compNode.dirty, compNode.cold.buildSub.state)
+		}
+
+		// Frame 3: recover under BoxA; component and scope Effect must re-read env-A-1 / light.
+		attemptMove.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after restored env/theme recovery: %v", err)
+		}
+		if lastBuildEnv != "env-A-1" || lastBuildThemeDark || lastEffectEnv != "env-A-1" {
+			t.Fatalf("recovery stayed on stale BoxB scope: buildEnv=%q dark=%v effectEnv=%q",
+				lastBuildEnv, lastBuildThemeDark, lastEffectEnv)
+		}
+
+		// Frame 4: mutate BoxA's Environment and Theme; component must react (not stuck on dead BoxB deps).
+		effectRunsBefore := effectRuns
+		envA.Set("env-A-2")
+		themeA.Set(darkTh)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after subsequent BoxA scope mutation: %v", err)
+		}
+		if lastBuildEnv != "env-A-2" || !lastBuildThemeDark || lastEffectEnv != "env-A-2" || effectRuns <= effectRunsBefore {
+			t.Fatalf("BoxA scope mutation not observed: buildEnv=%q dark=%v effectEnv=%q effectRuns=%d->%d",
+				lastBuildEnv, lastBuildThemeDark, lastEffectEnv, effectRunsBefore, effectRuns)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("deep_descendant_component_and_func_in_restored_container", func(t *testing.T) {
+		t.Parallel()
+		envKey := NewEnvironmentKey("default")
+		gk := NewGlobalKey()
+		attemptMove := NewState(false)
+		envA := NewState("deep-A-1")
+
+		var deepCompEnv, deepFuncEnv string
+
+		makeContainer := func() Element {
+			return Div(
+				Div(
+					Func(func(fcx *Cx) Element {
+						deepFuncEnv = ReadEnvironment(fcx, envKey)
+						return Mount(func(*InitContext) *probeComp {
+							return &probeComp{
+								name: "deep-comp",
+								buildFn: func(bcx *Cx) Element {
+									deepCompEnv = ReadEnvironment(bcx, envKey)
+									return Text(deepFuncEnv + "/" + deepCompEnv).ID("deep-text")
+								},
+							}
+						}).ID("deep-comp")
+					}),
+				),
+			).GlobalKey(gk).ID("migrated-container")
+		}
+
+		root := Func(func(cx *Cx) Element {
+			if !attemptMove.Get(cx) {
+				return Row(
+					Text("left"),
+					WithEnvironment(envKey, envA.Get(cx), Div(makeContainer()).ID("box-a")),
+				)
+			}
+			return Row(
+				WithEnvironment(envKey, "deep-B-orphan", Div(makeContainer()).ID("box-b")),
+				Func(func(*Cx) Element { panic("deep-move-boom") }),
+			)
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               120,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+
+		attemptMove.Set(true)
+		expectPanicString(t, "deep-move-boom", hc.Frame)
+		if deepCompEnv != "deep-B-orphan" || deepFuncEnv != "deep-B-orphan" {
+			t.Fatalf("expected failed frame deep build under BoxB, got func=%q comp=%q", deepFuncEnv, deepCompEnv)
+		}
+
+		// Recover back to BoxA: both deep Func and deep Component must re-read deep-A-1.
+		attemptMove.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after deep restored container recovery: %v", err)
+		}
+		if deepCompEnv != "deep-A-1" || deepFuncEnv != "deep-A-1" {
+			t.Fatalf("deep descendants stayed on stale BoxB env: func=%q comp=%q", deepFuncEnv, deepCompEnv)
+		}
+
+		// Mutate BoxA env again to verify deep subscriptions point to BoxA.
+		envA.Set("deep-A-2")
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after BoxA env update: %v", err)
+		}
+		if deepCompEnv != "deep-A-2" || deepFuncEnv != "deep-A-2" {
+			t.Fatalf("deep descendants missed BoxA env update: func=%q comp=%q", deepFuncEnv, deepCompEnv)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+
+	t.Run("root_global_key_restored_across_env_wrapper", func(t *testing.T) {
+		t.Parallel()
+		envKey := NewEnvironmentKey("root-default")
+		gk := NewGlobalKey()
+		var seenEnv string
+
+		makeRootComp := func() Element {
+			return Mount(func(*InitContext) *probeComp {
+				return &probeComp{
+					name: "gk-root-comp",
+					buildFn: func(bcx *Cx) Element {
+						seenEnv = ReadEnvironment(bcx, envKey)
+						return Text(seenEnv).ID("gk-root-text")
+					},
+				}
+			}).GlobalKey(gk).ID("gk-root-comp")
+		}
+
+		frame1Root := makeRootComp()
+		frame2WrappedPanic := WithEnvironment(envKey, "wrapped-orphan-env", Column(
+			makeRootComp(),
+			Func(func(*Cx) Element { panic("root-env-wrap-boom") }),
+		))
+
+		tree := newTreeStore(NewApp())
+		pipe := newFramePipeline(tree, nil)
+		pipe.verifyIncremental = true
+		pipe.runSyncFrame(frame1Root, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 1 VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		origRoot := tree.rootNode()
+		if seenEnv != "root-default" {
+			t.Fatalf("frame 1 seenEnv = %q, want root-default", seenEnv)
+		}
+
+		// Frame 2: wrap root in uncommitted WithEnvironment Column, then panic.
+		tree.rootSub.state = computedDirty
+		expectPanicString(t, "root-env-wrap-boom", func() {
+			pipe.runSyncFrame(frame2WrappedPanic, 240, 120, 1)
+		})
+		if seenEnv != "wrapped-orphan-env" {
+			t.Fatalf("expected failed frame to build under wrapped env, got %q", seenEnv)
+		}
+		if origRoot.parentPtr != nil || origRoot.dirty&dirtyReconcile == 0 || origRoot.cold.buildSub.state != computedDirty {
+			t.Fatalf("restored root not properly invalidated: parent=%v dirty=%v sub=%v",
+				origRoot.parentPtr, origRoot.dirty, origRoot.cold.buildSub.state)
+		}
+
+		// Frame 3: recover with original root; must re-read root-default and pass Oracle.
+		pipe.runSyncFrame(frame1Root, 240, 120, 1)
+		if pipe.lastVerifyErr != nil {
+			t.Fatalf("frame 3 recovery VerifyIncremental: %v", pipe.lastVerifyErr)
+		}
+		if seenEnv != "root-default" {
+			t.Fatalf("restored root kept stale wrapped env %q, want root-default", seenEnv)
+		}
+	})
+
+	t.Run("restored_subtree_marks_nested_overlay_and_virtual_scroll_and_stops", func(t *testing.T) {
+		t.Parallel()
+		envKey := NewEnvironmentKey("default")
+		gk := NewGlobalKey()
+		attemptMove := NewState(false)
+		var lastOvEnv, lastVsEnv string
+
+		makeDeferredContainer := func() Element {
+			return Column(
+				WithID("nested-ov", Overlay(OverlaySpec{
+					Content: func(ocx *Cx) Element {
+						return Mount(func(*InitContext) *probeComp {
+							return &probeComp{
+								name: "ov-inner",
+								buildFn: func(bcx *Cx) Element {
+									lastOvEnv = ReadEnvironment(bcx, envKey)
+									return Text("ov:" + lastOvEnv).ID("ov-env-text")
+								},
+							}
+						}).ID("ov-inner-comp")
+					},
+				})),
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 24,
+					BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+						return Mount(func(*InitContext) *probeComp {
+							return &probeComp{
+								name: "vs-inner",
+								buildFn: func(bcx *Cx) Element {
+									lastVsEnv = ReadEnvironment(bcx, envKey)
+									return Text("vs:" + lastVsEnv).ID("vs-env-text")
+								},
+							}
+						}).ID("vs-inner-comp")
+					},
+				}).Style(NewStyle().Width(120).Height(40).Build()).ID("nested-vs"),
+			).GlobalKey(gk).ID("deferred-gk-box")
+		}
+
+		root := Func(func(cx *Cx) Element {
+			if !attemptMove.Get(cx) {
+				return Row(
+					Text("left"),
+					WithEnvironment(envKey, "env-A", Div(makeDeferredContainer()).ID("box-a")),
+				)
+			}
+			return Row(
+				WithEnvironment(envKey, "env-B", Div(makeDeferredContainer()).ID("box-b")),
+				Func(func(*Cx) Element { panic("deferred-move-boom") }),
+			)
+		})
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:                260,
+			Height:               140,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root:                 root,
+		})
+		pipe := hc.win.pipeline
+		ovNode := findNodeByID(pipe.tree.rootNode(), "nested-ov")
+		vsNode := findNodeByID(pipe.tree.rootNode(), "nested-vs")
+		ovInner := findNodeByID(pipe.tree.rootNode(), "ov-inner-comp")
+		vsInner := findNodeByID(pipe.tree.rootNode(), "vs-inner-comp")
+		if ovNode == nil || vsNode == nil || ovInner == nil || vsInner == nil {
+			t.Fatalf("missing nested deferred hosts or children after frame 1: ov=%v vs=%v ovIn=%v vsIn=%v",
+				ovNode, vsNode, ovInner, vsInner)
+		}
+
+		// Frame 2: migrate container into uncommitted BoxB (env-B), then panic.
+		attemptMove.Set(true)
+		expectPanicString(t, "deferred-move-boom", hc.Frame)
+
+		// Overlay and VirtualScroll hosts must be marked dirty, while traversal must stop
+		// at their deferred boundaries without dirtying inner component buildSubs directly.
+		ovCold := ovNode.overlayCold()
+		vsCold := vsNode.virtualCold()
+		if ovCold == nil || !ovCold.pendingParentMigrated || ovCold.ovDirty&ovDirtyContent == 0 || ovNode.dirty&subDirtyOverlay == 0 {
+			t.Fatalf("nested overlay host not marked dirty on restore: pending=%v ovDirty=%v dirty=%v",
+				ovCold.pendingParentMigrated, ovCold.ovDirty, ovNode.dirty)
+		}
+		if vsCold == nil || !vsCold.specDirty || vsNode.dirty&dirtyPostLayout == 0 {
+			t.Fatalf("nested virtual scroll host not marked dirty on restore: specDirty=%v dirty=%v",
+				vsCold.specDirty, vsNode.dirty)
+		}
+		if ovInner.cold.buildSub.state == computedDirty {
+			t.Fatalf("markRestoredSubtreeReconcileDirty crossed Overlay deferred boundary into ov-inner-comp")
+		}
+		if vsInner.cold.buildSub.state == computedDirty {
+			t.Fatalf("markRestoredSubtreeReconcileDirty crossed VirtualScroll deferred boundary into vs-inner-comp")
+		}
+
+		// Frame 3: recover under BoxA; both deferred hosts re-evaluate under env-A and pass Oracle.
+		attemptMove.Set(false)
+		hc.Frame()
+		if err := hc.VerifyIncremental(); err != nil {
+			t.Fatalf("VerifyIncremental after deferred host restore recovery: %v", err)
+		}
+		if lastOvEnv != "env-A" || lastVsEnv != "env-A" {
+			t.Fatalf("deferred hosts did not restore env-A: ov=%q vs=%q", lastOvEnv, lastVsEnv)
+		}
+		hc.Close()
+		if pipe.tree.arena.liveCount != 0 {
+			t.Fatalf("arena leaked after Close: liveCount=%d", pipe.tree.arena.liveCount)
+		}
+	})
+}

@@ -238,6 +238,10 @@ func (p *framePipeline) reconcileVirtualRowStep1(
 		rc.candidates = candBuf[:]
 		rc.used = usedBuf[:]
 	}
+	tx, prevBuildSub := t.pushBuildSub(newSub)
+	if tx != nil {
+		defer popBuildSub(tx, prevBuildSub)
+	}
 	rowNode := t.reconcileSingleRoot(localSt, resolved, rc)
 	if rowNode == nil {
 		rowNode = t.reconcileSingleRoot(localSt, Div(), rc)

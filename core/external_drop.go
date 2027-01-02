@@ -714,7 +714,16 @@ func (w *Window) beginExternalDragDispatch() bool {
 	if !w.prepareLogicalFlush(pendingInput{kind: inputKindNone}, false) {
 		return false
 	}
-	w.flushPostEventsIfSafe()
+	if w.pipeline.lifecycle.hasPostEvents() {
+		w.flushPostEventsIfSafe()
+		if w.isEngineBusyForSideEffects() || !w.isLiveVisibleForExternalDrag() {
+			return false
+		}
+		if !w.prepareLogicalFlush(pendingInput{kind: inputKindNone}, false) {
+			return false
+		}
+		w.flushPostEventsIfSafe()
+	}
 	if w.isEngineBusyForSideEffects() || !w.isLiveVisibleForExternalDrag() {
 		return false
 	}

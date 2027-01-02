@@ -79,6 +79,13 @@ const (
 	effQueueFrameCandidate
 )
 
+type effectRunFlags uint8
+
+const (
+	effFlagRunning effectRunFlags = 1 << iota
+	effFlagHasRun
+)
+
 type effectNode struct {
 	app               *App
 	scope             Scope
@@ -90,10 +97,18 @@ type effectNode struct {
 	readsScope        bool
 	activated         bool
 	queueKind         effectQueueKind
-	running           bool
+	runFlags          effectRunFlags
 	disposed          bool
 	preFrameState     computedState
 	deferToNextCommit bool
+}
+
+func (n *effectNode) isRunning() bool {
+	return n != nil && n.runFlags&effFlagRunning != 0
+}
+
+func (n *effectNode) hasRunOnce() bool {
+	return n != nil && n.runFlags&effFlagHasRun != 0
 }
 
 func (n *effectNode) ownerTree() *treeStore {
@@ -107,7 +122,7 @@ func (n *effectNode) ownerTree() *treeStore {
 }
 
 func (n *effectNode) isEligibleForInvalidation() bool {
-	return n != nil && n.activated && !n.disposed && !n.running
+	return n != nil && n.activated && !n.disposed && !n.isRunning()
 }
 
 func (n *effectNode) isLiveInQueue(kind effectQueueKind) bool {
@@ -128,6 +143,7 @@ func (n *effectNode) activate(cx *Cx) {
 	n.activated = true
 	n.state = computedDirty
 	n.queueKind = effQueueNone
+	n.runFlags &^= effFlagHasRun
 	n.preFrameState = computedClean
 	n.deferToNextCommit = false
 	if tree := n.ownerTree(); tree != nil && tree.activeCommitDrain != nil {
@@ -156,7 +172,7 @@ func (n *effectNode) dispose() {
 	if slot, ok := n.scope.(*componentSlot); ok {
 		slot.removeEffect(n)
 	}
-	if n.running {
+	if n.isRunning() {
 		return
 	}
 	// Keep n.app intact so repeated Dispose calls retain phase-guard checks.
@@ -228,7 +244,7 @@ func (n *effectNode) markCheckIfClean() {
 }
 
 func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
-	if n.disposed || n.running {
+	if n.disposed || n.isRunning() {
 		return
 	}
 	if pass != nil && pass.unwindRollback {
@@ -243,81 +259,6 @@ func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 		tx.recordEffectState(n)
 	}
 	pass.addReaction(n, dirty)
-}
-
-type depSeenSet struct {
-	inline [8]depNode
-	n      int
-	more   map[depNode]struct{}
-}
-
-func (s *depSeenSet) add(d depNode) bool {
-	if s.more != nil {
-		if _, ok := s.more[d]; ok {
-			return false
-		}
-		s.more[d] = struct{}{}
-		return true
-	}
-	for i := range s.n {
-		if s.inline[i] == d {
-			return false
-		}
-	}
-	if s.n < len(s.inline) {
-		s.inline[s.n] = d
-		s.n++
-		return true
-	}
-	s.more = make(map[depNode]struct{}, 16)
-	for i := range s.n {
-		s.more[s.inline[i]] = struct{}{}
-	}
-	s.more[d] = struct{}{}
-	return true
-}
-
-func (n *effectNode) hasStaleSelectorDep() bool {
-	if n == nil || len(n.deps) == 0 {
-		return false
-	}
-	var seen depSeenSet
-	return depsHaveStaleSelector(n.deps, &seen)
-}
-
-func depsHaveStaleSelector(deps []depRecord, seen *depSeenSet) bool {
-	for _, rec := range deps {
-		if rec.dep == nil || !seen.add(rec.dep) {
-			continue
-		}
-		if depHasStaleSelector(rec.dep, seen) {
-			return true
-		}
-	}
-	return false
-}
-
-func depHasStaleSelector(dep depNode, seen *depSeenSet) bool {
-	switch d := dep.(type) {
-	case selectorDepMarker:
-		sel := d.selectorCoreNode()
-		if sel == nil {
-			return false
-		}
-		if sel.queued || sel.core.state != computedClean || !sel.core.hasValue {
-			return true
-		}
-		if !seen.add(&sel.core) {
-			return false
-		}
-		return depsHaveStaleSelector(sel.core.deps, seen)
-	case *computedCore:
-		return depsHaveStaleSelector(d.deps, seen)
-	case *ReadTracker:
-		return depsHaveStaleSelector(d.deps, seen)
-	default:
-		return false
-	}
 }
 
 func (n *effectNode) checkDepsChanged() bool {
@@ -382,9 +323,9 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	var cleanup func()
 	startedFn := false
 	completed := false
-	n.running = true
+	n.runFlags |= effFlagRunning
 	defer func() {
-		n.running = false
+		n.runFlags &^= effFlagRunning
 		if n.disposed {
 			pending := cleanup
 			cleanup = nil
@@ -421,6 +362,7 @@ func (n *effectNode) runIfDirty(cx *Cx) {
 	}
 	n.cleanup = cleanup
 	n.replaceDeps(recorder.reads, recorder.readScope)
+	n.runFlags |= effFlagHasRun
 	needDirty := false
 	needCheck := false
 	for _, rec := range n.deps {

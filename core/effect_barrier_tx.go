@@ -1586,9 +1586,8 @@ func (s *effectSeenSet) add(eff *effectNode) bool {
 type commitEffectDrain struct {
 	tree            *treeStore
 	batch           []*effectNode
-	takenCount      int           // [0..takenCount): taken from queues; [takenCount..): newly activated in this mount batch
 	nextIdx         int           // next batch index to run
-	deferredInBatch []*effectNode // deferred items recorded in batch order for order-preserving panic return
+	deferredInBatch []*effectNode // deferred items recorded in batch order for order-preserving return
 	prevDrain       *commitEffectDrain
 	prevDraining    bool
 }
@@ -1611,7 +1610,6 @@ func (t *treeStore) beginCommitEffectDrain() *commitEffectDrain {
 	}
 	d.tree = t
 	d.batch = t.takeCommitEffectBatch(d.batch[:0])
-	d.takenCount = len(d.batch)
 	d.prevDrain = t.activeCommitDrain
 	d.prevDraining = t.drainingCommitEffects
 	t.drainingCommitEffects = true
@@ -1648,7 +1646,7 @@ func (d *commitEffectDrain) finish(completed *bool) {
 		return
 	}
 	// Preserve original batch order on panic unwind: [deferredInBatch] + [batch[nextIdx:]] + [others].
-	returned := d.returnUnfinishedOnPanic(t)
+	returned := d.returnUnfinished(t)
 	resetDrainBufs()
 	if returned || len(t.pendingCommitEffects) > 0 {
 		if t.app != nil {
@@ -1660,7 +1658,7 @@ func (d *commitEffectDrain) finish(completed *bool) {
 	}
 }
 
-func (d *commitEffectDrain) returnUnfinishedOnPanic(t *treeStore) bool {
+func (d *commitEffectDrain) returnUnfinished(t *treeStore) bool {
 	hasTail := d.nextIdx < len(d.batch)
 	hasDeferred := len(d.deferredInBatch) > 0
 	if !hasTail && !hasDeferred {
@@ -1706,17 +1704,17 @@ func (d *commitEffectDrain) returnUnfinishedOnPanic(t *treeStore) bool {
 	return returned
 }
 
-func (t *treeStore) shouldDeferCommitEffect(eff *effectNode, isTaken bool) bool {
+func (t *treeStore) shouldDeferCommitEffect(eff *effectNode) bool {
 	if eff.deferToNextCommit {
 		return true
 	}
-	if !isTaken || !t.hasPendingCommitBarrier() {
+	if !t.hasPendingCommitBarrier() {
 		return false
 	}
-	if eff.queueKind != effQueueNone {
+	if !eff.hasRunOnce() {
 		return true
 	}
-	return t.app != nil && len(t.app.pendingSel) > 0 && eff.hasStaleSelectorDep()
+	return eff.queueKind != effQueueNone
 }
 
 func (t *treeStore) runCommitEffectBatch(d *commitEffectDrain, baseCx *Cx) {
@@ -1733,11 +1731,11 @@ func (t *treeStore) runCommitEffectBatch(d *commitEffectDrain, baseCx *Cx) {
 			d.nextIdx = i + 1
 			continue
 		}
-		isTaken := i < d.takenCount
 		// Flush pending Selectors before advancing d.nextIdx so UI barriers created via
-		// Selector.Is are materialized before deciding batch[i], and any panic inside
-		// Selector reconciliation still returns batch[i] in order on unwind.
-		if isTaken && t.app != nil && len(t.app.pendingSel) > 0 {
+		// Selector.Is are materialized before deciding batch[i] (for both pre-existing
+		// and newly activated mount effects), and any panic inside Selector reconciliation
+		// still returns batch[i] in order on unwind.
+		if t.app != nil && len(t.app.pendingSel) > 0 {
 			t.app.flushPendingSelectorsOnly()
 		}
 		d.nextIdx = i + 1
@@ -1747,7 +1745,7 @@ func (t *treeStore) runCommitEffectBatch(d *commitEffectDrain, baseCx *Cx) {
 		if eff.disposed {
 			continue
 		}
-		if t.shouldDeferCommitEffect(eff, isTaken) {
+		if t.shouldDeferCommitEffect(eff) {
 			eff.deferToNextCommit = true
 			t.parkCommitEffect(eff)
 			d.deferredInBatch = append(d.deferredInBatch, eff)

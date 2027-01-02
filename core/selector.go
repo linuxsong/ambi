@@ -22,10 +22,6 @@ type selectorValueSnap[K comparable] struct {
 	queued       bool
 }
 
-type selectorDepMarker interface {
-	selectorCoreNode() *selectorCore
-}
-
 func (s *selectorCore) onInvalidate(pass *notifyPass, dirty bool) {
 	if pass != nil && pass.unwindRollback {
 		if s.core.state == computedClean {
@@ -80,8 +76,6 @@ type selectorKeyNode[K comparable] struct {
 	subs     subList
 	next     *selectorKeyNode[K]
 }
-
-func (n *selectorKeyNode[K]) selectorCoreNode() *selectorCore { return &n.parent.sel }
 
 func (n *selectorKeyNode[K]) depOwner() *App { return n.parent.sel.core.ownerApp }
 

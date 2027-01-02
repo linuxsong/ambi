@@ -677,6 +677,9 @@ func (p *framePipeline) commitFramePublish(root *RenderNode, st *presentRestartS
 		}
 	}
 
+	// Post-PONR boundary between B.1 (scene swap) and B.2 (ID/semantics swap).
+	p.beforePublishStep(5)
+
 	// B.2: ID index & Semantics atomic swap.
 	if commitIDAndSem {
 		p.tree.commitIDIndexRebuild(&sc.idScratch)

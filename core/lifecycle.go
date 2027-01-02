@@ -406,7 +406,7 @@ func (p *framePipeline) hasNonVisualFrameWork() bool {
 }
 
 func (p *framePipeline) hasDrainableCommitEffects() bool {
-	return p != nil && p.tree != nil && p.tree.hasPendingCommitEffects() && !p.tree.hasPendingCommitBarrier()
+	return p != nil && p.tree != nil && !p.lifecycle.hasPostEvents() && p.tree.hasPendingCommitEffects() && !p.tree.hasPendingCommitBarrier()
 }
 
 func (p *framePipeline) recordVerifyErr(err error) {
@@ -458,6 +458,9 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 		}()
 		if p.win == nil || p.win.input.dispatchDepth == 0 {
 			p.drainPostEvents()
+		}
+		if app != nil && len(app.pendingSel) > 0 {
+			app.flushPendingSelectorsOnly()
 		}
 		if p.hasDrainableCommitEffects() {
 			baseCx := p.tree.baseCx()
@@ -926,6 +929,18 @@ func (p *framePipeline) drainCommitLifecycle(
 	}
 	if canDrainPost {
 		p.drainPostEvents()
+	}
+	if p.lifecycle.hasPostEvents() {
+		if drain.returnUnfinished(p.tree) || p.tree.hasPendingCommitEffects() {
+			if app != nil {
+				app.pendingOverflowWake = true
+			}
+			if p.win != nil && !p.win.closed {
+				p.win.wakeIfNeedsNextFrame()
+			}
+		}
+		completed = true
+		return
 	}
 	p.tree.runCommitEffectBatch(drain, baseCx)
 	completed = true

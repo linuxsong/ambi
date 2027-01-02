@@ -114,7 +114,7 @@ func TestEffectCommitBarrierSteadyFrameZeroAllocs(t *testing.T) {
 		),
 	)
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		Root:                 root,
 		Width:                200,
 		Height:               140,
@@ -283,7 +283,7 @@ func TestFramePublishPostPONRPanicNeverRollsBackReactiveState(t *testing.T) {
 		var capturedProps ReadSource[int]
 		var effSeen []int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                160,
 			Height:               100,
 			VerifyIncremental:    true,
@@ -344,7 +344,7 @@ func TestFramePublishPostPONRPanicNeverRollsBackReactiveState(t *testing.T) {
 		showBoom := NewState(false)
 		var capturedProps ReadSource[int]
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                160,
 			Height:               100,
 			VerifyIncremental:    false,
@@ -412,6 +412,69 @@ func TestFramePublishPostPONRPanicNeverRollsBackReactiveState(t *testing.T) {
 			t.Fatalf("unwindPresentFailure after ponrReached=true mutated propsSlot to %d, want 11", ps.Peek())
 		}
 	})
+
+	t.Run("post_ponr_panic_between_scene_swap_and_id_swap_keeps_committed_state", func(t *testing.T) {
+		t.Parallel()
+		phase := NewState(0)
+		anim := &Animated[float32]{}
+		var capturedProps ReadSource[int]
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			ManualClock:          true,
+			VerifyIncremental:    false,
+			VerifyIncrementalSet: true,
+			Root: Func(func(cx *Cx) Element {
+				v := phase.Get(cx)
+				return MountWith(v, func(_ *InitContext, props ReadSource[int]) *barrierProbeComp {
+					capturedProps = props
+					return &barrierProbeComp{
+						build: func(bcx *Cx) Element {
+							p := props.Get(bcx)
+							if p == 7 {
+								anim.AnimateTo(bcx, 55, Timing{duration: -1})
+							} else {
+								anim.AnimateTo(bcx, 5, Timing{duration: -1})
+							}
+							return Text(strconv.Itoa(p))
+						},
+					}
+				})
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		pipe := hc.win.pipeline
+		paintsBefore := hc.Counters().Paints
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 5 {
+				panic("post-b1-pre-b2-boom")
+			}
+		}
+		phase.Set(7)
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "post-b1-pre-b2-boom" {
+			t.Fatalf("caught = %v, want post-b1-pre-b2-boom", caught)
+		}
+		if hc.Counters().Paints != paintsBefore+1 {
+			t.Fatalf("B.1 render.swap did not complete before step 5 panic: paints %d -> %d",
+				paintsBefore, hc.Counters().Paints)
+		}
+		if capturedProps.Peek() != 7 || anim.targetRaw != 55 {
+			t.Fatalf("post-PONR panic between B.1 and B.2 rolled back committed state: props=%d animTarget=%v",
+				capturedProps.Peek(), anim.targetRaw)
+		}
+		if hc.app.activeReactiveTx != nil || pipe.tree.reactiveTx.active {
+			t.Fatal("reactiveTx must stay committed and inactive after B.1 swap panic")
+		}
+	})
 }
 
 // Covers unified batch-mount Effect ordering, OnMount mutating UI state without tearing old Effects,
@@ -423,7 +486,7 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		shared := NewState(0)
 		var events []string
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  160,
 			Height: 100,
 			Root: Column(
@@ -469,7 +532,7 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		var oldEffSeen []int
 		var buildSeen []int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  160,
 			Height: 100,
 			Root: Column(
@@ -514,6 +577,93 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		hc.Frame()
 		if !slices.Equal(buildSeen, []int{2}) || !slices.Equal(oldEffSeen, []int{2}) {
 			t.Fatalf("next frame mismatch: buildSeen=%v oldEffSeen=%v", buildSeen, oldEffSeen)
+		}
+	})
+
+	t.Run("mount_initial_effect_flushes_pending_selector_and_defers_across_frames", func(t *testing.T) {
+		t.Parallel()
+		showGroup := NewState(false)
+		selSrc := NewState(0)
+		uiSel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+		uiSecond := NewState(0)
+		uiCommittedSel := false
+		uiCommittedSecond := 0
+		type obs struct {
+			selVal       int
+			secondVal    int
+			committedSel bool
+			committedSec int
+		}
+		var effObserved []obs
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Column(
+				// UI subscribes ONLY to uiSel.Is and uiSecond (never selSrc directly).
+				Func(func(cx *Cx) Element {
+					matched := uiSel.Is(cx, 1)
+					sec := uiSecond.Get(cx)
+					if !cx.app.isVerifyReadOnly() {
+						uiCommittedSel = matched
+						uiCommittedSecond = sec
+					}
+					return Text(strconv.FormatBool(matched) + ":" + strconv.Itoa(sec))
+				}),
+				Func(func(cx *Cx) Element {
+					if !showGroup.Get(cx) {
+						return Div()
+					}
+					return Column(
+						Mount(func(ic *InitContext) *barrierProbeComp {
+							Effect(ic, func(ecx *Cx) func() {
+								effObserved = append(effObserved, obs{
+									selVal:       selSrc.Get(ecx),
+									secondVal:    uiSecond.Get(ecx),
+									committedSel: uiCommittedSel,
+									committedSec: uiCommittedSecond,
+								})
+								return nil
+							})
+							return &barrierProbeComp{}
+						}),
+						Mount(func(*InitContext) *barrierProbeComp {
+							return &barrierProbeComp{
+								onMount: func(*Cx) {
+									selSrc.Set(1)
+								},
+							}
+						}),
+					)
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Frame 1: Mount sibling group; B.OnMount writes selSrc=1 (pendingSel).
+		// Initial Effect A must flush pendingSel, detect the Selector-backed UI barrier, and defer.
+		showGroup.Set(true)
+		hc.Frame()
+		if len(effObserved) != 0 {
+			t.Fatalf("newly activated initial Effect tore on mount frame: observed=%+v", effObserved)
+		}
+
+		// Frame 2: Commits uiSel=true, while a postEvent dirties uiSecond=1 before Effect A runs.
+		// Because initial Effect A has never run once yet, it must defer again rather than tearing.
+		hc.win.pipeline.enqueuePostEvent(func() {
+			uiSecond.Set(1)
+		})
+		hc.Frame()
+		if len(effObserved) != 0 {
+			t.Fatalf("unrun parked initial Effect tore on second frame: observed=%+v", effObserved)
+		}
+
+		// Frame 3: Commits uiSecond=1, then drains initial Effect A cleanly with consistent UI.
+		hc.Frame()
+		want := []obs{{selVal: 1, secondVal: 1, committedSel: true, committedSec: 1}}
+		if !slices.Equal(effObserved, want) {
+			t.Fatalf("initial Effect observed=%+v, want %+v", effObserved, want)
 		}
 	})
 
@@ -610,7 +760,7 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		focusRef := NewRef()
 		var events []string
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  200,
 			Height: 120,
 			Root: Func(func(cx *Cx) Element {
@@ -668,7 +818,7 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		var buildSeen []int
 		writeOnFocus := false
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  180,
 			Height: 100,
 			Root: Column(
@@ -756,7 +906,7 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 		var order []string
 		panicOnFocus := false
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  180,
 			Height: 100,
 			Root: Column(
@@ -833,7 +983,7 @@ func TestEffectCommitBarrierQueueTransitionsAndPurePropsFrame(t *testing.T) {
 		val := NewState(1)
 		var effSeen []int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                160,
 			Height:               100,
 			VerifyIncremental:    true,
@@ -940,7 +1090,7 @@ func TestEffectCommitBarrierQueueTransitionsAndPurePropsFrame(t *testing.T) {
 		showTrigger := NewState(false)
 		var effRuns int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  160,
 			Height: 100,
 			Root: Column(
@@ -1002,7 +1152,7 @@ func TestEffectCommitBarrierOverlayAndVirtualScrollOrthogonal(t *testing.T) {
 		bgTick := NewState(0)
 		var bgRuns int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  200,
 			Height: 140,
 			Root: Column(
@@ -1079,7 +1229,7 @@ func TestEffectCommitBarrierOverlayAndVirtualScrollOrthogonal(t *testing.T) {
 		bgTick := NewState(0)
 		var bgRuns int
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  200,
 			Height: 140,
 			Root: Column(
@@ -1150,7 +1300,7 @@ func TestEffectCommitBarrierOverlayAndVirtualScrollOrthogonal(t *testing.T) {
 		t.Parallel()
 		bgTick := NewState(0)
 		var bgRuns int
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  200,
 			Height: 140,
 			Root: Column(
@@ -1212,7 +1362,7 @@ func TestVirtualScrollDirtyInvariantRoundsExceededAndFIFOFailure(t *testing.T) {
 	t.Run("non_vs_descendant_bubble_nested_scroll_bubble_and_oracle_invariants", func(t *testing.T) {
 		t.Parallel()
 		innerCtrl := NewScrollController()
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                220,
 			Height:               160,
 			VerifyIncremental:    true,
@@ -1303,14 +1453,27 @@ func TestVirtualScrollDirtyInvariantRoundsExceededAndFIFOFailure(t *testing.T) {
 		if err := verifyVirtualScrollDirtyInvariants("v3", outerNode, outerNode.virtualCold()); err == nil {
 			t.Fatal("expected violation 3 error")
 		}
-		refTree := clonePreFrameTree(tree)
-		refOuter := refTree.arena.resolve(refTree.verifyMainToRef[outerNode.id])
-		refOuter.dirty = subDirtyPostLayout
-		refOuter.virtualCold().vsDirty = vsDirtyStyleLayout
 		mv := collectOracleTreeView(tree)
-		rv := collectOracleTreeView(refTree)
-		if err := compareTruncatedVSHost("trunc", tree, refTree, mv.entries[mv.order[0]], rv.entries[rv.order[0]], nil, false); err == nil {
-			t.Fatal("expected compareTruncatedVSHost to reject subDirtyPostLayout!=0 with vsDirty==0")
+		me := mv.entries[mv.order[0]]
+		refCopy := *outerNode
+		refCold := *outerNode.cold
+		refVC := *outerNode.virtualCold()
+		refCold.virtual = &refVC
+		refCopy.cold = &refCold
+		re := me
+		re.node = &refCopy
+		refCopy.dirty = subDirtyPostLayout
+		refVC.vsDirty = vsDirtyStyleLayout
+		if err := compareTruncatedVSHost("trunc", tree, tree, me, re, nil, false); err == nil || !strings.Contains(err.Error(), "(main)") {
+			t.Fatalf("expected compareTruncatedVSHost main-side invariant error, got %v", err)
+		}
+		// Violation 3 on ref side: main valid, ref has subDirtyPostLayout!=0 with vsDirty==0.
+		outerNode.dirty = subDirtyPostLayout
+		outerNode.virtualCold().vsDirty = vsDirtyStyleLayout
+		refCopy.dirty = subDirtyPostLayout
+		refVC.vsDirty = 0
+		if err := compareTruncatedVSHost("trunc", tree, tree, me, re, nil, false); err == nil || !strings.Contains(err.Error(), "(ref)") {
+			t.Fatalf("expected compareTruncatedVSHost ref-side invariant error, got %v", err)
 		}
 		outerNode.dirty = origDirty
 		outerNode.virtualCold().vsDirty = origVS
@@ -1346,7 +1509,7 @@ func TestVirtualScrollDirtyInvariantRoundsExceededAndFIFOFailure(t *testing.T) {
 			return v
 		})
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                220,
 			Height:               160,
 			VerifyIncremental:    true,
@@ -1431,7 +1594,7 @@ func TestColorPickerControlledEffectZeroTear(t *testing.T) {
 	}
 	var seen []observation
 
-	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		Width:                200,
 		Height:               120,
 		VerifyIncremental:    true,
@@ -1523,7 +1686,7 @@ func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
 		otherEffRuns := 0
 		unboundEffRuns := 0
 		sharedCrossSrc := NewState(0)
-		otherHC := newHeadlessCore(corebridge.HeadlessConfig{
+		otherHC := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			App:    app,
 			Width:  100,
 			Height: 60,
@@ -1551,7 +1714,7 @@ func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
 		var themeEffRuns int
 		var propComp *propsSlot[int]
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			App:                  app,
 			Width:                220,
 			Height:               140,
@@ -1756,7 +1919,7 @@ func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
 		}
 		bigTracker := NewReadTracker()
 
-		hc := newHeadlessCore(corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			App:                  app,
 			Width:                180,
 			Height:               100,
@@ -1890,7 +2053,7 @@ func TestFailedFrameRollbackAllReactivePrimitives(t *testing.T) {
 		animKeyframesInf := &Animated[float32]{}
 		animLoopNaN := &Animated[float32]{}
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  140,
 			Height: 80,
 			Root: Func(func(cx *Cx) Element {
@@ -1965,7 +2128,7 @@ func TestFailedFrameRollbackNodeSubscriberDepsAndSelectorBuckets(t *testing.T) {
 		buildsA := 0
 		lastSeenX := 0
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                200,
 			Height:               100,
 			VerifyIncremental:    true,
@@ -2114,7 +2277,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 			return v * 10
 		})
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                180,
 			Height:               100,
 			VerifyIncremental:    true,
@@ -2152,7 +2315,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		ovSrc := NewState(1)
 		vsSrc := NewState(1)
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                220,
 			Height:               160,
 			VerifyIncremental:    true,
@@ -2217,7 +2380,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		var observedDark bool
 		var childPropsSlot *propsSlot[int]
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                220,
 			Height:               120,
 			VerifyIncremental:    true,
@@ -2349,7 +2512,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		var observedAnim float32
 		var observedTrackerVer uint64
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                180,
 			Height:               100,
 			ManualClock:          true,
@@ -2462,7 +2625,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		buildItemCalls := 0
 		var observedAnim float32
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                220,
 			Height:               120,
 			ManualClock:          true,
@@ -2492,7 +2655,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 					if !cx.app.isVerifyReadOnly() {
 						observedAnim = v
 					}
-					return Text(strconv.Itoa(int(v)))
+					return Div()
 				}),
 			),
 		})
@@ -2563,7 +2726,7 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		cleanReaderBuilds := 0
 		var observedAnim float32
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                180,
 			Height:               100,
 			ManualClock:          true,
@@ -2656,6 +2819,112 @@ func TestFailedFrameRollbackNestedBoundaryVirtualScrollAndOverlay(t *testing.T) 
 		}
 		_ = cleanBefore
 	})
+
+	t.Run("virtual_scroll_row_direct_each_declarative_write_rollback_recovers", func(t *testing.T) {
+		t.Parallel()
+		items := []int{1}
+		depA := NewState(1)
+		depB := NewState(2)
+		anim := &Animated[float32]{}
+		rt := NewReadTracker()
+		gen := 1
+		eachBuilds := 0
+		var observedAnim float32
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:                220,
+			Height:               120,
+			ManualClock:          true,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				VirtualScroll(VirtualScrollSpec{
+					Axis:       ScrollAxisVertical,
+					ItemCount:  1,
+					ItemExtent: 30,
+					BuildItem: func(_ *VirtualScrollContext, _ int) Element {
+						// Direct Each child inside a 0-dep VirtualScroll row declaratively writes anim & rt
+						// during reconcileSingleRoot (after invokeVirtualBuildItem has already returned).
+						return Column(
+							Each(items, func(v int) string { return "vs-each-row-" + strconv.Itoa(v) }, func(cx *Cx, _ int, _ int) Element {
+								if !cx.app.isVerifyReadOnly() {
+									eachBuilds++
+								}
+								if gen == 1 {
+									anim.AnimateTo(cx, 12, Timing{duration: -1})
+									rt.Replace(cx, func(rc ReadContext) { _ = depA.Get(rc) })
+								} else {
+									anim.AnimateTo(cx, 84, Timing{duration: -1})
+									rt.Replace(cx, func(rc ReadContext) { _ = depB.Get(rc) })
+								}
+								return Div().Style(NewStyle().Width(80).Height(30).Build())
+							}),
+						)
+					},
+				}).ID("vs-direct-each").Style(vsBoxStyle(180, 60)),
+				Func(func(cx *Cx) Element {
+					v := anim.Value(cx)
+					_ = rt.Version(cx)
+					if !cx.app.isVerifyReadOnly() {
+						observedAnim = v
+					}
+					return Div()
+				}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		tree := hc.win.pipeline.tree
+		vsID, err := tree.lookupByID("vs-direct-each")
+		if err != nil {
+			t.Fatalf("vs-direct-each not found: %v", err)
+		}
+		vsNode := tree.arena.resolve(vsID)
+		vc := vsNode.virtualCold()
+		if observedAnim != 12 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("initial VS direct Each state mismatch: anim=%v depA=%d depB=%d",
+				observedAnim, depA.src.subs.len(), depB.src.subs.len())
+		}
+
+		// Rebuild the 0-dep row with gen=2, then panic pre-PONR after commitVirtualScrollStep1.
+		gen = 2
+		vc.specDirty = true
+		tree.markVirtualScrollDirty(vsNode, 0, vsDirtyBuild)
+		pipe := hc.win.pipeline
+		pipe.beforePublishStepHook = func(step int) {
+			if step == 3 {
+				panic("vs-direct-each-pre-ponr-boom")
+			}
+		}
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		pipe.beforePublishStepHook = nil
+		if caught != "vs-direct-each-pre-ponr-boom" {
+			t.Fatalf("caught = %v, want vs-direct-each-pre-ponr-boom", caught)
+		}
+		if anim.targetRaw != 12 || depA.src.subs.len() != 1 || depB.src.subs.len() != 0 {
+			t.Fatalf("VS direct Each rollback failed: target=%v depA=%d depB=%d",
+				anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+		if vc.mountedRows[0].rowSub.state != computedDirty {
+			t.Fatalf("VS rowSub owning direct Each was not marked computedDirty on rollback: state=%v",
+				vc.mountedRows[0].rowSub.state)
+		}
+
+		buildsBefore := eachBuilds
+		hc.Settle()
+		if eachBuilds <= buildsBefore {
+			t.Fatalf("recovery frame did not re-run VS direct Each row: builds %d -> %d", buildsBefore, eachBuilds)
+		}
+		if observedAnim != 84 || anim.targetRaw != 84 || depA.src.subs.len() != 0 || depB.src.subs.len() != 1 {
+			t.Fatalf("recovery frame failed to restore VS direct Each targets: anim=%v target=%v depA=%d depB=%d",
+				observedAnim, anim.targetRaw, depA.src.subs.len(), depB.src.subs.len())
+		}
+	})
 }
 
 // Covers dynamic recheck in runEffectBatch, reverse-order Batch writes without racing,
@@ -2670,7 +2939,7 @@ func TestEffectCommitBarrierDynamicRecheckAndCrossWindow(t *testing.T) {
 	var log []string
 
 	// Window 1 has an Effect that dirties Window 2's UI state during runEffectBatch.
-	win1 := newHeadlessCore(corebridge.HeadlessConfig{
+	win1 := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		App:    app,
 		Width:  120,
 		Height: 80,
@@ -2687,7 +2956,7 @@ func TestEffectCommitBarrierDynamicRecheckAndCrossWindow(t *testing.T) {
 	})
 	defer win1.Close()
 
-	win2 := newHeadlessCore(corebridge.HeadlessConfig{
+	win2 := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		App:    app,
 		Width:  120,
 		Height: 80,
@@ -2813,7 +3082,7 @@ func TestEffectCommitBarrierPeerDeferIndirectSelectorAndDepthLimit(t *testing.T)
 		compOverRT := NewComputed(func(rc ReadContext) uint64 { return rt.Version(rc) })
 
 		var indepRuns, directSelRuns, indirectCompRuns, indirectRTRuns int
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  180,
 			Height: 100,
 			Root: Column(
@@ -2956,7 +3225,7 @@ func TestEffectCommitBarrierPeerDeferIndirectSelectorAndDepthLimit(t *testing.T)
 		var bgPeerVals []bool
 		var detachedBgVals []bool
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  180,
 			Height: 100,
 			Root: Column(
@@ -3079,7 +3348,7 @@ func TestEffectCommitBarrierPeerDeferIndirectSelectorAndDepthLimit(t *testing.T)
 		})
 		var order []string
 		armed := false
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:  140,
 			Height: 80,
 			Root: Column(
@@ -3161,13 +3430,13 @@ func TestEffectCommitBarrierCheckToCleanDrainsParkedWithOracleOrder(t *testing.T
 		bgSrc := NewState(0)
 		bgRuns := 0
 
-		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 			Width:                160,
 			Height:               100,
 			VerifyIncremental:    true,
 			VerifyIncrementalSet: true,
 			Root: Column(
-				Func(func(cx *Cx) Element {
+				Each([]int{0}, func(int) string { return "root-even" }, func(cx *Cx, _, _ int) Element {
 					if even.Get(cx) {
 						return Text("even")
 					}
@@ -3216,7 +3485,7 @@ func TestEffectCommitBarrierCheckToCleanDrainsParkedWithOracleOrder(t *testing.T
 				bgSrc := NewState(0)
 				labelSrc := NewState("a")
 				bgRuns := 0
-				hc := newTestHeadless(t, corebridge.HeadlessConfig{
+				hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 					Width:                160,
 					Height:               100,
 					VerifyIncremental:    true,
@@ -3280,6 +3549,307 @@ func TestEffectCommitBarrierCheckToCleanDrainsParkedWithOracleOrder(t *testing.T
 			})
 		}
 	})
+
+	t.Run("check_to_clean_post_event_selector_write_blocks_parked_effect", func(t *testing.T) {
+		t.Parallel()
+		toggle := NewState(0)
+		even := NewComputed(func(rc ReadContext) bool { return toggle.Get(rc)%2 == 0 })
+		selSrc := NewState(0)
+		uiSel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+		bgSrc := NewState(0)
+		uiMatched := false
+		type obs struct {
+			selVal  int
+			matched bool
+		}
+		var effSeen []obs
+		effComp := Mount(func(ic *InitContext) *barrierProbeComp {
+			Effect(ic, func(ecx *Cx) func() {
+				_ = bgSrc.Get(ecx)
+				effSeen = append(effSeen, obs{selVal: selSrc.Get(ecx), matched: uiMatched})
+				return nil
+			})
+			return &barrierProbeComp{}
+		})
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:                160,
+			Height:               100,
+			VerifyIncremental:    true,
+			VerifyIncrementalSet: true,
+			Root: Column(
+				Each([]int{0}, func(int) string { return "root-even-sel" }, func(cx *Cx, _, _ int) Element {
+					matched := uiSel.Is(cx, 1)
+					isEven := even.Get(cx)
+					if !cx.app.isVerifyReadOnly() {
+						uiMatched = matched
+					}
+					if isEven && matched {
+						return Text("even-1")
+					}
+					return Text("even-0")
+				}),
+				effComp,
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+		effSeen = nil
+
+		// Trigger rootSub Check->Clean (toggle 0->2) while parking bgSrc Effect and queuing a postEvent
+		// that writes selSrc=1 (leaving uiSel pending in app.pendingSel inside runBatchedFrameWork).
+		hc.app.Batch(func() {
+			toggle.Set(2)
+			bgSrc.Set(1)
+		})
+		hc.app.drainPost()
+		hc.win.pipeline.enqueuePostEvent(func() {
+			selSrc.Set(1)
+		})
+
+		// Frame 1 takes Check->Clean path (needFrame == false -> runBatchedFrameWork(app, false)):
+		// drainPostEvents writes selSrc=1, flushPendingSelectorsOnly dirties Selector-backed rootSub,
+		// and the parked Effect must be blocked until Frame 2 commits.
+		hc.Frame()
+		if len(effSeen) != 0 {
+			t.Fatalf("Check->Clean path tore parked Effect across pending Selector UI update: effSeen=%+v", effSeen)
+		}
+
+		// Frame 2 commits uiMatched=true, then drains parked Effect cleanly.
+		hc.Frame()
+		want := []obs{{selVal: 1, matched: true}}
+		if !slices.Equal(effSeen, want) {
+			t.Fatalf("Frame 2 Effect observed=%+v, want %+v", effSeen, want)
+		}
+	})
+}
+
+func TestEffectCommitBarrierPostEventBudgetDispatchDepthAndExternalDragOrder(t *testing.T) {
+	t.Parallel()
+	t.Run("commit_lifecycle_post_event_budget_cap_defers_and_preserves_effects", func(t *testing.T) {
+		t.Parallel()
+		show := NewState(false)
+		postsRan := 0
+		effRuns := 0
+		var order []string
+		var hc *headlessCore
+
+		hc = newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Func(func(cx *Cx) Element {
+				if !show.Get(cx) {
+					return Div()
+				}
+				return Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(*Cx) func() {
+						effRuns++
+						order = append(order, "eff")
+						return nil
+					})
+					return &barrierProbeComp{
+						onMount: func(*Cx) {
+							for i := range maxPostCommitEventsPerBatch + 4 {
+								idx := i + 1
+								hc.win.pipeline.enqueuePostEvent(func() {
+									postsRan++
+									if idx == maxPostCommitEventsPerBatch+4 {
+										order = append(order, "post-last")
+									}
+								})
+							}
+						},
+					}
+				})
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+
+		// Frame 1: OnMount enqueues 260 postEvents; drainPostEvents stops at 256, leaving 4 queued.
+		// drainCommitLifecycle must NOT run the initial Effect; it must return it to pendingCommitEffects.
+		show.Set(true)
+		hc.Frame()
+		if postsRan != maxPostCommitEventsPerBatch || effRuns != 0 || !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatalf("after capped commit frame: postsRan=%d effRuns=%d pendingEff=%v",
+				postsRan, effRuns, hc.win.pipeline.tree.hasPendingCommitEffects())
+		}
+
+		// Frame 2: Idle runBatchedFrameWork drains remaining 4 postEvents, then runs the preserved Effect.
+		hc.Frame()
+		if postsRan != maxPostCommitEventsPerBatch+4 || effRuns != 1 {
+			t.Fatalf("after tail drain frame: postsRan=%d effRuns=%d", postsRan, effRuns)
+		}
+		if !slices.Equal(order, []string{"post-last", "eff"}) {
+			t.Fatalf("order = %v, want [post-last eff]", order)
+		}
+	})
+
+	t.Run("idle_and_commit_paths_defer_effects_while_dispatch_depth_blocks_post_events", func(t *testing.T) {
+		t.Parallel()
+		tick := NewState(0)
+		effRuns := 0
+		var order []string
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = tick.Get(cx)
+					effRuns++
+					order = append(order, "eff")
+					return nil
+				})
+				return &barrierProbeComp{
+					build: func(cx *Cx) Element {
+						return Text(strconv.Itoa(tick.Get(cx)))
+					},
+				}
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+		effRuns = 0
+		order = nil
+
+		// 1. Commit path with dispatchDepth > 0 and queued postEvent must park Effect instead of running it.
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "post-commit")
+		})
+		tick.Set(1)
+		hc.win.input.dispatchDepth = 1
+		hc.Frame()
+		if effRuns != 0 || !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatalf("commit path ran Effect while dispatchDepth>0 blocked postEvents: effRuns=%d pending=%v",
+				effRuns, hc.win.pipeline.tree.hasPendingCommitEffects())
+		}
+
+		// 2. Idle path with dispatchDepth > 0 and remaining postEvent must also hold parked Effect.
+		hc.win.pipeline.runBatchedFrameWork(hc.app, false)
+		if effRuns != 0 || !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatalf("idle path ran Effect while dispatchDepth>0 blocked postEvents: effRuns=%d pending=%v",
+				effRuns, hc.win.pipeline.tree.hasPendingCommitEffects())
+		}
+
+		// 3. Clearing dispatchDepth lets the next frame run postEvent strictly before Effect.
+		hc.win.input.dispatchDepth = 0
+		hc.Frame()
+		if effRuns != 1 || !slices.Equal(order, []string{"post-commit", "eff"}) {
+			t.Fatalf("post-recovery order=%v effRuns=%d, want [post-commit eff] / 1", order, effRuns)
+		}
+	})
+
+	t.Run("external_drag_dispatch_drains_post_events_before_parked_effects", func(t *testing.T) {
+		t.Parallel()
+		bgSrc := NewState(0)
+		var order []string
+
+		hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Mount(func(ic *InitContext) *barrierProbeComp {
+				Effect(ic, func(cx *Cx) func() {
+					_ = bgSrc.Get(cx)
+					order = append(order, "eff")
+					return nil
+				})
+				return &barrierProbeComp{
+					build: func(*Cx) Element {
+						return Div().ID("ext-zone").
+							Style(NewStyle().Width(100).Height(80).Build()).
+							OnExternalDragOver(func(*Cx, ExternalDropEvent) DropOperation {
+								return DropCopy
+							}).
+							OnExternalDrop(DataFormatText, func(*Cx, ExternalDropEvent) bool {
+								return true
+							})
+					},
+				}
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+		order = nil
+
+		// Case A: Queued postEvent + parked commit Effect with no logical dirty work.
+		// beginExternalDragDispatch must run postEvent strictly before the parked Effect.
+		tree := hc.win.pipeline.tree
+		eff := tree.rootNode().cold.comp.effects[0]
+		eff.state = computedDirty
+		tree.parkCommitEffect(eff)
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "post")
+		})
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropCopy {
+			t.Fatalf("DragExternalAt op = %v, want DropCopy", DropOperation(op))
+		}
+		if !slices.Equal(order, []string{"post", "eff"}) {
+			t.Fatalf("external drag order = %v, want [post eff]", order)
+		}
+
+		// Case B: Queued postEvent hides window while an Effect is parked.
+		// prepareLogicalFlush must not run the parked Effect before postEvent hides the window.
+		order = nil
+		eff.state = computedDirty
+		tree.parkCommitEffect(eff)
+		hc.win.pipeline.enqueuePostEvent(func() {
+			order = append(order, "hide-post")
+			hc.win.hide()
+		})
+		if op := hc.DragExternalAt(20, 20, uint16(DataFormatText), uint8(DropCopy), true); DropOperation(op) != DropNone {
+			t.Fatalf("hidden DragExternalAt op = %v, want DropNone", DropOperation(op))
+		}
+		if !slices.Equal(order, []string{"hide-post"}) {
+			t.Fatalf("parked Effect ran before hide postEvent: order=%v", order)
+		}
+
+		// Case C: Pending Selector write during Batch reaches prepareLogicalFlush.
+		// prepareLogicalFlush must flush pendingSel, detect Selector-backed UI dirtiness, and commit UI before Effect.
+		hc.win.show()
+		hc.Settle()
+		selSrc := NewState(0)
+		uiSel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
+		uiMatched := false
+		var selOrder []string
+		hcSel := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
+			Width:  160,
+			Height: 100,
+			Root: Column(
+				Func(func(cx *Cx) Element {
+					m := uiSel.Is(cx, 1)
+					if !cx.app.isVerifyReadOnly() {
+						uiMatched = m
+					}
+					return Div().Style(NewStyle().Width(100).Height(60).Build())
+				}),
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(ecx *Cx) func() {
+						v := selSrc.Get(ecx)
+						selOrder = append(selOrder, strconv.Itoa(v)+":"+strconv.FormatBool(uiMatched))
+						return nil
+					})
+					return &barrierProbeComp{}
+				}),
+			),
+		})
+		defer hcSel.Close()
+		hcSel.Settle()
+		selOrder = nil
+
+		hcSel.app.Batch(func() {
+			selSrc.Set(1)
+			selEff := hcSel.win.pipeline.tree.rootNode().children[1].cold.comp.effects[0]
+			selEff.state = computedDirty
+			hcSel.win.pipeline.tree.parkCommitEffect(selEff)
+			if !hcSel.win.prepareLogicalFlush(pendingInput{kind: inputKindNone}, false) {
+				t.Fatal("prepareLogicalFlush returned false")
+			}
+		})
+		if !slices.Equal(selOrder, []string{"1:true"}) {
+			t.Fatalf("prepareLogicalFlush with pendingSel tore Effect: selOrder=%v, want [1:true]", selOrder)
+		}
+	})
 }
 
 // Covers Agent pump no-spin when parked Effect is blocked by commit barrier in hidden window,
@@ -3292,7 +3862,7 @@ func TestEffectCommitBarrierAgentPumpQuiescentAndBarrierNoSpin(t *testing.T) {
 	bgTick := NewState(0)
 	bgRuns := 0
 
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		App:                  app,
 		Width:                180,
 		Height:               120,
@@ -3368,7 +3938,7 @@ func TestEffectCommitBarrierStyleOnlyFrameDrainsParkedWithNilBaseCx(t *testing.T
 	var observedTheme *Theme
 	effRuns := 0
 
-	hc := newTestHeadless(t, corebridge.HeadlessConfig{
+	hc := newTestCoreWithConfig(t, corebridge.HeadlessConfig{
 		Width:                160,
 		Height:               100,
 		VerifyIncremental:    true,
@@ -3447,6 +4017,12 @@ func TestEffectCommitBarrierBareTreeAndHeadlessPipelineModes(t *testing.T) {
 			t.Fatalf("runRoot failed to index bare-root: %v", err)
 		}
 
+		// Initial mount had bare-vs with vsDirtyBuild (Layer 1c), so the initial Effect was deferred.
+		if bgRuns != 0 || !tree.hasPendingCommitEffects() {
+			t.Fatalf("bare treeStore failed to defer initial Effect on Layer 1c vsDirtyBuild: bgRuns=%d pending=%v",
+				bgRuns, tree.hasPendingCommitEffects())
+		}
+
 		// Clear initial VS build dirt so only Layer 2 style/layout dirt remains.
 		vsID, _ := tree.lookupByID("bare-vs")
 		vsNode := tree.arena.resolve(vsID)
@@ -3457,6 +4033,10 @@ func TestEffectCommitBarrierBareTreeAndHeadlessPipelineModes(t *testing.T) {
 		// Bare tree (pipeline == nil) has paused == true -> Layer 2 does NOT block mounted Effect.
 		if tree.hasPendingCommitBarrier() {
 			t.Fatal("bare treeStore (pipeline==nil) must skip Layer 2 style/layout barrier")
+		}
+		app.withPhase(phaseDraining, func() { tree.drainTreeCommitEffects(tree.baseCx()) })
+		if bgRuns != 1 {
+			t.Fatalf("bare treeStore blocked initial Effect on Layer 2 dirt: bgRuns=%d", bgRuns)
 		}
 		bgRuns = 0
 		bgSrc.Set(1)
@@ -3503,7 +4083,7 @@ func TestEffectCommitBarrierBareTreeAndHeadlessPipelineModes(t *testing.T) {
 
 		// Windowless pipeline (pipeline != nil && win == nil) has paused == false: Layer 2 blocks until runSyncFrame.
 		app.Batch(func() {
-			app.SetTheme(DarkTheme())
+			tree.onThemeChanged()
 			bgSrc.Set(1)
 		})
 		app.drainPost()
@@ -3602,7 +4182,7 @@ func toStringAny(v any) string {
 }
 
 // Covers inline-cap (8) -> map slow-path (9) transitions, duplicate-key idempotency,
-// cross-frame buffer reuse, and full rollback across all 11 tx logs, depSeenSet, and effectSeenSet.
+// cross-frame buffer reuse, and full rollback across all 11 tx logs and effectSeenSet.
 func TestFrameReactiveTxAndSelectorDepSlowPathCapAndReuse(t *testing.T) {
 	t.Parallel()
 	t.Run("all_eleven_tx_logs_cap_overflow_overwrite_and_reuse", func(t *testing.T) {
@@ -3743,7 +4323,7 @@ func TestFrameReactiveTxAndSelectorDepSlowPathCapAndReuse(t *testing.T) {
 		}
 	})
 
-	t.Run("dep_seen_set_and_effect_seen_set_slow_path_cap_and_overflow", func(t *testing.T) {
+	t.Run("effect_seen_set_slow_path_cap_and_overflow", func(t *testing.T) {
 		t.Parallel()
 		app := NewApp()
 		defer app.closeApp()
@@ -3751,32 +4331,7 @@ func TestFrameReactiveTxAndSelectorDepSlowPathCapAndReuse(t *testing.T) {
 		pipe := newFramePipeline(tree, nil)
 		pipe.runSyncFrame(Div(), 100, 80, 1)
 
-		// 1. depSeenSet: 8 clean deps + 9th stale Selector triggers linear->map spill and detects stale dep.
-		const nDeps = 9
-		deps := make([]depRecord, 0, nDeps+1)
-		for range nDeps - 1 {
-			s := NewState(0)
-			deps = append(deps, depRecord{dep: &s.src, version: 0})
-		}
-		selSrc := NewState(0)
-		staleSel := NewSelector(func(rc ReadContext) int { return selSrc.Get(rc) })
-		staleSel.sel.queued = true
-		b := staleSel.getOrCreateBucketNormalized(0, false)
-		// Duplicate first dep plus 9th stale selector bucket exercises duplicate hits in both inline and map modes.
-		deps = append(deps, deps[0], depRecord{dep: b, version: 0}, depRecord{dep: b, version: 0})
-		eff := &effectNode{app: app, deps: deps}
-		if !eff.hasStaleSelectorDep() {
-			t.Fatal("hasStaleSelectorDep failed to detect 9th stale selector after map spill")
-		}
-		// Clean case with 9 non-stale deps returns false.
-		staleSel.sel.queued = false
-		staleSel.sel.core.hasValue = true
-		staleSel.sel.core.state = computedClean
-		if eff.hasStaleSelectorDep() {
-			t.Fatal("hasStaleSelectorDep returned true for clean 9-dep graph")
-		}
-
-		// 2. effectSeenSet: 10 effects in commitEffectDrain panic unwind spills inline[8] -> map cleanly.
+		// effectSeenSet: 10 effects in commitEffectDrain panic unwind spills inline[8] -> map cleanly.
 		slot := &componentSlot{ownerTree: tree, ownerNodeID: tree.root}
 		const nEffs = 10
 		nodes := make([]*effectNode, nEffs)

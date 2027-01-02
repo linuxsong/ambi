@@ -287,6 +287,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 		p.now = time.Now()
 	}
 	scale = normalizeScale(scale)
+	if !p.verifyOnly && p.win == nil {
+		p.viewWidth = width
+		p.viewHeight = height
+		p.viewScale = scale
+	}
 	app := p.tree.app
 	batched := p.shouldTrackPhase()
 	completed := false

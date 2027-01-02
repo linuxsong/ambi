@@ -1,30 +1,30 @@
 package calendar
 
 import (
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/linuxsong/ambi/calendar/internal/dateformat"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/internal/cldr"
+	"github.com/linuxsong/ambi/widgets"
 )
 
 // TimeFieldElement edits a local clock time one segment at a time.
 type TimeFieldElement struct {
-	common      commonConfig
-	value       TimeOfDay
-	min         TimeOfDay
-	max         TimeOfDay
-	locale      *core.Locale
-	hourCycle   core.HourCycle
-	onChange    func(*core.Cx, TimeOfDay)
-	label       string
-	hasLabel    bool
-	readOnly    bool
-	disabled    bool
-	invalid     bool
-	showSeconds bool
+	common        commonConfig
+	value         TimeOfDay
+	min           TimeOfDay
+	max           TimeOfDay
+	locale        *core.Locale
+	hourCycle     core.HourCycle
+	onChange      func(*core.Cx, TimeOfDay)
+	onDraftChange func(*core.Cx, bool)
+	label         string
+	hasLabel      bool
+	readOnly      bool
+	disabled      bool
+	invalid       bool
+	showSeconds   bool
 }
 
 // TimeField creates a segmented time input initialized with value.
@@ -39,6 +39,16 @@ func (f *TimeFieldElement) OnChange(fn func(cx *core.Cx, value TimeOfDay)) *Time
 		return nil
 	}
 	f.onChange = fn
+	return f
+}
+
+// OnDraftChange reports transitions in whether the visible draft differs from
+// the committed value.
+func (f *TimeFieldElement) OnDraftChange(fn func(cx *core.Cx, pending bool)) *TimeFieldElement {
+	if f == nil {
+		return nil
+	}
+	f.onDraftChange = fn
 	return f
 }
 
@@ -205,19 +215,20 @@ func (f *TimeFieldElement) GlobalKey(key core.GlobalKey) *TimeFieldElement {
 }
 
 type timeFieldProps struct {
-	common      commonConfig
-	value       TimeOfDay
-	min         TimeOfDay
-	max         TimeOfDay
-	locale      *core.Locale
-	hourCycle   core.HourCycle
-	onChange    func(*core.Cx, TimeOfDay)
-	label       string
-	hasLabel    bool
-	readOnly    bool
-	disabled    bool
-	invalid     bool
-	showSeconds bool
+	common        commonConfig
+	value         TimeOfDay
+	min           TimeOfDay
+	max           TimeOfDay
+	locale        *core.Locale
+	hourCycle     core.HourCycle
+	onChange      func(*core.Cx, TimeOfDay)
+	onDraftChange func(*core.Cx, bool)
+	label         string
+	hasLabel      bool
+	readOnly      bool
+	disabled      bool
+	invalid       bool
+	showSeconds   bool
 }
 
 // Element freezes the TimeField builder into an immutable core.Element.
@@ -226,22 +237,23 @@ func (f *TimeFieldElement) Element() core.Element {
 		return nil
 	}
 	props := timeFieldProps{
-		common:      f.common.freeze(),
-		value:       f.value,
-		min:         f.min,
-		max:         f.max,
-		locale:      f.locale,
-		hourCycle:   f.hourCycle,
-		onChange:    f.onChange,
-		label:       f.label,
-		hasLabel:    f.hasLabel,
-		readOnly:    f.readOnly,
-		disabled:    f.disabled,
-		invalid:     f.invalid,
-		showSeconds: f.showSeconds,
+		common:        f.common.freeze(),
+		value:         f.value,
+		min:           f.min,
+		max:           f.max,
+		locale:        f.locale,
+		hourCycle:     f.hourCycle,
+		onChange:      f.onChange,
+		onDraftChange: f.onDraftChange,
+		label:         f.label,
+		hasLabel:      f.hasLabel,
+		readOnly:      f.readOnly,
+		disabled:      f.disabled,
+		invalid:       f.invalid,
+		showSeconds:   f.showSeconds,
 	}
 	return applyShellIdentity(core.Func(func(cx *core.Cx) core.Element {
-		initialCfg := resolveTimeConfig(props, cx.Locale())
+		initialCfg := resolveTimeConfig(props, cx.Locale(), widgets.InheritedReadOnly(cx))
 		return core.MountWith(props, func(ic *core.InitContext, src core.ReadSource[timeFieldProps]) *timeFieldComp {
 			c := &timeFieldComp{props: src}
 			c.engine = newSegmentEngine(c.adapter(), initialCfg)
@@ -256,7 +268,7 @@ type timeFieldComp struct {
 	engine segmentEngine
 }
 
-func resolveTimeConfig(p timeFieldProps, locale core.Locale) segmentConfig {
+func resolveTimeConfig(p timeFieldProps, locale core.Locale, inheritedRO bool) segmentConfig {
 	if p.locale != nil {
 		locale = *p.locale
 	}
@@ -278,14 +290,14 @@ func resolveTimeConfig(p timeFieldProps, locale core.Locale) segmentConfig {
 		dates:    dates,
 		tokens:   dateformat.ParseSegmentPattern(dates.Pattern(pattern)),
 		mode:     mode,
-		readOnly: p.readOnly,
+		readOnly: p.readOnly || inheritedRO,
 		disabled: p.disabled,
 		external: p.value.String(),
 	}
 }
 
 func (c *timeFieldComp) resolveConfig(cx *core.Cx) segmentConfig {
-	return resolveTimeConfig(c.props.Peek(), cx.Locale())
+	return resolveTimeConfig(c.props.Peek(), cx.Locale(), widgets.InheritedReadOnly(cx))
 }
 
 func timePatternKind(twelve, seconds bool) cldr.DatePattern {
@@ -310,13 +322,16 @@ func (c *timeFieldComp) adapter() segmentAdapter {
 		convertSeconds:   convertTimeSeconds,
 		evaluate:         c.evaluateTime,
 		onCommit:         c.commitTime,
+		onDraftChange:    c.notifyDraftChange,
 		resolveConfig:    c.resolveConfig,
 	}
 }
 
 func (c *timeFieldComp) reconcileEffect(cx *core.Cx) func() {
 	p := c.props.Get(cx)
-	cfg := resolveTimeConfig(p, cx.Locale())
+	locale := cx.Locale()
+	inheritedRO := widgets.InheritedReadOnly(cx)
+	cfg := resolveTimeConfig(p, locale, inheritedRO)
 	c.engine.reconcileEffect(cx, cfg)
 	return nil
 }
@@ -373,6 +388,25 @@ func (c *timeFieldComp) commitTime(cx *core.Cx, canonicalWire string) {
 	p.onChange(cx, clock)
 }
 
+func (c *timeFieldComp) notifyDraftChange(cx *core.Cx, pending bool) {
+	if fn := c.props.Peek().onDraftChange; fn != nil {
+		fn(cx, pending)
+	}
+}
+
+func (c *timeFieldComp) handleBlur(ecx *core.Cx) {
+	c.engine.invalidateEnterRepeat()
+	cfg := c.resolveConfig(ecx)
+	if !c.engine.editable(cfg) {
+		return
+	}
+	if c.engine.containsNode(cfg, ecx.FocusedNode()) {
+		c.engine.blurToSegment(ecx, cfg)
+		return
+	}
+	c.engine.settleBlur(ecx, cfg)
+}
+
 func (c *timeFieldComp) setWireValue(cx *core.Cx, value string) bool {
 	p := c.props.Peek()
 	cfg := c.resolveConfig(cx)
@@ -409,9 +443,25 @@ func (c *timeFieldComp) setWireValue(cx *core.Cx, value string) bool {
 	return true
 }
 
+func timeInvalidReasonText(reason draftInvalidReason, str *stringSetData) string {
+	switch reason {
+	case invalidIncomplete:
+		return str.timeDraftIncomplete
+	case invalidOutOfRange, invalidInvertedRange:
+		return str.calendarOutOfRange
+	default:
+		return ""
+	}
+}
+
 func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
-	cfg := resolveTimeConfig(p, cx.Locale())
+	locale := cx.Locale()
+	fieldCtx := widgets.ReadFieldContext(cx)
+	inheritedRO := widgets.InheritedReadOnly(cx)
+	effectiveRO := inheritedRO || p.readOnly
+	editable := !p.disabled && !effectiveRO
+	cfg := resolveTimeConfig(p, locale, inheritedRO)
 	rawState := c.engine.state.Get(cx)
 	state := c.engine.reconcileConfig(rawState, cfg)
 	th := cx.Theme()
@@ -419,34 +469,25 @@ func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 	m := resolveControlMetrics(th, cx.ControlSize(), textScale)
 	str := readStrings(cx)
 
-	invalid := p.invalid || state.invalidReason != invalidNone
-	borderColor := core.ColorBorder
-	if invalid {
-		borderColor = core.ColorDanger
-	}
-	rootStyle := core.NewStyle().
-		Row().AlignItems(core.Center).Gap(1).PaddingX(4).
-		MinHeight(m.minHeight).Radius(m.radius).
-		Border(1, borderColor).
-		Background(core.ColorSurface).TextColor(core.ColorText).
-		FontSize(m.fontSize).
-		AlignSelf(core.Start).
-		FocusRing(core.FocusRingWithin).
-		DisabledFunc(func(s *core.StyleBuilder) { s.Opacity(0.5) }).
-		Build()
-
-	children := make([]core.Element, 0, len(cfg.tokens))
-	for _, tok := range cfg.tokens {
-		if tok.Width == 0 {
-			sep := core.WithSemantics(
-				core.NewSemantics().Hidden(true).Build(),
-				core.Div(core.Text(tok.Literal).Style(core.NewStyle().FontSize(m.fontSize).Build())),
-			)
-			children = append(children, sep)
-			continue
-		}
-		children = append(children, c.buildSegment(th, p, cfg, state, m, textScale, str, tok))
-	}
+	invalid := p.invalid || fieldCtx.Invalid || state.invalidReason != invalidNone
+	rootStyle := segmentFieldRootStyle(m, invalid)
+	children := buildSegmentElements(segmentViewSpec{
+		engine:      &c.engine,
+		cfg:         cfg,
+		state:       state,
+		metrics:     m,
+		theme:       th,
+		textScale:   textScale,
+		strings:     str,
+		ident:       p.common.ident,
+		effectiveRO: effectiveRO,
+		disabled:    p.disabled,
+		onKeyDown: func(ecx *core.Cx, part cldr.DateField, ev core.KeyEvent) bool {
+			return c.engine.keyDown(ecx, c.resolveConfig(ecx), part, ev)
+		},
+		onBlur:        c.handleBlur,
+		resolveConfig: c.resolveConfig,
+	})
 
 	root := core.Div(children...).Disabled(p.disabled)
 	applyRootVisual(root, rootStyle, p.common)
@@ -455,122 +496,20 @@ func (c *timeFieldComp) Build(cx *core.Cx) core.Element {
 		Role(core.RoleTimeField).
 		Value(timeWireValue(state.committed, p.showSeconds)).
 		Invalid(invalid).
-		ReadOnly(p.readOnly)
+		ReadOnly(effectiveRO)
 	if p.hasLabel {
 		rootSem.Label(p.label)
 	}
-	if state.committed != "" {
-		rootSem.ValueText(formatSegmentDraft(cfg.dates, cfg.tokens, timeFromISO(state.committed, cfg.mode)))
+	if vt := formatFieldRootValueText(&c.engine, cfg, state, timeInvalidReasonText(state.invalidReason, str)); vt != "" {
+		rootSem.ValueText(vt)
 	}
-	if !p.readOnly && !p.disabled {
+	if editable {
 		rootSem.OnSetValue(func(ecx *core.Cx, val string) bool {
 			return c.setWireValue(ecx, val)
 		})
 	}
+	fieldCtx.ApplyTo(rootSem, p.hasLabel)
 	return core.WithSemantics(rootSem.Build(), root)
-}
-
-func (c *timeFieldComp) buildSegment(
-	th *core.Theme,
-	p timeFieldProps,
-	cfg segmentConfig,
-	state segmentFieldState,
-	m controlMetrics,
-	textScale float32,
-	str *stringSetData,
-	tok dateformat.SegmentToken,
-) core.Element {
-	part := tok.Part
-	lo, hi, digits := timePartBounds(part, cfg.mode)
-	width := segmentWidth(cfg.dates, tok, digits, m.fontSize, textScale)
-	segHeightScale := max(float32(1), textScale)
-
-	display := segmentDisplayText(cfg.dates, tok, state, lo, digits)
-	textColor := core.ColorText
-	if display == "" {
-		display = strings.Repeat("–", max(2, tok.Width))
-		textColor = core.ColorTextMuted
-	}
-
-	style := core.NewStyle().
-		Row().AlignItems(core.Center).JustifyContent(core.Center).
-		Width(width).MinWidth(0).PaddingX(3).
-		Height(roundControlPx((m.baseHeight-4)*segHeightScale)).
-		Border(0, core.ColorBorder).
-		Background(core.ColorSurface).
-		TextColor(textColor).
-		FontSize(m.fontSize).
-		Radius(th.RadiusSmall).
-		FocusRing(core.FocusRingNone).
-		FocusFunc(func(s *core.StyleBuilder) { s.Background(core.ColorSelection) }).
-		Build()
-
-	label := core.Text(display).Style(core.NewStyle().FontSize(m.fontSize).TextColor(textColor).Build())
-	segDiv := core.Div(label).
-		Style(style).
-		Ref(c.engine.refs[part]).
-		Focusable(!p.disabled).
-		Disabled(p.disabled).
-		OnKeyDown(func(ecx *core.Cx, ev core.KeyEvent) bool {
-			return c.engine.keyDown(ecx, c.resolveConfig(ecx), part, ev)
-		})
-	if !p.disabled {
-		segDiv.OnBlur(func(ecx *core.Cx) {
-			c.engine.invalidateEnterRepeat()
-			curCfg := c.resolveConfig(ecx)
-			if c.engine.containsNode(curCfg, ecx.FocusedNode()) {
-				c.engine.blurToSegment(ecx, curCfg)
-				return
-			}
-			c.engine.settleBlur(ecx, curCfg)
-		}).OnFocus(func(ecx *core.Cx) {
-			c.engine.focus(c.resolveConfig(ecx), part)
-		})
-	}
-	if !p.readOnly && !p.disabled {
-		segDiv.OnTextInput(func(ecx *core.Cx, text string) {
-			c.engine.typeText(ecx, c.resolveConfig(ecx), part, text)
-		}).OnPaste(func(ecx *core.Cx, ev core.PasteEvent) bool {
-			return c.engine.paste(ecx, c.resolveConfig(ecx), ev.Text)
-		})
-	}
-	if p.common.ident.id != "" {
-		segDiv.ID(dateformat.SegmentNames[part])
-	}
-	if p.common.ident.private {
-		segDiv.Private()
-	}
-
-	val := state.draft[part]
-	sem := core.NewSemantics().
-		Role(core.RoleSpinButton).
-		Label(cfg.dates.FieldName(part)).
-		Range(float64(lo), float64(hi)).
-		ReadOnly(p.readOnly).
-		PresentationalDescendants(true)
-	if val.set && !isLeadingZeroFallback(state, part, lo, digits) {
-		sem.Value(strconv.Itoa(val.number)).ValueText(segmentDisplayValue(cfg.dates, tok, val))
-	} else {
-		sem.ValueText(str.emptyDate)
-	}
-	if !p.readOnly && !p.disabled {
-		sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
-			number, err := strconv.Atoi(raw)
-			if err != nil {
-				return false
-			}
-			return c.engine.setPart(ecx, c.resolveConfig(ecx), part, number)
-		}).OnIncrement(func(ecx *core.Cx) {
-			c.engine.step(ecx, c.resolveConfig(ecx), part, 1)
-		}).OnDecrement(func(ecx *core.Cx) {
-			c.engine.step(ecx, c.resolveConfig(ecx), part, -1)
-		})
-	}
-	seg := core.WithSemantics(sem.Build(), segDiv)
-	if p.common.ident.id != "" {
-		return core.WithScopeID(p.common.ident.id, seg)
-	}
-	return seg
 }
 
 func timeWireValue(committed string, showSeconds bool) string {

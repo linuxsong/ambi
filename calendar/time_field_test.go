@@ -4,11 +4,13 @@ import (
 	"image"
 	"math"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/calendar"
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/widgets"
 )
 
 func modKeyForOS() core.Modifiers {
@@ -33,6 +35,14 @@ func assertSegValueText(t *testing.T, h *dev.Headless, id, want string) {
 	sn, ok := h.Find(id)
 	if !ok || sn.ValueText() != want {
 		t.Fatalf("%s ValueText = %q (ok=%v), want %q", id, sn.ValueText(), ok, want)
+	}
+}
+
+func assertSegRawValueText(t *testing.T, h *dev.Headless, id, want string) {
+	t.Helper()
+	sn, ok := h.Find(id)
+	if !ok || sn.ValueText() != want || sn.Value() != "" {
+		t.Fatalf("%s raw AX = (value=%q, valueText=%q, ok=%v), want (\"\", %q)", id, sn.Value(), sn.ValueText(), ok, want)
 	}
 }
 
@@ -397,7 +407,7 @@ func TestTimeField12hLeadingZeroBackspace(t *testing.T) {
 
 			h.Type("0")
 			h.Settle()
-			assertSegValueText(t, h, "tf/hour", "Empty")
+			assertSegRawValueText(t, h, "tf/hour", "0")
 			typedShot, err := h.Screenshot()
 			if err != nil {
 				t.Fatal(err)
@@ -526,7 +536,7 @@ func TestTimeFieldSharedDayPeriodPrefixes(t *testing.T) {
 		}
 		h.Type("午")
 		h.Settle()
-		assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+		assertSegRawValueText(t, h, "tf/dayPeriod", "午")
 		afterPrefix, err := h.Screenshot()
 		if err != nil {
 			t.Fatal(err)
@@ -871,6 +881,7 @@ func TestTimeFieldNilReceiverSafetyAndLocalizedPaste(t *testing.T) {
 
 	var nilField *calendar.TimeFieldElement
 	if nilField.OnChange(nil) != nil ||
+		nilField.OnDraftChange(nil) != nil ||
 		nilField.ShowSeconds(true) != nil ||
 		nilField.HourCycle(core.HourCycle12) != nil ||
 		nilField.Min(calendar.TimeOfDay{}) != nil ||
@@ -1250,14 +1261,21 @@ func TestTimeFieldDayPeriodUnifiedStateMachine(t *testing.T) {
 		h.PerformAction("tf/hour", "set_value", "5")
 		h.Settle()
 		// Still pending AM prefix, so hour change has not committed yet.
-		assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+		assertSegRawValueText(t, h, "tf/dayPeriod", "an")
 		if got := val.Peek().String(); got != "04:10:00" {
 			t.Fatalf("ak pending set_value committed prematurely: %q", got)
 		}
+		// Semantic increment (step) on hour must also preserve dayPeriod "an" owner.
+		h.PerformAction("tf/hour", "increment", "")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "an")
+		if got := val.Peek().String(); got != "04:10:00" {
+			t.Fatalf("ak pending increment committed prematurely: %q", got)
+		}
 		h.Press(core.KeyEnter)
 		h.Settle()
-		if got := val.Peek().String(); got != "05:10:00" {
-			t.Fatalf("ak Enter after set_value(5) with preserved 'an': %q, want 05:10:00", got)
+		if got := val.Peek().String(); got != "06:10:00" {
+			t.Fatalf("ak Enter after set_value(5)+increment with preserved 'an': %q, want 06:10:00", got)
 		}
 		if err := h.VerifyIncremental(); err != nil {
 			t.Fatalf("VerifyIncremental: %v", err)
@@ -1302,7 +1320,7 @@ func TestTimeFieldDayPeriodUnifiedStateMachine(t *testing.T) {
 			if !root.Invalid() {
 				t.Fatalf("ja-JP(%s): external blur on ambiguous '午' must set invalid=true", follow)
 			}
-			assertSegValueText(t, h, "tf/dayPeriod", "Empty")
+			assertSegRawValueText(t, h, "tf/dayPeriod", "午")
 			blurredShot, err := h.Screenshot()
 			if err != nil {
 				t.Fatal(err)
@@ -1502,4 +1520,585 @@ func TestTimeFieldPerformActionSetValueReceipt(t *testing.T) {
 			t.Fatalf("blank partial segment set_value committed %q, want empty", blankVal.Peek().String())
 		}
 	})
+}
+
+func TestTimeFieldBackspaceContinuation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("24h_1535_backspace_extends_to_1935_and_0509_clears_without_zero_commit", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(15, 35, 0))
+		var changes []calendar.TimeOfDay
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					HourCycle(core.HourCycle24).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+						changes = append(changes, next)
+						val.Set(next)
+					}).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		if got := val.Peek().String(); got != "01:35:00" {
+			t.Fatalf("15:35 Backspace committed %q, want 01:35:00", got)
+		}
+		h.Type("9")
+		h.Settle()
+		if got := val.Peek().String(); got != "19:35:00" {
+			t.Fatalf("15:35 Backspace+'9' committed %q, want 19:35:00", got)
+		}
+
+		// 24h 05:09: Backspace on Hour ("5") and Minute ("9") must clear each segment
+		// rather than padding "05"/"09" and erroneously committing 00:09 or 05:00.
+		val.Set(calendar.TimeOf(5, 9, 0))
+		h.Settle()
+		beforeChanges := len(changes)
+		focusByID(t, h, "tf/hour")
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		if len(changes) != beforeChanges || val.Peek().String() != "05:09:00" {
+			t.Fatalf("05:09 Hour Backspace erroneously committed: changes=%d val=%q", len(changes)-beforeChanges, val.Peek().String())
+		}
+		assertSegRawValueText(t, h, "tf/hour", "Empty")
+
+		// Reset via a distinct external value so Hour is restored before testing Minute Backspace.
+		val.Set(calendar.TimeOf(5, 8, 0))
+		h.Settle()
+		beforeChanges = len(changes)
+		focusByID(t, h, "tf/minute")
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		if len(changes) != beforeChanges || val.Peek().String() != "05:08:00" {
+			t.Fatalf("05:08 Minute Backspace erroneously committed: changes=%d val=%q", len(changes)-beforeChanges, val.Peek().String())
+		}
+		assertSegRawValueText(t, h, "tf/minute", "Empty")
+	})
+
+	t.Run("en_US_period_am_backspace_clears_in_one_step", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(14, 30, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("a")
+		h.Type("m")
+		h.Settle()
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "Empty")
+	})
+}
+
+func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("12h_to_24h_with_period_and_leading_zero_fallback_revocation", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(14, 30, 0))
+		cycle := core.NewState(core.HourCycle12)
+		changes := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					HourCycle(cycle.Get(cx)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+						changes++
+						val.Set(next)
+					}).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		// Leading zero on 12h Hour creates fallback copy over "2" with activeBuf="0".
+		h.Type("0")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/hour", "0")
+
+		// Switching 12h -> 24h must revoke old fallback copy "2" and keep unresolved "0" (not revive "14").
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/hour", "0")
+		if changes != 0 || val.Peek().String() != "14:30:00" {
+			t.Fatalf("12h->24h conversion mutated committed value: changes=%d val=%q", changes, val.Peek().String())
+		}
+		// Typing "5" extends preserved "0" into 05:30:00 in 24h mode.
+		h.Type("5")
+		h.Settle()
+		if val.Peek().String() != "05:30:00" {
+			t.Fatalf("extending preserved '0' in 24h got %q, want 05:30:00", val.Peek().String())
+		}
+	})
+
+	t.Run("12h_to_24h_unset_or_ambiguous_period_with_committed_normalizes_hour", func(t *testing.T) {
+		t.Parallel()
+
+		for _, mode := range []string{"empty_period", "ambiguous_period"} {
+			t.Run(mode, func(t *testing.T) {
+				t.Parallel()
+
+				val := core.NewState(calendar.TimeOf(16, 20, 0))
+				cycle := core.NewState(core.HourCycle12)
+				tag := core.NewState("ja-JP")
+				changes := 0
+				h := dev.NewHeadless(
+					core.Func(func(cx *core.Cx) core.Element {
+						return calendar.TimeField(val.Get(cx)).
+							ID("tf").
+							Locale(core.Locale{RegionalFormat: tag.Get(cx), Languages: []string{tag.Get(cx)}}).
+							HourCycle(cycle.Get(cx)).
+							OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+								changes++
+								val.Set(next)
+							}).
+							Element()
+					}),
+					dev.WithSize(320, 120),
+					dev.WithManualClock(),
+				)
+				defer h.Close()
+
+				h.Settle()
+				focusByID(t, h, "tf/dayPeriod")
+				if mode == "empty_period" {
+					h.Press(core.KeyDelete)
+				} else {
+					h.Type("午")
+				}
+				h.Settle()
+				focusByID(t, h, "tf/hour")
+				h.Type("5")
+				h.Settle()
+				if changes != 0 {
+					t.Fatalf("partial 12h edit without period committed early: %d", changes)
+				}
+
+				// Switching 12h -> 24h normalizes Hour=5 using committed PM -> 17 without committing.
+				cycle.Set(core.HourCycle24)
+				h.Settle()
+				assertSegValueText(t, h, "tf/hour", "17")
+				if changes != 0 || val.Peek().String() != "16:20:00" {
+					t.Fatalf("12h->24h must not auto-commit: changes=%d val=%q", changes, val.Peek().String())
+				}
+			})
+		}
+	})
+
+	t.Run("24h_to_12h_parsed_and_unparsed_hour_and_effect_persists_mode", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOfDay{})
+		cycle := core.NewState(core.HourCycle24)
+		changes := 0
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					HourCycle(cycle.Get(cx)).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+						changes++
+						val.Set(next)
+					}).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// 24h parsed Hour=17 (Minute empty) -> 12h derives Hour=5 and Period=PM without committing.
+		focusByID(t, h, "tf/hour")
+		h.Type("17")
+		h.Settle()
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		assertSegValueText(t, h, "tf/hour", "5")
+		assertSegValueText(t, h, "tf/dayPeriod", "PM")
+		if changes != 0 {
+			t.Fatalf("24h->12h auto-committed: changes=%d", changes)
+		}
+
+		// Clear hour in 24h, switch to 12h: Period stays empty and root does not auto-expose Incomplete.
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Press(core.KeyDelete)
+		h.Settle()
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/hour", "Empty")
+		assertSegRawValueText(t, h, "tf/dayPeriod", "Empty")
+		if root, _ := h.Find("tf"); root.Invalid() {
+			t.Fatal("24h->12h with empty hour must not auto-expose Incomplete")
+		}
+	})
+}
+
+func TestTimeFieldHourCycleNoTwelveDeadlock(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOfDay{})
+	cycle := core.NewState(core.HourCycle12)
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				Locale(core.Locale{RegionalFormat: "ja-JP", Languages: []string{"ja-JP"}}).
+				HourCycle(cycle.Get(cx)).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				Element()
+		}),
+		dev.WithSize(320, 120),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	// Empty committed, Hour="12", Period ambiguous "午".
+	focusByID(t, h, "tf/dayPeriod")
+	h.Type("午")
+	h.Settle()
+	focusByID(t, h, "tf/hour")
+	h.Type("12")
+	h.Settle()
+	assertSegValueText(t, h, "tf/hour", "12")
+
+	// Switching 12h -> 24h with empty committed and unset Period must clear Hour
+	// (preventing full-width "12" deadlock) and drop hidden Period raw.
+	cycle.Set(core.HourCycle24)
+	h.Settle()
+	assertSegRawValueText(t, h, "tf/hour", "Empty")
+
+	// Switching back to 12h must not resurrect hidden "午" prefix.
+	cycle.Set(core.HourCycle12)
+	h.Settle()
+	assertSegRawValueText(t, h, "tf/dayPeriod", "Empty")
+
+	// User can freely re-enter hour and period in 24h.
+	cycle.Set(core.HourCycle24)
+	h.Settle()
+	focusByID(t, h, "tf/hour")
+	h.Type("0930")
+	h.Settle()
+	if got := val.Peek().String(); got != "09:30:00" {
+		t.Fatalf("after clearing deadlock got %q, want 09:30:00", got)
+	}
+}
+
+func TestTimeFieldShowSecondsDraftVisibility(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOf(14, 30, 10))
+	showSec := core.NewState(true)
+	maxTime := core.NewState(calendar.TimeOf(14, 30, 30))
+	var drafts []bool
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				HourCycle(core.HourCycle24).
+				ShowSeconds(showSec.Get(cx)).
+				Max(maxTime.Get(cx)).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+				OnDraftChange(func(_ *core.Cx, pending bool) { drafts = append(drafts, pending) }).
+				Element()
+		}),
+		dev.WithSize(320, 120),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	if len(drafts) != 0 {
+		t.Fatalf("initial clean mount emitted OnDraftChange: %v", drafts)
+	}
+	// Make seconds out-of-range (14:30:55 > 14:30:30) -> invalid & pending=true.
+	focusByID(t, h, "tf/second")
+	h.Type("55")
+	h.Settle()
+	if root, _ := h.Find("tf"); !root.Invalid() {
+		t.Fatal("out-of-range seconds draft should be invalid")
+	}
+	if len(drafts) != 1 || !drafts[0] {
+		t.Fatalf("drafts after invalid second = %v, want [true]", drafts)
+	}
+
+	// Turning ShowSeconds(false) resets second draft to committed baseline, clears invalid,
+	// emits OnDraftChange(false), and preserves committed seconds (14:30:10) until next edit.
+	showSec.Set(false)
+	h.Settle()
+	root, _ := h.Find("tf")
+	if root.Invalid() {
+		t.Fatal("hiding sole dirty out-of-range second segment must clear invalidReason")
+	}
+	if root.Value() != "14:30" || val.Peek().String() != "14:30:10" {
+		t.Fatalf("after ShowSeconds(false): root.Value=%q committed=%q", root.Value(), val.Peek().String())
+	}
+	if len(drafts) != 2 || drafts[1] {
+		t.Fatalf("drafts after ShowSeconds(false) = %v, want [true false]", drafts)
+	}
+
+	// Re-enabling ShowSeconds(true) restores committed seconds (10) and never resurrects 55.
+	showSec.Set(true)
+	h.Settle()
+	assertSegValueText(t, h, "tf/second", "10")
+
+	// Hiding seconds again and editing minute commits seconds=0.
+	showSec.Set(false)
+	h.Settle()
+	maxTime.Set(calendar.TimeOfDay{})
+	h.Settle()
+	focusByID(t, h, "tf/minute")
+	h.Press(core.KeyUp)
+	h.Settle()
+	if got := val.Peek().String(); got != "14:31:00" {
+		t.Fatalf("edit with ShowSeconds(false) committed %q, want 14:31:00", got)
+	}
+}
+
+func TestTimeFieldLocalePeriodRevalidation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("unrelated_props_keep_active_period_buffer_and_locale_change_revalidates", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(4, 15, 0))
+		tag := core.NewState("ja-JP")
+		label := core.NewState("Start")
+		minTime := core.NewState(calendar.TimeOfDay{})
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Label(label.Get(cx)).
+					Min(minTime.Get(cx)).
+					Locale(core.Locale{RegionalFormat: tag.Get(cx), Languages: []string{tag.Get(cx)}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("午")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "午")
+
+		// Changing unrelated Label and Min must NOT clear activeBuf "午".
+		label.Set("Updated")
+		minTime.Set(calendar.TimeOf(1, 0, 0))
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "午")
+		h.Type("後")
+		h.Settle()
+		if got := val.Peek().String(); got != "16:15:00" {
+			t.Fatalf("continuing '午'+'後' after Label/Min update got %q, want 16:15:00", got)
+		}
+
+		// Switching locale with untranslatable pending raw clears it.
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("午")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "午")
+		tag.Set("en-US")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "Empty")
+	})
+
+	t.Run("same_focus_continuation_merges_preserved_raw_after_locale_change", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(4, 15, 0))
+		tag := core.NewState("ak")
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: tag.Get(cx), Languages: []string{tag.Get(cx)}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		// In ak ("AN"/"ANW"), typing "a" is ambiguous prefix.
+		h.Type("a")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "a")
+
+		// Switch to en-US ("AM"/"PM"): "a" is a legal prefix of "AM" (not exact),
+		// so reconcilePeriodLocale keeps raw="a" and clears activeBuf.
+		tag.Set("en-US")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "a")
+
+		// Continuing on the same focus without refocussing merges raw="a" + "m" -> AM.
+		h.Type("m")
+		h.Settle()
+		assertSegValueText(t, h, "tf/dayPeriod", "AM")
+		if got := val.Peek().String(); got != "04:15:00" {
+			t.Fatalf("same-focus continuation after locale change got %q, want 04:15:00", got)
+		}
+	})
+}
+
+func TestTimeFieldReadOnlyDisabledPeriodBuffer(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOf(15, 0, 0))
+	fieldRO := core.NewState(false)
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return core.Div(
+				widgets.Field("Time",
+					calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "el-GR", Languages: []string{"el-GR"}}).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element(),
+				).ReadOnly(fieldRO.Get(cx)).Element(),
+			)
+		}),
+		dev.WithSize(360, 140),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	// Select AM with "π" (leaves continuation buffer "π" while staying focused on dayPeriod).
+	focusByID(t, h, "tf/dayPeriod")
+	h.Type("π")
+	h.Settle()
+	if got := val.Peek().String(); got != "03:00:00" {
+		t.Fatalf("before Field.ReadOnly: got %q, want 03:00:00", got)
+	}
+
+	// Inherited Field.ReadOnly(true) clears selected period buffer even without moving focus.
+	fieldRO.Set(true)
+	h.Settle()
+	if root, _ := h.Find("tf"); !root.ReadOnly() || root.HasAction("set_value") {
+		t.Fatalf("inherited Field.ReadOnly did not take effect: ro=%v hasSet=%v", root.ReadOnly(), root.HasAction("set_value"))
+	}
+	fieldRO.Set(false)
+	h.Settle()
+	// Typing "μ" directly without refocussing must immediately pick PM (buffer was cleared).
+	h.Type("μ")
+	h.Settle()
+	if got := val.Peek().String(); got != "15:00:00" {
+		t.Fatalf("after Field.ReadOnly(false) + μ: got %q, want 15:00:00", got)
+	}
+}
+
+func TestTimeFieldDynamicConstraintsRevalidateOnly(t *testing.T) {
+	t.Parallel()
+
+	val := core.NewState(calendar.TimeOf(14, 35, 0))
+	minTime := core.NewState(calendar.TimeOf(15, 0, 0))
+	changes := 0
+	h := dev.NewHeadless(
+		core.Func(func(cx *core.Cx) core.Element {
+			return calendar.TimeField(val.Get(cx)).
+				ID("tf").
+				HourCycle(core.HourCycle24).
+				Min(minTime.Get(cx)).
+				OnChange(func(_ *core.Cx, next calendar.TimeOfDay) {
+					changes++
+					val.Set(next)
+				}).
+				Element()
+		}),
+		dev.WithSize(320, 120),
+		dev.WithManualClock(),
+	)
+	defer h.Close()
+
+	h.Settle()
+	// Clean external value 14:35 is not marked invalid before user edits.
+	if root, _ := h.Find("tf"); root.Invalid() {
+		t.Fatal("clean controlled value below Min must not be marked invalid on mount")
+	}
+
+	// Edit hour to 13 (invalidOutOfRange), then back to 14 (!pending && invalidReason == invalidOutOfRange).
+	focusByID(t, h, "tf/hour")
+	h.Type("13")
+	h.Settle()
+	focusByID(t, h, "tf/hour")
+	h.Type("14")
+	h.Settle()
+	root, _ := h.Find("tf")
+	if !root.Invalid() || !strings.Contains(root.ValueText(), "Outside allowed range") {
+		t.Fatalf("expected !pending && invalidOutOfRange to stay invalid, invalid=%v vt=%q", root.Invalid(), root.ValueText())
+	}
+
+	// Relaxing Min to 14:00 must clear invalidReason via Effect without committing or calling OnChange.
+	minTime.Set(calendar.TimeOf(14, 0, 0))
+	h.Settle()
+	root, _ = h.Find("tf")
+	if root.Invalid() {
+		t.Fatalf("relaxing Min did not clear !pending invalidReason: vt=%q", root.ValueText())
+	}
+	if changes != 0 {
+		t.Fatalf("constraint relaxation auto-committed: changes=%d", changes)
+	}
+
+	// Also verify dirty draft becoming valid when Min relaxes clears Invalid without committing.
+	minTime.Set(calendar.TimeOf(16, 0, 0))
+	h.Settle()
+	focusByID(t, h, "tf/hour")
+	h.Type("15")
+	h.Settle()
+	root, _ = h.Find("tf")
+	if !root.Invalid() || !strings.Contains(root.ValueText(), "Outside allowed range") {
+		t.Fatalf("15:35 below Min=16:00 should be invalid: invalid=%v vt=%q", root.Invalid(), root.ValueText())
+	}
+	minTime.Set(calendar.TimeOf(15, 0, 0))
+	h.Settle()
+	root, _ = h.Find("tf")
+	if root.Invalid() || strings.Contains(root.ValueText(), ",") || changes != 0 || val.Peek().String() != "14:35:00" {
+		t.Fatalf("relaxed dirty draft: invalid=%v vt=%q changes=%d committed=%q", root.Invalid(), root.ValueText(), changes, val.Peek().String())
+	}
 }

@@ -945,8 +945,12 @@ func (p *framePipeline) nodeSelfSummaryBounds(n *RenderNode, nodeTheme *Theme) (
 	} else if focusRingVisibleFor(p.tree, p.focusNodeID(), p.focusVisible(), n, nodeTheme) {
 		ink = ink.Union(expandRect(n.bounds, focusRingWidth))
 	}
-	if n.kind == kindText && n.cold != nil && n.cold.text != nil && n.cold.text.rich != nil {
-		ink = richTextSelfInkBounds(n, n.cold.text, ink)
+	if n.kind == kindText && n.cold != nil && n.cold.text != nil {
+		if n.cold.text.rich != nil {
+			ink = richTextSelfInkBounds(n, n.cold.text, ink)
+		} else if n.cold.text.underline == UnderlineWavy {
+			ink = plainTextWavyInkBounds(n, n.cold.text, ink)
+		}
 	}
 	if n.kind != kindVirtualScroll && n.layoutID != invalidLayoutID && p.tree != nil && p.tree.layout != nil {
 		cs := p.tree.layout.Layout(n.layoutID).ContentSize

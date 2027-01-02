@@ -5770,58 +5770,73 @@ exec "$MOCK_REAL_GO" "$@"
 		if err := os.Remove(onfStub); err != nil {
 			st.Fatal(err)
 		}
-		// Verify non-filter flags (-test.v) and empty run filters (-test.run=, "-test.run=",
-		// -test.run="", -test.run "") still enforce required e2e Hello/Idle PASS assertions,
-		// while a non-empty -test.run filter allows running only the filtered test.
+		// Verify fail-closed e2e PASS enforcement by default regardless of AMBI_VM_TEST_ARGS
+		// (-test.v, -test.run=..., -test.skip ... -test.run=...), relaxing full Hello/Idle
+		// assertions only when AMBI_ALLOW_FILTERED_E2E=1 is explicitly set while preserving
+		// non-empty PASS enforcement.
 		const e2eHelloOnlyResult = "### example.com/fixture/e2e\n    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\nPASS\n"
 		for _, fc := range []struct {
 			name     string
 			testArgs string
+			allow    string
+			result   string
 			wantRC   int
 			wantSub  string
 		}{
 			{
-				name:     "verbose_flag_still_enforces_idle_pass",
+				name:     "verbose_flag_without_opt_in_enforces_idle_pass",
 				testArgs: "-test.v",
+				result:   e2eHelloOnlyResult,
 				wantRC:   1,
 				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
 			},
 			{
-				name:     "empty_run_equals_still_enforces_idle_pass",
-				testArgs: "-test.run=",
-				wantRC:   1,
-				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
-			},
-			{
-				name:     "quoted_empty_run_equals_still_enforces_idle_pass",
-				testArgs: `"-test.run="`,
-				wantRC:   1,
-				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
-			},
-			{
-				name:     "empty_quoted_value_run_still_enforces_idle_pass",
-				testArgs: `-test.run=""`,
-				wantRC:   1,
-				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
-			},
-			{
-				name:     "separate_empty_quoted_run_still_enforces_idle_pass",
-				testArgs: `-test.run ""`,
-				wantRC:   1,
-				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
-			},
-			{
-				name:     "nonempty_run_filter_allows_hello_only",
+				name:     "run_filter_without_opt_in_enforces_idle_pass",
 				testArgs: `"-test.run=^TestHelloInWindow$"`,
+				result:   e2eHelloOnlyResult,
+				wantRC:   1,
+				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
+			},
+			{
+				name:     "skip_and_run_filter_without_opt_in_enforces_idle_pass",
+				testArgs: `"-test.skip=TestOther" "-test.run=^TestHelloInWindow$"`,
+				result:   e2eHelloOnlyResult,
+				wantRC:   1,
+				wantSub:  "TestIdleWindowZeroFrameAndZeroAlloc did not report PASS in Windows VM",
+			},
+			{
+				name:     "no_tests_warning_without_opt_in_fails_even_with_run_flag",
+				testArgs: `"-test.run=^TestMissing$"`,
+				result:   "### example.com/fixture/e2e\ntesting: warning: no tests to run\nPASS\n",
+				wantRC:   1,
+				wantSub:  "required tests did not run",
+			},
+			{
+				name:     "allow_filtered_opt_in_allows_hello_only",
+				testArgs: `"-test.run=^TestHelloInWindow$"`,
+				allow:    "1",
+				result:   e2eHelloOnlyResult,
 				wantRC:   0,
 				wantSub:  "passed",
 			},
+			{
+				name:     "allow_filtered_opt_in_still_rejects_zero_pass_lines",
+				testArgs: `"-test.run=^TestMissing$"`,
+				allow:    "1",
+				result:   "### example.com/fixture/e2e\ntesting: warning: no tests to run\nPASS\n",
+				wantRC:   1,
+				wantSub:  "filtered test run reported no PASS lines",
+			},
 		} {
-			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, append([]string{
+			env := append([]string{
 				"AMBI_VM_TEST_ARGS=" + fc.testArgs,
-				"MOCK_VM_RESULT=" + e2eHelloOnlyResult,
-			}, e2eNoAKBaseEnv...)); rc != fc.wantRC || !strings.Contains(out, fc.wantSub) {
-				st.Fatalf("vm-test filter %s (%q) rc=%d want %d (want %q)\n%s", fc.name, fc.testArgs, rc, fc.wantRC, fc.wantSub, out)
+				"MOCK_VM_RESULT=" + fc.result,
+			}, e2eNoAKBaseEnv...)
+			if fc.allow != "" {
+				env = append([]string{"AMBI_ALLOW_FILTERED_E2E=" + fc.allow}, env...)
+			}
+			if rc, out := h.runInRepo(e2eRepo, "bash", "scripts/windows/vm-test.sh", []string{"./e2e"}, env); rc != fc.wantRC || !strings.Contains(out, fc.wantSub) {
+				st.Fatalf("vm-test filter %s (%q allow=%q) rc=%d want %d (want %q)\n%s", fc.name, fc.testArgs, fc.allow, rc, fc.wantRC, fc.wantSub, out)
 			}
 		}
 		packagedFixtureDir := filepath.Join(e2eRepo, "e2e", "testdata", "packaged")

@@ -163,6 +163,7 @@ if [[ -z ${AMBI_CHECK_DRYRUN:-} && -z ${AMBI_CHECK_ONLY_MATRIX:-} ]]; then
 	fi
 	pass3_pkgs=(./internal/layout/)
 	[[ -d internal/idleprobe ]] && pass3_pkgs=(./internal/idleprobe/ "${pass3_pkgs[@]}")
+	[[ -d e2e/testdata/idleprobe ]] && pass3_pkgs=(./e2e/testdata/idleprobe "${pass3_pkgs[@]}")
 	[[ -d core ]] && pass3_pkgs=(./core/... "${pass3_pkgs[@]}")
 	pass3=(AMBI_VERIFY_INCREMENTAL=1 ${race_ui:+-race -timeout 35m} -tags ambi_metrics "${pass3_pkgs[@]}")
 	pass4=(${race_all:+-race -timeout 35m} -tags ambi_layoutcheck ./internal/layout/)

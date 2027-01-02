@@ -1175,6 +1175,10 @@ if [[ $1 == list ]]; then
   fi
   exit 0
 fi
+if [[ -n ${MOCK_PASS1_OUT:-} ]]; then
+  printf '%s' "$MOCK_PASS1_OUT"
+  exit 0
+fi
 case "$*" in
   *"^TestHelloInWindow$"*)
     printf '%s' "${MOCK_HELLO_OUT:-}"
@@ -1186,11 +1190,7 @@ case "$*" in
     printf '%s' "${MOCK_ONF_OUT:-}"
     ;;
   *)
-    if [[ -n ${MOCK_PASS1_OUT:-} ]]; then
-      printf '%s' "$MOCK_PASS1_OUT"
-    else
-      printf '=== RUN   TestX11Smoke\n--- PASS: TestX11Smoke (0.01s)\nPASS\n'
-    fi
+    printf '=== RUN   TestX11Smoke\n--- PASS: TestX11Smoke (0.01s)\nPASS\n'
     ;;
 esac
 `)
@@ -1370,76 +1370,41 @@ esac
 			wantGoSub: "-v -timeout 5m ./e2e",
 		},
 		{
-			name:     "pkgs_e2e_run_filter_single_dash_allows_hello_only",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-run", "^TestHelloInWindow$"},
-			pass1Out: helloPass,
-			wantRC:   0,
-		},
-		{
-			name:     "pkgs_e2e_run_filter_double_dash_allows_hello_only",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"--run=^TestHelloInWindow$"},
-			pass1Out: helloPass,
-			wantRC:   0,
-		},
-		{
-			name:     "pkgs_e2e_goflags_double_dash_run_allows_hello_only",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-timeout", "5m"},
-			extraEnv: []string{"GOFLAGS=--run=^TestHelloInWindow$"},
-			pass1Out: helloPass,
-			wantRC:   0,
-		},
-		{
-			name:     "pkgs_e2e_run_equals_nonempty_allows_hello_only",
+			name:     "pkgs_e2e_run_flag_without_opt_in_enforces_idle_pass",
 			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
 			args:     []string{"-run=^TestHelloInWindow$"},
 			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_complex_flags_without_opt_in_enforces_idle_pass",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-skip", "TestOther", "-cpuprofile", "-run=foo"},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_quoted_goflags_without_opt_in_enforces_idle_pass",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-timeout", "5m"},
+			extraEnv: []string{`GOFLAGS="-tags=foo -run=bar"`},
+			pass1Out: helloPass,
+			wantRC:   1,
+		},
+		{
+			name:     "pkgs_e2e_allow_filtered_opt_in_allows_hello_only",
+			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
+			args:     []string{"-run=^TestHelloInWindow$"},
+			extraEnv: []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out: helloPass,
 			wantRC:   0,
 		},
 		{
-			name:     "pkgs_e2e_empty_run_equals_enforces_idle_pass",
+			name:     "pkgs_e2e_allow_filtered_opt_in_still_rejects_skip",
 			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-run="},
-			pass1Out: helloPass,
-			wantRC:   1,
-		},
-		{
-			name:     "pkgs_e2e_empty_double_dash_run_equals_enforces_idle_pass",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"--run="},
-			pass1Out: helloPass,
-			wantRC:   1,
-		},
-		{
-			name:     "pkgs_e2e_empty_test_run_equals_enforces_idle_pass",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-test.run="},
-			pass1Out: helloPass,
-			wantRC:   1,
-		},
-		{
-			name:     "pkgs_e2e_empty_run_separate_arg_enforces_idle_pass",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-run", ""},
-			pass1Out: helloPass,
-			wantRC:   1,
-		},
-		{
-			name:     "pkgs_e2e_goflags_empty_run_equals_enforces_idle_pass",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-timeout", "5m"},
-			extraEnv: []string{"GOFLAGS=-run="},
-			pass1Out: helloPass,
-			wantRC:   1,
-		},
-		{
-			name:     "pkgs_e2e_goflags_empty_quoted_run_enforces_idle_pass",
-			e2eFiles: []string{"hello_window_test.go", "idle_window_test.go"},
-			args:     []string{"-timeout", "5m"},
-			extraEnv: []string{`GOFLAGS=-run=""`},
-			pass1Out: helloPass,
+			args:     []string{"-run=^TestHelloInWindow$"},
+			extraEnv: []string{"AMBI_ALLOW_FILTERED_E2E=1"},
+			pass1Out: "    --- SKIP: TestHelloInWindow/agent (0.00s)\nPASS\n",
 			wantRC:   1,
 		},
 		{

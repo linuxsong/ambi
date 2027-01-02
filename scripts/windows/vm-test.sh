@@ -70,6 +70,9 @@
 #   AMBI_VM_TEST_ARGS        extra test binary flags, e.g. "-test.run TestX";
 #                            cmd.exe reads them: quote | & < > ^, as in
 #                            '-test.run "A|B"'
+#   AMBI_ALLOW_FILTERED_E2E=1  allow filtered ./e2e runs without requiring full
+#                            Hello/Idle/OnNextFrame PASS assertions (default:
+#                            fail-closed, always enforce full e2e assertions)
 #   AMBI_LOAD_TESTS=1        also run the e2e load tests (D1170), with
 #                            AMBI_LOAD_DURATION and AMBI_LOAD_STARTUPS
 #                            passed on; their output comes back with the
@@ -1003,72 +1006,6 @@ atomic_copy() {
 	return 1
 }
 
-# vm_args_has_run_filter reports whether AMBI_VM_TEST_ARGS specifies a non-empty
-# -run / -test.run filter (ignoring empty values such as -test.run= or
-# "-test.run=" and non-filter flags such as -test.v).
-vm_args_has_run_filter() {
-	AMBI_VM_ARGS_RAW=${1:-} awk 'BEGIN {
-		s = ENVIRON["AMBI_VM_ARGS_RAW"]
-		n = length(s)
-		ntok = 0
-		in_tok = 0
-		tok = ""
-		q = ""
-		for (i = 1; i <= n; i++) {
-			c = substr(s, i, 1)
-			if (q != "") {
-				if (c == q) {
-					q = ""
-				} else {
-					tok = tok c
-				}
-				continue
-			}
-			if (c == "\"" || c == "\047") {
-				q = c
-				in_tok = 1
-				continue
-			}
-			if (c == " " || c == "\t" || c == "\r" || c == "\n") {
-				if (in_tok) {
-					tokens[++ntok] = tok
-					tok = ""
-					in_tok = 0
-				}
-				continue
-			}
-			tok = tok c
-			in_tok = 1
-		}
-		if (in_tok) tokens[++ntok] = tok
-		has = 0
-		expect = 0
-		for (i = 1; i <= ntok; i++) {
-			t = tokens[i]
-			if (expect) {
-				has = (t != "") ? 1 : 0
-				expect = 0
-				continue
-			}
-			if (t == "--") break
-			if (t == "-run" || t == "--run" || t == "-test.run" || t == "--test.run") {
-				expect = 1
-				continue
-			}
-			eq = index(t, "=")
-			if (eq > 0) {
-				k = substr(t, 1, eq - 1)
-				if (k == "-run" || k == "--run" || k == "-test.run" || k == "--test.run") {
-					v = substr(t, eq + 1)
-					has = (v != "") ? 1 : 0
-				}
-			}
-		}
-		if (expect) has = 0
-		exit (has ? 0 : 1)
-	}'
-}
-
 run_job() {
 	# Parse this run's own copy: runs from other worktrees may share $dir.
 	local image=$work/job.img result=$work/result.log code last
@@ -1146,12 +1083,11 @@ run_job() {
 	if [[ ${AMBI_VM_FORBID_SKIP:-0} == 1 ]] && grep -qE '^[[:space:]]*--- SKIP:' "$result"; then
 		die "forbidden SKIP detected in required suite (log: $run_log)"
 	fi
-	local vm_has_run_filter=0
-	if vm_args_has_run_filter "${AMBI_VM_TEST_ARGS:-}"; then
-		vm_has_run_filter=1
-	fi
-	if ((!vm_has_run_filter)) && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
+	if [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]] && grep -qE '^### ([^[:space:]]*/)?e2e/?$' "$result"; then
 		local req_sub
+		if grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+			die "required tests did not run (log: $run_log)"
+		fi
 		if grep -qE '^[[:space:]]*--- SKIP: TestHelloInWindow(/|[[:space:]]|\(|$)' "$result"; then
 			die "TestHelloInWindow skipped in Windows VM (log: $run_log)"
 		fi
@@ -1178,10 +1114,10 @@ run_job() {
 		fi
 	fi
 	((code == 0)) || die "tests failed (exit $code; log: $run_log)"
-	if ((!vm_has_run_filter)) && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
+	if [[ ${AMBI_VM_TEST_ARGS:-} != *-test.run* && ${AMBI_VM_TEST_ARGS:-} != *-run* ]] && grep -qE 'warning: no tests to run|\[no tests to run\]' "$result"; then
 		die "required tests did not run (log: $run_log)"
 	fi
-	if ((vm_has_run_filter)) && ! grep -qE '^--- PASS:' "$result"; then
+	if [[ -n ${AMBI_VM_TEST_ARGS:-} ]] && ! grep -qE '^--- PASS:' "$result"; then
 		die "filtered test run reported no PASS lines (log: $run_log)"
 	fi
 	# A binary that is killed may exit 0 without its final PASS line.

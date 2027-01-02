@@ -13,14 +13,22 @@ import (
 func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
 	t.Run("late_app_ready_triggers_quit_and_returns_startup_timeout", func(t *testing.T) {
 		origQuit := quitAppFn
-		t.Cleanup(func() { quitAppFn = origQuit })
+		origDone := startupCleanupDone
+		t.Cleanup(func() {
+			quitAppFn = origQuit
+			startupCleanupDone = origDone
+		})
 
 		var gotApp atomic.Pointer[core.App]
 		quitCalled := make(chan struct{})
+		cleanupExited := make(chan struct{})
 		quitAppFn = func(app *core.App, runDone <-chan struct{}) {
 			gotApp.Store(app)
 			close(quitCalled)
 			origQuit(app, runDone)
+		}
+		startupCleanupDone = func() {
+			close(cleanupExited)
 		}
 
 		cfg := config{
@@ -50,6 +58,11 @@ func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
 			close(runDone)
 			t.Fatal("late appReady did not trigger quitApp after startup_timeout")
 		}
+		select {
+		case <-cleanupExited:
+		case <-time.After(time.Second):
+			t.Fatal("startup timeout cleanup goroutine did not exit after runDone")
+		}
 		if got := gotApp.Load(); got != lateApp {
 			t.Fatalf("quitApp app = %p, want %p", got, lateApp)
 		}
@@ -57,12 +70,20 @@ func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
 
 	t.Run("run_done_without_late_app_exits_cleanup_goroutine", func(t *testing.T) {
 		origQuit := quitAppFn
-		t.Cleanup(func() { quitAppFn = origQuit })
+		origDone := startupCleanupDone
+		t.Cleanup(func() {
+			quitAppFn = origQuit
+			startupCleanupDone = origDone
+		})
 
 		var calls atomic.Int32
+		cleanupExited := make(chan struct{})
 		quitAppFn = func(app *core.App, runDone <-chan struct{}) {
 			calls.Add(1)
 			origQuit(app, runDone)
+		}
+		startupCleanupDone = func() {
+			close(cleanupExited)
 		}
 
 		cfg := config{
@@ -83,7 +104,11 @@ func TestStartupTimeoutDrainsLateAppReady(t *testing.T) {
 		}
 
 		close(runDone)
-		time.Sleep(20 * time.Millisecond)
+		select {
+		case <-cleanupExited:
+		case <-time.After(time.Second):
+			t.Fatal("startup timeout cleanup goroutine did not exit when runDone closed")
+		}
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("quitApp called %d times without late appReady, want 0", got)
 		}

@@ -12,6 +12,8 @@
 # Set AMBI_X11_GPU=1 to also run the wgpu/lavapipe surface smoke test
 # (needs AMBI_WGPU_LIB or WGPU_NATIVE_LIB and a Vulkan ICD).
 # Set AMBI_X11_ONLY_WM=1 to skip pass 1 and run only the Openbox WM tests.
+# Set AMBI_ALLOW_FILTERED_E2E=1 to allow filtered ./e2e runs without requiring
+# full Hello/Idle PASS assertions (default: fail-closed, always enforce full e2e).
 set -euo pipefail
 export AMBI_GPU_ERROR_DIALOG="${AMBI_GPU_ERROR_DIALOG:-0}"
 cd "$(dirname "$0")/../.."
@@ -215,77 +217,8 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
       exit 1
     fi
   fi
-  has_run_filter=0
-  has_verbose=0
-  strip_matching_quotes() {
-    local v=$1
-    if [[ ${#v} -ge 2 && $v == \"*\" ]]; then
-      v=${v#\"}
-      v=${v%\"}
-    elif [[ ${#v} -ge 2 && $v == \'*\' ]]; then
-      v=${v#\'}
-      v=${v%\'}
-    fi
-    printf '%s' "$v"
-  }
-  scan_test_flags() {
-    local unquote=$1
-    shift
-    local expect_run_val=0 tok val
-    for tok in "$@"; do
-      if ((unquote)); then
-        tok=$(strip_matching_quotes "$tok")
-      fi
-      if ((expect_run_val)); then
-        val=$tok
-        if ((unquote)); then
-          val=$(strip_matching_quotes "$val")
-        fi
-        if [[ -n $val ]]; then
-          has_run_filter=1
-        else
-          has_run_filter=0
-        fi
-        expect_run_val=0
-        continue
-      fi
-      case "$tok" in
-        --)
-          break
-          ;;
-        -run|--run|-test.run|--test.run)
-          expect_run_val=1
-          ;;
-        -run=*|--run=*|-test.run=*|--test.run=*)
-          val=${tok#*=}
-          if ((unquote)); then
-            val=$(strip_matching_quotes "$val")
-          fi
-          if [[ -n $val ]]; then
-            has_run_filter=1
-          else
-            has_run_filter=0
-          fi
-          ;;
-        -v|--v|-v=true|--v=true|-test.v|--test.v|-test.v=true|--test.v=true)
-          has_verbose=1
-          ;;
-      esac
-    done
-    if ((expect_run_val)); then
-      has_run_filter=0
-    fi
-  }
-  if [[ -n ${GOFLAGS:-} ]]; then
-    set -f
-    # shellcheck disable=SC2206
-    gf_tokens=($GOFLAGS)
-    set +f
-    scan_test_flags 1 ${gf_tokens[@]+"${gf_tokens[@]}"}
-  fi
-  scan_test_flags 0 "$@"
   extra_pass1_args=()
-  if ((pkgs_include_e2e && !has_run_filter && !has_verbose)); then
+  if ((pkgs_include_e2e)) && [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
     extra_pass1_args=(-v)
   fi
   pass1_log="$work/x11-pass1.log"
@@ -298,7 +231,7 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
       echo "x11-test: required tests skipped in $AMBI_X11_PKGS" >&2
       exit 1
     fi
-    if ((pkgs_include_e2e && !has_run_filter)); then
+    if ((pkgs_include_e2e)) && [[ ${AMBI_ALLOW_FILTERED_E2E:-0} != 1 ]]; then
       for req_sub in agent default-cold-start; do
         if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$pass1_log"; then
           echo "x11-test: TestHelloInWindow/$req_sub did not report PASS" >&2

@@ -947,7 +947,7 @@ func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
 		if next <= 0 {
 			delete(t.observedSubtree, cur)
 			delete(t.gridSpaces, cur)
-			t.nodes[cur].observed &^= nodeHasObserved
+			t.nodes[cur].observed = 0
 		} else {
 			t.observedSubtree[cur] = next
 			t.nodes[cur].observed |= nodeHasObserved

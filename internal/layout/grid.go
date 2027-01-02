@@ -186,7 +186,7 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 	resolveItemTrackIndexes(items, finalColCounts, finalRowCounts)
 	determineIfItemCrossesFlexibleOrIntrinsicTracks(items, columns, rows)
 	flags := inspectGridPassFlags(columns, rows, items)
-	if t.nodes[node].observed != 0 {
+	if t.nodes[node].observed&nodeHasObserved != 0 {
 		for i := range items {
 			it := &items[i]
 			it.ctx = gridItemCtx(it, &t.nodes[it.node].style, style, &c, inputs.ctx, columns, rows)

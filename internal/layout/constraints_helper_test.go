@@ -142,7 +142,7 @@ func genRandomEdges(rng *rand.Rand, maxPx float32, allowPct bool) Rect[Dimension
 }
 
 func genRandomTrack(rng *rand.Rand) GridTemplateComponent {
-	switch rng.IntN(8) {
+	switch rng.IntN(10) {
 	case 0:
 		return GridTemplateSingle(TrackLength(float32(40 + rng.IntN(160))))
 	case 1:
@@ -157,6 +157,10 @@ func genRandomTrack(rng *rand.Rand) GridTemplateComponent {
 		return GridTemplateSingle(TrackMinMax(MinTrackMaxContentFunc(), MaxTrackAutoFunc()))
 	case 6:
 		return GridTemplateSingle(TrackFitContentLength(float32(80 + rng.IntN(160))))
+	case 7:
+		return GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(float32(20+rng.IntN(60))), MaxTrackAutoFunc()))
+	case 8:
+		return GridTemplateSingle(TrackMinMax(MinTrackLengthFunc(float32(20+rng.IntN(60))), MaxTrackLengthFunc(float32(80+rng.IntN(120)))))
 	default:
 		return GridTemplateSingle(TrackMinMax(MinTrackAutoFunc(), MaxTrackLengthFunc(float32(80+rng.IntN(120)))))
 	}

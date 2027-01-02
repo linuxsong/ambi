@@ -472,6 +472,13 @@ func (t *Tree) layoutOOFBox(candidate oofCandidate, area oofPositioningArea, dir
 			Width:  f64Max(0, gridArea.Right-gridArea.Left),
 			Height: f64Max(0, gridArea.Bottom-gridArea.Top),
 		}
+		if t.nodes[candidate.node].observed&nodeHasObserved != 0 {
+			// The item adds nothing to the tracks, so its area is always known.
+			t.setGridSpace(candidate.node, Size[gridSpace]{
+				Width:  gridSpace{area: some(area.size.Width)},
+				Height: gridSpace{area: some(area.size.Height)},
+			})
+		}
 	}
 	areaWidth, areaHeight := area.size.Width, area.size.Height
 	areaOpt := optSize(area.size)

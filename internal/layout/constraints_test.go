@@ -415,6 +415,7 @@ func TestConstraintsBesideOtherTracks(t *testing.T) {
 	}
 	contentWidth := func(s *Style) { s.Size.Width, s.MaxSize.Width = Auto(), Length(400) }
 	scrollX := func(s *Style) { s.Overflow.X = OverflowScroll }
+	absolute := func(s *Style) { s.Position, s.Inset = PositionAbsolute, edges(Auto()) }
 	runConstraintsCases(t, []constraintsCase{
 		{"fixed column", grid(nil, TrackLength(240), TrackFlex(1)), second, nil, 0, 160, 100, 100},
 		{"fixed column, centered", grid(nil, TrackLength(240), TrackFlex(1)), in(2, 3, AlignSelfCenter, nil), nil, 0, 160, 100, 100},
@@ -439,6 +440,13 @@ func TestConstraintsBesideOtherTracks(t *testing.T) {
 		{"span over fixed columns and a gap", grid(func(s *Style) { s.Gap.Width = Length(10) }, TrackLength(100), TrackLength(50), TrackFlex(1)),
 			in(1, 3, AlignSelfStart, nil), nil, 0, 160, 100, 100},
 		{"span that leaves a fixed column", grid(nil, TrackLength(100), TrackFlex(1), TrackLength(60)), in(1, 3, AlignSelfStart, nil), nil, 0, 340, 100, 100},
+		{"inside a column that content may widen", grid(nil, atLeast(50, MaxTrackAutoFunc()), atLeast(50, MaxTrackLengthFunc(250))), first, nil, 0, 350, 100, 100},
+		{"inside a column between two sizes", grid(nil, atLeast(50, MaxTrackLengthFunc(90)), TrackLength(100)), first, nil, 0, 90, 100, 100},
+		{"absolute in a fixed column", grid(nil, TrackLength(100), TrackFlex(1)), in(1, 2, AlignSelfStart, absolute), nil, 0, 100, 0, 100},
+		{"absolute, half of a fixed column", grid(nil, TrackLength(100), TrackFlex(1)), in(1, 2, AlignSelfStart, func(s *Style) { absolute(s); s.MaxSize.Width = Percent(50) }), nil, 0, 50, 0, 100},
+		{"absolute in a column sized by its items", grid(nil, TrackAuto(), TrackFlex(1)), in(1, 2, AlignSelfStart, absolute), []func(*Style){nil}, 0, 50, 0, 100},
+		{"absolute without a column", grid(nil, TrackLength(100), TrackFlex(1)), absolute, nil, 0, 400, 0, 100},
+		{"absolute in a grid without tracks", func(s *Style) { s.Display, s.Size = DisplayGrid, lengthSize(400, 100) }, absolute, nil, 0, 400, 0, 100},
 		{"fixed row", grid(func(s *Style) {
 			s.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(40)), GridTemplateSingle(TrackFlex(1)))
 		}, TrackFlex(1)), func(s *Style) {
@@ -494,8 +502,99 @@ func TestConstraintsOfAbsoluteItems(t *testing.T) {
 	})
 }
 
+// The viewport does not depend on content, so percentages of it are always fine. The
+// insets of an absolute root only count against a definite viewport. Otherwise the root
+// is laid out in flow and they move it.
+func TestConstraintsOfRoots(t *testing.T) {
+	definite := Size[AvailableSpace]{Width: Definite(800), Height: Definite(600)}
+	endlessWidth := Size[AvailableSpace]{Width: MaxContent(), Height: Definite(600)}
+	absolute := func(s *Style) {
+		s.Position, s.Inset = PositionAbsolute, edges(Auto())
+		s.Inset.Left, s.Inset.Top = Length(100), Length(50)
+	}
+	limited := func(s *Style) { s.Size.Width, s.MaxSize.Width, s.AlignSelf = Length(600), Percent(50), AlignSelfStart }
+	for _, test := range []struct {
+		name                   string
+		root                   func(*Style)
+		available              Size[AvailableSpace]
+		minW, maxW, minH, maxH float32
+	}{
+		{"absolute", absolute, definite, 0, 700, 0, 550},
+		{"absolute, endless width", absolute, endlessWidth, 0, unboundedF32, 0, 600},
+		{"percentage maximum", limited, definite, 400, 400, 0, 600},
+		{"percentage maximum, endless width", limited, endlessWidth, 600, 600, 0, 600},
+	} {
+		for _, size := range []float32{0, 100, 1000} {
+			tree := NewTree()
+			root, _ := observedBox(tree, fixedLeaf{w: size, h: 20}, test.root)
+			mustComputeObs(t, tree, root, test.available)
+			assertObs(t, fmt.Sprintf("%s, content %v", test.name, size), tree.ObservedConstraints(root), test.minW, test.maxW, test.minH, test.maxH, true)
+		}
+	}
+}
+
+// Nothing of an observation may stay behind once it ends. The flags would send every
+// later layout of the ancestors through the observed paths.
+func TestConstraintsLeaveNoStateBehind(t *testing.T) {
+	tree := NewTree()
+	observed, child := observedBox(tree, fixedLeaf{w: 10, h: 10}, nil)
+	grid := tree.NewNode(mkStyle(func(s *Style) { s.Display = DisplayGrid }), observed)
+	root := tree.NewNode(mkStyle(func(s *Style) { s.Size = lengthSize(300, 100) }), grid)
+	available := Size[AvailableSpace]{Width: Definite(800), Height: Definite(600)}
+	check := func(name string) {
+		t.Helper()
+		mustComputeObs(t, tree, root, available)
+		for _, id := range []NodeID{root, grid, observed, child} {
+			if flags := tree.nodes[id].observed; flags != 0 {
+				t.Errorf("%s: node %d keeps flags %05b", name, id, flags)
+			}
+		}
+		if len(tree.observedConstraints)+len(tree.observedSubtree)+len(tree.gridSpaces) != 0 {
+			t.Errorf("%s: %d observed, %d ancestors, %d grid spaces left", name, len(tree.observedConstraints), len(tree.observedSubtree), len(tree.gridSpaces))
+		}
+	}
+	mustComputeObs(t, tree, root, available)
+	if tree.nodes[root].observed == 0 || len(tree.gridSpaces) == 0 {
+		t.Fatal("nothing is observed")
+	}
+	tree.ObserveConstraints(observed, false)
+	check("observation off")
+
+	tree.ObserveConstraints(observed, true)
+	mustComputeObs(t, tree, root, available)
+	tree.SetChildren(grid)
+	tree.Remove(observed)
+	tree.SetChildren(grid, child)
+	check("observed node removed")
+}
+
+// A settled grid with an observed item is laid out again without allocating.
+func TestObservedGridZeroAlloc(t *testing.T) {
+	tree := NewTree()
+	observed, _ := observedBox(tree, fixedLeaf{w: 60, h: 20}, func(s *Style) { s.JustifySelf = AlignSelfStart })
+	absolute, _ := observedBox(tree, fixedLeaf{w: 60, h: 20}, func(s *Style) { s.Position, s.Inset = PositionAbsolute, edges(Auto()) })
+	grid := tree.NewNode(mkStyle(func(s *Style) {
+		s.Display = DisplayGrid
+		s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(100)), GridTemplateSingle(TrackFlex(1)))
+	}), observed, absolute)
+	width := float32(800)
+	compute := func() {
+		width = 1610 - width
+		if err := tree.Compute(grid, definiteAvailable(width, 600), Options{RoundingScale: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 4 {
+		compute()
+	}
+	if allocs := testing.AllocsPerRun(40, compute); allocs != 0 {
+		t.Fatalf("observed grid: %v allocs/op, want 0", allocs)
+	}
+}
+
 func TestConstraintsOfRatioBoxes(t *testing.T) {
 	row := func(s *Style) { s.Size = lengthSize(400, 200) }
+	contentHeight := func(s *Style) { s.Size.Width = Length(400) }
 	grid := func(column, line TrackSizingFunction) func(*Style) {
 		return func(s *Style) {
 			s.Display, s.Size, s.JustifyContent, s.AlignContent = DisplayGrid, lengthSize(400, 300), AlignContentStart, AlignContentStart
@@ -516,6 +615,12 @@ func TestConstraintsOfRatioBoxes(t *testing.T) {
 		{"percentage width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { start(s); s.Size.Width = Percent(50) }), nil, 100, 100, 50, 50},
 		{"stretched width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { s.JustifySelf = AlignSelfStretch }), nil, 200, 200, 100, 100},
 		{"percentage minimum", grid(TrackLength(200), TrackLength(100)), ratio(2, func(s *Style) { start(s); s.MinSize.Width = Percent(25) }), nil, 50, 200, 0, 100},
+		{"percentage maximum of a fixed row", row, ratio(2, func(s *Style) { start(s); s.Size.Width, s.MaxSize.Height = Length(100), Percent(50) }), nil, 100, 100, 50, 50},
+		{"percentage maximum of a row as tall as its content", contentHeight, ratio(2, func(s *Style) { start(s); s.Size.Width, s.MaxSize.Height = Length(100), Percent(50) }), nil, 0, 100, 0, 50},
+		{"percentage maximum of a fixed cell", grid(TrackLength(200), TrackLength(100)), ratio(2, func(s *Style) { start(s); s.Size.Width, s.MaxSize.Height = Length(100), Percent(50) }), nil, 100, 100, 50, 50},
+		{"percentage maximum of a cell as tall as its content", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { start(s); s.Size.Width, s.MaxSize.Height = Length(100), Percent(50) }), nil, 0, 100, 0, 50},
+		{"stretched in a row as tall as its content", contentHeight, ratio(2, func(s *Style) { s.Size.Width = Length(100) }), nil, 100, 100, 50, 50},
+		{"stretched beside a taller item", contentHeight, ratio(2, func(s *Style) { s.Size.Width = Length(100) }), []func(*Style){func(s *Style) { s.Size.Height = Length(200) }}, 100, 100, 200, 200},
 	})
 }
 
@@ -577,11 +682,13 @@ func TestConstraintsSurviveFirstChild(t *testing.T) {
 		t.Helper()
 		tree.SetChildren(observed)
 		mustComputeObs(t, tree, root, available)
-		want, size := tree.ObservedConstraints(observed), tree.Layout(observed).Size
+		want, before := tree.ObservedConstraints(observed), tree.Layout(observed).Size
 		tree.SetChildren(observed, child)
 		mustComputeObs(t, tree, root, available)
-		if got := tree.ObservedConstraints(observed); got != want || tree.Layout(observed).Size != size {
-			t.Errorf("%s: %+v size %v, without a child %+v size %v", name, got, tree.Layout(observed).Size, want, size)
+		got, after, n := tree.ObservedConstraints(observed), tree.Layout(observed).Size, &tree.nodes[observed]
+		// An axis that follows the content may still move with its baseline.
+		if got != want || n.isExternal(absoluteAxisHorizontal) && after.Width != before.Width || n.isExternal(absoluteAxisVertical) && after.Height != before.Height {
+			t.Errorf("%s: %+v size %v, without a child %+v size %v", name, got, after, want, before)
 		}
 	}
 	tree := NewTree()

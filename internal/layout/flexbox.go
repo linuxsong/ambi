@@ -773,7 +773,7 @@ func (t *Tree) determineFlexBaseSize(constants *algoConstants, availableSpace Si
 		flexBasisStyle := childStyle.FlexBasis
 		flexBasis := flexBasisStyle.maybeResolve(percentResolutionMainSize, effScale).maybeAdd(some(boxSizingAdjustment))
 
-		if t.nodes[child.node].observed != 0 {
+		if t.nodes[child.node].observed&nodeHasObserved != 0 {
 			basisIsResolved := flexBasis.isSome() || flexBasisStyle.IsAuto() && child.size.main(dir).isSome()
 			child.ctx = flexItemCtx(child, childStyle, constants, basisIsResolved, childCrossSizeIsDefinite)
 		}

@@ -92,10 +92,16 @@ func (n *node) resolveCtx(in *layoutInput) {
 	}
 }
 
-// hasFixedSize reports whether the preferred size is a length that no
-// percentage limit can change.
-func (s *Style) hasFixedSize(axis absoluteAxis) bool {
-	return s.Size.getAbs(axis).Kind == DimLength && !s.hasPercentLimit(axis)
+// hasFixedSize reports whether the preferred size is a length that no open
+// limit can change.
+func (s *Style) hasFixedSize(axis absoluteAxis, containing layoutCtx) bool {
+	return s.Size.getAbs(axis).Kind == DimLength && !s.hasOpenLimit(axis, containing)
+}
+
+// hasOpenLimit reports whether a percentage limit refers to an axis of the
+// containing block that is not external, so that content may change it.
+func (s *Style) hasOpenLimit(axis absoluteAxis, containing layoutCtx) bool {
+	return s.hasPercentLimit(axis) && containing&externalBit(axis) == 0
 }
 
 func (s *Style) hasPercentLimit(axis absoluteAxis) bool {
@@ -112,7 +118,8 @@ func (s *Style) hasPercentPadding(axis absoluteAxis) bool {
 
 func rootCtx(style *Style, available Size[availableSpace64]) layoutCtx {
 	external := func(axis absoluteAxis) bool {
-		return style.hasFixedSize(axis) || !style.Size.getAbs(axis).IsAuto() && available.getAbs(axis).isDefinite()
+		size := style.Size.getAbs(axis)
+		return size.Kind == DimLength || !size.IsAuto() && available.getAbs(axis).isDefinite()
 	}
 	x, y := external(absoluteAxisHorizontal), external(absoluteAxisVertical)
 	if style.aspectRatioOpt().isSome() {
@@ -131,23 +138,25 @@ func flexItemCtx(it *flexItem, style *Style, c *algoConstants, basisIsResolved, 
 	dir := c.dir
 	mainAxis, crossAxis := dir.mainAxis(), dir.crossAxis()
 	hasRatio := it.aspectRatio.isSome()
-	if hasRatio && (style.hasPercentLimit(mainAxis) || style.hasPercentLimit(crossAxis)) {
+	if hasRatio && (style.hasOpenLimit(mainAxis, c.ctx) || style.hasOpenLimit(crossAxis, c.ctx)) {
 		return 0
 	}
 	givesMain := c.ctx.givesExternal(c.style, mainAxis) && !c.toolbarOverflow
 	givesCross := c.ctx.givesExternal(c.style, crossAxis) && !c.isWrap
 
-	cross := style.hasFixedSize(crossAxis) || givesCross && (it.isStretched(dir) || it.size.cross(dir).isSome())
-	if hasRatio && style.Size.getAbs(crossAxis).IsAuto() && !it.isStretched(dir) {
-		// Only a main size from the style is transferred to the cross axis.
-		cross = it.size.cross(dir).isSome() && (style.hasFixedSize(mainAxis) || givesMain)
+	cross := style.hasFixedSize(crossAxis, c.ctx) || givesCross && (it.isStretched(dir) || it.size.cross(dir).isSome())
+	if hasRatio && style.Size.getAbs(crossAxis).IsAuto() {
+		// Only a main size from the style is transferred to the cross axis. A
+		// stretched item still has it as its share of the line.
+		cross = givesCross && it.isStretched(dir) ||
+			it.size.cross(dir).isSome() && (style.hasFixedSize(mainAxis, c.ctx) || givesMain)
 	}
 
 	basis := style.FlexBasis
 	if basis.IsAuto() {
 		basis = style.Size.getAbs(mainAxis)
 	}
-	basisIsFixed := basis.Kind == DimLength && !style.hasPercentLimit(mainAxis)
+	basisIsFixed := basis.Kind == DimLength && !style.hasOpenLimit(mainAxis, c.ctx)
 	if hasRatio && basis.IsAuto() {
 		basisIsFixed = cross && (it.size.main(dir).isSome() || crossIsDefinite)
 		basisIsResolved = basisIsFixed
@@ -170,16 +179,17 @@ func gridItemCtx(it *gridItem, style, container *Style, c *gridContainerConstant
 	}
 	stretchX := stretches(it.justifySelf, it.margin.Left.IsAuto() || it.margin.Right.IsAuto())
 	stretchY := stretches(it.alignSelf, it.hasAutoBlockMargin())
-	external := func(axis absoluteAxis, tracks []gridTrack, span line[uint16], align AlignContent, stretch bool) bool {
-		return style.hasFixedSize(axis) || (stretch || !style.Size.getAbs(axis).IsAuto()) &&
-			hasExternalArea(tracks, span, align, ctx.givesExternal(container, axis))
+	area := externalAxes(
+		hasExternalArea(columns, it.columnIndexes, c.justifyContent, ctx.givesExternal(container, absoluteAxisHorizontal)),
+		hasExternalArea(rows, it.rowIndexes, c.alignContent, ctx.givesExternal(container, absoluteAxisVertical)))
+	external := func(axis absoluteAxis, stretch bool) bool {
+		return style.hasFixedSize(axis, area) || (stretch || !style.Size.getAbs(axis).IsAuto()) && area&externalBit(axis) != 0
 	}
-	x := external(absoluteAxisHorizontal, columns, it.columnIndexes, c.justifyContent, stretchX)
-	y := external(absoluteAxisVertical, rows, it.rowIndexes, c.alignContent, stretchY)
+	x, y := external(absoluteAxisHorizontal, stretchX), external(absoluteAxisVertical, stretchY)
 	if it.aspectRatio.isSome() {
 		autoX, autoY := style.Size.Width.IsAuto(), style.Size.Height.IsAuto()
 		switch {
-		case style.hasPercentLimit(absoluteAxisHorizontal) || style.hasPercentLimit(absoluteAxisVertical):
+		case style.hasOpenLimit(absoluteAxisHorizontal, area) || style.hasOpenLimit(absoluteAxisVertical, area):
 			return 0
 		case !autoX && !autoY:
 		case autoX && (!autoY || !stretchX && stretchY && it.alignSelf.keyword() == AlignItemsStretch):
@@ -245,9 +255,9 @@ func (t *Tree) recordGridSpace(it *gridItem, container *Style, c *gridContainerC
 		}
 		known, outside := hasExternalArea(tracks, span, align, ctx.givesExternal(container, axis)), 0.0
 		for i := range tracks {
-			minFn := tracks[i].minTrackSizingFunction
+			minFn, maxFn := tracks[i].minTrackSizingFunction, tracks[i].maxTrackSizingFunction
 			if i > int(span.start) && i < int(span.end) {
-				known = known && minFn.isLengthOrPercent()
+				known = known && minFn.isLengthOrPercent() && !maxFn.isIntrinsic()
 			} else {
 				outside += minFn.definiteValue(basis, effScale).unwrapOr(0)
 			}
@@ -257,13 +267,17 @@ func (t *Tree) recordGridSpace(it *gridItem, container *Style, c *gridContainerC
 		}
 		return gridSpace{area: some(size), outside: outside}
 	}
+	t.setGridSpace(it.node, Size[gridSpace]{
+		Width:  spaceIn(absoluteAxisHorizontal, columns, it.columnIndexes, c.justifyContent, area.Right-area.Left),
+		Height: spaceIn(absoluteAxisVertical, rows, it.rowIndexes, c.alignContent, area.Bottom-area.Top),
+	})
+}
+
+func (t *Tree) setGridSpace(id NodeID, space Size[gridSpace]) {
 	if t.gridSpaces == nil {
 		t.gridSpaces = make(map[NodeID]Size[gridSpace])
 	}
-	t.gridSpaces[it.node] = Size[gridSpace]{
-		Width:  spaceIn(absoluteAxisHorizontal, columns, it.columnIndexes, c.justifyContent, area.Right-area.Left),
-		Height: spaceIn(absoluteAxisVertical, rows, it.rowIndexes, c.alignContent, area.Bottom-area.Top),
-	}
+	t.gridSpaces[id] = space
 }
 
 // updateObservedConstraints derives the constraints of the observed nodes
@@ -319,14 +333,14 @@ func (t *Tree) percentBasis(id, root NodeID, available Size[availableSpace64]) S
 	}
 	n := &t.nodes[id]
 	parent := &t.nodes[n.parent]
+	if parent.style.Display == DisplayGrid {
+		space := t.gridSpaces[id]
+		return Size[optF64]{Width: space.Width.area, Height: space.Height.area}
+	}
 	if n.style.Position == PositionAbsolute {
 		u := &parent.unrounded
 		box := sizeSub(sizeSub(u.size, sumAxes(u.border)), u.scrollbarSize)
 		return optSize(Size[float64]{Width: f64Max(box.Width, 0), Height: f64Max(box.Height, 0)})
-	}
-	if parent.style.Display == DisplayGrid {
-		space := t.gridSpaces[id]
-		return Size[optF64]{Width: space.Width.area, Height: space.Height.area}
 	}
 	basis := sizeNone
 	content := parent.contentBoxSize()
@@ -395,7 +409,8 @@ func (t *Tree) axisConstraints(id, root NodeID, axis absoluteAxis, available Siz
 		inset += sumAxes(resolveRectOrZero(style.Margin, basis.Width, effScale)).getAbs(axis)
 
 		if cur == root || style.Position == PositionAbsolute {
-			if style.Position == PositionAbsolute {
+			// The insets of a root without a definite containing block only move it.
+			if style.Position == PositionAbsolute && basis.Width.isSome() && basis.Height.isSome() {
 				in := style.Inset
 				start, end := in.Left, in.Right
 				if axis == absoluteAxisVertical {

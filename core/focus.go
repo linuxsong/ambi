@@ -2052,6 +2052,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 	if oldTarget == nil || oldTarget.flags&flagDead != 0 {
 		return
 	}
+	disabled := oldTarget.flags&flagDisabled != 0
 	cb := old.onEditEnd
 	changed := old.editedSinceFocus
 	now := w.pipeline.now
@@ -2066,7 +2067,7 @@ func (w *Window) migrateActiveEditSession(tree *treeStore, curFocus NodeID) {
 		baseCx := tree.baseCx()
 		baseCx.now = now
 		cx := tree.buildNodeCx(target, baseCx)
-		cb(cx, EditEndEvent{Changed: changed})
+		cb(cx, EditEndEvent{Changed: changed, Disabled: disabled || target.flags&flagDisabled != 0})
 	})
 }
 

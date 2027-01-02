@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -14,11 +15,14 @@ func TestMatchProcessTestFilename(t *testing.T) {
 		"core/virtual_scroll_d_4720_test.go",
 		"core/d4720_smoke_test.go",
 		"core/virtual_scroll_r1_smoke_test.go",
+		"core/scroll_p1_smoke_test.go",
+		"core/patch_smell_test.go",
 		"core/editable_ime_converge_test.go",
 		"core/virtual_scroll_route3_test.go",
 		"core/virtual_scroll_phase3b_test.go",
 		"core/core_pre_2b_test.go",
 		"dev/m1_6c_2_test.go",
+		"core/m1a_overlay_test.go",
 		"internal/platform/win32/gui_uia_native_stage2a_windows_test.go",
 		"core/adr125_clip_test.go",
 		"core/adr_125_clip_test.go",
@@ -43,6 +47,7 @@ func TestMatchProcessTestFilename(t *testing.T) {
 		"core/gui_real_window_smoke_test.go",
 		"internal/gpu/gpu_smoke_darwin_test.go",
 		"internal/gpu/r8_mask_upload_test.go",
+		"internal/gpu/render_r8_sampling_test.go",
 		"internal/gpu/glyph_atlas_r8_test.go",
 		"internal/gpu/display_p3_gamut_test.go",
 		"core/not_a_test.go",
@@ -76,6 +81,11 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		"TestScrollRound3Focus",
 		"TestVirtualScrollRoute3Recovery",
 		"TestM1_4cScrollbarLifecycle",
+		"TestM1aOverlayClip",
+		"TestU_P3Focus",
+		"TestPathU_P1Focus",
+		"TestClipboardFilePathP1",
+		"TestPointP1Recovery",
 		"TestADR125ClipBounds",
 		"TestReplayIntentCoalescingAndP0_07",
 		"TestScrollPatchSmellGuard",
@@ -89,6 +99,7 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 	allowedFuncs := []string{
 		"TestScrollWheelZeroAllocs",
 		"TestGlyphAtlasR8MaskUpload",
+		"TestRenderR8Sampling",
 		"TestDisplayP3ColorConversion",
 		"TestBezierP0P1P2P3",
 		"TestBezierP0ToP1",
@@ -113,6 +124,8 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		"R1_P0_03_focus_restore",
 		"U_P1_patch_smell_1_menu_bar",
 		"U_P1_overflow",
+		"U_P3_focus",
+		"path_U_P1_focus",
 		"R_P0_crash",
 		"R_P1_overflow",
 		"P1_2_scroll_sync",
@@ -132,6 +145,10 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		"round3_dead_node_check",
 		"M1a_overlay_clip",
 		"patch_smell_cleanup",
+		"FinalClosure",
+		"scroll_closure",
+		"Converge",
+		"Regression",
 	}
 	for _, sub := range blockedSubtests {
 		if _, hit := matchProcessSubtestName(sub); !hit {
@@ -143,6 +160,7 @@ func TestMatchProcessTestFuncAndSubtestNames(t *testing.T) {
 		"wheel_sub_row_zero_allocs",
 		"modal_escape_dismisses_topmost",
 		"r8_mask_upload_stride",
+		"render_r8_sampling",
 		"p0_to_p1_bezier_segment",
 		"r1_radius",
 		"M4x4_identity",
@@ -258,6 +276,88 @@ func TestLegacyR1MoveMe(t *testing.T) {
 		}
 	})
 
+	t.Run("cross-package and cross-directory moves do not share before pools", func(t *testing.T) {
+		repo := newTempRepo(t, map[string]string{
+			"p/legacy_r1_test.go": `package p
+
+import "testing"
+
+func TestLegacyR1Move(t *testing.T) {}
+`,
+			"a/legacy_r2_test.go": `package a
+
+import "testing"
+
+func TestLegacyR2DirMove(t *testing.T) {}
+`,
+		})
+		repo.git("rm", "p/legacy_r1_test.go")
+		repo.writeFile("p/blackbox_behavior_test.go", `package p_test
+
+import "testing"
+
+func TestLegacyR1Move(t *testing.T) {}
+`)
+		if err := os.MkdirAll(filepath.Join(repo.dir, "b"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo.git("mv", "a/legacy_r2_test.go", "b/scroll_behavior_test.go")
+		repo.writeFile("b/scroll_behavior_test.go", `package b
+
+import "testing"
+
+func TestLegacyR2DirMove(t *testing.T) {}
+`)
+		code, stdout, stderr := repo.runCLI("--base", "main")
+		if code != 1 {
+			t.Fatalf("expected failure for cross-package and cross-dir process moves, got code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
+		}
+		for _, want := range []string{"TestLegacyR1Move", "TestLegacyR2DirMove"} {
+			if !strings.Contains(stdout, want) {
+				t.Errorf("stdout missing expected violation %q:\n%s", want, stdout)
+			}
+		}
+	})
+
+	t.Run("renaming governed test into testdata releases pool for same package", func(t *testing.T) {
+		repo := newTempRepo(t, map[string]string{
+			"p/legacy_r1_test.go": `package p
+
+import "testing"
+
+func TestLegacyR1Move(t *testing.T) {}
+`,
+		})
+		if err := os.MkdirAll(filepath.Join(repo.dir, "p", "testdata"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		repo.git("mv", "p/legacy_r1_test.go", "p/testdata/legacy_r1_test.go")
+		repo.writeFile("p/scroll_behavior_test.go", `package p
+
+import "testing"
+
+func TestLegacyR1Move(t *testing.T) {}
+`)
+		code, stdout, stderr := repo.runCLI("--base", "main")
+		if code != 0 {
+			t.Fatalf("expected governed->testdata rename to release same-pkg pool: code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
+		}
+	})
+
+	t.Run("deleting only a test file reports deleted test file count", func(t *testing.T) {
+		repo := newTempRepo(t, map[string]string{
+			"p/old_test.go": "package p\n",
+		})
+		repo.git("rm", "p/old_test.go")
+		code, stdout, stderr := repo.runCLI("--base", "main")
+		if code != 0 {
+			t.Fatalf("deleting test file should succeed: code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
+		}
+		if !strings.Contains(stdout, "1 deleted test file(s)") || strings.Contains(stdout, "no modified production Go files") {
+			t.Fatalf("unexpected report for deleted-only test file:\n%s", stdout)
+		}
+	})
+
 	t.Run("renaming testdata file into governed package enforces T2", func(t *testing.T) {
 		repo := newTempRepo(t, map[string]string{
 			"p/testdata/legacy_r1_test.go": `package p
@@ -281,7 +381,7 @@ func TestLegacyR1FromTestdata(t *testing.T) {
 		}
 	})
 
-	t.Run("non-testing Run receiver ignored while helper t.Run enforced", func(t *testing.T) {
+	t.Run("non-testing Run receiver and lexical shadowing handled accurately", func(t *testing.T) {
 		repo := newTempRepo(t, map[string]string{
 			"p/scroll_test.go": `package p
 
@@ -303,6 +403,16 @@ func helperMatrix(t *testing.T) {
 	t.Run("U_P1_overflow", func(sub *testing.T) {
 		sub.Run("r2_nested_bug", func(inner *testing.T) {})
 	})
+	_ = func(t fakeRunner) {
+		t.Run("R1_spurious_shadowed", 1, 2)
+		t.Run2("R1_spurious_two_arg", func() {})
+	}
+}
+
+func callbackFactory() func(*testing.T) {
+	return func(t *testing.T) {
+		t.Run("R1_missed_closure", func(sub *testing.T) {})
+	}
 }
 
 func TestScrollBase(t *testing.T) {
@@ -310,16 +420,19 @@ func TestScrollBase(t *testing.T) {
 	r.Run("D4720_not_subtest", 1, 2)
 	r.Run2("R1_P0_1_not_subtest", func() {})
 	helperMatrix(t)
+	callbackFactory()(t)
 }
 `)
 		code, stdout, stderr := repo.runCLI("--base", "main")
 		if code != 1 {
 			t.Fatalf("expected helper t.Run failure, got code=%d stderr=%s stdout=\n%s", code, stderr, stdout)
 		}
-		if strings.Contains(stdout, "D4720_not_subtest") || strings.Contains(stdout, "R1_P0_1_not_subtest") {
-			t.Errorf("non-testing Run receiver should not be flagged:\n%s", stdout)
+		for _, ignored := range []string{"D4720_not_subtest", "R1_P0_1_not_subtest", "R1_spurious_shadowed", "R1_spurious_two_arg"} {
+			if strings.Contains(stdout, ignored) {
+				t.Errorf("non-testing or shadowed Run receiver should not be flagged (%s):\n%s", ignored, stdout)
+			}
 		}
-		for _, want := range []string{"helperMatrix/U_P1_overflow", "helperMatrix/r2_nested_bug"} {
+		for _, want := range []string{"helperMatrix/U_P1_overflow", "helperMatrix/r2_nested_bug", "callbackFactory/R1_missed_closure"} {
 			if !strings.Contains(stdout, want) {
 				t.Errorf("stdout missing helper subtest %q:\n%s", want, stdout)
 			}
@@ -342,7 +455,7 @@ func TestScrollBehavior(t *testing.T) {}
 		}
 	})
 
-	t.Run("T3 warns for private harness wrappers and large fakes in same package only", func(t *testing.T) {
+	t.Run("T3 warns for private unshadowed harness wrappers and large fakes in same package only", func(t *testing.T) {
 		repo := newTempRepo(t, map[string]string{
 			"p/test_harness_test.go": `package p
 
@@ -382,6 +495,16 @@ func newDupBridgeHeadless(tb testing.TB) {
 	cb.NewHeadless()
 }
 
+func newShadowedBridgeHelper(t *testing.T) {
+	cb := fakeOther{}
+	cb.NewHeadless()
+}
+
+func newShadowedCoreHelper(t *testing.T) {
+	newHeadlessCore := func() {}
+	newHeadlessCore()
+}
+
 func ExportedHelper(t *testing.T) {
 	newHeadlessCore()
 }
@@ -408,7 +531,7 @@ func (*bigLocalFake[T]) M4() {}
 func (*bigLocalFake[T]) M5() {}
 func (*bigLocalFake[T]) M6() {}
 `)
-		// External _test package cannot reuse private test_harness_test.go helpers.
+		// External _test package cannot reuse private package p test_harness_test.go helpers.
 		repo.writeFile("p/external_blackbox_test.go", `package p_test
 
 import (
@@ -430,7 +553,7 @@ func newExternalHeadless(t *testing.T) {
 				t.Errorf("stdout missing %q:\n%s", want, stdout)
 			}
 		}
-		for _, unwanted := range []string{"newExistingHeadless", "ExportedHelper", "newBenchHelper", "newNonBridgeHelper", "newClosureOnlyHelper", "newExternalHeadless"} {
+		for _, unwanted := range []string{"newExistingHeadless", "newShadowedBridgeHelper", "newShadowedCoreHelper", "ExportedHelper", "newBenchHelper", "newNonBridgeHelper", "newClosureOnlyHelper", "newExternalHeadless"} {
 			if strings.Contains(stdout, unwanted) {
 				t.Errorf("stdout unexpectedly warned on %q:\n%s", unwanted, stdout)
 			}

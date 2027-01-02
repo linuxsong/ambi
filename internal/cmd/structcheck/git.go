@@ -185,15 +185,7 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 			oldPath := filepath.ToSlash(string(tokens[i]))
 			newPath := filepath.ToSlash(string(tokens[i+1]))
 			i += 2
-			afterIsTest := isTestGoPath(newPath)
-			sameDomainBefore := (afterIsTest && isGovernedTestGoPath(oldPath)) || (!afterIsTest && !isNonProductionGoPath(oldPath))
-			out = append(out, fileCandidate{
-				beforePath: oldPath,
-				afterPath:  newPath,
-				hasBefore:  kind == 'R' && sameDomainBefore,
-				isTest:     afterIsTest,
-				newPath:    kind == 'C' || oldPath != newPath,
-			})
+			out = appendRenameCopyCandidates(out, kind, oldPath, newPath)
 			continue
 		}
 		filePath := filepath.ToSlash(string(tokens[i]))
@@ -219,6 +211,28 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 		})
 	}
 	return out
+}
+
+func appendRenameCopyCandidates(out []fileCandidate, kind byte, oldPath, newPath string) []fileCandidate {
+	afterIsTest := isTestGoPath(newPath)
+	afterGovernedTest := isGovernedTestGoPath(newPath)
+	if kind == 'R' && isGovernedTestGoPath(oldPath) && !afterGovernedTest {
+		out = append(out, fileCandidate{
+			beforePath: oldPath,
+			afterPath:  oldPath,
+			hasBefore:  true,
+			isTest:     true,
+			deleted:    true,
+		})
+	}
+	sameDomainBefore := (afterGovernedTest && isGovernedTestGoPath(oldPath)) || (!afterIsTest && !isNonProductionGoPath(oldPath))
+	return append(out, fileCandidate{
+		beforePath: oldPath,
+		afterPath:  newPath,
+		hasBefore:  kind == 'R' && sameDomainBefore,
+		isTest:     afterIsTest,
+		newPath:    kind == 'C' || oldPath != newPath,
+	})
 }
 
 func readFileAtCommit(ctx context.Context, repoRoot, rev, relPath string) ([]byte, bool, error) {

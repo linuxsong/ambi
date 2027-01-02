@@ -48,6 +48,7 @@ type analysisReport struct {
 	baseSHA          string
 	scannedFiles     int
 	scannedTestFiles int
+	deletedTestFiles int
 	funcRows         []funcRow
 	guardRows        []guardRow
 	testIssues       []testIssue
@@ -111,7 +112,9 @@ func analyzeTestCandidates(ctx context.Context, repoRoot, baseSHA string, candid
 		if !ok {
 			continue
 		}
-		if !c.deleted {
+		if c.deleted {
+			rep.deletedTestFiles++
+		} else {
 			rep.scannedTestFiles++
 		}
 		parsed = append(parsed, pc)
@@ -551,12 +554,18 @@ func writeReport(w io.Writer, rep *analysisReport) {
 	if len(shortSHA) > 12 {
 		shortSHA = shortSHA[:12]
 	}
-	if rep.scannedFiles == 0 && rep.scannedTestFiles == 0 {
+	if rep.scannedFiles == 0 && rep.scannedTestFiles == 0 && rep.deletedTestFiles == 0 {
 		_, _ = fmt.Fprintf(w, "structcheck: base %s, no modified production Go files\n", shortSHA)
 		return
 	}
 
-	_, _ = fmt.Fprintf(w, "structcheck: base %s, scanned %d production file(s), %d test file(s)\n\n", shortSHA, rep.scannedFiles, rep.scannedTestFiles)
+	if rep.deletedTestFiles > 0 {
+		_, _ = fmt.Fprintf(w, "structcheck: base %s, scanned %d production file(s), %d test file(s), %d deleted test file(s)\n\n",
+			shortSHA, rep.scannedFiles, rep.scannedTestFiles, rep.deletedTestFiles)
+	} else {
+		_, _ = fmt.Fprintf(w, "structcheck: base %s, scanned %d production file(s), %d test file(s)\n\n",
+			shortSHA, rep.scannedFiles, rep.scannedTestFiles)
+	}
 	if rep.scannedFiles > 0 {
 		writeFuncTable(w, rep.funcRows)
 		_, _ = fmt.Fprintln(w)
@@ -568,8 +577,8 @@ func writeReport(w io.Writer, rep *analysisReport) {
 		}
 		writeTestHygieneTable(w, rep.testIssues)
 	}
-	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d production + %d test file(s) scanned, %d function(s) touched, %d guard group(s) flagged, %d test issue(s), %d warning(s), %d failure(s)\n",
-		rep.scannedFiles, rep.scannedTestFiles, len(rep.funcRows), len(rep.guardRows), len(rep.testIssues), rep.warnings, rep.failures)
+	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d production + %d test file(s) scanned (%d deleted test), %d function(s) touched, %d guard group(s) flagged, %d test issue(s), %d warning(s), %d failure(s)\n",
+		rep.scannedFiles, rep.scannedTestFiles, rep.deletedTestFiles, len(rep.funcRows), len(rep.guardRows), len(rep.testIssues), rep.warnings, rep.failures)
 }
 
 func writeTestHygieneTable(w io.Writer, issues []testIssue) {

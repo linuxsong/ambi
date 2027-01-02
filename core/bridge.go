@@ -709,8 +709,8 @@ func (a *App) removeWindow(win *Window) {
 			copy(a.windows[i:], a.windows[i+1:])
 			a.windows[len(a.windows)-1] = nil
 			a.windows = a.windows[:len(a.windows)-1]
-			if win != nil && win.meta.modality != WindowModalityNone && a.modalCandidateCount > 0 {
-				a.modalCandidateCount--
+			if win != nil && win.meta.modality != WindowModalityNone && a.modal.candidateCount > 0 {
+				a.modal.candidateCount--
 			}
 			break
 		}

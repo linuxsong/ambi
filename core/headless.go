@@ -1036,7 +1036,7 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 				if win.meta.modalFlags&winModalUnblockingForClose != 0 {
 					win.meta.modalFlags &^= winModalUnblockingForClose
 					if app != nil {
-						app.modalSyncDirty = true
+						app.modal.setSyncDirty()
 						app.scheduleModalSyncSafepoint()
 					}
 				}
@@ -1082,7 +1082,7 @@ func (hc *headlessCore) closeForCloseRequest() {
 			if win.meta.modalFlags&winModalUnblockingForClose != 0 {
 				win.meta.modalFlags &^= winModalUnblockingForClose
 				if app != nil {
-					app.modalSyncDirty = true
+					app.modal.setSyncDirty()
 					app.scheduleModalSyncSafepoint()
 				}
 			}
@@ -1241,7 +1241,7 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 			}
 			if !hooks.closeOwnedApp && app.canAcceptWindow() {
 				if pv := callRecover(app.syncModalState); pv != nil {
-					if app.modalSyncDirty {
+					if app.modal.syncDirty() {
 						app.scheduleModalSyncSafepoint()
 					}
 					if !isRollback {

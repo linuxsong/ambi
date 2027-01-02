@@ -1735,7 +1735,7 @@ func (w *Window) setDesiredActive(active bool) {
 	if w.headless && !active &&
 		(w.ime.pendingNativeOp == imeNativeOpActivate || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate) {
 		if w.app != nil {
-			w.app.modalSyncDirty = true
+			w.app.modal.setSyncDirty()
 		}
 		w.ime.pendingNativeOp = imeNativeOpNone
 	}
@@ -1882,12 +1882,12 @@ func (w *Window) reconcilePendingNativeOpOnPanic() {
 	}
 	if w.closed || w.isRealHostUnavailable() {
 		w.ime.pendingNativeOp = imeNativeOpNone
-		if w.app != nil && w.app.modalSyncDirty {
+		if w.app != nil && w.app.modal.syncDirty() {
 			w.app.scheduleModalSyncSafepoint()
 		}
 		return
 	}
-	hasModalDirty := w.app != nil && w.app.modalSyncDirty
+	hasModalDirty := w.app != nil && w.app.modal.syncDirty()
 	hasPendingSubtree := !w.effectiveHidden() && w.hasReachableChildHiddenByParent()
 	if w.ime.pendingNativeOp == imeNativeOpNone && !hasPendingSubtree && !hasModalDirty {
 		return
@@ -1900,7 +1900,7 @@ func (w *Window) reconcilePendingNativeOpOnPanic() {
 		w.ime.convergeDepth--
 		if w.ime.convergeDepth == 0 {
 			w.ime.pendingNativeOp = imeNativeOpNone
-			if w.app != nil && w.app.modalSyncDirty {
+			if w.app != nil && w.app.modal.syncDirty() {
 				w.app.scheduleModalSyncSafepoint()
 			}
 		}
@@ -1932,7 +1932,7 @@ func (w *Window) flushPendingNativeWindowOpNow() {
 			return
 		}
 	}
-	if !w.effectiveHidden() && w.app != nil && ((op != imeNativeOpHide && op != imeNativeOpNone) || w.app.modalSyncDirty) {
+	if !w.effectiveHidden() && w.app != nil && ((op != imeNativeOpHide && op != imeNativeOpNone) || w.app.modal.syncDirty()) {
 		w.app.syncModalState()
 		if w.closed {
 			return

@@ -568,7 +568,7 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 			if w.meta.modalFlags&winModalUnblockingForClose != 0 {
 				w.meta.modalFlags &^= winModalUnblockingForClose
 				if w.app != nil {
-					w.app.modalSyncDirty = true
+					w.app.modal.setSyncDirty()
 					w.app.scheduleModalSyncSafepoint()
 				}
 			}

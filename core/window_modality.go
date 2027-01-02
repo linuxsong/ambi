@@ -182,7 +182,7 @@ func (a *App) appendWindow(w *Window) {
 	}
 	a.windows = append(a.windows, w)
 	if w.meta.modality != WindowModalityNone {
-		a.modalCandidateCount++
+		a.modal.candidateCount++
 	}
 }
 
@@ -310,7 +310,7 @@ func (cand *Window) isActiveWindowModalDescendantOf(w *Window) bool {
 }
 
 func (a *App) activeAppModal() *Window {
-	if a == nil || a.modalCandidateCount == 0 {
+	if a == nil || a.modal.candidateCount == 0 {
 		return nil
 	}
 	for _, w := range slices.Backward(a.windows) {
@@ -322,7 +322,7 @@ func (a *App) activeAppModal() *Window {
 }
 
 func (a *App) directWindowModalChild(w *Window) *Window {
-	if a == nil || w == nil || a.modalCandidateCount == 0 {
+	if a == nil || w == nil || a.modal.candidateCount == 0 {
 		return nil
 	}
 	for _, cand := range slices.Backward(a.windows) {
@@ -441,7 +441,7 @@ func (w *Window) modalBlockExcluding(exclude *activeFilePanel) modalBlockState {
 		return modalBlockState{}
 	}
 	a := w.app
-	if a.modalCandidateCount == 0 && len(a.filePanels) == 0 {
+	if a.modal.candidateCount == 0 && len(a.filePanels) == 0 {
 		return modalBlockState{}
 	}
 	var st modalBlockState
@@ -451,7 +451,7 @@ func (w *Window) modalBlockExcluding(exclude *activeFilePanel) modalBlockState {
 		st.appExternalBlock = true
 		return st
 	}
-	if a.modalCandidateCount == 0 {
+	if a.modal.candidateCount == 0 {
 		return st
 	}
 	var direct *Window
@@ -542,28 +542,28 @@ func (w *Window) applyPlatModalBlockScope(wantScope platform.ModalBlockScope) {
 }
 
 func (a *App) scheduleModalSyncSafepoint() {
-	if a == nil || a.modalSyncScheduled || !a.canAcceptWindow() {
+	if a == nil || a.modal.safepointSched() || !a.canAcceptWindow() {
 		return
 	}
-	a.modalSyncScheduled = true
+	a.modal.setSafepointSched(true)
 	if !a.Post(func() {
-		a.modalSyncScheduled = false
+		a.modal.setSafepointSched(false)
 		defer func() {
-			if a.canAcceptWindow() && (a.modalSyncDirty || a.hasDeferredParentClose() || a.utilityClose == utilityClosePending) {
+			if a.canAcceptWindow() && (a.modal.syncDirty() || a.hasDeferredParentClose() || (a.modal.utilityClose == utilityClosePending && a.quitOnLast)) {
 				a.scheduleModalSyncSafepoint()
 			}
 		}()
-		if a.modalSyncDirty && a.canAcceptWindow() {
+		if a.modal.syncDirty() && a.canAcceptWindow() {
 			a.syncModalState()
 		}
 		if a.canAcceptWindow() && a.hasDeferredParentClose() {
 			a.drainDeferredParentCloses()
 		}
-		if a.utilityClose == utilityClosePending && a.canAcceptWindow() {
+		if a.modal.utilityClose == utilityClosePending && a.canAcceptWindow() {
 			a.closeRemainingUtilityWindows(true)
 		}
 	}) {
-		a.modalSyncScheduled = false
+		a.modal.setSafepointSched(false)
 	}
 }
 
@@ -606,7 +606,7 @@ func (a *App) runModalUnblockPhase(snap []*Window) bool {
 		}
 		if curScope != platform.ModalBlockNone {
 			w.applyPlatModalBlockScope(platform.ModalBlockNone)
-			if a.modalSyncDirty {
+			if a.modal.syncDirty() {
 				return true
 			}
 		}
@@ -617,7 +617,7 @@ func (a *App) runModalUnblockPhase(snap []*Window) bool {
 			continue
 		}
 		w.applyLocalModalUnblock()
-		if a.modalSyncDirty {
+		if a.modal.syncDirty() {
 			return true
 		}
 	}
@@ -632,7 +632,7 @@ func (a *App) blockWindowInModalPhase(w *Window) bool {
 	}
 	if wantScope != w.platModalBlockScope() {
 		w.applyPlatModalBlockScope(wantScope)
-		if a.modalSyncDirty {
+		if a.modal.syncDirty() {
 			return true
 		}
 	}
@@ -648,7 +648,7 @@ func (a *App) blockWindowInModalPhase(w *Window) bool {
 		prevEpoch := w.input.pushActionEpoch(epoch)
 		defer w.input.popActionEpoch(prevEpoch)
 		w.applyLocalModalBlock()
-		if a.modalSyncDirty {
+		if a.modal.syncDirty() {
 			return true
 		}
 	}
@@ -658,7 +658,7 @@ func (a *App) blockWindowInModalPhase(w *Window) bool {
 	st = w.modalBlock()
 	if shouldDeactivateHeadlessOnModalBlock(w, st) {
 		w.setActive(false)
-		if a.modalSyncDirty {
+		if a.modal.syncDirty() {
 			return true
 		}
 	}
@@ -681,21 +681,21 @@ func (a *App) syncModalState() {
 	if a == nil {
 		return
 	}
-	if a.syncingModal {
-		a.modalSyncDirty = true
+	if a.modal.syncing() {
+		a.modal.setSyncDirty()
 		return
 	}
 	completed := false
-	a.syncingModal = true
+	a.modal.setSyncing(true)
 	defer func() {
-		a.syncingModal = false
+		a.modal.setSyncing(false)
 		if !completed {
-			a.modalSyncDirty = true
+			a.modal.setSyncDirty()
 			a.scheduleModalSyncSafepoint()
 		}
 	}()
 	for range maxModalSyncSteps {
-		a.modalSyncDirty = false
+		a.modal.clearSyncDirty()
 		snap := slices.Clone(a.windows)
 		if a.runModalUnblockPhase(snap) {
 			continue
@@ -703,12 +703,12 @@ func (a *App) syncModalState() {
 		if a.runModalBlockPhase(snap) {
 			continue
 		}
-		if !a.modalSyncDirty {
+		if !a.modal.syncDirty() {
 			completed = true
 			return
 		}
 	}
-	a.modalSyncDirty = true
+	a.modal.setSyncDirty()
 	a.scheduleModalSyncSafepoint()
 	completed = true
 }
@@ -749,7 +749,7 @@ func (w *Window) restoreAfterModalUnblock() {
 }
 
 func (w *Window) canRunModalBounce() bool {
-	if w == nil || w.closed || w.app == nil || w.pipeline == nil || w.app.modalBouncing {
+	if w == nil || w.closed || w.app == nil || w.pipeline == nil || w.app.modal.bouncing() {
 		return false
 	}
 	return w.input.isEngineIdleForInput() && !w.ime.sync.inPlatformSync && w.app.batchDepth == 0
@@ -789,13 +789,13 @@ func (w *Window) focusModalBlocker(st modalBlockState) {
 }
 
 func (w *Window) bounceModalBlock(st modalBlockState, withAttention bool) {
-	if w == nil || w.closed || w.app == nil || w.app.modalBouncing || !st.blocked() {
+	if w == nil || w.closed || w.app == nil || w.app.modal.bouncing() || !st.blocked() {
 		return
 	}
 	a := w.app
-	a.modalBouncing = true
+	a.modal.setBouncing(true)
 	defer func() {
-		a.modalBouncing = false
+		a.modal.setBouncing(false)
 	}()
 	w.focusModalBlocker(st)
 	if !withAttention {
@@ -1071,7 +1071,7 @@ func (a *App) syncModalStateForClose(rollback bool) {
 		return
 	}
 	if rollback {
-		if _ = callRecover(a.syncModalState); a.modalSyncDirty {
+		if _ = callRecover(a.syncModalState); a.modal.syncDirty() {
 			a.scheduleModalSyncSafepoint()
 		}
 		return
@@ -1100,7 +1100,7 @@ func (w *Window) closeRealWindowTree() {
 			if w.meta.modalFlags&winModalUnblockingForClose != 0 {
 				w.meta.modalFlags &^= winModalUnblockingForClose
 				if w.app != nil {
-					w.app.modalSyncDirty = true
+					w.app.modal.setSyncDirty()
 					w.app.scheduleModalSyncSafepoint()
 				}
 			}
@@ -1280,31 +1280,31 @@ func (a *App) schedulePendingUtilityCloseIfNeeded(wasPrimary, isRollback bool) {
 	if a == nil || !wasPrimary || isRollback || !a.quitOnLast || !a.canAcceptWindow() || a.hasPrimaryWindow() || !a.hasOpenUtilityWindow() {
 		return
 	}
-	if a.utilityClose == utilityCloseIdle {
-		a.utilityClose = utilityClosePending
+	if a.modal.utilityClose == utilityCloseIdle {
+		a.modal.utilityClose = utilityClosePending
 	}
 	a.scheduleModalSyncSafepoint()
 }
 
 func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
-	if a == nil || !wasPrimary || !a.quitOnLast || a.utilityClose == utilityCloseRunning || !a.canAcceptWindow() {
+	if a == nil || !wasPrimary || a.modal.utilityClose == utilityCloseRunning || !a.canAcceptWindow() {
 		return
 	}
-	if a.hasPrimaryWindow() {
-		a.utilityClose = utilityCloseIdle
+	if !a.quitOnLast || a.hasPrimaryWindow() {
+		a.modal.utilityClose = utilityCloseIdle
 		return
 	}
-	a.utilityClose = utilityCloseRunning
+	a.modal.utilityClose = utilityCloseRunning
 	completed := false
 	defer func() {
 		if completed || !a.quitOnLast || !a.canAcceptWindow() || a.hasPrimaryWindow() || !a.hasOpenUtilityWindow() {
-			a.utilityClose = utilityCloseIdle
+			a.modal.utilityClose = utilityCloseIdle
 			return
 		}
 		// Interrupted by a utility OnClosed/OnUnmount panic while other utilities
 		// remain and no primary window was reopened: stay pending so a safepoint
 		// resumes closing the remaining utilities.
-		a.utilityClose = utilityClosePending
+		a.modal.utilityClose = utilityClosePending
 		a.scheduleModalSyncSafepoint()
 	}()
 	for !a.hasPrimaryWindow() && a.quitOnLast && a.canAcceptWindow() {

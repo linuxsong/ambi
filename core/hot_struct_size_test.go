@@ -583,6 +583,9 @@ func TestWindowModalityStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(imeNativeOp(0)); got != 1 {
 		t.Fatalf("sizeof(imeNativeOp) = %d, want 1", got)
 	}
+	if got := unsafe.Sizeof(appModalState{}); got != 8 {
+		t.Fatalf("sizeof(appModalState) = %d, want 8", got)
+	}
 	if got, ptr := unsafe.Sizeof(windowMeta{}), typePtrData(reflect.TypeFor[windowMeta]()); got != 136 || ptr != 104 {
 		t.Fatalf("windowMeta size/ptrdata = %d/%d, want 136/104", got, ptr)
 	}
@@ -598,21 +601,12 @@ func TestWindowModalityStructSizes(t *testing.T) {
 	if got := typePtrData(appType); got != wantAppPtrData {
 		t.Fatalf("ptrdata(App) = %d, want %d (pointer-free scalar tail invariant)", got, wantAppPtrData)
 	}
-	for _, name := range []string{
-		"modalCandidateCount",
-		"syncingModal",
-		"modalSyncDirty",
-		"modalSyncScheduled",
-		"utilityClose",
-		"modalBouncing",
-	} {
-		f, found := appType.FieldByName(name)
-		if !found {
-			t.Fatalf("App.%s field not found", name)
-		}
-		if f.Offset < wantAppPtrData {
-			t.Fatalf("App.%s offset %d < ptrdata %d; must stay in pointer-free tail", name, f.Offset, wantAppPtrData)
-		}
+	modalField, found := appType.FieldByName("modal")
+	if !found {
+		t.Fatal("App.modal field not found")
+	}
+	if modalField.Offset < wantAppPtrData {
+		t.Fatalf("App.modal offset %d < ptrdata %d; must stay in pointer-free tail", modalField.Offset, wantAppPtrData)
 	}
 }
 

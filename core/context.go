@@ -426,14 +426,9 @@ type App struct {
 	actBindGen             atomic.Uint64
 	uiGID                  atomic.Uint64
 	exclusivePhase         atomic.Uint32
-	modalCandidateCount    uint32
+	modal                  appModalState
 	quitOnLast             bool
 	closingFinalized       bool
-	syncingModal           bool
-	modalSyncDirty         bool
-	modalSyncScheduled     bool
-	utilityClose           utilityClosePhase
-	modalBouncing          bool
 }
 
 type utilityClosePhase uint8
@@ -443,6 +438,44 @@ const (
 	utilityClosePending
 	utilityCloseRunning
 )
+
+type appModalFlags uint8
+
+const (
+	appModalSyncing appModalFlags = 1 << iota
+	appModalSyncDirty
+	appModalReconcileDirty
+	appModalSafepointSched
+	appModalBouncing
+)
+
+type appModalState struct {
+	candidateCount        uint32
+	utilityClose          utilityClosePhase
+	flags                 appModalFlags
+	safepointConsecPanics uint8
+}
+
+func (m *appModalState) setFlag(bit appModalFlags, on bool) {
+	if on {
+		m.flags |= bit
+	} else {
+		m.flags &^= bit
+	}
+}
+
+func (m *appModalState) syncing() bool            { return m.flags&appModalSyncing != 0 }
+func (m *appModalState) setSyncing(v bool)        { m.setFlag(appModalSyncing, v) }
+func (m *appModalState) syncDirty() bool          { return m.flags&appModalSyncDirty != 0 }
+func (m *appModalState) setSyncDirty()            { m.flags |= appModalSyncDirty }
+func (m *appModalState) clearSyncDirty()          { m.flags &^= appModalSyncDirty }
+func (m *appModalState) reconcileDirty() bool     { return m.flags&appModalReconcileDirty != 0 }
+func (m *appModalState) setReconcileDirty()       { m.flags |= appModalReconcileDirty }
+func (m *appModalState) clearReconcileDirty()     { m.flags &^= appModalReconcileDirty }
+func (m *appModalState) safepointSched() bool     { return m.flags&appModalSafepointSched != 0 }
+func (m *appModalState) setSafepointSched(v bool) { m.setFlag(appModalSafepointSched, v) }
+func (m *appModalState) bouncing() bool           { return m.flags&appModalBouncing != 0 }
+func (m *appModalState) setBouncing(v bool)       { m.setFlag(appModalBouncing, v) }
 
 type appFontState struct {
 	sys    *text.FontSystem

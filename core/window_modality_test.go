@@ -1604,9 +1604,9 @@ func TestParentHideShowCascadeAndUtilityQuit(t *testing.T) {
 		if pv2 != "child_hide_reverse_boom" {
 			t.Fatalf("expected child_hide_reverse_boom panic, got %v", pv2)
 		}
-		if !p2.win.Visible() || app2.modalSyncDirty {
+		if !p2.win.Visible() || app2.modal.syncDirty() {
 			t.Fatalf("reversed parent p2 must stay visible with clean modalSyncDirty: vis=%v dirty=%v",
-				p2.win.Visible(), app2.modalSyncDirty)
+				p2.win.Visible(), app2.modal.syncDirty())
 		}
 		if !c2Panic.win.Visible() || c2Panic.win.meta.modalFlags&winModalHiddenByParent != 0 {
 			t.Fatalf("reversed parent p2 must restore already-hidden child c2Panic and clear hiddenByParent: vis=%v flags=%v",
@@ -1939,15 +1939,15 @@ func TestRealHostSetModalBlockedOrderAndFilePanelUnion(t *testing.T) {
 			if pv != "plat_set_scope_boom" {
 				t.Fatalf("expected plat_set_scope_boom, got %v", pv)
 			}
-			if !a.modalSyncDirty || fws["P"].localScope != platform.ModalBlockNone || fws["P"].effectsApplied || p.platModalBlockScope() != platform.ModalBlockNone || p.meta.modalFlags&winModalBlocked != 0 {
+			if !a.modal.syncDirty() || fws["P"].localScope != platform.ModalBlockNone || fws["P"].effectsApplied || p.platModalBlockScope() != platform.ModalBlockNone || p.meta.modalFlags&winModalBlocked != 0 {
 				t.Fatalf("panic rollback mismatch: dirty=%v platScope=%v applied=%v coreScope=%v blockedFlag=%v",
-					a.modalSyncDirty, fws["P"].localScope, fws["P"].effectsApplied, p.platModalBlockScope(), p.meta.modalFlags&winModalBlocked != 0)
+					a.modal.syncDirty(), fws["P"].localScope, fws["P"].effectsApplied, p.platModalBlockScope(), p.meta.modalFlags&winModalBlocked != 0)
 			}
 			// Retry syncModalState replays SetModalBlockScope and sets effectsApplied + winModalBlocked.
 			a.syncModalState()
-			if a.modalSyncDirty || !fws["P"].effectsApplied || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost || p.meta.modalFlags&winModalBlocked == 0 {
+			if a.modal.syncDirty() || !fws["P"].effectsApplied || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost || p.meta.modalFlags&winModalBlocked == 0 {
 				t.Fatalf("retry after platform panic failed: dirty=%v applied=%v scope=%v blockedFlag=%v",
-					a.modalSyncDirty, fws["P"].effectsApplied, p.platModalBlockScope(), p.meta.modalFlags&winModalBlocked != 0)
+					a.modal.syncDirty(), fws["P"].effectsApplied, p.platModalBlockScope(), p.meta.modalFlags&winModalBlocked != 0)
 			}
 
 			// Phase 1 dirty unblock: dirtying sync inside SetModalBlockScope(None) still runs local unblock next pass.
@@ -1977,19 +1977,19 @@ func TestRealHostSetModalBlockedOrderAndFilePanelUnion(t *testing.T) {
 					dirtyCount++
 					// Flip m3 participation on every platform callback so all 16 passes remain dirty.
 					m3.meta.modalFlags ^= winModalUnblockingForClose
-					a.modalSyncDirty = true
+					a.modal.setSyncDirty()
 				}
 			}
 			m3.meta.modalFlags |= winModalUnblockingForClose
 			a.syncModalState()
-			if !a.modalSyncScheduled {
+			if !a.modal.safepointSched() {
 				t.Fatal("expected syncModalState to schedule safepoint continuation when dirty persists")
 			}
 			fws["P"].onSetScope = nil
 			m3.meta.modalFlags &^= winModalUnblockingForClose
 			plat.drainPosts()
-			if a.modalSyncScheduled || a.modalSyncDirty {
-				t.Fatalf("safepoint continuation did not settle: scheduled=%v dirty=%v", a.modalSyncScheduled, a.modalSyncDirty)
+			if a.modal.safepointSched() || a.modal.syncDirty() {
+				t.Fatalf("safepoint continuation did not settle: scheduled=%v dirty=%v", a.modal.safepointSched(), a.modal.syncDirty())
 			}
 			m3.Close()
 			a.Quit()
@@ -2052,15 +2052,15 @@ func TestRealHostSetModalBlockedOrderAndFilePanelUnion(t *testing.T) {
 		if hpv != "interrupt_dismiss_boom" {
 			t.Fatalf("expected interrupt_dismiss_boom, got %v", hpv)
 		}
-		if !hApp.modalSyncDirty || hP.win.meta.modalFlags&winModalBlocked != 0 {
+		if !hApp.modal.syncDirty() || hP.win.meta.modalFlags&winModalBlocked != 0 {
 			t.Fatalf("interrupt panic rollback mismatch: dirty=%v blockedFlag=%v",
-				hApp.modalSyncDirty, hP.win.meta.modalFlags&winModalBlocked != 0)
+				hApp.modal.syncDirty(), hP.win.meta.modalFlags&winModalBlocked != 0)
 		}
 		// Second syncModalState replays interruptForModalBlock cleanly.
 		hApp.syncModalState()
-		if hApp.modalSyncDirty || dismissCalls != 2 || hP.win.meta.modalFlags&winModalBlocked == 0 || hP.win.Active() {
+		if hApp.modal.syncDirty() || dismissCalls != 2 || hP.win.meta.modalFlags&winModalBlocked == 0 || hP.win.Active() {
 			t.Fatalf("retry after interrupt panic failed: dirty=%v dismissCalls=%d blockedFlag=%v active=%v",
-				hApp.modalSyncDirty, dismissCalls, hP.win.meta.modalFlags&winModalBlocked != 0, hP.win.Active())
+				hApp.modal.syncDirty(), dismissCalls, hP.win.meta.modalFlags&winModalBlocked != 0, hP.win.Active())
 		}
 		hM.Close()
 	})
@@ -2437,15 +2437,15 @@ func TestModalCloseSyncPanicAndRequestCloseAborts(t *testing.T) {
 			if m.closed || m.meta.modalFlags&(winModalClosingTree|winModalUnblockingForClose) != 0 {
 				t.Fatalf("panicked real close left live modal corrupted: closed=%v flags=%v", m.closed, m.meta.modalFlags)
 			}
-			if !a.modalSyncDirty || !p.isModalBlocked() {
+			if !a.modal.syncDirty() || !p.isModalBlocked() {
 				t.Fatalf("live modal M must remain in modal graph after close sync panic: dirty=%v pBlocked=%v",
-					a.modalSyncDirty, p.isModalBlocked())
+					a.modal.syncDirty(), p.isModalBlocked())
 			}
 			// Draining the scheduled safepoint clears dirty and keeps P cleanly blocked until M closes.
 			plat.drainPosts()
-			if a.modalSyncDirty || !p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost {
+			if a.modal.syncDirty() || !p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost {
 				t.Fatalf("safepoint resync after close panic failed: dirty=%v pBlocked=%v scope=%v",
-					a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+					a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 			}
 			m.Close()
 			if !m.closed || p.isModalBlocked() {
@@ -2502,13 +2502,13 @@ func TestModalCloseSyncPanicAndRequestCloseAborts(t *testing.T) {
 			t.Fatalf("panicked headless close corrupted modal state: hcClosed=%v winClosed=%v flags=%v",
 				m.closed, m.win.closed, m.win.meta.modalFlags)
 		}
-		if !app.modalSyncDirty || !p.Blocked() {
+		if !app.modal.syncDirty() || !p.Blocked() {
 			t.Fatalf("live headless modal must remain in modal graph after panic: dirty=%v pBlocked=%v",
-				app.modalSyncDirty, p.Blocked())
+				app.modal.syncDirty(), p.Blocked())
 		}
 		app.syncModalState()
-		if app.modalSyncDirty || !p.Blocked() {
-			t.Fatalf("resync after headless close panic failed: dirty=%v pBlocked=%v", app.modalSyncDirty, p.Blocked())
+		if app.modal.syncDirty() || !p.Blocked() {
+			t.Fatalf("resync after headless close panic failed: dirty=%v pBlocked=%v", app.modal.syncDirty(), p.Blocked())
 		}
 		m.Close()
 		if !m.closed || p.Blocked() {
@@ -2709,7 +2709,7 @@ func TestModalForestDeepChainCycleAndUtilityExitLoop(t *testing.T) {
 		}
 		// Prevent defer app.closeApp() from touching bare synthetic windows.
 		app.windows = nil
-		app.modalCandidateCount = 0
+		app.modal.candidateCount = 0
 	})
 
 	t.Run("utility_exit_loop_closes_reopened_utility_and_stops_on_new_primary", func(t *testing.T) {
@@ -2988,14 +2988,14 @@ func TestModalCloseRequestSafepointFileDialogRaceAndHeadlessRollback(t *testing.
 			if m.closed || m.meta.modalFlags&(winModalClosingTree|winModalUnblockingForClose) != 0 {
 				t.Fatalf("panicked handleCloseRequested left live M corrupted: closed=%v flags=%v", m.closed, m.meta.modalFlags)
 			}
-			if !a.modalSyncDirty || !p.isModalBlocked() {
+			if !a.modal.syncDirty() || !p.isModalBlocked() {
 				t.Fatalf("panicked handleCloseRequested must schedule safepoint and keep P blocked: dirty=%v pBlocked=%v",
-					a.modalSyncDirty, p.isModalBlocked())
+					a.modal.syncDirty(), p.isModalBlocked())
 			}
 			plat.drainPosts()
-			if a.modalSyncDirty || !p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost {
+			if a.modal.syncDirty() || !p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockDirectSheetHost {
 				t.Fatalf("safepoint recovery after handleCloseRequested panic failed: dirty=%v pBlocked=%v scope=%v",
-					a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+					a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 			}
 			a.Quit()
 			return nil
@@ -3329,14 +3329,14 @@ func TestModalCloseRequestSafepointFileDialogRaceAndHeadlessRollback(t *testing.
 					if pv != wantPanic {
 						t.Fatalf("%s panic = %v, want %v (must not be masked)", mode, pv, wantPanic)
 					}
-					if len(a.filePanels) != 0 || !a.modalSyncDirty {
-						t.Fatalf("%s left stale panel or clean sync: panels=%d dirty=%v", mode, len(a.filePanels), a.modalSyncDirty)
+					if len(a.filePanels) != 0 || !a.modal.syncDirty() {
+						t.Fatalf("%s left stale panel or clean sync: panels=%d dirty=%v", mode, len(a.filePanels), a.modal.syncDirty())
 					}
 					fws["P"].onSetScope = nil
 					basePlat.drainPosts()
-					if a.modalSyncDirty || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
+					if a.modal.syncDirty() || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
 						t.Fatalf("%s safepoint did not restore P: dirty=%v blocked=%v scope=%v",
-							mode, a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+							mode, a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 					}
 					a.Quit()
 					return nil
@@ -3415,7 +3415,7 @@ func TestActivateNestedDuringModalSyncMarksDirty(t *testing.T) {
 			fws["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
 				if !reactivatedInsideSync && scope == platform.ModalBlockDirectSheetHost {
 					reactivatedInsideSync = true
-					// N is hidden inside outer N.Hide() (convergeDepth > 0) while a.syncingModal == true.
+					// N is hidden inside outer N.Hide() (convergeDepth > 0) while a.modal.syncing() == true.
 					n.Activate()
 				}
 			}
@@ -3919,14 +3919,14 @@ func TestModalCloseDeferralRollbackAndHeadlessActivation(t *testing.T) {
 				t.Fatalf("rollbackFailedOpen corrupted surviving windows: utilClosed=%v pClosed=%v wins=%d",
 					util.closed, p.closed, len(a.windows))
 			}
-			if !a.modalSyncDirty {
+			if !a.modal.syncDirty() {
 				t.Fatal("secondary sync panic during rollback must leave modalSyncDirty and schedule safepoint")
 			}
 			fws["P"].onSetScope = nil
 			plat.drainPosts()
-			if a.modalSyncDirty || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
+			if a.modal.syncDirty() || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
 				t.Fatalf("safepoint did not finish unblocking P: dirty=%v blocked=%v scope=%v",
-					a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+					a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 			}
 			a.Quit()
 			return nil
@@ -4012,11 +4012,11 @@ func TestModalCloseDeferralRollbackAndHeadlessActivation(t *testing.T) {
 				t.Fatal("failed Headless window leaked as zombie in app.windows after rollback sync panic")
 			}
 		}
-		if !app.modalSyncDirty {
+		if !app.modal.syncDirty() {
 			t.Fatal("secondary syncModalState panic during headless rollback must set modalSyncDirty")
 		}
 		app.syncModalState()
-		if app.modalSyncDirty {
+		if app.modal.syncDirty() {
 			t.Fatal("follow-up syncModalState did not clear modalSyncDirty")
 		}
 	})
@@ -4656,15 +4656,15 @@ func TestModalDeferredParentClosePanicAndSyncRecovery(t *testing.T) {
 				t.Fatalf("native pw.Hide() dropped on syncModalState panic: visible=%v hideCnt=%d",
 					m.Visible(), fws["M"].hideCnt)
 			}
-			if !a.modalSyncDirty || !a.modalSyncScheduled {
+			if !a.modal.syncDirty() || !a.modal.safepointSched() {
 				t.Fatalf("syncModalState panic must schedule safepoint: dirty=%v scheduled=%v",
-					a.modalSyncDirty, a.modalSyncScheduled)
+					a.modal.syncDirty(), a.modal.safepointSched())
 			}
 			fws["P"].onSetScope = nil
 			plat.drainPosts()
-			if a.modalSyncDirty || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
+			if a.modal.syncDirty() || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
 				t.Fatalf("safepoint did not unblock P after Hide sync panic: dirty=%v blocked=%v scope=%v",
-					a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+					a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 			}
 			a.Quit()
 			return nil
@@ -4746,14 +4746,14 @@ func TestModalDeferredParentClosePanicAndSyncRecovery(t *testing.T) {
 					} else if !errors.Is(gotErr, tc.wantErr) {
 						t.Fatalf("%s err = %v, want %v", tc.name, gotErr, tc.wantErr)
 					}
-					if !a.modalSyncDirty || !a.modalSyncScheduled {
-						t.Fatalf("%s safepoint not scheduled: dirty=%v scheduled=%v", tc.name, a.modalSyncDirty, a.modalSyncScheduled)
+					if !a.modal.syncDirty() || !a.modal.safepointSched() {
+						t.Fatalf("%s safepoint not scheduled: dirty=%v scheduled=%v", tc.name, a.modal.syncDirty(), a.modal.safepointSched())
 					}
 					fwsFD["P"].onSetScope = nil
 					basePlat.drainPosts()
-					if a.modalSyncDirty || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
+					if a.modal.syncDirty() || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
 						t.Fatalf("%s safepoint did not unblock P: dirty=%v blocked=%v scope=%v",
-							tc.name, a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+							tc.name, a.modal.syncDirty(), p.isModalBlocked(), p.platModalBlockScope())
 					}
 					a.Quit()
 					return nil
@@ -4945,7 +4945,7 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		if root.win.meta.modalFlags&wantFlags != wantFlags {
 			t.Fatalf("failed deferred close lost root flags: got %v, want %v set", root.win.meta.modalFlags, wantFlags)
 		}
-		if !appH.modalSyncScheduled {
+		if !appH.modal.safepointSched() {
 			t.Fatal("expected safepoint scheduled after failed deferred close")
 		}
 		appH.drainDeferredParentCloses()
@@ -4996,9 +4996,9 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pvSP != "safepoint_c2_close_boom" {
 				t.Fatalf("safepoint panic = %v, want safepoint_c2_close_boom", pvSP)
 			}
-			if p.closed || p.meta.modalFlags&winModalDeferredClose == 0 || !a.modalSyncScheduled {
+			if p.closed || p.meta.modalFlags&winModalDeferredClose == 0 || !a.modal.safepointSched() {
 				t.Fatalf("safepoint panic failed to preserve deferred flag and reschedule: pClosed=%v flags=%v scheduled=%v",
-					p.closed, p.meta.modalFlags, a.modalSyncScheduled)
+					p.closed, p.meta.modalFlags, a.modal.safepointSched())
 			}
 			plat.drainPosts()
 			if !p.closed || len(a.windows) != 0 {
@@ -5156,14 +5156,14 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pv != "real_primary_on_closed_boom" {
 				t.Fatalf("real P.Close panic = %v, want real_primary_on_closed_boom", pv)
 			}
-			if !p.closed || u.closed || a.utilityClose != utilityClosePending || !a.modalSyncScheduled {
+			if !p.closed || u.closed || a.modal.utilityClose != utilityClosePending || !a.modal.safepointSched() {
 				t.Fatalf("real quitOnLast panic did not schedule utilityClosePending: pClosed=%v uClosed=%v phase=%v scheduled=%v",
-					p.closed, u.closed, a.utilityClose, a.modalSyncScheduled)
+					p.closed, u.closed, a.modal.utilityClose, a.modal.safepointSched())
 			}
 			plat.drainPosts()
-			if a.utilityClose != utilityCloseIdle || !u.closed || len(a.windows) != 0 {
+			if a.modal.utilityClose != utilityCloseIdle || !u.closed || len(a.windows) != 0 {
 				t.Fatalf("safepoint did not close remaining utility U: phase=%v uClosed=%v wins=%d",
-					a.utilityClose, u.closed, len(a.windows))
+					a.modal.utilityClose, u.closed, len(a.windows))
 			}
 			a.Quit()
 			return nil
@@ -5206,14 +5206,14 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		if pvH != "headless_primary_unmount_boom" {
 			t.Fatalf("headless P.Close panic = %v, want headless_primary_unmount_boom", pvH)
 		}
-		if !pH.closed || uH.closed || appH.utilityClose != utilityClosePending || !appH.modalSyncScheduled {
+		if !pH.closed || uH.closed || appH.modal.utilityClose != utilityClosePending || !appH.modal.safepointSched() {
 			t.Fatalf("headless quitOnLast panic did not schedule utilityClosePending: pClosed=%v uClosed=%v phase=%v scheduled=%v",
-				pH.closed, uH.closed, appH.utilityClose, appH.modalSyncScheduled)
+				pH.closed, uH.closed, appH.modal.utilityClose, appH.modal.safepointSched())
 		}
 		uH.Frame()
-		if appH.utilityClose != utilityCloseIdle || !uH.closed || len(appH.windows) != 0 {
+		if appH.modal.utilityClose != utilityCloseIdle || !uH.closed || len(appH.windows) != 0 {
 			t.Fatalf("headless safepoint did not close remaining utility UH: phase=%v uClosed=%v wins=%d",
-				appH.utilityClose, uH.closed, len(appH.windows))
+				appH.modal.utilityClose, uH.closed, len(appH.windows))
 		}
 	})
 
@@ -5282,9 +5282,9 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pv != "c1_reverse_p_visible_boom" {
 				t.Fatalf("P.Hide() panic = %v, want c1_reverse_p_visible_boom", pv)
 			}
-			if !p.Visible() || fws["P"].hideCnt != 0 || fws["P"].activateCnt == 0 || a.modalSyncDirty {
+			if !p.Visible() || fws["P"].hideCnt != 0 || fws["P"].activateCnt == 0 || a.modal.syncDirty() {
 				t.Fatalf("reversed P must flush native reveal/activate and clean modalSyncDirty: vis=%v hide=%d act=%d dirty=%v",
-					p.Visible(), fws["P"].hideCnt, fws["P"].activateCnt, a.modalSyncDirty)
+					p.Visible(), fws["P"].hideCnt, fws["P"].activateCnt, a.modal.syncDirty())
 			}
 			if !c1.Visible() || c1.meta.modalFlags&winModalHiddenByParent != 0 || fws["C1"].showNoActCnt == 0 {
 				t.Fatalf("already-hidden child C1 must be restored and shown natively: vis=%v flags=%v showNoAct=%d",
@@ -5431,7 +5431,7 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 								pBound.Activate()
 								cBound.pipeline.enqueuePostEvent(func() {
 									secondaryRuns++
-									a.modalSyncDirty = true
+									a.modal.setSyncDirty()
 									pBound.Hide()
 									panic("secondary_unwind_boom")
 								})
@@ -5458,9 +5458,9 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pvBound != "primary_hide_reversal_boom" {
 				t.Fatalf("bounded unwind panic = %v, want primary_hide_reversal_boom", pvBound)
 			}
-			if secondaryRuns != 1 || pBound.ime.convergeDepth != 0 || pBound.ime.pendingNativeOp != imeNativeOpNone || !a.modalSyncScheduled {
+			if secondaryRuns != 1 || pBound.ime.convergeDepth != 0 || pBound.ime.pendingNativeOp != imeNativeOpNone || !a.modal.safepointSched() {
 				t.Fatalf("bounded unwind state = (secondaryRuns=%d depth=%d pending=%v scheduled=%v), want 1/0/None/true",
-					secondaryRuns, pBound.ime.convergeDepth, pBound.ime.pendingNativeOp, a.modalSyncScheduled)
+					secondaryRuns, pBound.ime.convergeDepth, pBound.ime.pendingNativeOp, a.modal.safepointSched())
 			}
 			plat.drainPosts()
 			a.Quit()
@@ -5590,14 +5590,14 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 			if pv != "u1_on_closed_boom" {
 				t.Fatalf("P.Close utility panic = %v, want u1_on_closed_boom", pv)
 			}
-			if !p.closed || !u1.closed || u2.closed || a.utilityClose != utilityClosePending || !a.modalSyncScheduled {
+			if !p.closed || !u1.closed || u2.closed || a.modal.utilityClose != utilityClosePending || !a.modal.safepointSched() {
 				t.Fatalf("U1 panic must keep utilityClosePending and schedule safepoint for U2: p=%v u1=%v u2=%v phase=%v sched=%v",
-					p.closed, u1.closed, u2.closed, a.utilityClose, a.modalSyncScheduled)
+					p.closed, u1.closed, u2.closed, a.modal.utilityClose, a.modal.safepointSched())
 			}
 			plat.drainPosts()
-			if !u2.closed || a.utilityClose != utilityCloseIdle || len(a.windows) != 0 {
+			if !u2.closed || a.modal.utilityClose != utilityCloseIdle || len(a.windows) != 0 {
 				t.Fatalf("safepoint did not close remaining utility U2: u2=%v phase=%v wins=%d",
-					u2.closed, a.utilityClose, len(a.windows))
+					u2.closed, a.modal.utilityClose, len(a.windows))
 			}
 			a.Quit()
 			return nil
@@ -5649,9 +5649,9 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		if pvH != "u1h_unmount_boom" {
 			t.Fatalf("headless U1 unmount panic = %v, want u1h_unmount_boom", pvH)
 		}
-		if !pH.closed || !u1H.closed || u2H.closed || appH.utilityClose != utilityClosePending || !appH.modalSyncScheduled {
+		if !pH.closed || !u1H.closed || u2H.closed || appH.modal.utilityClose != utilityClosePending || !appH.modal.safepointSched() {
 			t.Fatalf("headless U1 panic state = (p=%v u1=%v u2=%v phase=%v sched=%v)",
-				pH.closed, u1H.closed, u2H.closed, appH.utilityClose, appH.modalSyncScheduled)
+				pH.closed, u1H.closed, u2H.closed, appH.modal.utilityClose, appH.modal.safepointSched())
 		}
 		p2H = newHeadlessCore(corebridge.HeadlessConfig{
 			App: appH, Title: "P2",
@@ -5663,9 +5663,9 @@ func TestModalHidePanicDeferredRestoreAndUtilitySafepoint(t *testing.T) {
 		if err := p2H.VerifyIncremental(); err != nil {
 			t.Fatalf("p2H VerifyIncremental: %v", err)
 		}
-		if appH.utilityClose != utilityCloseIdle || u2H.closed || p2H.closed {
+		if appH.modal.utilityClose != utilityCloseIdle || u2H.closed || p2H.closed {
 			t.Fatalf("new primary P2 must cancel utilityClose and preserve U2: phase=%v u2Closed=%v p2Closed=%v",
-				appH.utilityClose, u2H.closed, p2H.closed)
+				appH.modal.utilityClose, u2H.closed, p2H.closed)
 		}
 		u2H.Frame()
 		if err := u2H.VerifyIncremental(); err != nil {

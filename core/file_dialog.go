@@ -627,7 +627,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		}
 		a.detachPendingFilePanel(entry)
 		if a.canAcceptWindow() {
-			a.modalSyncDirty = true
+			a.modal.setSyncDirty()
 			a.scheduleModalSyncSafepoint()
 		}
 	}()

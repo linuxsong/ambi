@@ -1058,6 +1058,9 @@ func (a *App) SetQuitOnLastWindowClosed(quit bool) {
 	}
 	checkWriteAllowed(a, "App.SetQuitOnLastWindowClosed")
 	a.quitOnLast = quit
+	if !quit && a.modal.utilityClose == utilityClosePending {
+		a.modal.utilityClose = utilityCloseIdle
+	}
 }
 
 // Windows returns a snapshot of the application's currently open windows.
@@ -1186,8 +1189,8 @@ func (w *Window) activateNested(permit outboundPermit) {
 	if w.closed || w.isHiddenTarget() {
 		return
 	}
-	if w.app != nil && (w.app.syncingModal || wasHidden || wasPendingHide) {
-		w.app.modalSyncDirty = true
+	if w.app != nil && (w.app.modal.syncing() || wasHidden || wasPendingHide) {
+		w.app.modal.setSyncDirty()
 	}
 	if permit == outboundNative || permit == outboundHeadless {
 		// Unconditionally record pending reveal/activate op (never gated on

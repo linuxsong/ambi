@@ -2420,7 +2420,7 @@ func TestLargeCircleStrokeFlatteningSegmentsAndSagitta(t *testing.T) {
 	if got := arcSteps(r, 2*math.Pi, tol, hw); got != 1014 {
 		t.Fatalf("arcSteps(52000, 2pi, 0.25, 1) = %d, want 1014", got)
 	}
-	cs, ok := flatten(&p, Transform{Scale: 1}, tol, hw)
+	cs, ok := flatten(&p, Transform{Scale: 1}, tol, hw, false)
 	if !ok || len(cs) != 1 {
 		t.Fatalf("flatten failed: ok=%v contours=%d", ok, len(cs))
 	}
@@ -2625,7 +2625,7 @@ func TestUserStrokePowerOfTwoWorkScaleAndFallback(t *testing.T) {
 		Paint:             Paint{Color: scene.Color{B: 1, A: 1}},
 		Tolerance:         0.25,
 	}
-	csHigh, okFHigh := flatten(&circle, Transform{Scale: 1}, max(math.SmallestNonzeroFloat64, 0.25/tHigh.MaxScale()), opHigh.Stroke.Width/2)
+	csHigh, okFHigh := flatten(&circle, Transform{Scale: 1}, max(math.SmallestNonzeroFloat64, 0.25/tHigh.MaxScale()), opHigh.Stroke.Width/2, false)
 	if !okFHigh || len(csHigh) != 1 || len(csHigh[0].Pts) != 21 || csHigh[0].Pts[0] != csHigh[0].Pts[20] {
 		t.Fatalf("high-scale circle flatten invalid: ok=%v pts=%d", okFHigh, len(csHigh[0].Pts))
 	}
@@ -2656,11 +2656,11 @@ func TestUserStrokePowerOfTwoWorkScaleAndFallback(t *testing.T) {
 		Paint:             Paint{Color: scene.Color{B: 1, A: 1}},
 		Tolerance:         0.25,
 	}
-	csLow, okFLow := flatten(&bigCircle, Transform{Scale: 1}, max(math.SmallestNonzeroFloat64, 0.25/tLow.MaxScale()), opLow.Stroke.Width/2)
+	csLow, okFLow := flatten(&bigCircle, Transform{Scale: 1}, max(math.SmallestNonzeroFloat64, 0.25/tLow.MaxScale()), opLow.Stroke.Width/2, false)
 	if !okFLow || len(csLow) != 1 || len(csLow[0].Pts) != 21 || csLow[0].Pts[0] != csLow[0].Pts[20] {
 		t.Fatalf("low-scale circle 19-seg closure failed: ok=%v pts=%d", okFLow, len(csLow[0].Pts))
 	}
-	dedupLow := (&outliner{eps: opLow.strokeEps(tLow.MaxScale())}).dedup(csLow[0].Pts, true)
+	dedupLow, _ := (&outliner{eps: opLow.strokeEps(tLow.MaxScale())}).dedup(csLow[0].Pts, nil, true)
 	if len(dedupLow) != 19 {
 		t.Fatalf("low-scale dedup left %d points (closing seam not eliminated), want 19", len(dedupLow))
 	}

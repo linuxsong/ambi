@@ -12,22 +12,40 @@ const (
 	arcHalfCosMin = 0.7071067811865476 // cos(π/4)
 	arcHalfCosMax = 1 - 2e-5
 	maxArcSteps   = 1024 // loop guard; the bounds above stop arcs first
+
+	// Pool retention caps for outliner scratch buffers.
+	maxPooledOutlinerPts    = 8192
+	maxPooledOutlinerSmooth = 8192
 )
 
 // outliner builds stroke outlines; see StrokeOutline. Its slices are
-// scratch reused through outliners.
+// scratch reused through outliners and trimmed to pool caps on return.
 type outliner struct {
-	s          *Shape
-	hw         float64 // half width
-	cap        Cap
-	join       Join
-	miter2     float64 // squared miter limit
-	cosA, sinA float64 // rotation by the round step angle α
-	arcLim     float64 // about hw²·cos α: arcs stop within α of their end
-	eps        float64 // vertex deduplication threshold
-	pts        []Pt    // deduplicated contour
-	dirs       []Pt    // unit direction of each segment of pts
-	piece      []Pt    // current dash
+	s           *Shape
+	hw          float64 // half width
+	cap         Cap
+	join        Join
+	miter2      float64 // squared miter limit
+	cosA, sinA  float64 // rotation by the round step angle α
+	arcLim      float64 // about hw²·cos α: arcs stop within α of their end
+	eps         float64 // vertex deduplication threshold
+	pts         []Pt    // deduplicated contour
+	smooth      []bool  // per-vertex smooth flags aligned with pts (nil when all sharp)
+	dirs        []Pt    // unit direction of each segment of pts
+	piece       []Pt    // current dash
+	pieceSmooth []bool  // per-vertex smooth flags aligned with piece (nil when all sharp)
+}
+
+func (o *outliner) trim() {
+	if o == nil {
+		return
+	}
+	o.s = nil
+	o.pts = capScratchSlice(o.pts, maxPooledOutlinerPts)
+	o.dirs = capScratchSlice(o.dirs, maxPooledOutlinerPts)
+	o.piece = capScratchSlice(o.piece, maxPooledOutlinerPts)
+	o.smooth = capScratchSlice(o.smooth, maxPooledOutlinerSmooth)
+	o.pieceSmooth = capScratchSlice(o.pieceSmooth, maxPooledOutlinerSmooth)
 }
 
 var outliners = sync.Pool{New: func() any { return new(outliner) }}
@@ -64,10 +82,14 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 	dash := dashPattern(st.Dash)
 	budget := maxDashes
 	for _, c := range cs {
-		pts := o.dedup(c.Pts, c.Closed)
+		var cSmooth []bool
+		if o.join != JoinRound {
+			cSmooth = c.Smooth
+		}
+		pts, smooth := o.dedup(c.Pts, cSmooth, c.Closed)
 		if dash != nil && budget > 0 && len(pts) > 0 {
 			np, ne := len(dst.Pts), len(dst.Ends)
-			budget = o.dashed(pts, c.Closed, dash, st.DashOffset, budget)
+			budget = o.dashed(pts, smooth, c.Closed, dash, st.DashOffset, budget)
 			if budget >= 0 {
 				continue
 			}
@@ -75,9 +97,9 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 			dst.Pts, dst.Ends = dst.Pts[:np], dst.Ends[:ne]
 			dash = nil
 		}
-		o.solid(pts, c.Closed)
+		o.solid(pts, smooth, c.Closed)
 	}
-	o.s = nil
+	o.trim()
 	outliners.Put(o)
 }
 
@@ -112,26 +134,50 @@ func (o *outliner) init(dst *Shape, st StrokeStyle, tol, eps float64) {
 }
 
 // dedup copies finite pts without repeated points (and, for closed contours, a
-// last point equal to the first) into o.pts.
-func (o *outliner) dedup(pts []Pt, closed bool) []Pt {
+// last point equal to the first) into o.pts. When smooth has the same length as
+// pts, it writes aligned flags into o.smooth and conservatively ANDs flags
+// whenever vertices collapse so explicit corners are never swallowed by
+// adjacent curve samples.
+func (o *outliner) dedup(pts []Pt, smooth []bool, closed bool) ([]Pt, []bool) {
 	if cap(o.pts) < len(pts) {
 		o.pts = make([]Pt, 0, len(pts))
 	}
 	out := o.pts[:0]
-	for _, p := range pts {
+	track := len(smooth) == len(pts) && len(pts) > 0
+	var outSmooth []bool
+	if track {
+		if cap(o.smooth) < len(pts) {
+			o.smooth = make([]bool, 0, len(pts))
+		}
+		outSmooth = o.smooth[:0]
+	}
+	for i, p := range pts {
 		if !finite(p.X) || !finite(p.Y) {
 			continue
 		}
 		if n := len(out); n > 0 && o.near(out[n-1], p) {
+			if track {
+				outSmooth[n-1] = outSmooth[n-1] && smooth[i]
+			}
 			continue
 		}
 		out = append(out, p)
+		if track {
+			outSmooth = append(outSmooth, smooth[i])
+		}
 	}
 	if closed && len(out) > 1 && o.near(out[0], out[len(out)-1]) {
+		if track {
+			outSmooth[0] = outSmooth[0] && outSmooth[len(out)-1]
+			outSmooth = outSmooth[:len(out)-1]
+		}
 		out = out[:len(out)-1]
 	}
 	o.pts = out
-	return out
+	if track {
+		o.smooth = outSmooth
+	}
+	return out, outSmooth
 }
 
 // directions sets o.dirs[i] to the unit direction from pts[i] to the next
@@ -201,32 +247,43 @@ func segmentLengthSlow(dx, dy float64) float64 {
 	return math.Hypot(dx, dy)
 }
 
-func (o *outliner) solid(pts []Pt, closed bool) {
+func isSmoothAt(smooth []bool, i int) bool {
+	return i < len(smooth) && smooth[i]
+}
+
+func appendSmooth(s []bool, track, v bool) []bool {
+	if !track {
+		return s
+	}
+	return append(s, v)
+}
+
+func (o *outliner) solid(pts []Pt, smooth []bool, closed bool) {
 	switch {
 	case len(pts) == 0:
 	case len(pts) == 1:
 		o.dot(pts[0], Pt{X: 1})
 	case closed:
-		o.ring(pts)
+		o.ring(pts, smooth)
 	default:
-		o.open(pts)
+		o.open(pts, smooth)
 	}
 }
 
 // open adds the outline of an open polyline of distinct consecutive
 // points as one polygon.
-func (o *outliner) open(pts []Pt) {
+func (o *outliner) open(pts []Pt, smooth []bool) {
 	d := o.directions(pts, false)
 	n := len(pts)
 	o.emit(o.offset(pts[0], d[0]))
 	for i := 1; i < n-1; i++ {
-		o.joinAt(pts[i], d[i-1], d[i])
+		o.joinAt(pts[i], d[i-1], d[i], isSmoothAt(smooth, i))
 	}
 	o.emit(o.offset(pts[n-1], d[n-2]))
 	o.capAt(pts[n-1], d[n-2])
 	o.emit(o.offset(pts[n-1], neg(d[n-2])))
 	for i := n - 2; i >= 1; i-- {
-		o.joinAt(pts[i], neg(d[i]), neg(d[i-1]))
+		o.joinAt(pts[i], neg(d[i]), neg(d[i-1]), isSmoothAt(smooth, i))
 	}
 	o.emit(o.offset(pts[0], neg(d[0])))
 	o.capAt(pts[0], neg(d[0]))
@@ -236,18 +293,18 @@ func (o *outliner) open(pts []Pt) {
 // ring adds the two rings of a closed polygon: its left side forward and
 // its left side backward, one of which winds the other way and makes the
 // hole.
-func (o *outliner) ring(pts []Pt) {
+func (o *outliner) ring(pts []Pt, smooth []bool) {
 	d := o.directions(pts, true)
 	n := len(pts)
-	o.joinAt(pts[0], d[n-1], d[0])
+	o.joinAt(pts[0], d[n-1], d[0], isSmoothAt(smooth, 0))
 	for i := 1; i < n; i++ {
-		o.joinAt(pts[i], d[i-1], d[i])
+		o.joinAt(pts[i], d[i-1], d[i], isSmoothAt(smooth, i))
 	}
 	o.end()
 	for i := n - 1; i >= 1; i-- {
-		o.joinAt(pts[i], neg(d[i]), neg(d[i-1]))
+		o.joinAt(pts[i], neg(d[i]), neg(d[i-1]), isSmoothAt(smooth, i))
 	}
-	o.joinAt(pts[0], neg(d[0]), neg(d[n-1]))
+	o.joinAt(pts[0], neg(d[0]), neg(d[n-1]), isSmoothAt(smooth, 0))
 	o.end()
 }
 
@@ -266,8 +323,10 @@ func (o *outliner) end() { o.s.Ends = append(o.s.Ends, len(o.s.Pts)) }
 
 // joinAt adds the left side of the join at p from direction d0 to d1. The
 // left side is outer when the path turns clockwise on screen (cross > 0);
-// for a reversal both sides count as outer.
-func (o *outliner) joinAt(p, d0, d1 Pt) {
+// for a reversal both sides count as outer. Interior flattened curve samples
+// (smooth == true) use a local round join instead of o.join so high-curvature
+// curves never emit miter spikes or beveled facets.
+func (o *outliner) joinAt(p, d0, d1 Pt, smooth bool) {
 	n0 := Pt{float64(o.hw * d0.Y), -float64(o.hw * d0.X)}
 	n1 := Pt{float64(o.hw * d1.Y), -float64(o.hw * d1.X)}
 	o0 := Pt{p.X + n0.X, p.Y + n0.Y}
@@ -276,7 +335,11 @@ func (o *outliner) joinAt(p, d0, d1 Pt) {
 		o.s.Pts = append(o.s.Pts, o0, p, o1)
 		return
 	}
-	switch o.join {
+	join := o.join
+	if smooth {
+		join = JoinRound
+	}
+	switch join {
 	case JoinRound:
 		o.emit(o0)
 		o.arc(p, n0, n1)
@@ -296,6 +359,7 @@ func (o *outliner) joinAt(p, d0, d1 Pt) {
 				return
 			}
 		}
+	case JoinBevel:
 	}
 	o.s.Pts = append(o.s.Pts, o0, o1)
 }
@@ -357,11 +421,17 @@ func (o *outliner) dot(p, tangent Pt) {
 
 // dashed restarts the pattern and returns the stroke's remaining budget
 // of dashes and gaps, or -1 if this contour must be drawn solid.
-func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, budget int) int {
+func (o *outliner) dashed(pts []Pt, smooth []bool, closed bool, pat []float64, offset float64, budget int) int {
+	track := len(smooth) == len(pts) && len(pts) > 0
 	walk := pts
+	walkSmooth := smooth
 	if closed {
 		walk = append(walk, pts[0])
 		o.pts = walk
+		if track {
+			walkSmooth = append(walkSmooth, smooth[0])
+			o.smooth = walkSmooth
+		}
 	}
 	var total, period float64
 	for i := 1; i < len(walk); i++ {
@@ -384,8 +454,13 @@ func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, 
 		return budget
 	}
 	piece := o.piece[:0]
+	var pieceSmooth []bool
+	if track {
+		pieceSmooth = o.pieceSmooth[:0]
+	}
 	if on {
 		piece = append(piece, walk[0])
+		pieceSmooth = appendSmooth(pieceSmooth, track, isSmoothAt(walkSmooth, 0))
 	}
 	for i := 1; i < len(walk); i++ {
 		a, b := walk[i-1], walk[i]
@@ -396,6 +471,9 @@ func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, 
 			// transitions and discard this contour on overflow.
 			if budget == 0 {
 				o.piece = piece[:0]
+				if track {
+					o.pieceSmooth = pieceSmooth[:0]
+				}
 				return -1
 			}
 			budget--
@@ -404,10 +482,12 @@ func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, 
 			q := Pt{a.X + float64((b.X-a.X)*t), a.Y + float64((b.Y-a.Y)*t)}
 			if on {
 				piece = append(piece, q)
-				o.dash(piece, a, b)
-				piece = piece[:0]
+				pieceSmooth = appendSmooth(pieceSmooth, track, false)
+				o.dash(piece, pieceSmooth, a, b)
+				piece, pieceSmooth = piece[:0], pieceSmooth[:0]
 			} else {
 				piece = append(piece[:0], q)
+				pieceSmooth = appendSmooth(pieceSmooth[:0], track, false)
 			}
 			on = !on
 			idx = (idx + 1) % len(pat)
@@ -416,30 +496,47 @@ func (o *outliner) dashed(pts []Pt, closed bool, pat []float64, offset float64, 
 		remain -= l - pos
 		if on {
 			piece = append(piece, b)
+			pieceSmooth = appendSmooth(pieceSmooth, track, isSmoothAt(walkSmooth, i))
 		}
 	}
 	if on && len(piece) > 1 {
-		o.dash(piece, walk[len(walk)-2], walk[len(walk)-1])
+		o.dash(piece, pieceSmooth, walk[len(walk)-2], walk[len(walk)-1])
 	}
 	o.piece = piece[:0]
+	if track {
+		o.pieceSmooth = pieceSmooth[:0]
+	}
 	return budget
 }
 
 // dash strokes one dash, deduplicating it in place.
-func (o *outliner) dash(piece []Pt, a, b Pt) {
+func (o *outliner) dash(piece []Pt, pieceSmooth []bool, a, b Pt) {
+	if len(pieceSmooth) != len(piece) {
+		pieceSmooth = nil
+	}
 	n := 0
-	for _, p := range piece {
+	for i, p := range piece {
 		if n > 0 && o.near(piece[n-1], p) {
+			if n-1 < len(pieceSmooth) && i < len(pieceSmooth) {
+				pieceSmooth[n-1] = pieceSmooth[n-1] && pieceSmooth[i]
+			}
 			continue
 		}
 		piece[n] = p
+		if n < len(pieceSmooth) && i < len(pieceSmooth) {
+			pieceSmooth[n] = pieceSmooth[i]
+		}
 		n++
 	}
 	if n == 1 {
 		o.dot(piece[0], directionSlow(a, b, b.X-a.X, b.Y-a.Y))
 		return
 	}
-	o.open(piece[:n])
+	if len(pieceSmooth) > 0 {
+		o.open(piece[:n], pieceSmooth[:n])
+		return
+	}
+	o.open(piece[:n], nil)
 }
 
 func (o *outliner) near(a, b Pt) bool {

@@ -1,6 +1,7 @@
 package paint
 
 import (
+	"bytes"
 	"image"
 	"math"
 	"math/rand/v2"
@@ -893,5 +894,509 @@ func TestStrokeExtremeCoordsAndInfiniteDash(t *testing.T) {
 	sHugeFin := runStrokeBounded([]Contour{{Pts: []Pt{{0, 0}, {1e308, 0}}}}, StrokeStyle{Width: 4, Cap: CapButt, Dash: []float64{1e308, 4}})
 	if !allFinite(sHugeFin) || Coverage(sHugeFin, rOrigin).AlphaAt(4, 4).A != 255 {
 		t.Fatal("finite 1e308 line with infinite period dash failed")
+	}
+}
+
+func TestCurveStrokeSmoothInteriorJoins(t *testing.T) {
+	t.Run("high_curvature_cubic_and_quad_suppress_miter_spikes_and_bevel_facets", func(t *testing.T) {
+		// Narrow hairpin curves whose flattened polyline turns sharply at the apex:
+		// without smooth interior flags, JoinMiter emits a spike far past apex+hw
+		// and JoinBevel flattens the apex compared to a true round bend.
+		cases := []struct {
+			name    string
+			build   func() *Path
+			apexX   float64
+			apexY   float64
+			hw      float64
+			tol     float64
+			maxOver float64
+		}{
+			{
+				name: "cubic_high_curvature_spike",
+				build: func() *Path {
+					var p Path
+					p.MoveTo(10, 40)
+					// High-curvature turn where max-depth discrete chords meet at ~144 deg:
+					// unsmoothed JoinMiter (default MiterLimit=4) shoots a ~3*hw spike, while
+					// unsmoothed JoinBevel chops off the apex.
+					p.CubicTo(90, 39.95, 90, 40.05, 10, 40)
+					return &p
+				},
+				// Peak at t=0.5: x = 0.125*10 + 0.375*90 + 0.375*90 + 0.125*10 = 70.
+				apexX:   70,
+				apexY:   40,
+				hw:      8,
+				tol:     0.25,
+				maxOver: 0.5,
+			},
+			{
+				name: "quad_high_curvature_spike",
+				build: func() *Path {
+					var p Path
+					p.MoveTo(10, 40)
+					p.QuadTo(130, 40, 10, 40.08)
+					return &p
+				},
+				// Peak at t=0.5: x = 0.25*10 + 0.5*130 + 0.25*10 = 70.
+				apexX:   70,
+				apexY:   40,
+				hw:      8,
+				tol:     0.25,
+				maxOver: 0.5,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := tc.build()
+				stMiter := StrokeStyle{Width: 2 * tc.hw, Join: JoinMiter}
+				stBevel := StrokeStyle{Width: 2 * tc.hw, Join: JoinBevel}
+				stRound := StrokeStyle{Width: 2 * tc.hw, Join: JoinRound}
+
+				opMiter := Operation{Path: p, Transform: Transform{Scale: 1}, Stroke: &stMiter, Tolerance: tc.tol}
+				opBevel := Operation{Path: p, Transform: Transform{Scale: 1}, Stroke: &stBevel, Tolerance: tc.tol}
+				opRound := Operation{Path: p, Transform: Transform{Scale: 1}, Stroke: &stRound, Tolerance: tc.tol}
+
+				shMiter, okM := opMiter.Shape()
+				shBevel, okB := opBevel.Shape()
+				shRound, okR := opRound.Shape()
+				if !okM || !okB || !okR {
+					t.Fatalf("Shape failed: miter=%v bevel=%v round=%v", okM, okB, okR)
+				}
+
+				_, hiM, _ := shMiter.Bounds()
+				_, hiB, _ := shBevel.Bounds()
+				_, hiR, _ := shRound.Bounds()
+				if hiM.X > tc.apexX+tc.hw+tc.maxOver {
+					t.Errorf("JoinMiter curve spiked past apex+hw: hi.X=%.3f, want <= %.3f", hiM.X, tc.apexX+tc.hw+tc.maxOver)
+				}
+				// Interior smooth samples share JoinRound semantics, so apex reach matches JoinRound.
+				if math.Abs(hiM.X-hiR.X) > 1e-9 || math.Abs(hiB.X-hiR.X) > 1e-9 {
+					t.Errorf("smooth interior apex mismatch: miter=%.6f bevel=%.6f round=%.6f", hiM.X, hiB.X, hiR.X)
+				}
+
+				// Control check: forcing Smooth=nil proves raw sharp joins produce a >2*hw miter spike
+				// and chop off the apex under JoinBevel at standard tolerance.
+				csRaw, _ := flatten(p, Transform{Scale: 1}, tc.tol, tc.hw, false)
+				shRawMiter := Stroke(csRaw, stMiter, tc.tol)
+				_, hiRawM, _ := shRawMiter.Bounds()
+				if hiRawM.X <= tc.apexX+2*tc.hw {
+					t.Errorf("expected unsmoothed hairpin control to spike past %.1f, got %.3f", tc.apexX+2*tc.hw, hiRawM.X)
+				}
+				shRawBevel := Stroke(csRaw, stBevel, tc.tol)
+				_, hiRawB, _ := shRawBevel.Bounds()
+				if hiRawB.X >= tc.apexX+tc.hw-2.0 {
+					t.Errorf("expected unsmoothed bevel hairpin control to flatten below %.1f, got %.3f", tc.apexX+tc.hw-2.0, hiRawB.X)
+				}
+
+				// Verify identical coverage across JoinMiter, JoinBevel, and JoinRound for an open single curve.
+				r := image.Rect(0, 0, 100, 80)
+				covM := Coverage(shMiter, r)
+				covR := Coverage(shRound, r)
+				covB := Coverage(shBevel, r)
+				if !bytes.Equal(covM.Pix, covR.Pix) || !bytes.Equal(covB.Pix, covR.Pix) {
+					t.Errorf("open single-curve coverage differs across JoinMiter/JoinBevel/JoinRound")
+				}
+			})
+		}
+
+		// Near-180-degree reversal hairpin (exceeds MiterLimit if unsmoothed) must still produce
+		// a full smooth round bend at apex+hw rather than a beveled flat chop.
+		var rev Path
+		rev.MoveTo(10, 40)
+		rev.CubicTo(90, 39.999, 90, 40.001, 10, 40)
+		shRevM, okRM := (&Operation{Path: &rev, Transform: Transform{Scale: 1}, Stroke: &StrokeStyle{Width: 16, Join: JoinMiter}, Tolerance: 0.25}).Shape()
+		shRevR, okRR := (&Operation{Path: &rev, Transform: Transform{Scale: 1}, Stroke: &StrokeStyle{Width: 16, Join: JoinRound}, Tolerance: 0.25}).Shape()
+		if !okRM || !okRR {
+			t.Fatalf("near-180 hairpin Shape failed: miter=%v round=%v", okRM, okRR)
+		}
+		_, hiRevM, _ := shRevM.Bounds()
+		_, hiRevR, _ := shRevR.Bounds()
+		if hiRevM.X < 77.5 || math.Abs(hiRevM.X-hiRevR.X) > 1e-9 {
+			t.Errorf("near-180 hairpin miter apex = %.4f, round = %.4f (want ~78.0)", hiRevM.X, hiRevR.X)
+		}
+	})
+
+	t.Run("explicit_curve_junctions_and_closed_seam_preserve_miter_and_bevel", func(t *testing.T) {
+		// Lemon/eye closed contour made of two quadratic arcs meeting at sharp explicit corners
+		// (20, 50) [Close seam] and (100, 50) [QuadTo junction].
+		var p Path
+		p.MoveTo(20, 50)
+		p.QuadTo(60, 10, 100, 50)
+		p.QuadTo(60, 90, 20, 50)
+		p.Close()
+
+		const width = 12.0
+		const hw = width / 2
+		r := image.Rect(0, 0, 120, 100)
+
+		renderJoin := func(j Join) (*Shape, *image.Alpha) {
+			st := StrokeStyle{Width: width, Join: j, MiterLimit: 10}
+			op := Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &st, Tolerance: 0.25}
+			sh, ok := op.Shape()
+			if !ok {
+				t.Fatalf("Shape failed for join %v", j)
+			}
+			return sh, Coverage(sh, r)
+		}
+
+		shMiter, covMiter := renderJoin(JoinMiter)
+		shBevel, covBevel := renderJoin(JoinBevel)
+		shRound, covRound := renderJoin(JoinRound)
+
+		loM, hiM, _ := shMiter.Bounds()
+		loB, hiB, _ := shBevel.Bounds()
+		loR, hiR, _ := shRound.Bounds()
+
+		// Explicit sharp corners at x=20 (close seam) and x=100 (curve junction) meet at 90 deg:
+		// miter reaches hw*sqrt(2) ≈ 8.485 px beyond x=20 and x=100 (vs round hw=6, bevel hw/sqrt(2)≈4.24).
+		if !(loM.X < 20-hw-1.5 && hiM.X > 100+hw+1.5) {
+			t.Errorf("explicit miter corners lost: loM.X=%.2f hiM.X=%.2f", loM.X, hiM.X)
+		}
+		if !(loB.X > loR.X+0.5 && hiB.X < hiR.X-0.5) {
+			t.Errorf("explicit bevel corners not beveled vs round: bevel=[%.2f..%.2f] round=[%.2f..%.2f]",
+				loB.X, hiB.X, loR.X, hiR.X)
+		}
+		// Miter tips beyond round radius must be painted only in JoinMiter (tip reaches x=108.49 / x=11.51).
+		if covMiter.AlphaAt(106, 50).A != 255 || covMiter.AlphaAt(107, 50).A < 200 ||
+			covRound.AlphaAt(107, 50).A != 0 || covBevel.AlphaAt(107, 50).A != 0 {
+			t.Errorf("junction miter tip (106..107,50): miter=(%d,%d) round=%d bevel=%d",
+				covMiter.AlphaAt(106, 50).A, covMiter.AlphaAt(107, 50).A,
+				covRound.AlphaAt(107, 50).A, covBevel.AlphaAt(107, 50).A)
+		}
+		if covMiter.AlphaAt(13, 50).A != 255 || covMiter.AlphaAt(12, 50).A < 200 ||
+			covRound.AlphaAt(12, 50).A != 0 || covBevel.AlphaAt(12, 50).A != 0 {
+			t.Errorf("close-seam miter tip (13..12,50): miter=(%d,%d) round=%d bevel=%d",
+				covMiter.AlphaAt(13, 50).A, covMiter.AlphaAt(12, 50).A,
+				covRound.AlphaAt(12, 50).A, covBevel.AlphaAt(12, 50).A)
+		}
+		// Top/bottom curve midpoints (x=60, y=30 and y=70) are smooth interior samples:
+		// vertical reach matches JoinRound for both JoinMiter and JoinBevel.
+		if math.Abs(loM.Y-loR.Y) > 1e-6 || math.Abs(hiM.Y-hiR.Y) > 1e-6 ||
+			math.Abs(loB.Y-loR.Y) > 1e-6 || math.Abs(hiB.Y-hiR.Y) > 1e-6 {
+			t.Errorf("smooth curve top/bottom mismatch: miter=[%.4f..%.4f] bevel=[%.4f..%.4f] round=[%.4f..%.4f]",
+				loM.Y, hiM.Y, loB.Y, hiB.Y, loR.Y, hiR.Y)
+		}
+	})
+
+	t.Run("arc_interior_smooth_while_line_arc_junctions_keep_miter_and_bevel", func(t *testing.T) {
+		// Semicircle closed with a diameter chord: arc interior is smooth, while the two
+		// 90-degree corners between the arc endpoints and closing chord are explicit corners.
+		var p Path
+		p.Arc(60, 60, 20, 0, math.Pi)
+		p.Close()
+
+		const width = 12.0
+		stM := StrokeStyle{Width: width, Join: JoinMiter, MiterLimit: 10}
+		stB := StrokeStyle{Width: width, Join: JoinBevel}
+		stR := StrokeStyle{Width: width, Join: JoinRound}
+
+		shM, okM := (&Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &stM, Tolerance: 0.25}).Shape()
+		shB, okB := (&Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &stB, Tolerance: 0.25}).Shape()
+		shR, okR := (&Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &stR, Tolerance: 0.25}).Shape()
+		if !okM || !okB || !okR {
+			t.Fatalf("arc D-shape failed: miter=%v bevel=%v round=%v", okM, okB, okR)
+		}
+		// At (80, 60) the arc meets the closing horizontal chord at 90 degrees -> outer corner (86, 54).
+		r := image.Rect(0, 0, 120, 120)
+		covM, covB, covR := Coverage(shM, r), Coverage(shB, r), Coverage(shR, r)
+		if covM.AlphaAt(85, 55).A != 255 || covB.AlphaAt(85, 55).A != 0 {
+			t.Errorf("arc-chord explicit corner (85,55): miter=%d bevel=%d round=%d",
+				covM.AlphaAt(85, 55).A, covB.AlphaAt(85, 55).A, covR.AlphaAt(85, 55).A)
+		}
+		// Along the bottom arc interior (y > 75), JoinMiter and JoinBevel match JoinRound.
+		_, hiM, _ := shM.Bounds()
+		_, hiB, _ := shB.Bounds()
+		_, hiR, _ := shR.Bounds()
+		if math.Abs(hiM.Y-hiR.Y) > 1e-6 || math.Abs(hiB.Y-hiR.Y) > 1e-6 {
+			t.Errorf("arc interior bottom mismatch: miter=%.4f bevel=%.4f round=%.4f", hiM.Y, hiB.Y, hiR.Y)
+		}
+	})
+
+	t.Run("stroke_in_user_space_anisotropic_scale", func(t *testing.T) {
+		// Combine a high-curvature cubic hairpin with an explicit right-angle LineTo corner,
+		// stroked in user space and stretched anisotropically (3x in X, 1x in Y).
+		var p Path
+		p.MoveTo(10, 40)
+		p.CubicTo(40, 39.8, 40, 40.2, 10, 40)
+		p.LineTo(10, 70)
+
+		tr := AffineTransform(3, 0, 0, 1, 10, 10)
+		stM := StrokeStyle{Width: 10, Join: JoinMiter, MiterLimit: 20}
+		stB := StrokeStyle{Width: 10, Join: JoinBevel}
+		stR := StrokeStyle{Width: 10, Join: JoinRound}
+
+		shM, okM := (&Operation{Path: &p, Transform: tr, Stroke: &stM, StrokeInUserSpace: true, Tolerance: 0.25}).Shape()
+		shB, okB := (&Operation{Path: &p, Transform: tr, Stroke: &stB, StrokeInUserSpace: true, Tolerance: 0.25}).Shape()
+		shR, okR := (&Operation{Path: &p, Transform: tr, Stroke: &stR, StrokeInUserSpace: true, Tolerance: 0.25}).Shape()
+		if !okM || !okB || !okR {
+			t.Fatalf("user-space anisotropic Shape failed: miter=%v bevel=%v round=%v", okM, okB, okR)
+		}
+
+		// User-space cubic peak is at x=32.5, hw=5 -> max user x <= 37.5 -> physical x <= 10 + 3*37.5 = 122.5.
+		_, hiM, _ := shM.Bounds()
+		_, hiR, _ := shR.Bounds()
+		if hiM.X > 124 || math.Abs(hiM.X-hiR.X) > 1e-6 {
+			t.Errorf("anisotropic user-space cubic hairpin spiked: hiM.X=%.4f hiR.X=%.4f", hiM.X, hiR.X)
+		}
+		// Explicit 90-degree corner at user (10, 40) -> physical (40, 50), outer miter corner reaches
+		// user (5, 35) -> physical (25, 45). JoinMiter covers it; JoinBevel does not.
+		r := image.Rect(0, 0, 140, 100)
+		covM, covB := Coverage(shM, r), Coverage(shB, r)
+		if covM.AlphaAt(26, 46).A != 255 || covB.AlphaAt(26, 46).A != 0 {
+			t.Errorf("anisotropic explicit corner (26,46): miter=%d bevel=%d",
+				covM.AlphaAt(26, 46).A, covB.AlphaAt(26, 46).A)
+		}
+	})
+}
+
+func TestOutlinerDedupSmoothConservativeMerge(t *testing.T) {
+	t.Run("adjacent_and_closing_collapse_uses_logical_and", func(t *testing.T) {
+		var o outliner
+		o.eps = 1e-6
+
+		// Mix NaN skip, adjacent collapses (T&&T, T&&F, F&&T, F&&F), and closing collapse (T&&F -> F).
+		pts := []Pt{
+			{0, 0},
+			{math.NaN(), 5},
+			{10, 0}, {10 + 1e-9, 0}, // T && T -> T
+			{20, 0}, {20 + 1e-9, 0}, // T && F -> F
+			{30, 0}, {30 + 1e-9, 0}, // F && T -> F
+			{40, 0}, {40 + 1e-9, 0}, // F && F -> F
+			{0 + 1e-9, 0}, // closes onto index 0 (T && F -> F)
+		}
+		smooth := []bool{
+			true,
+			true,
+			true, true,
+			true, false,
+			false, true,
+			false, false,
+			false,
+		}
+		gotPts, gotSmooth := o.dedup(pts, smooth, true)
+		wantSmooth := []bool{false, true, false, false, false}
+		if len(gotPts) != len(wantSmooth) || !slices.Equal(gotSmooth, wantSmooth) {
+			t.Fatalf("dedup conservative merge got pts=%d smooth=%v, want %v", len(gotPts), gotSmooth, wantSmooth)
+		}
+
+		// Closing collapse with both true stays true.
+		ptsClosedTrue := []Pt{{0, 0}, {10, 0}, {5, 10}, {0, 0}}
+		gotPts2, gotSmooth2 := o.dedup(ptsClosedTrue, []bool{true, true, true, true}, true)
+		if len(gotPts2) != 3 || !slices.Equal(gotSmooth2, []bool{true, true, true}) {
+			t.Fatalf("closed all-smooth dedup got pts=%d smooth=%v", len(gotPts2), gotSmooth2)
+		}
+
+		// Mismatched smooth length is ignored safely without panic.
+		gotPts3, gotSmooth3 := o.dedup([]Pt{{0, 0}, {10, 0}}, []bool{true}, false)
+		if len(gotPts3) != 2 || gotSmooth3 != nil {
+			t.Fatalf("mismatched smooth length got pts=%d smooth=%v, want nil", len(gotPts3), gotSmooth3)
+		}
+	})
+
+	t.Run("coincident_curve_sample_cannot_swallow_explicit_hard_corner", func(t *testing.T) {
+		// Explicit 90-degree corner at (20, 20) immediately preceded by a coincident smooth sample
+		// and followed by another coincident smooth sample: smooth && false && smooth must stay false.
+		c := Contour{
+			Pts:    []Pt{{4, 20}, {20 - 1e-11, 20}, {20, 20}, {20, 20 - 1e-11}, {20, 4}},
+			Smooth: []bool{false, true, false, true, false},
+		}
+		st := StrokeStyle{Width: 10, Join: JoinMiter, MiterLimit: 10}
+		sh := Stroke([]Contour{c}, st, 0.25)
+		cov := Coverage(sh, image.Rect(0, 0, 32, 32))
+		// Outer miter corner at (24, 24) must remain fully covered (would be 0 if corner turned smooth/round).
+		if got := cov.AlphaAt(24, 24).A; got != 255 {
+			t.Errorf("coincident smooth sample swallowed hard miter corner at (24,24): alpha=%d, want 255", got)
+		}
+
+		// Symmetric explicit peak cusp built from two cubics whose zero-length end control handles
+		// (c2 == end, next c1 == start) bunch dense smooth samples right against the explicit peak (40, 20).
+		var p Path
+		p.MoveTo(10, 60)
+		p.CubicTo(30, 60, 40, 20, 40, 20)
+		p.CubicTo(40, 20, 50, 60, 70, 60)
+		op := Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &StrokeStyle{Width: 10, Join: JoinMiter, MiterLimit: 10}, Tolerance: 0.25}
+		shCusp, ok := op.Shape()
+		if !ok {
+			t.Fatal("symmetric cusp Shape failed")
+		}
+		opBevel := Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &StrokeStyle{Width: 10, Join: JoinBevel}, Tolerance: 0.25}
+		shCuspBevel, _ := opBevel.Shape()
+		loM, _, _ := shCusp.Bounds()
+		loB, _, _ := shCuspBevel.Bounds()
+		// Peak at (40, 20) points upward (-y): JoinMiter must extend strictly above JoinBevel/JoinRound.
+		if !(loM.Y < loB.Y-3.0) {
+			t.Errorf("symmetric explicit cusp lost upward miter extension: miterLoY=%.2f bevelLoY=%.2f",
+				loM.Y, loB.Y)
+		}
+	})
+}
+
+func TestCurveStrokeDashSmoothPreservation(t *testing.T) {
+	t.Run("dash_preserves_smooth_interior_and_explicit_corner_and_cut_caps", func(t *testing.T) {
+		// Contour with a smooth 90-degree curve bend at (40, 20) and an explicit 90-degree corner at (40, 60).
+		c := Contour{
+			Pts:    []Pt{{10, 20}, {40, 20}, {40, 60}, {10, 60}},
+			Smooth: []bool{false, true, false, false},
+		}
+		// Long dash covering both vertices, preceded/followed by cut gaps so cut endpoints exercise capAt.
+		st := StrokeStyle{
+			Width:      10,
+			Cap:        CapButt,
+			Join:       JoinMiter,
+			MiterLimit: 10,
+			Dash:       []float64{5, 5, 85, 5},
+		}
+		sh := Stroke([]Contour{c}, st, 0.25)
+		cov := Coverage(sh, image.Rect(0, 0, 60, 80))
+
+		// At smooth vertex (40, 20), outer corner pixel (44, 15) must NOT be covered by a miter spike.
+		if got := cov.AlphaAt(44, 15).A; got != 0 {
+			t.Errorf("dashed smooth vertex (40,20) emitted miter spike at (44,15): alpha=%d, want 0", got)
+		}
+		// At explicit corner (40, 60), outer miter corner pixel (44, 64) MUST stay covered.
+		if got := cov.AlphaAt(44, 64).A; got != 255 {
+			t.Errorf("dashed explicit corner (40,60) lost miter at (44,64): alpha=%d, want 255", got)
+		}
+		// Gap [15..20] on top segment must remain empty, proving cut endpoints received CapButt (not extended).
+		if got := cov.AlphaAt(17, 20).A; got != 0 {
+			t.Errorf("dash gap at (17,20) not cut cleanly: alpha=%d, want 0", got)
+		}
+	})
+
+	t.Run("closed_curve_dash_and_in_dash_dedup_and_zero_dot", func(t *testing.T) {
+		// Closed curve contour with dashed miter stroke covers closed&&track walkSmooth wrapping.
+		var p Path
+		p.MoveTo(20, 40)
+		p.QuadTo(60, 5, 100, 40)
+		p.QuadTo(60, 75, 20, 40)
+		p.Close()
+		st := StrokeStyle{Width: 8, Cap: CapRound, Join: JoinMiter, Dash: []float64{18, 6}}
+		sh, ok := (&Operation{Path: &p, Transform: Transform{Scale: 1}, Stroke: &st, Tolerance: 0.25}).Shape()
+		if !ok || sh.Polygons() < 4 {
+			t.Fatalf("closed dashed curve failed: ok=%v polys=%d", ok, sh.Polygons())
+		}
+
+		// Directly exercise dash() in-place near-point dedup with smooth flags and zero-length dot.
+		var dst Shape
+		o := outliner{eps: 1e-6}
+		o.init(&dst, StrokeStyle{Width: 6, Cap: CapRound, Join: JoinMiter}, 0.25, 1e-6)
+		piece := []Pt{{0, 0}, {10, 0}, {10 + 1e-9, 0}, {10, 10}}
+		pieceSmooth := []bool{false, true, false, false}
+		o.dash(piece, pieceSmooth, Pt{10, 0}, Pt{10, 10})
+		// Collapsed (10,0) had true && false -> false, so outer miter point (13, -3) must appear.
+		if !slices.ContainsFunc(dst.Pts, func(pt Pt) bool { return near(pt, Pt{13, -3}) }) {
+			t.Errorf("in-dash dedup failed to preserve hard corner miter (13,-3): %v", dst.Pts)
+		}
+		// Zero-length dash dot with smooth slice aligned.
+		before := dst.Polygons()
+		o.dash([]Pt{{5, 5}, {5 + 1e-9, 5}}, []bool{false, true}, Pt{0, 5}, Pt{10, 5})
+		if dst.Polygons() != before+1 {
+			t.Errorf("zero-length dash dot with smooth slice did not emit dot")
+		}
+	})
+
+	t.Run("multi_contour_dash_preflight_and_budget_overflow_fallback", func(t *testing.T) {
+		// Multi-contour path with curves + duplicate vertices exercises operation.go:strokePath
+		// in-place dedup of both Pts and Smooth, plus overflow fallback preserving smooth joins.
+		buildMultiCurve := func(lineLen float32) *Path {
+			var p Path
+			// Contour 0: high-curvature cubic hairpin + duplicate vertex.
+			p.MoveTo(10, 40)
+			p.LineTo(10, 40)
+			p.CubicTo(90, 39.6, 90, 40.4, 10, 40)
+			// Contour 1: second subpath with lineLen controlling dash budget.
+			p.MoveTo(10, 80)
+			p.LineTo(10+lineLen, 80)
+			return &p
+		}
+
+		// Normal multi-contour dash (within budget).
+		stOK := StrokeStyle{Width: 8, Join: JoinMiter, MiterLimit: 20, Dash: []float64{20, 4}}
+		shOK, ok := (&Operation{Path: buildMultiCurve(40), Transform: Transform{Scale: 1}, Stroke: &stOK, Tolerance: 0.25}).Shape()
+		if !ok || shOK.Polygons() < 3 {
+			t.Fatalf("multi-contour dashed curve failed: ok=%v polys=%d", ok, shOK.Polygons())
+		}
+		_, hiOK, _ := shOK.Bounds()
+		if hiOK.X > 75 {
+			t.Errorf("multi-contour dashed cubic hairpin spiked: hi.X=%.3f, want <= 75", hiOK.X)
+		}
+
+		// Overflow budget directly inside outliner.dashed with track=true (exercises budget==0 && track
+		// early exit and solid fallback still keeping smooth curve joins without miter spike).
+		var pCurve Path
+		pCurve.MoveTo(10, 40)
+		pCurve.CubicTo(90, 39.6, 90, 40.4, 10, 40)
+		cs, okF := flatten(&pCurve, Transform{Scale: 1}, 0.25, 4, true)
+		if !okF || len(cs) != 1 || cs[0].Smooth == nil {
+			t.Fatalf("curve flatten failed: ok=%v", okF)
+		}
+		patOverflow := make([]float64, maxDashes+2)
+		patOverflow[0], patOverflow[maxDashes] = 1, 1e6
+		shFallback := Stroke(cs, StrokeStyle{Width: 8, Join: JoinMiter, MiterLimit: 20, Dash: patOverflow}, 0.25)
+		_, hiFB, _ := shFallback.Bounds()
+		if hiFB.X > 75 {
+			t.Errorf("dash-overflow solid fallback lost smooth flags and spiked: hi.X=%.3f, want <= 75", hiFB.X)
+		}
+	})
+}
+
+func TestOutlinerPoolTrimBoundaries(t *testing.T) {
+	// Nil receiver must be a no-op.
+	(*outliner)(nil).trim()
+
+	// Exact pool cap must retain all scratch buffers.
+	atCap := outliner{
+		s:           &Shape{},
+		pts:         make([]Pt, 0, maxPooledOutlinerPts),
+		dirs:        make([]Pt, 0, maxPooledOutlinerPts),
+		piece:       make([]Pt, 0, maxPooledOutlinerPts),
+		smooth:      make([]bool, 0, maxPooledOutlinerSmooth),
+		pieceSmooth: make([]bool, 0, maxPooledOutlinerSmooth),
+	}
+	atCap.trim()
+	if atCap.s != nil {
+		t.Fatal("outliner.trim did not clear target Shape pointer")
+	}
+	if atCap.pts == nil || atCap.dirs == nil || atCap.piece == nil || atCap.smooth == nil || atCap.pieceSmooth == nil {
+		t.Fatal("outliner.trim dropped scratch buffers at exact pool cap")
+	}
+	if cap(atCap.pts) != maxPooledOutlinerPts || cap(atCap.smooth) != maxPooledOutlinerSmooth || cap(atCap.pieceSmooth) != maxPooledOutlinerSmooth {
+		t.Fatalf("unexpected retained caps: pts=%d smooth=%d pieceSmooth=%d",
+			cap(atCap.pts), cap(atCap.smooth), cap(atCap.pieceSmooth))
+	}
+
+	// Cap + 1 must drop all oversized scratch buffers.
+	overCap := outliner{
+		pts:         make([]Pt, 0, maxPooledOutlinerPts+1),
+		dirs:        make([]Pt, 0, maxPooledOutlinerPts+1),
+		piece:       make([]Pt, 0, maxPooledOutlinerPts+1),
+		smooth:      make([]bool, 0, maxPooledOutlinerSmooth+1),
+		pieceSmooth: make([]bool, 0, maxPooledOutlinerSmooth+1),
+	}
+	overCap.trim()
+	if overCap.pts != nil || overCap.dirs != nil || overCap.piece != nil || overCap.smooth != nil || overCap.pieceSmooth != nil {
+		t.Fatalf("outliner.trim retained oversized buffers: pts=%d dirs=%d piece=%d smooth=%d pieceSmooth=%d",
+			cap(overCap.pts), cap(overCap.dirs), cap(overCap.piece), cap(overCap.smooth), cap(overCap.pieceSmooth))
+	}
+
+	// End-to-end oversized smooth dashed contour drives outliner growth past pool caps
+	// and verifies trim() executes on pool return without error.
+	nOver := maxPooledOutlinerSmooth + 32
+	pts := make([]Pt, nOver)
+	smooth := make([]bool, nOver)
+	for i := range nOver {
+		pts[i] = Pt{float64(i) * 0.5, math.Sin(float64(i) * 0.05)}
+		smooth[i] = i > 0 && i < nOver-1
+	}
+	var dst Shape
+	// One dash spans all nOver vertices so piece and pieceSmooth both grow past maxPooledOutlinerSmooth.
+	StrokeOutline(&dst, []Contour{{Pts: pts, Smooth: smooth}}, StrokeStyle{
+		Width: 2,
+		Join:  JoinMiter,
+		Dash:  []float64{float64(nOver), 10},
+	}, 0.25)
+	if dst.Polygons() != 1 {
+		t.Fatalf("oversized smooth dashed outline polygons = %d, want 1", dst.Polygons())
 	}
 }

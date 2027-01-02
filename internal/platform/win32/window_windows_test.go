@@ -189,26 +189,73 @@ func TestWindowGeometryGatePredicates(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				rec := &recorder{}
 				w := &window{
-					p:              &plat{},
-					h:              rec,
-					ready:          true,
-					dpi:            96,
-					width:          640,
-					height:         480,
-					titleBarHeight: 32,
+					p:                &plat{},
+					h:                rec,
+					ready:            true,
+					dpi:              96,
+					width:            640,
+					height:           480,
+					reported:         [3]float32{320, 240, 1},
+					reportedState:    platform.WindowStateMaximized,
+					titleBarHeight:   32,
+					reportedTitleBar: win32TitleBarMaximized,
 				}
 				tc.mutate(w)
-				w.reportSize()
 				w.reportStateIfChanged()
-				if w.reportTitleBarMaximized() {
-					t.Fatalf("reportTitleBarMaximized() = true while suppressed (%s)", tc.name)
+				w.reportSize()
+				if w.reportTitleBarState() {
+					t.Fatalf("reportTitleBarState() = true while suppressed (%s)", tc.name)
 				}
-				w.reportOverlayFullScreenTitleBar()
 				if len(rec.resized) != 0 || rec.stateChanges != 0 || rec.titleBarChanges != 0 {
 					t.Fatalf("suppressed callbacks emitted under %s: resized=%d state=%d titleBar=%d",
 						tc.name, len(rec.resized), rec.stateChanges, rec.titleBarChanges)
 				}
+				if w.reportedState != platform.WindowStateMaximized || w.reportedTitleBar != win32TitleBarMaximized || w.reported != ([3]float32{320, 240, 1}) {
+					t.Fatalf("suppressed report mutated cached state under %s: state=%v bar=%v size=%v",
+						tc.name, w.reportedState, w.reportedTitleBar, w.reported)
+				}
+
+				// Positive control: once suppression lifts, pending state, size, and titlebar diffs emit once.
+				w.geomInit.cancel()
+				w.geomPhase = win32PhaseIdle
+				w.reportStateIfChanged()
+				w.reportSize()
+				if !w.reportTitleBarState() {
+					t.Fatalf("reportTitleBarState() = false after unsuppressing (%s)", tc.name)
+				}
+				if w.reportTitleBarState() {
+					t.Fatalf("second reportTitleBarState() was not idempotent (%s)", tc.name)
+				}
+				if len(rec.resized) != 1 || rec.stateChanges != 1 || rec.titleBarChanges != 1 {
+					t.Fatalf("unsuppressed callbacks under %s: resized=%d state=%d titleBar=%d, want (1,1,1)",
+						tc.name, len(rec.resized), rec.stateChanges, rec.titleBarChanges)
+				}
+				if w.reportedState != platform.WindowStateNormal || w.reportedTitleBar != win32TitleBarNormal {
+					t.Fatalf("unsuppressed cached state under %s: state=%v bar=%v, want (Normal, Normal)",
+						tc.name, w.reportedState, w.reportedTitleBar)
+				}
 			})
+		}
+	})
+
+	t.Run("titlebar_state_fullscreen_precedence_and_idempotence", func(t *testing.T) {
+		rec := &recorder{}
+		w := &window{
+			p:              &plat{},
+			h:              rec,
+			ready:          true,
+			titleBarHeight: 32,
+			geomPhase:      win32PhaseFullScreen,
+			minimized:      true,
+		}
+		if got := w.currentTitleBarState(); got != win32TitleBarFullScreen {
+			t.Fatalf("minimized fullscreen currentTitleBarState() = %v, want FullScreen", got)
+		}
+		if !w.reportTitleBarState() || w.reportedTitleBar != win32TitleBarFullScreen || rec.titleBarChanges != 1 {
+			t.Fatalf("initial fullscreen titlebar report failed: bar=%v changes=%d", w.reportedTitleBar, rec.titleBarChanges)
+		}
+		if w.reportTitleBarState() || rec.titleBarChanges != 1 {
+			t.Fatalf("duplicate fullscreen titlebar report emitted: changes=%d", rec.titleBarChanges)
 		}
 	})
 }

@@ -55,8 +55,8 @@ type window struct {
 	titleBarRightToLeft bool
 	controlStyle        platform.WindowControlStyle
 	placeWindowControls bool
-	titleBarMaximized   bool // the state last reported by TitleBarChanged
-	legacyOverlayFrame  bool // Windows 10 needs an explicit top border
+	reportedTitleBar    win32TitleBarState // the state last reported by TitleBarChanged
+	legacyOverlayFrame  bool               // Windows 10 needs an explicit top border
 
 	ready              bool // native initialization has finished; ShowWindow can now run
 	opening            bool // NewWindow has not yet returned the handle to the caller
@@ -244,7 +244,7 @@ func (p *plat) NewWindow(opts platform.WindowOptions, h platform.Handler) (platf
 		w.width, w.height = r.width(), r.height()
 		w.reported = w.logicalSize()
 		w.reportedState = w.currentState()
-		w.titleBarMaximized = w.Maximized()
+		w.reportedTitleBar = w.currentTitleBarState()
 		if !opts.Hidden && !hasRestorePos && w.reportedState == platform.WindowStateNormal && w.width > 0 && w.height > 0 {
 			s := w.logicalSize()
 			w.normalWidth, w.normalHeight = s[0], s[1]
@@ -807,7 +807,7 @@ func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
 		skip:                 func() bool { return w.closed || (w.panel != nil && w.hidden) },
 		closed:               func() bool { return w.closed },
 		reportStateIfChanged: w.reportStateIfChanged,
-		reportTitleBarMax:    w.reportTitleBarMaximized,
+		reportTitleBarMax:    w.reportTitleBarState,
 		shouldNotifyTitleBar: func() bool { return w.overlayActive() && w.canEmitGeometryCallback() },
 		notifyTitleBarChanged: func() {
 			w.p.enterUI()
@@ -848,7 +848,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 				return
 			}
 			w.reportStateIfChanged()
-			w.reportTitleBarMaximized()
+			w.reportTitleBarState()
 		}
 		return
 	}
@@ -876,7 +876,7 @@ func (w *window) resized(wParam, lParam uintptr) {
 	w.refreshPlacement()
 	w.reportStateIfChanged()
 	w.reportSize()
-	w.reportTitleBarMaximized()
+	w.reportTitleBarState()
 	w.resizeDirectManipulation()
 	if w.panel != nil && w.hidden {
 		return
@@ -1482,7 +1482,6 @@ func (w *window) Activate() {
 	}
 	wasHidden := w.hidden
 	firstShow := wasHidden && w.savedPlacement == ""
-	wasFullScreen := w.geomPhase.isFullScreen()
 	var initTok uint64
 	if firstShow {
 		initTok = w.geomInit.begin()
@@ -1506,11 +1505,14 @@ func (w *window) Activate() {
 	}
 	if call(procIsIconic, w.hwnd) != 0 {
 		call(procShowWindow, w.hwnd, swRestore)
-		if w.geomPhase.isFullScreen() && !w.closed && !w.hidden {
-			w.syncFullScreenBounds()
-		}
 		if aborted() {
 			return
+		}
+		if w.geomPhase.isFullScreen() {
+			w.syncFullScreenBounds()
+			if aborted() {
+				return
+			}
 		}
 	}
 	call(procSetForegroundWindow, w.hwnd)
@@ -1523,19 +1525,15 @@ func (w *window) Activate() {
 			w.pendingPlacement = ""
 		}
 		w.refreshPlacement()
-		w.reportSize()
-		if w.closed || w.hidden {
-			return
-		}
 		w.reportStateIfChanged()
 		if w.closed || w.hidden {
 			return
 		}
-		if w.geomPhase.isFullScreen() != wasFullScreen {
-			w.reportOverlayFullScreenTitleBar()
-		} else {
-			w.reportTitleBarMaximized()
+		w.reportSize()
+		if w.closed || w.hidden {
+			return
 		}
+		w.reportTitleBarState()
 		if w.closed || w.hidden {
 			return
 		}

@@ -448,6 +448,10 @@ func (w *window) monitorRect() (rect, bool) {
 	return mi.monitor, true
 }
 
+var dwmExtendFrameIntoClientAreaFn = func(hwnd uintptr, margins *[4]int32) {
+	call(procDwmExtendFrameIntoClientArea, hwnd, uintptr(unsafe.Pointer(margins)))
+}
+
 func (w *window) enterFullScreen(notify bool) {
 	if w.closed || w.panel != nil || w.geomPhase.fullScreenStyleActive() {
 		return
@@ -474,7 +478,10 @@ func (w *window) enterFullScreen(notify bool) {
 	}
 	if w.legacyOverlayFrame {
 		var zeroMargins [4]int32
-		call(procDwmExtendFrameIntoClientArea, w.hwnd, uintptr(unsafe.Pointer(&zeroMargins)))
+		dwmExtendFrameIntoClientAreaFn(w.hwnd, &zeroMargins)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	call(procSetWindowLongPtrW, w.hwnd, gwlStyle, win32FullScreenStyle(style))
 	if w.abortFullScreenIfClosed() {
@@ -512,7 +519,10 @@ func (w *window) exitFullScreen(restoreMaximized bool) {
 	}
 	if w.legacyOverlayFrame {
 		margins := [4]int32{0, 0, 1, 0}
-		call(procDwmExtendFrameIntoClientArea, w.hwnd, uintptr(unsafe.Pointer(&margins)))
+		dwmExtendFrameIntoClientAreaFn(w.hwnd, &margins)
+		if w.abortFullScreenIfClosed() {
+			return
+		}
 	}
 	if restore.hasPlacement() {
 		wp := win32ExitFullScreenPlacement(restore.placement, restoreMaximized)
@@ -557,7 +567,7 @@ func (w *window) syncAfterFullScreenTransition(notify bool) {
 		}
 		w.reportStateIfChanged()
 		w.reportSize()
-		w.reportOverlayFullScreenTitleBar()
+		w.reportTitleBarState()
 	}
 	w.resizeDirectManipulation()
 }
@@ -577,17 +587,5 @@ func (w *window) syncFullScreenBounds() {
 			uintptr(monRect.left), uintptr(monRect.top),
 			uintptr(monRect.width()), uintptr(monRect.height()),
 			swpNoZOrder|swpNoOwnerZOrder|swpNoActivate)
-	}
-}
-
-func (w *window) reportOverlayFullScreenTitleBar() {
-	if !w.overlay() || w.closed || !w.canEmitGeometryCallback() {
-		return
-	}
-	w.titleBarMaximized = w.Maximized()
-	if w.ready {
-		w.p.enterUI()
-		w.h.TitleBarChanged()
-		w.p.leaveUI()
 	}
 }

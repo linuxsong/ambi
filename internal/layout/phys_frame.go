@@ -418,10 +418,10 @@ func (f *physicalAxisFrame) snappedScrollportBounds(rtl bool) (snappedOrigin, sn
 	return snappedOrigin, snappedFar, span
 }
 
-// commitAxisOverflowAll commits one overflow axis in both unclamped float64
+// commitAxisOverflow commits one overflow axis in both unclamped float64
 // physical pixels and saturated int32 physical pixels. ovStart and ovEnd are
 // relative to the direction-aware scroll origin.
-func commitAxisOverflowAll(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) axisOverflowResult {
+func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) axisOverflowResult {
 	ovStart, ovEnd = finiteOverflowEdge(ovStart), finiteOverflowEdge(ovEnd)
 	if ovStart == 0 && ovEnd == 0 {
 		return axisOverflowResult{}
@@ -489,13 +489,6 @@ func commitAxisOverflowAll(f *physicalAxisFrame, qScrollportSpan int32, ovStart,
 		res.qStart = min(res.qStart, res.qContentEnd)
 	}
 	return res
-}
-
-// commitAxisOverflow commits one overflow axis in the integer physical domain.
-// ovStart and ovEnd are relative to the direction-aware scroll origin.
-func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) (qStart, qContentEnd int32) {
-	res := commitAxisOverflowAll(f, qScrollportSpan, ovStart, ovEnd, rtl)
-	return res.qStart, res.qContentEnd
 }
 
 func physicalAxisSpan(start, end int32) int32 {

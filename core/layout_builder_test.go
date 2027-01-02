@@ -8,25 +8,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/linuxsong/ambi/internal/corebridge"
 	"github.com/linuxsong/ambi/internal/layout"
 )
 
-func newLBHeadless(t *testing.T, root Element, w, h float32, verify bool) *headlessCore {
-	t.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                w,
-		Height:               h,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    verify,
-		VerifyIncrementalSet: true,
-	})
-	t.Cleanup(hc.Close)
-	if err := hc.win.pipeline.lastVerifyErr; err != nil {
-		t.Fatalf("first frame oracle mismatch: %v", err)
-	}
+func newLBHeadless(tb testing.TB, root Element, w, h float32, verify bool, opts ...testCoreOption) *headlessCore {
+	tb.Helper()
+	hc := newTestCore(tb, root, append([]testCoreOption{withSize(w, h), withVerifyIncremental(verify)}, opts...)...)
+	assertLastVerifyClean(tb, hc)
 	return hc
 }
 

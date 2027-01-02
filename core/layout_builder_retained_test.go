@@ -304,7 +304,7 @@ func TestOracleRetainedLBReconcileFlags(t *testing.T) {
 		}),
 	).Style(NewStyle().Width(220).Height(240).Build())
 
-	hc := newLBHeadless(t, root, 220, 240, true)
+	hc := newLBHeadless(t, root, 220, 240, true, withNoAutoVerifyAssert())
 	tree := hc.win.pipeline.tree
 	cloned := clonePreFrameTree(tree)
 	for _, tc := range []struct {
@@ -383,14 +383,14 @@ func TestOracleCatchesPath2Divergence(t *testing.T) {
 
 	t.Run("dirty descendant diverges", func(t *testing.T) {
 		diverge, s1 := map[string]string{}, NewState(float32(20))
-		hc := newLBHeadless(t, build(diverge, s1), 240, 160, true)
+		hc := newLBHeadless(t, build(diverge, s1), 240, 160, true, withNoAutoVerifyAssert())
 		hc.Run(func(any) { diverge["f1"] = "main"; s1.Set(30) })
 		mustOracleMismatch(t, "dirty descendant", hc.win.pipeline.lastVerifyErr, "geometry mismatch")
 	})
 
 	t.Run("clean descendant skipped by main but rebuilt by reference", func(t *testing.T) {
 		diverge, s1 := map[string]string{}, NewState(float32(20))
-		hc := newLBHeadless(t, build(diverge, s1), 240, 160, true)
+		hc := newLBHeadless(t, build(diverge, s1), 240, 160, true, withNoAutoVerifyAssert())
 		// f1 becomes dirty; f2 stays clean in main (skipped). The reference tree
 		// re-runs f2 independently, which exposes the deliberately ref-only difference.
 		hc.Run(func(any) { diverge["f2"] = "ref"; s1.Set(30) })
@@ -399,7 +399,7 @@ func TestOracleCatchesPath2Divergence(t *testing.T) {
 
 	t.Run("dropped dirty mark in main", func(t *testing.T) {
 		s1 := NewState(float32(20))
-		hc := newLBHeadless(t, build(map[string]string{}, s1), 240, 160, true)
+		hc := newLBHeadless(t, build(map[string]string{}, s1), 240, 160, true, withNoAutoVerifyAssert())
 		tok := pushActiveUIApp(hc.app)
 		s1.Set(40)
 		popActiveUIApp(tok)
@@ -1094,7 +1094,7 @@ func TestOracleTracksAppProviderReadsOnFirstLBMount(t *testing.T) {
 // both trees have to agree on it.
 func TestOracleCatchesStaleLayoutBuilderDiagnosticCode(t *testing.T) {
 	width := NewState[float32](20)
-	hc := newLBHeadless(t, plainLB(func(cx *Cx) Element { return lbTestBox("leaf", width.Get(cx)) }), 100, 40, true)
+	hc := newLBHeadless(t, plainLB(func(cx *Cx) Element { return lbTestBox("leaf", width.Get(cx)) }), 100, 40, true, withNoAutoVerifyAssert())
 	requireSettled(t, hc, "mount")
 	pipe := hc.win.pipeline
 	pipe.beforePublishStepHook = func(step int) {

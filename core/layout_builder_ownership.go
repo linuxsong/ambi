@@ -76,16 +76,21 @@ func (p *framePipeline) stageLBUnmountRoots(roots []*RenderNode, excludeID NodeI
 	return focusChanged
 }
 
-func collectLBBuildPurgedFaultMeta(localSt *phase1State, lbNode *RenderNode, oldChildren []*RenderNode, includeCurrentChildren bool) *purgedFaultMeta {
-	var inactiveDetached []*RenderNode
+func inactiveDetachedRoots(localSt *phase1State, lbNode *RenderNode) []*RenderNode {
+	var inactive []*RenderNode
 	for _, r := range localSt.detachedRoots {
 		if r == nil || r == lbNode || r.flags&flagDead != 0 {
 			continue
 		}
 		if _, live := localSt.activeNodes[r.id]; !live {
-			inactiveDetached = append(inactiveDetached, r)
+			inactive = append(inactive, r)
 		}
 	}
+	return inactive
+}
+
+func collectLBBuildPurgedFaultMeta(localSt *phase1State, lbNode *RenderNode, oldChildren []*RenderNode, includeCurrentChildren bool) *purgedFaultMeta {
+	inactiveDetached := inactiveDetachedRoots(localSt, lbNode)
 	var meta purgedFaultMeta
 	collectPurgedFaultMeta(oldChildren, lbNode.id, nil, &meta)
 	collectPurgedFaultMeta(localSt.claimedOrder, lbNode.id, nil, &meta)
@@ -99,15 +104,7 @@ func collectLBBuildPurgedFaultMeta(localSt *phase1State, lbNode *RenderNode, old
 }
 
 func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode *RenderNode, oldChildren []*RenderNode, scope lbScopeSpec, tx *presentRestartState) *purgedFaultMeta {
-	var inactiveDetached []*RenderNode
-	for _, r := range localSt.detachedRoots {
-		if r == nil || r == lbNode || r.flags&flagDead != 0 {
-			continue
-		}
-		if _, live := localSt.activeNodes[r.id]; !live {
-			inactiveDetached = append(inactiveDetached, r)
-		}
-	}
+	inactiveDetached := inactiveDetachedRoots(localSt, lbNode)
 	if len(localSt.pendingMount) > 0 {
 		clear(localSt.pendingMount)
 		localSt.pendingMount = localSt.pendingMount[:0]

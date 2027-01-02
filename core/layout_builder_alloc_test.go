@@ -4,24 +4,7 @@ package core
 
 import (
 	"testing"
-
-	"github.com/linuxsong/ambi/internal/corebridge"
 )
-
-func newLBAllocHeadless(tb testing.TB, root Element, width, height float32) *headlessCore {
-	tb.Helper()
-	hc := newHeadlessCore(corebridge.HeadlessConfig{
-		Root:                 root,
-		Width:                width,
-		Height:               height,
-		Scale:                1,
-		ManualClock:          true,
-		VerifyIncremental:    false,
-		VerifyIncrementalSet: true,
-	})
-	tb.Cleanup(hc.Close)
-	return hc
-}
 
 func TestLBWaveReuseZeroAlloc(t *testing.T) {
 	const waveItems = 8
@@ -45,7 +28,7 @@ func TestLayoutBuilderPureLayoutZeroAlloc(t *testing.T) {
 			root := LayoutBuilder(func(*Cx, BoxConstraints) Element {
 				return Div().Style(NewStyle().Width(80).Height(30).Build())
 			}).Style(NewStyle().Width(100).Height(40).Build())
-			hc := newLBAllocHeadless(t, root, 100, 40)
+			hc := newLBHeadless(t, root, 100, 40, false)
 			pipe := hc.win.pipeline
 			var tx *presentRestartState
 			if !nilTx {
@@ -80,7 +63,7 @@ func TestLayoutBuilderPureLayoutZeroAlloc(t *testing.T) {
 				},
 			}),
 		).Style(NewStyle().Width(200).Height(150).Build())
-		hc := newLBAllocHeadless(t, root, 200, 150)
+		hc := newLBHeadless(t, root, 200, 150, false)
 		pipe := hc.win.pipeline
 		ovNode := findFirstKind(pipe.tree.rootNode(), kindOverlay)
 		ov := ovNode.overlayCold()
@@ -120,7 +103,7 @@ func TestLayoutBuilderSteadyZeroAlloc(t *testing.T) {
 			Div().Style(hoverStyle),
 			Div().Style(hoverStyle),
 		).Style(NewStyle().Width(300).Height(120).Build())
-		hc := newLBAllocHeadless(t, root, 300, 120)
+		hc := newLBHeadless(t, root, 300, 120, false)
 		pipe := hc.win.pipeline
 		if pipe.tree.layoutBuilderCount != 0 {
 			t.Fatalf("expected layoutBuilderCount == 0, got %d", pipe.tree.layoutBuilderCount)
@@ -165,7 +148,7 @@ func TestLayoutBuilderSteadyZeroAlloc(t *testing.T) {
 				Div().Style(hoverStyle),
 			).Style(NewStyle().Width(constraints.MinWidth).Height(constraints.MinHeight).Build())
 		}).Style(NewStyle().Width(300).Height(120).Build())
-		hc := newLBAllocHeadless(t, root, 300, 120)
+		hc := newLBHeadless(t, root, 300, 120, false)
 		pipe := hc.win.pipeline
 		if pipe.tree.layoutBuilderCount != 1 {
 			t.Fatalf("expected layoutBuilderCount == 1, got %d", pipe.tree.layoutBuilderCount)
@@ -221,7 +204,7 @@ func TestLayoutBuilderSteadyZeroAlloc(t *testing.T) {
 				},
 			}),
 		).Style(NewStyle().Width(400).Height(300).Build())
-		hc := newLBAllocHeadless(t, root, 400, 300)
+		hc := newLBHeadless(t, root, 400, 300, false)
 		pipe := hc.win.pipeline
 
 		ptMain := Point{X: 50, Y: 18}
@@ -271,7 +254,7 @@ func BenchmarkLayoutBuilderSteadyAndTightResize(b *testing.B) {
 				Div().Style(hoverStyle),
 			).Style(NewStyle().Width(constraints.MinWidth).Height(constraints.MinHeight).Build())
 		}).Style(NewStyle().Width(300).Height(120).Build())
-		hc := newLBAllocHeadless(b, root, 300, 120)
+		hc := newLBHeadless(b, root, 300, 120, false)
 		pipe := hc.win.pipeline
 		ptTop := Point{X: 50, Y: 18}
 		ptBot := Point{X: 50, Y: 54}
@@ -309,7 +292,7 @@ func BenchmarkLayoutBuilderSteadyAndTightResize(b *testing.B) {
 				Div().Style(narrowChild),
 			).Style(NewStyle().Width(constraints.MaxWidth).Height(80).Build())
 		}).Style(NewStyle().Flex1().Build())
-		hc := newLBAllocHeadless(b, root, 360, 200)
+		hc := newLBHeadless(b, root, 360, 200, false)
 
 		b.ReportAllocs()
 		b.ResetTimer()

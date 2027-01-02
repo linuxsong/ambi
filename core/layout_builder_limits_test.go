@@ -508,7 +508,7 @@ func TestOracleCatchesLostWorkBelowDeferredLayoutBuilder(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			epoch := NewState(0)
-			hc := newLBHeadless(t, scopeLimitRoot(epoch, tcProvider.wrap, func() Element { return lbTestFunc("leaf", tcProvider.read) }), 400, 40, true)
+			hc := newLBHeadless(t, scopeLimitRoot(epoch, tcProvider.wrap, func() Element { return lbTestFunc("leaf", tcProvider.read) }), 400, 40, true, withNoAutoVerifyAssert())
 			pipe := hc.win.pipeline
 			pipe.beforePublishStepHook = func(step int) {
 				if step != 4 {

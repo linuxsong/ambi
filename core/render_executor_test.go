@@ -217,6 +217,48 @@ func TestRenderWatchdogExternalCallbacksRunOutsideLock(t *testing.T) {
 		}
 		w.stop()
 	})
+
+	t.Run("busy_generation_change_during_snapshot_skips_stale_attribution", func(t *testing.T) {
+		w := newRenderWatchdog()
+		var ft *fakeWatchdogTimer
+		w.afterFunc = func(d time.Duration, fn func()) watchdogTimer {
+			ft = &fakeWatchdogTimer{cb: fn, delay: d}
+			return ft
+		}
+		var warned bool
+		w.warnFn = func(_ gpu.CallStage, _ time.Duration, _ uint64, _, _ string) {
+			warned = true
+		}
+		w.snapshotFn = func() (gpu.CallStage, time.Duration, uint64) {
+			// Window 101 finishes and window 202 begins a new frame while snapshotFn runs outside L4.
+			w.markIdle()
+			w.markBusy(202)
+			return gpu.CallPresent, 2 * time.Second, 55
+		}
+
+		w.markBusy(101)
+		if ft == nil {
+			t.Fatal("afterFunc did not create timer")
+		}
+		resetsBefore := ft.resets
+		ft.fire()
+		if warned {
+			t.Fatal("stale stall snapshot from window 101 was wrongly attributed to window 202")
+		}
+		w.mu.Lock()
+		lastSeq := w.lastReportedSeq
+		w.mu.Unlock()
+		if lastSeq != 0 {
+			t.Fatalf("stale snapshot updated lastReportedSeq = %d, want 0", lastSeq)
+		}
+		ft.mu.Lock()
+		resetsAfter := ft.resets
+		ft.mu.Unlock()
+		if resetsAfter <= resetsBefore {
+			t.Fatalf("watchdog did not rearm timer for new busyGen: before=%d after=%d", resetsBefore, resetsAfter)
+		}
+		w.stop()
+	})
 }
 
 func TestChanSignalManualResetSemantics(t *testing.T) {
@@ -648,6 +690,43 @@ func TestFatalOwnerLinearizesConcurrentQuitAndDeduplicatesMultipleFatals(t *test
 		if onErrorCalls.Load() != 1 || plat.fatalCnt != 1 || plat.quitCalls.Load() != 1 {
 			t.Fatalf("fatal-then-ordinary counts = onError:%d fatal:%d quit:%d, want 1/1/1",
 				onErrorCalls.Load(), plat.fatalCnt, plat.quitCalls.Load())
+		}
+	})
+
+	t.Run("quit_before_platform_attach_does_not_suppress_fatal_dialog", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			w, werr := a.OpenWindow(WindowOptions{Width: 120, Height: 80}, Div())
+			if werr != nil {
+				return werr
+			}
+			// Simulate the pre-attachPlatform window where a.host is published while a.plat is nil.
+			a.setPlatformLocked(nil)
+			a.Quit()
+			a.setPlatformLocked(plat)
+
+			h := a.host.Load()
+			a.postMu.Lock()
+			state := h.terminalQuit
+			a.postMu.Unlock()
+			if state != terminalQuitNone {
+				t.Fatalf("App.Quit while plat==nil mutated terminalQuit to %d, want %d", state, terminalQuitNone)
+			}
+			h.commitFatalEffect(renderEffect{
+				kind: effectFatalGPUError,
+				wh:   w.host,
+				err:  webgpu.ForceStage(webgpu.StageDeviceLost, errors.New("fatal-after-unattached-quit")),
+			})
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+		if plat.fatalCnt != 1 || plat.quitCalls.Load() != 1 {
+			t.Fatalf("post-unattached-quit fatal counts = fatal:%d quit:%d, want 1/1",
+				plat.fatalCnt, plat.quitCalls.Load())
 		}
 	})
 

@@ -426,8 +426,12 @@ func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) (
 		oldExec.cond.Broadcast()
 	}
 	oldExec.waitTimedOut = true
-	oldExec.uiWaitAbandoned = true
-	loopDone := oldExec.signalLoopDone
+	canCloseSig := oldExec.uiWaitDepth == 0
+	loopDone := false
+	if canCloseSig {
+		oldExec.uiWaitAbandoned = true
+		loopDone = oldExec.signalLoopDone
+	}
 	for _, slot := range oldExec.slots {
 		if slot == nil {
 			continue
@@ -463,8 +467,14 @@ func (h *realAppHost) detachAbandonedExecutor(oldExec *threadedRenderExecutor) (
 	for i := range staleReceipts {
 		unpinReceiptScene(&staleReceipts[i])
 	}
-	if loopDone {
-		oldExec.closeSignalOnce()
+	if canCloseSig {
+		if loopDone {
+			oldExec.closeSignalOnce()
+		}
+	} else {
+		// An outer WaitOnUIThread on oldExec is still active; keep wakeSig open
+		// until the outermost endExecWait exits and signal it immediately.
+		oldExec.signalWake()
 	}
 	h.recordOrphanedExecutor(oldExec)
 	return pinned, boundWins
@@ -577,32 +587,39 @@ func (h *realAppHost) fallbackToInline() {
 	h.deviceEpoch++
 	h.fatalBarrier = false
 	h.exec = renderExecutorHandle{}
-	h.resetOpenWindowsForInlineFallback()
+
+	var firstPanic any
+	defer func() {
+		firstPanic = mergePanic(firstPanic, recover())
+		firstPanic = mergePanic(firstPanic, callRecover(h.wakeVisibleOpenWindows))
+		if firstPanic != nil {
+			panic(firstPanic)
+		}
+	}()
+	firstPanic = mergePanic(firstPanic, h.resetOpenWindowsForInlineFallback())
 
 	// Stage 2: settle remaining receipts and cancel unstarted screenshots on oldExec.
-	firstPanic := oldExec.finalizeStopped(h, "render executor switched to inline")
-	if firstPanic != nil {
-		panic(firstPanic)
-	}
-	h.wakeVisibleOpenWindows()
+	firstPanic = mergePanic(firstPanic, oldExec.finalizeStopped(h, "render executor switched to inline"))
 }
 
-func (h *realAppHost) resetOpenWindowsForInlineFallback() {
+func (h *realAppHost) resetOpenWindowsForInlineFallback() any {
 	if h == nil || h.app == nil {
-		return
+		return nil
 	}
+	var firstPanic any
 	for _, w := range h.app.windows {
 		if !isOpenRealWindow(w) {
 			continue
 		}
 		wh := w.host
-		wh.clearOffThreadSurfaceOwner()
+		firstPanic = mergePanic(firstPanic, callRecover(wh.clearOffThreadSurfaceOwner))
 		wh.surfaceGen++
 		wh.surfaceState = realSurfaceNone
 		wh.surface = nil
 		wh.animBackpressured = false
 		wh.presentDirty |= presentDirtySurfaceConfig | presentDirtyFrame
 	}
+	return firstPanic
 }
 
 func (h *realAppHost) wakeVisibleOpenWindows() {
@@ -623,12 +640,12 @@ func (wh *realWindowHost) clearOffThreadSurfaceOwner() {
 	if wh == nil || !wh.offThreadSurface {
 		return
 	}
+	wh.offThreadSurface = false
 	if pw, permit := wh.win.acquireWindowOutbound(); permit == outboundNative {
 		if oto, ok := pw.(platform.OffThreadSurfaceOwner); ok {
 			oto.SetOffThreadSurface(false)
 		}
 	}
-	wh.offThreadSurface = false
 }
 
 func (h *realAppHost) stopPhaseValue() hostStopPhase {
@@ -1568,10 +1585,7 @@ func (h *realAppHost) settleBusinessReceipt(r *renderReceipt, inSyncWait bool, w
 	} else if r.kind == receiptFramePresented && !r.presented {
 		return h.settleUnpresentedFrameReceipt(r, wh, inSyncWait, wakes)
 	}
-	if h.fatalBarrier {
-		return wakes
-	}
-	if wh.pendingErrorBarrier > 0 {
+	if h.fatalBarrier || wh.pendingErrorBarrier > 0 {
 		h.pendingEffects = append(h.pendingEffects, renderEffect{
 			kind:           effectWindowVisual,
 			visualKind:     r.kind,
@@ -1936,7 +1950,8 @@ func (a *App) Quit() {
 		return
 	}
 	a.postMu.Lock()
-	if h.terminalQuit == terminalQuitFatal {
+	plat := a.plat
+	if plat == nil || h.terminalQuit == terminalQuitFatal {
 		a.postMu.Unlock()
 		return
 	}
@@ -1944,7 +1959,7 @@ func (a *App) Quit() {
 		h.terminalQuit = terminalQuitOrdinary
 	}
 	a.postMu.Unlock()
-	h.quitPlatformNow()
+	plat.Quit()
 }
 
 // SetQuitOnLastWindowClosed configures whether closing the last real window

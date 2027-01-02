@@ -132,6 +132,7 @@ type threadedRenderExecutor struct {
 
 	// UI-thread exclusive state.
 	asyncCloses      int
+	uiWaitDepth      int
 	destroyAbandoned bool
 	drainBuf         []renderReceipt
 
@@ -583,14 +584,29 @@ func (exec *threadedRenderExecutor) promoteSyncResize(h *realAppHost, wh *realWi
 	exec.waitSyncResize(h, wh, targetGen)
 }
 
-func (exec *threadedRenderExecutor) endNestedSyncWait(h *realAppHost) {
-	if h == nil {
-		return
+func (exec *threadedRenderExecutor) beginExecWait(h *realAppHost) {
+	exec.uiWaitDepth++
+	if h != nil {
+		h.beginSyncWait()
 	}
-	if h.syncWaitDepth > 1 && !exec.isAbandonedOrTimedOut() {
+}
+
+func (exec *threadedRenderExecutor) endExecWait(h *realAppHost) {
+	exec.uiWaitDepth--
+	if exec.uiWaitDepth > 0 {
 		exec.signalWake()
+	} else if exec.destroyAbandoned {
+		exec.mu.Lock()
+		exec.uiWaitAbandoned = true
+		loopDone := exec.signalLoopDone
+		exec.mu.Unlock()
+		if loopDone {
+			exec.closeSignalOnce()
+		}
 	}
-	h.endSyncWait()
+	if h != nil {
+		h.endSyncWait()
+	}
 }
 
 func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindowHost, targetGen uint64) {
@@ -602,8 +618,8 @@ func (exec *threadedRenderExecutor) waitSyncResize(h *realAppHost, wh *realWindo
 		budget = defaultSyncResizeFallbackInterval
 	}
 	deadline := time.Now().Add(budget)
-	h.beginSyncWait()
-	defer exec.endNestedSyncWait(h)
+	exec.beginExecWait(h)
+	defer exec.endExecWait(h)
 
 	for {
 		if exec.isAbandonedOrTimedOut() {
@@ -756,8 +772,8 @@ func (exec *threadedRenderExecutor) stopWindowBounded(h *realAppHost, wh *realWi
 	}
 
 	deadline := time.Now().Add(timeout)
-	h.beginSyncWait()
-	defer exec.endNestedSyncWait(h)
+	exec.beginExecWait(h)
+	defer exec.endExecWait(h)
 
 	for {
 		if exec.isAbandonedOrTimedOut() {
@@ -1030,10 +1046,8 @@ func (exec *threadedRenderExecutor) shutdown(h *realAppHost, timeout time.Durati
 	done := exec.done
 	exec.mu.Unlock()
 
-	if h != nil {
-		h.beginSyncWait()
-		defer exec.endNestedSyncWait(h)
-	}
+	exec.beginExecWait(h)
+	defer exec.endExecWait(h)
 	deadline := time.Now().Add(timeout)
 	for {
 		if exec.isAbandonedOrTimedOut() {

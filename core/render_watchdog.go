@@ -30,6 +30,7 @@ type renderWatchdog struct {
 	timerArmed      bool
 	busy            bool
 	stopped         bool
+	busyGen         uint64
 	tickSeq         uint64
 	lastReportedSeq uint64
 	threshold       time.Duration
@@ -81,6 +82,7 @@ func (w *renderWatchdog) markBusy(windowID uint64) {
 		return
 	}
 	w.busy = true
+	w.busyGen++
 	w.windowID = windowID
 	if w.timerArmed {
 		w.mu.Unlock()
@@ -173,6 +175,7 @@ func (w *renderWatchdog) onTick() {
 		w.mu.Unlock()
 		return
 	}
+	gen := w.busyGen
 	threshold := w.stallThreshold()
 	snapshot := w.snapshotFn
 	w.mu.Unlock()
@@ -189,6 +192,15 @@ func (w *renderWatchdog) onTick() {
 	w.mu.Lock()
 	if w.isInactiveLocked() {
 		w.timerArmed = false
+		w.mu.Unlock()
+		return
+	}
+	if w.busyGen != gen {
+		if w.timer != nil {
+			w.timer.Reset(w.stallThreshold())
+		} else {
+			w.timerArmed = false
+		}
 		w.mu.Unlock()
 		return
 	}

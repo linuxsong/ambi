@@ -480,12 +480,9 @@ func (b *Blocks) aggregateWithRetry(k, evictRetry int) {
 			b.rebuildWithRetryLocked(b.s, b.runs, 0)
 			return
 		}
-		if b.gen != b.fs.gen.Load() {
-			if evictRetry < 1 {
-				b.rebuildWithRetryLocked(b.s, b.runs, evictRetry+1)
-				return
-			}
-			b.gen = b.fs.gen.Load()
+		if b.gen != b.fs.gen.Load() && evictRetry < 1 {
+			b.rebuildWithRetryLocked(b.s, b.runs, evictRetry+1)
+			return
 		}
 	}
 	y := 0.0

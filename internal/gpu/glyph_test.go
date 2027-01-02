@@ -416,17 +416,23 @@ func TestGlyphSubpixelPhaserReuseAndEviction(t *testing.T) {
 					tone:       map[uint32]bool{1: true, 2: false},
 				}
 
-				// Fill the 32x32 atlas with two active glyphs (face 1 SFNT at x=10.75 -> SubX=3,
-				// face 2 fixed-bitmap at x=10.75 -> SubX=0) plus two stale glyphs so the next
-				// frame overflows the atlas and runs evictGlyphsMode via prepare.
-				var warm scene.Scene
-				warm.Reset(64, 64, black)
-				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 14}, X: 10.75, Y: 20, Color: white})
-				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 2, Size: 14}, X: 10.75, Y: 20, Color: white})
-				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 3, Size: 14}, X: 2, Y: 20, Color: black})
-				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 4, Size: 14}, X: 18, Y: 20, Color: black})
-				if err := c.prepare(&warm, r, 64, 64, tc.format, tc.space); err != nil {
-					t.Fatalf("warm prepare: %v", err)
+				// Fill the 32x32 atlas across two frames so glyph 1 (SFNT, SubX=3) and
+				// glyph 2 (fixed-bitmap, SubX=0) have older used=frame1 stamps while
+				// glyph 3 and glyph 4 have newer used=frame2 stamps filling the entire
+				// 50% stale keep budget (2 * 15*15 = 450 <= 512).
+				var warm1 scene.Scene
+				warm1.Reset(64, 64, black)
+				warm1.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 14}, X: 10.75, Y: 20, Color: white})
+				warm1.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 2, Size: 14}, X: 10.75, Y: 20, Color: white})
+				if err := c.prepare(&warm1, r, 64, 64, tc.format, tc.space); err != nil {
+					t.Fatalf("warm1 prepare: %v", err)
+				}
+				var warm2 scene.Scene
+				warm2.Reset(64, 64, black)
+				warm2.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 3, Size: 14}, X: 2, Y: 20, Color: black})
+				warm2.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 4, Size: 14}, X: 18, Y: 20, Color: black})
+				if err := c.prepare(&warm2, r, 64, 64, tc.format, tc.space); err != nil {
+					t.Fatalf("warm2 prepare: %v", err)
 				}
 
 				wantSFNTTone := uint8(3)
@@ -438,11 +444,15 @@ func TestGlyphSubpixelPhaserReuseAndEviction(t *testing.T) {
 				sfntCallsBefore := base.calls[kSFNT]
 				fixedCallsBefore := base.calls[kFixed]
 
+				// Place overflowing glyph 5 FIRST so buildCommands hits errAtlasFull
+				// before visiting glyph 1 and glyph 2; their used stamps remain at
+				// frame 1, forcing evictGlyphsMode to re-derive keys with phaser +
+				// bucketizer + workingSpace to protect them from eviction.
 				var next scene.Scene
 				next.Reset(64, 64, black)
+				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 5, Size: 14}, X: 20.5, Y: 20, Color: black})
 				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 14}, X: 10.75, Y: 20, Color: white})
 				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 2, Size: 14}, X: 10.75, Y: 20, Color: white})
-				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 5, Size: 14}, X: 20.5, Y: 20, Color: black})
 				if err := c.prepare(&next, r, 64, 64, tc.format, tc.space); err != nil {
 					t.Fatalf("evicting prepare: %v", err)
 				}
@@ -460,8 +470,8 @@ func TestGlyphSubpixelPhaserReuseAndEviction(t *testing.T) {
 						sfntCallsBefore, base.calls[kSFNT], fixedCallsBefore, base.calls[kFixed])
 				}
 				if tc.space == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
-					// Linear-light contrast (D4684) must remain intact on black 14px glyph.
-					if got := c.glyphData[2].uv[3]; got != 1 {
+					// Linear-light contrast (D4684) must remain intact on black 14px glyph 5 (index 0).
+					if got := c.glyphData[0].uv[3]; got != 1 {
 						t.Fatalf("linear black glyph contrast uv[3] = %v, want 1", got)
 					}
 				}

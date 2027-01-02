@@ -52,8 +52,14 @@ type rasterFaceSpec struct {
 	variable      bool
 	oblique       bool
 	syntheticBold bool
+	webEvicted    bool
 	color         ColorFormat
 }
+
+// evictedWebSpec is the immutable sentinel stored in rasterSpecTable when a
+// cold web glyph epoch is evicted so the epoch and its original spec become
+// GC-eligible while lock-free readers still recognize the retired face in O(1).
+var evictedWebSpec = rasterFaceSpec{webEvicted: true}
 
 func (s *rasterFaceSpec) newFace() *font.Face {
 	face := font.NewFace(s.ft)
@@ -110,6 +116,22 @@ func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
 	(*psPtr)[pageIdx].specs[slot].Store(spec)
 }
 
+func (t *rasterSpecTable) retireWeb(id uint32) {
+	if id == 0 {
+		return
+	}
+	psPtr := t.pages.Load()
+	if psPtr == nil {
+		return
+	}
+	idx := uint64(id - 1)
+	pageIdx := idx >> rasterPageShift
+	if pageIdx >= uint64(len(*psPtr)) {
+		return
+	}
+	(*psPtr)[pageIdx].specs[idx&(rasterPageSize-1)].Store(&evictedWebSpec)
+}
+
 func (t *rasterSpecTable) get(id uint32) *rasterFaceSpec {
 	if id == 0 {
 		return nil
@@ -161,8 +183,8 @@ func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
 }
 
 // GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser. Built-in fixed-
-// bitmap caption icons and web glyph epochs ignore SubX and snap to whole
-// pixels; SFNT faces and vector icons use horizontal subpixel phases.
+// bitmap caption icons and web glyph epochs (live or evicted) ignore SubX and
+// snap to whole pixels; SFNT faces and vector icons use subpixel phases.
 func (fs *FontSystem) GlyphSubpixelPhases(face uint32) bool {
 	if face == CaptionIconFace || face == gnomeCaptionIconFace {
 		return false
@@ -171,7 +193,7 @@ func (fs *FontSystem) GlyphSubpixelPhases(face uint32) bool {
 		return true
 	}
 	spec := fs.rasterSpecs.get(face)
-	return spec == nil || spec.web == nil
+	return spec == nil || (spec.web == nil && !spec.webEvicted)
 }
 
 // GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser without acquiring
@@ -184,7 +206,7 @@ func (r *GlyphRasterizer) GlyphSubpixelPhases(face uint32) bool {
 		return true
 	}
 	spec := r.specs.get(face)
-	return spec == nil || spec.web == nil
+	return spec == nil || (spec.web == nil && !spec.webEvicted)
 }
 
 // GlyphToneBuckets implements scene.GlyphToneBucketizer. It returns true only
@@ -252,8 +274,8 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		return nil, 0, 0, false
 	}
 	spec := r.specs.get(key.Face)
-	idx := int(key.Face - 1)
 	if spec == nil {
+		idx := int(key.Face - 1)
 		// Retain already-acquired native descriptors across FontSystem.Close so
 		// an in-flight GlyphRasterizer stays usable until its own Close call.
 		if idx >= 0 && idx < len(r.states) {
@@ -270,13 +292,17 @@ func (r *GlyphRasterizer) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha,
 		}
 		return nil, 0, 0, false
 	}
+	if spec.web != nil {
+		return spec.web.rasterizeMono(key)
+	}
+	if spec.webEvicted {
+		return nil, 0, 0, false
+	}
+	idx := int(key.Face - 1)
 	if idx >= len(r.states) {
 		r.states = append(r.states, make([]rasterFaceState, idx+1-len(r.states))...)
 	}
 	st := &r.states[idx]
-	if spec.web != nil {
-		return spec.web.rasterizeMono(key, &st.ink)
-	}
 	if spec.dw != nil {
 		if st.dw == nil {
 			if !r.retainDW(st, spec) {
@@ -573,8 +599,13 @@ func (fs *FontSystem) GlyphInkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok
 	if fs == nil {
 		return 0, 0, 0, 0, false
 	}
-	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
-		return spec.web.inkBounds(key)
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+		if spec.web != nil {
+			return spec.web.inkBounds(key)
+		}
+		if spec.webEvicted {
+			return 0, 0, 0, 0, false
+		}
 	}
 	x0, y0, x1, y1, ok, webEp := fs.glyphInkBoundsLocked(key)
 	if webEp != nil {
@@ -642,12 +673,17 @@ func (fs *FontSystem) RasterizeGlyph(key scene.GlyphKey) (mask *image.Alpha, off
 	if fs == nil {
 		return nil, 0, 0, false
 	}
-	if spec := fs.rasterSpecs.get(key.Face); spec != nil && spec.web != nil {
-		return spec.web.rasterizeMono(key, nil)
+	if spec := fs.rasterSpecs.get(key.Face); spec != nil {
+		if spec.web != nil {
+			return spec.web.rasterizeMono(key)
+		}
+		if spec.webEvicted {
+			return nil, 0, 0, false
+		}
 	}
 	mask, offsetX, offsetY, ok, webEp := fs.rasterizeGlyphLocked(key)
 	if webEp != nil {
-		return webEp.rasterizeMono(key, nil)
+		return webEp.rasterizeMono(key)
 	}
 	return mask, offsetX, offsetY, ok
 }

@@ -464,7 +464,8 @@ func TestWebGlyphEpochRolloverAndInkCache(t *testing.T) {
 		t.Fatalf("rollover mismatch: first=%+v rolled=%+v", firstEntry, rolledEntry)
 	}
 
-	// Verify inkCache actually holds gid 1 and 0xFFFE in both epoch.ink and GlyphRasterizer.states.
+	// Verify inkCache holds gid 1 and 0xFFFE in epoch.ink, and GlyphRasterizer
+	// takes the web fast path without growing r.states.
 	ep := fs.rasterSpecs.get(firstEntry.Face).web
 	fs.webGlyph.mu.Lock()
 	e1 := ep.ink.get(font.GID(1))
@@ -481,9 +482,9 @@ func TestWebGlyphEpochRolloverAndInkCache(t *testing.T) {
 		if !ok || mask == nil || mask.Bounds().Dx() != 1 {
 			t.Fatalf("GlyphRasterizer failed for archived face=%d gid=%d", firstEntry.Face, gid)
 		}
-		if ent := gr.states[firstEntry.Face-1].ink.get(font.GID(gid)); ent == nil || !ent.cached || !ent.ok {
-			t.Fatalf("GlyphRasterizer inkCache miss for gid=%d", gid)
-		}
+	}
+	if len(gr.states) != 0 {
+		t.Fatalf("GlyphRasterizer grew states to %d for web faces, want 0", len(gr.states))
 	}
 
 	// Verify color epoch seals at 0xFFFE and opens a new faceID.
@@ -1784,6 +1785,9 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 	sawtoothDrops := 0
 	genStart := fs.Generation()
 
+	gr := fs.NewGlyphRasterizer()
+	defer gr.Close()
+
 	const frames = 192
 	for frame := range frames {
 		// Keep the hot 16 px epochs warm every frame.
@@ -1803,11 +1807,15 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 		}
 		// Resolve all 500 CJK glyphs plus a color emoji at sz so the full
 		// 500-glyph corpus cycles across 12..64 px over 192 frames.
+		var sampleEnt WebGlyphEntry
 		for k := range glyphCount {
 			gText := glyphs[k]
 			ent, res := fs.ResolveWebGlyph(makeWebRequest(gText, sz))
 			if res.Status != webglyph.StatusReady {
 				t.Fatalf("frame %d sz=%v glyph=%d status=%d, want StatusReady (0 StatusRejected)", frame, sz, k, res.Status)
+			}
+			if k == 0 {
+				sampleEnt = ent
 			}
 			if evictedFaces[ent.Face] {
 				t.Fatalf("frame %d: retired faceID %d was reused", frame, ent.Face)
@@ -1819,6 +1827,11 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 				maxFaceSeen = ent.Face
 				seenFaces[ent.Face] = true
 			}
+		}
+		// Exercise GlyphRasterizer on every newly allocated monotonic web faceID
+		// and ensure r.states never grows with web face IDs.
+		if _, _, _, ok := gr.RasterizeGlyph(scene.GlyphKey{Face: sampleEnt.Face, Glyph: sampleEnt.Glyph, Size: sz}); !ok {
+			t.Fatalf("frame %d: GlyphRasterizer failed for live web face %d", frame, sampleEnt.Face)
 		}
 		cEnt, cRes := fs.ResolveWebGlyph(makeColorWebRequest(fmt.Sprintf("😀%d", frame%8), sz))
 		if cRes.Status != webglyph.StatusReady {
@@ -1850,7 +1863,7 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 		}
 		prevBytes = curBytes
 		for f := range seenFaces {
-			if spec := fs.rasterSpecs.get(f); spec != nil && spec.web != nil && spec.web.evicted {
+			if spec := fs.rasterSpecs.get(f); spec != nil && spec.web == nil && spec.webEvicted {
 				evictedFaces[f] = true
 			}
 		}
@@ -1876,11 +1889,23 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 	if len(evictedFaces) == 0 {
 		t.Fatal("expected cold epochs to be retired")
 	}
-	// Verify retired face IDs fail closed on every lookup path.
+	// Verify retired face IDs detach their epoch spec for GC, keep
+	// GlyphSubpixelPhases == false, fail closed on every lookup path, and never
+	// grow GlyphRasterizer.states.
 	for f := range evictedFaces {
+		spec := fs.rasterSpecs.get(f)
+		if spec == nil || spec.web != nil || !spec.webEvicted {
+			t.Fatalf("retired face %d spec = %+v, want evicted sentinel with web==nil and webEvicted==true", f, spec)
+		}
+		if fs.GlyphSubpixelPhases(f) || gr.GlyphSubpixelPhases(f) {
+			t.Fatalf("retired web face %d reported GlyphSubpixelPhases == true, want false", f)
+		}
 		k := scene.GlyphKey{Face: f, Glyph: 1, Size: 20}
 		if _, _, _, ok := fs.RasterizeGlyph(k); ok {
 			t.Fatalf("retired face %d still succeeded RasterizeGlyph", f)
+		}
+		if _, _, _, ok := gr.RasterizeGlyph(k); ok {
+			t.Fatalf("retired face %d still succeeded GlyphRasterizer.RasterizeGlyph", f)
 		}
 		if _, _, _, _, ok := fs.GlyphInkBounds(k); ok {
 			t.Fatalf("retired face %d still succeeded GlyphInkBounds", f)
@@ -1888,6 +1913,9 @@ func TestWebGlyphContinuousZoomColdEviction(t *testing.T) {
 		if _, ok := fs.ColorGlyph(f, 1, 20); ok {
 			t.Fatalf("retired face %d still succeeded ColorGlyph", f)
 		}
+	}
+	if len(gr.states) != 0 {
+		t.Fatalf("GlyphRasterizer.states grew to %d across continuous web evictions, want 0", len(gr.states))
 	}
 	// Hot faces remain fully drawable.
 	if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: hotFace, Glyph: hotMono.Glyph, Size: 16}); !ok {
@@ -2039,6 +2067,107 @@ func TestWebGlyphEvictionFailClosedAndInFlightRerasterize(t *testing.T) {
 					if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: e12.Face, Glyph: e12.Glyph, Size: 12}); ok {
 						t.Fatal("evicted mono epoch remained readable")
 					}
+				}
+			})
+		}
+	})
+
+	t.Run("selection_negcache_mutual_exclusion_across_eviction", func(t *testing.T) {
+		for _, readyFirst := range []bool{false, true} {
+			name := "neg_then_ready"
+			if readyFirst {
+				name = "ready_then_neg"
+			}
+			t.Run(name, func(t *testing.T) {
+				fs, err := NewFontSystem(Options{})
+				if err != nil {
+					t.Fatalf("NewFontSystem: %v", err)
+				}
+				defer fs.Close()
+
+				bothInProvider := make(chan struct{})
+				firstEntered := make(chan struct{})
+				releaseSecond := make(chan struct{})
+				var seq atomic.Int32
+				prov := &fakeWebGlyphProvider{
+					fn: func(req webglyph.Request) webglyph.Result {
+						if req.Text != "racekey" {
+							return makeMonoResult(2, 2, 0x33, 0, 2, 6, len(req.ClusterStarts))
+						}
+						n := seq.Add(1)
+						switch n {
+						case 1:
+							close(firstEntered)
+							<-bothInProvider
+							if readyFirst {
+								return makeMonoResult(2, 2, 0x44, 0, 2, 6, len(req.ClusterStarts))
+							}
+							return webglyph.Result{
+								Status:          webglyph.StatusNoInk,
+								Ascent:          4,
+								Descent:         2,
+								Advance:         6,
+								ClusterPrefixes: []float32{0, 6},
+							}
+						case 2:
+							<-firstEntered
+							close(bothInProvider)
+							<-releaseSecond
+							if readyFirst {
+								return webglyph.Result{
+									Status:          webglyph.StatusNoInk,
+									Ascent:          4,
+									Descent:         2,
+									Advance:         6,
+									ClusterPrefixes: []float32{0, 6},
+								}
+							}
+							return makeMonoResult(2, 2, 0x55, 0, 2, 6, len(req.ClusterStarts))
+						default:
+							return makeMonoResult(2, 2, 0x66, 0, 2, 6, len(req.ClusterStarts))
+						}
+					},
+				}
+				fs.SetWebGlyphProvider(prov)
+				fs.webGlyph.mu.Lock()
+				fs.webGlyph.maxEpochs = 1
+				fs.webGlyph.mu.Unlock()
+
+				req := makeWebRequest("racekey", 16)
+				req.ClusterStarts = []uint32{0}
+				done := make(chan webglyph.Result, 2)
+				for range 2 {
+					go func() {
+						_, r := fs.ResolveWebGlyph(req)
+						done <- r
+					}()
+				}
+
+				// Wait until whichever goroutine won seq==1 commits (negCache or selection),
+				// then release seq==2 to commit concurrently against that state.
+				<-done
+				close(releaseSecond)
+				<-done
+
+				// Verify selection holds the ready entry and negCache has no stale entry for the same key.
+				key := encodeWebGlyphKey(req)
+				fs.webGlyph.mu.Lock()
+				_, inSel := fs.webGlyph.selection[key]
+				_, inNeg := fs.webGlyph.negCache[key]
+				negBytes := fs.webGlyph.negBytes
+				fs.webGlyph.mu.Unlock()
+				if !inSel || inNeg || negBytes != 0 {
+					t.Fatalf("after concurrent race: inSel=%v inNeg=%v negBytes=%d, want true/false/0", inSel, inNeg, negBytes)
+				}
+
+				// Evict the 16 px epoch under maxEpochs=1 via a 24 px glyph, then
+				// re-resolve req and verify it does NOT surface a stale StatusNoInk.
+				if _, r := fs.ResolveWebGlyph(makeWebRequest("evict", 24)); r.Status != webglyph.StatusReady {
+					t.Fatalf("evicting resolve failed: %+v", r)
+				}
+				ent, res := fs.ResolveWebGlyph(req)
+				if res.Status != webglyph.StatusReady || ent.Face == 0 {
+					t.Fatalf("after cold eviction re-resolve = (%+v, %+v), want StatusReady (not stale StatusNoInk)", ent, res)
 				}
 			})
 		}

@@ -551,7 +551,13 @@ func TestGlyphSubpixelPhasesMatrix(t *testing.T) {
 	if fs.rasterSpecs.hasWeb.Load() {
 		t.Fatal("hasWeb must start false")
 	}
-	sfntFace := fs.Layout("A", Style{Size: 16}, LayoutOptions{}).Lines[0].Glyphs[0].Face
+	// Register Go Regular explicitly so this test does not depend on bundled
+	// Go fonts (which are omitted under -tags ambi_web_no_gofont).
+	fams, err := fs.RegisterFont(goregular.TTF)
+	if err != nil || len(fams) == 0 {
+		t.Fatalf("RegisterFont(goregular): fams=%v err=%v", fams, err)
+	}
+	sfntFace := fs.Layout("A", Style{Size: 16, Family: FormatFamilies(fams...)}, LayoutOptions{}).Lines[0].Glyphs[0].Face
 	checkAll := func(label string, face uint32, want bool) {
 		t.Helper()
 		if got := fs.GlyphSubpixelPhases(face); got != want {
@@ -593,6 +599,19 @@ func TestGlyphSubpixelPhasesMatrix(t *testing.T) {
 	checkAll("post_web_caption", CaptionIconFace, false)
 	checkAll("post_web_gnome_caption", gnomeCaptionIconFace, false)
 	checkAll("post_web_unknown", 999999, true)
+
+	// Evict a cold web epoch and verify retired web face keeps returning false.
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = 2
+	fs.webGlyph.mu.Unlock()
+	evictEntry, evictRes := fs.ResolveWebGlyph(makeWebRequest("退", 24))
+	if evictRes.Status != webglyph.StatusReady || evictEntry.Face <= colorEntry.Face {
+		t.Fatalf("evicting web resolve = (%+v, %+v)", evictEntry, evictRes)
+	}
+	checkAll("retired_web_mono", monoEntry.Face, false)
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Unlock()
 
 	// Concurrent reads + dynamic epoch publication + Close under -race.
 	var wg sync.WaitGroup

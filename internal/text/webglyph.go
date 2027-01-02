@@ -387,7 +387,7 @@ func (ep *webGlyphEpoch) inkBounds(key scene.GlyphKey) (x0, y0, x1, y1 int, ok b
 	return x0, y0, x0 + int(ext.Width), y0 + int(-ext.Height), true
 }
 
-func (ep *webGlyphEpoch) rasterizeMono(key scene.GlyphKey, localInk *inkCache) (*image.Alpha, int, int, bool) {
+func (ep *webGlyphEpoch) rasterizeMono(key scene.GlyphKey) (*image.Alpha, int, int, bool) {
 	if ep.color != NoColor || !isValidWebGlyphLookup(key.Size, key.Glyph) {
 		return nil, 0, 0, false
 	}
@@ -405,7 +405,6 @@ func (ep *webGlyphEpoch) rasterizeMono(key scene.GlyphKey, localInk *inkCache) (
 		return nil, 0, 0, false
 	}
 	s.touchEpochLocked(ep)
-	cacheLocalInkExtents(gid, desc, localInk)
 	if bmp, hit := s.bitmaps.get(bKey); hit && bmp.alpha != nil {
 		s.mu.Unlock()
 		return bmp.alpha, desc.offsetX, desc.offsetY, true
@@ -470,16 +469,6 @@ func (ep *webGlyphEpoch) colorGlyph(face, glyph uint32, size float32) (ColorGlyp
 	}
 	s.mu.Unlock()
 	return buildWebColorGlyph(face, glyph, size, desc, bmp.rgba)
-}
-
-func cacheLocalInkExtents(gid uint16, desc *webGlyphDesc, localInk *inkCache) {
-	if localInk == nil {
-		return
-	}
-	fg := font.GID(gid)
-	if localInk.get(fg) == nil {
-		localInk.set(fg, desc.extents(), true)
-	}
 }
 
 // scaledColorRect computes the float32 placement rectangle and its conservative
@@ -652,7 +641,7 @@ func (ep *webGlyphEpoch) isEvictableLocked(skipTarget *webGlyphEpoch) bool {
 	return ep != skipTarget && ep.pin == 0 && !ep.evicted
 }
 
-func (s *webGlyphStore) evictEpochLocked(ep *webGlyphEpoch) {
+func (s *webGlyphStore) evictEpochLocked(specs *rasterSpecTable, ep *webGlyphEpoch) {
 	s.unlinkLocked(ep)
 	ep.evicted = true
 	if s.active[ep.bucket] == ep {
@@ -673,6 +662,9 @@ func (s *webGlyphStore) evictEpochLocked(ep *webGlyphEpoch) {
 	s.archiveBytes -= ep.archiveBytes
 	ep.archiveBytes = 0
 	s.liveEpochs--
+	// Replace rasterSpecTable slot with the shared evicted sentinel while
+	// FontSystem.mu is held so ep and its original rasterFaceSpec can be GC'd.
+	specs.retireWeb(ep.faceID)
 }
 
 // evictForChargeLocked checks from lruTail whether cold unpinned epochs (other
@@ -680,7 +672,7 @@ func (s *webGlyphStore) evictEpochLocked(ep *webGlyphEpoch) {
 // not, it returns (0, false) with zero side effects. Otherwise it evicts cold
 // epochs down to the 75% archive low watermark (when byte-triggered) and
 // satisfies the epoch slot requirement.
-func (s *webGlyphStore) evictForChargeLocked(skipTarget *webGlyphEpoch, charge int, needEpochSlot bool) (int, bool) {
+func (s *webGlyphStore) evictForChargeLocked(specs *rasterSpecTable, skipTarget *webGlyphEpoch, charge int, needEpochSlot bool) (int, bool) {
 	minFreeBytes := 0
 	if maxBefore := s.maxArchiveBytes - charge; s.archiveBytes > maxBefore {
 		minFreeBytes = s.archiveBytes - maxBefore
@@ -722,7 +714,7 @@ func (s *webGlyphStore) evictForChargeLocked(skipTarget *webGlyphEpoch, charge i
 		}
 		freedBytes += ep.archiveBytes
 		freedEpochs++
-		s.evictEpochLocked(ep)
+		s.evictEpochLocked(specs, ep)
 		ep = prev
 	}
 	return freedEpochs, true
@@ -736,6 +728,13 @@ func (s *webGlyphStore) putBitmapLocked(k webBitmapKey, bmp webBitmapVal, pixByt
 	s.bitmaps.putSized(k, bmp, charge)
 }
 
+func (s *webGlyphStore) deleteNegEntryLocked(key string) {
+	if prev, exists := s.negCache[key]; exists {
+		s.negBytes -= webGlyphNegEntryOverhead + len(key) + len(prev.clusterPrefixes)*4
+		delete(s.negCache, key)
+	}
+}
+
 func (s *webGlyphStore) recordNegative(pGen uint64, key string, ent webGlyphNegEntry) {
 	charge := webGlyphNegEntryOverhead + len(key) + len(ent.clusterPrefixes)*4
 	s.mu.Lock()
@@ -743,13 +742,14 @@ func (s *webGlyphStore) recordNegative(pGen uint64, key string, ent webGlyphNegE
 	if s.closed || s.providerGen != pGen || s.maxNegBytes <= 0 || charge > s.maxNegBytes {
 		return
 	}
+	if _, exists := s.selection[key]; exists {
+		return
+	}
 	if len(s.negCache) >= maxWebGlyphNegEntries || s.negBytes+charge > s.maxNegBytes {
 		clear(s.negCache)
 		s.negBytes = 0
 	}
-	if prev, exists := s.negCache[key]; exists {
-		s.negBytes -= webGlyphNegEntryOverhead + len(key) + len(prev.clusterPrefixes)*4
-	}
+	s.deleteNegEntryLocked(key)
 	s.negCache[key] = webGlyphNegEntry{
 		status:          ent.status,
 		ascent:          ent.ascent,
@@ -1008,7 +1008,7 @@ func (fs *FontSystem) commitWebGlyph(
 		if !needNewEpoch {
 			skipTarget = target
 		}
-		freedEpochs, ok := s.evictForChargeLocked(skipTarget, charge, needEpochSlot)
+		freedEpochs, ok := s.evictForChargeLocked(&fs.rasterSpecs, skipTarget, charge, needEpochSlot)
 		if !ok {
 			return WebGlyphEntry{}, webglyph.Result{Status: webglyph.StatusRejected}
 		}
@@ -1033,6 +1033,7 @@ func (fs *FontSystem) commitWebGlyph(
 	ep.descs = append(ep.descs, desc)
 	ep.ink.set(font.GID(gid), desc.extents(), true)
 	s.selection[key] = webGlyphResolved{face: ep.faceID, gid: gid, ep: ep, desc: desc}
+	s.deleteNegEntryLocked(key)
 	ep.archiveBytes += charge
 	s.archiveBytes += charge
 	s.putBitmapLocked(webBitmapKey{face: ep.faceID, gid: gid}, bmp, pixBytes)

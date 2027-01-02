@@ -160,7 +160,7 @@ func isWebFace(fs *FontSystem, id uint32) bool {
 		return false
 	}
 	spec := fs.rasterSpecs.get(id)
-	return spec != nil && spec.web != nil
+	return spec != nil && (spec.web != nil || spec.webEvicted)
 }
 
 func TestShapeStructSizes(t *testing.T) {
@@ -1393,25 +1393,48 @@ func TestWebShapeEllipsisEvictionBoundedRetry(t *testing.T) {
 		p := &webRecorder{}
 		fs.SetWebGlyphProvider(p)
 
-		// Seed cold 28 px epoch, then force maxEpochs=2 so shaping text at 16 px
-		// plus ellipsis at 16 px (with a distinct 40 px run in the text) triggers
-		// an eviction when ellipsis shapes.
+		// Prewarm two cold epochs (28 px, 32 px), then set maxEpochs=2 so a
+		// 2-hot-epoch layout (20 px body + 16 px ellipsis) evicts cold epochs on
+		// round 1 (body evicts 28 px, ellipsis evicts 32 px) and converges cleanly
+		// on its single retry with both epochs resident.
 		fs.Layout("冷", Style{Size: 28}, LayoutOptions{})
+		fs.Layout("旧", Style{Size: 32}, LayoutOptions{})
 		fs.webGlyph.mu.Lock()
 		fs.webGlyph.maxEpochs = 2
 		fs.webGlyph.mu.Unlock()
 
+		runs := []Run{{End: 12, Size: 20}}
+		st := Style{Size: 16}
+		opt := LayoutOptions{MaxWidth: 50, Ellipsis: true}
+		callsBefore := fs.ShapeCalls()
+		genBefore := fs.Generation()
+
 		var out *Paragraph
 		within(t, "ellipsis eviction retry", func() {
-			out = fs.LayoutRuns(
-				"一二三四",
-				[]Run{{End: 6, Size: 20}, {End: 12, Size: 32}},
-				Style{Size: 16},
-				LayoutOptions{MaxWidth: 50, Ellipsis: true},
-			)
+			out = fs.LayoutRuns("一二三四", runs, st, opt)
 		})
-		if len(out.Lines) != 1 || !out.Truncated {
-			t.Fatalf("ellipsis layout = %+v, want 1 truncated line", out)
+		if len(out.Lines) != 1 || !out.Truncated || len(out.Lines[0].Glyphs) < 2 {
+			t.Fatalf("ellipsis layout = %+v, want 1 truncated line with body + ellipsis glyphs", out)
+		}
+		// Round 1 shapes body + ellipsis (ellipsis triggers cold eviction and caches
+		// itself in fs.shapes) -> 1 retry reshapes body while ellipsis hits fs.shapes:
+		// 3 shape calls total.
+		callsAfterFirst := fs.ShapeCalls()
+		if got := callsAfterFirst - callsBefore; got != 3 {
+			t.Fatalf("ShapeCalls delta = %d, want 3 (body+ellipsis, then 1 retry body with cached ellipsis)", got)
+		}
+		if fs.Generation() < genBefore+2 {
+			t.Fatalf("Generation = %d, want >= %d after body + ellipsis cold evictions", fs.Generation(), genBefore+2)
+		}
+		for _, g := range out.Lines[0].Glyphs {
+			if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+				t.Fatalf("converged glyph %+v (body or ellipsis) failed RasterizeGlyph", g)
+			}
+		}
+		// Repeating the identical LayoutRuns must hit fs.layouts without reshaping.
+		again := fs.LayoutRuns("一二三四", runs, st, opt)
+		if again != out || fs.ShapeCalls() != callsAfterFirst {
+			t.Fatalf("repeat LayoutRuns missed cache: samePtr=%v ShapeCalls %d->%d", again == out, callsAfterFirst, fs.ShapeCalls())
 		}
 		assertAllWebEpochPinsZero(t, fs)
 	})
@@ -1425,6 +1448,7 @@ func TestWebShapeEllipsisEvictionBoundedRetry(t *testing.T) {
 		fs.webGlyph.maxEpochs = 1
 		fs.webGlyph.mu.Unlock()
 
+		callsBefore := fs.ShapeCalls()
 		var out *Paragraph
 		within(t, "bounded ellipsis eviction retry", func() {
 			out = fs.LayoutRuns(
@@ -1437,14 +1461,22 @@ func TestWebShapeEllipsisEvictionBoundedRetry(t *testing.T) {
 		if len(out.Lines) != 1 || !out.Truncated {
 			t.Fatalf("bounded ellipsis layout = %+v, want 1 truncated line", out)
 		}
+		// Strictly capped at 1 eviction retry (2 rounds x [body + ellipsis] = 4 shape calls).
+		if got := fs.ShapeCalls() - callsBefore; got != 4 {
+			t.Fatalf("bounded retry ShapeCalls delta = %d, want 4", got)
+		}
+		// Semi-stale paragraph after persistent eviction must not be cached in fs.layouts.
+		if fs.layouts.len() != 0 {
+			t.Fatalf("fs.layouts cached %d entries after persistent eviction cap, want 0", fs.layouts.len())
+		}
 		assertAllWebEpochPinsZero(t, fs)
 	})
 }
 
 // TestWebShapeBlocksRebuildOnColdEviction verifies that Blocks detects
 // Generation bumps from cold-epoch eviction on Update/SetOptions/SetStyle/
-// ExtractEditSpan, and bounds internal rebuild recursion when a multi-paragraph
-// document itself triggers eviction during construction.
+// ExtractEditSpan, and bounds internal rebuild recursion without hiding stale
+// generations when a multi-paragraph document itself exceeds the quota.
 func TestWebShapeBlocksRebuildOnColdEviction(t *testing.T) {
 	fs, _ := newWebFS(t)
 	st := Style{Size: 16}
@@ -1494,18 +1526,52 @@ func TestWebShapeBlocksRebuildOnColdEviction(t *testing.T) {
 	}
 
 	// Multi-paragraph rebuild that exceeds maxEpochs=1 across paragraphs must
-	// complete without infinite recursion.
+	// complete without infinite recursion AND retain b.gen != fs.Generation()
+	// so ExtractEditSpan rejects stale spans and subsequent SetOptions/Update
+	// automatically rebuild once quota is restored.
 	fs.webGlyph.mu.Lock()
 	fs.webGlyph.maxEpochs = 1
 	fs.webGlyph.mu.Unlock()
+	doc := "一\n二\n三"
+	runs := []Run{{End: 4, Size: 16}, {End: 8, Size: 24}, {End: len(doc), Size: 32}}
+	var bOver *Blocks
 	within(t, "multi-paragraph Blocks under maxEpochs=1", func() {
-		doc := "一\n二\n三"
-		runs := []Run{{End: 4, Size: 16}, {End: 8, Size: 24}, {End: len(doc), Size: 32}}
-		b := fs.NewBlocks(doc, runs, st, opt)
-		if b.Paragraphs() != 3 || b.Text() != doc {
-			t.Fatalf("multi-paragraph Blocks = %d paras text=%q", b.Paragraphs(), b.Text())
+		bOver = fs.NewBlocks(doc, runs, st, opt)
+		if bOver.Paragraphs() != 3 || bOver.Text() != doc {
+			t.Fatalf("multi-paragraph Blocks = %d paras text=%q", bOver.Paragraphs(), bOver.Text())
 		}
 	})
+	if bOver.gen == fs.Generation() {
+		t.Fatalf("multi-paragraph Blocks overwrote stale gen (%d == %d), hiding evicted glyphs", bOver.gen, fs.Generation())
+	}
+	if _, _, _, ok := bOver.ExtractEditSpan(0, 3); ok {
+		t.Fatal("ExtractEditSpan must return false while Blocks retains evicted glyphs after retry cap")
+	}
+
+	bAfterOpts := bOver.Clone()
+	bAfterUpdate := bOver.Clone()
+	fs.webGlyph.mu.Lock()
+	fs.webGlyph.maxEpochs = defaultMaxWebGlyphEpochs
+	fs.webGlyph.mu.Unlock()
+
+	bAfterOpts.SetOptions(opt)
+	bAfterUpdate.Update(doc, runs, 0, 0, 0)
+	for name, b := range map[string]*Blocks{"SetOptions_after_quota_restore": bAfterOpts, "Update_after_quota_restore": bAfterUpdate} {
+		if b.gen != fs.Generation() {
+			t.Errorf("%s: blocks gen=%d, want %d", name, b.gen, fs.Generation())
+		}
+		for k := range b.Paragraphs() {
+			p, _, _ := b.Paragraph(k)
+			if len(p.Lines) == 0 || len(p.Lines[0].Glyphs) == 0 {
+				t.Fatalf("%s: paragraph %d missing glyphs", name, k)
+			}
+			for _, g := range p.Lines[0].Glyphs {
+				if _, _, _, ok := fs.RasterizeGlyph(scene.GlyphKey{Face: g.Face, Glyph: g.ID, Size: g.Size}); !ok {
+					t.Errorf("%s: paragraph %d glyph %+v failed RasterizeGlyph after quota restore", name, k, g)
+				}
+			}
+		}
+	}
 	assertAllWebEpochPinsZero(t, fs)
 }
 

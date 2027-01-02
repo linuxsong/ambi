@@ -258,8 +258,9 @@ func (l *txLog[K, E]) release() {
 }
 
 type propsTxEntry struct {
-	restoreVal func()
-	notify     func(pass *notifyPass)
+	ownerNodeID NodeID
+	restoreVal  func()
+	notify      func(pass *notifyPass)
 }
 
 type envScopeSnap struct {
@@ -390,8 +391,12 @@ func (tx *frameReactiveTx) release() {
 	tx.nodeSubLog.release()
 }
 
+func (tx *frameReactiveTx) isActive() bool {
+	return tx != nil && tx.active
+}
+
 func (tx *frameReactiveTx) hasPropsKey(key any) bool {
-	if tx == nil || !tx.active {
+	if !tx.isActive() {
 		return true
 	}
 	_, ok := tx.propsLog.find(key)
@@ -399,7 +404,7 @@ func (tx *frameReactiveTx) hasPropsKey(key any) bool {
 }
 
 func (tx *frameReactiveTx) addPropsEntry(key any, restoreVal func(), notify func(*notifyPass)) {
-	if tx == nil || !tx.active {
+	if !tx.isActive() {
 		return
 	}
 	if _, ok := tx.propsLog.find(key); ok {
@@ -411,8 +416,17 @@ func (tx *frameReactiveTx) addPropsEntry(key any, restoreVal func(), notify func
 	})
 }
 
+func (tx *frameReactiveTx) recordPropsOwnerNode(key any, ownerNodeID NodeID) {
+	if !tx.isActive() || key == nil || !ownerNodeID.Valid() {
+		return
+	}
+	if idx, ok := tx.propsLog.find(key); ok && !tx.propsLog.entries[idx].ownerNodeID.Valid() {
+		tx.propsLog.entries[idx].ownerNodeID = ownerNodeID
+	}
+}
+
 func (tx *frameReactiveTx) recordEnvScope(n *RenderNode) {
-	if tx == nil || !tx.active || n == nil || !n.id.Valid() {
+	if !tx.isActive() || n == nil || !n.id.Valid() {
 		return
 	}
 	if _, ok := tx.envLog.find(n.id); ok {
@@ -441,7 +455,7 @@ func (tx *frameReactiveTx) recordEnvScope(n *RenderNode) {
 }
 
 func (tx *frameReactiveTx) recordEnvParent(sc *envScope) {
-	if tx == nil || !tx.active || sc == nil {
+	if !tx.isActive() || sc == nil {
 		return
 	}
 	if _, ok := tx.envParentLog.find(sc); ok {
@@ -454,7 +468,7 @@ func (tx *frameReactiveTx) recordEnvParent(sc *envScope) {
 }
 
 func (tx *frameReactiveTx) recordThemeScope(n *RenderNode) {
-	if tx == nil || !tx.active || n == nil || !n.id.Valid() {
+	if !tx.isActive() || n == nil || !n.id.Valid() {
 		return
 	}
 	if _, ok := tx.themeLog.find(n.id); ok {
@@ -474,7 +488,7 @@ func (tx *frameReactiveTx) recordThemeScope(n *RenderNode) {
 }
 
 func (tx *frameReactiveTx) recordComputedState(c *computedCore) {
-	if tx == nil || !tx.active || c == nil {
+	if !tx.isActive() || c == nil {
 		return
 	}
 	if _, ok := tx.computedLog.find(c); ok {
@@ -490,7 +504,7 @@ func (tx *frameReactiveTx) recordComputedState(c *computedCore) {
 }
 
 func (tx *frameReactiveTx) needsComputedValSnap(c *computedCore) bool {
-	if tx == nil || !tx.active || c == nil {
+	if !tx.isActive() || c == nil {
 		return false
 	}
 	idx, ok := tx.computedLog.find(c)
@@ -506,7 +520,7 @@ func (tx *frameReactiveTx) recordComputedVal(
 	deps []depRecord,
 	restoreVal func(),
 ) {
-	if tx == nil || !tx.active || c == nil {
+	if !tx.isActive() || c == nil {
 		return
 	}
 	if idx, ok := tx.computedLog.find(c); ok {
@@ -538,7 +552,7 @@ func (tx *frameReactiveTx) recordComputedVal(
 }
 
 func (tx *frameReactiveTx) recordSelectorCore(s *selectorCore) {
-	if tx == nil || !tx.active || s == nil {
+	if !tx.isActive() || s == nil {
 		return
 	}
 	if _, ok := tx.selectorLog.find(s); ok {
@@ -552,7 +566,7 @@ func (tx *frameReactiveTx) recordSelectorCore(s *selectorCore) {
 }
 
 func (tx *frameReactiveTx) needsSelectorValSnap(s *selectorCore) bool {
-	if tx == nil || !tx.active || s == nil {
+	if !tx.isActive() || s == nil {
 		return false
 	}
 	idx, ok := tx.selectorLog.find(s)
@@ -560,7 +574,7 @@ func (tx *frameReactiveTx) needsSelectorValSnap(s *selectorCore) bool {
 }
 
 func (tx *frameReactiveTx) addSelectorValSnap(s *selectorCore, prevState computedState, prevQueued bool, restoreVal func()) {
-	if tx == nil || !tx.active || s == nil {
+	if !tx.isActive() || s == nil {
 		return
 	}
 	if idx, ok := tx.selectorLog.find(s); ok {
@@ -582,7 +596,7 @@ func (tx *frameReactiveTx) addSelectorValSnap(s *selectorCore, prevState compute
 }
 
 func (tx *frameReactiveTx) recordTrackerState(t *ReadTracker) {
-	if tx == nil || !tx.active || t == nil {
+	if !tx.isActive() || t == nil {
 		return
 	}
 	if _, ok := tx.trackerLog.find(t); ok {
@@ -597,7 +611,7 @@ func (tx *frameReactiveTx) recordTrackerState(t *ReadTracker) {
 }
 
 func (tx *frameReactiveTx) recordTracker(t *ReadTracker) {
-	if tx == nil || !tx.active || t == nil {
+	if !tx.isActive() || t == nil {
 		return
 	}
 	if idx, ok := tx.trackerLog.find(t); ok {
@@ -626,7 +640,7 @@ func (tx *frameReactiveTx) recordTracker(t *ReadTracker) {
 }
 
 func (tx *frameReactiveTx) hasAnimatedKey(key any) bool {
-	if tx == nil || !tx.active {
+	if !tx.isActive() {
 		return true
 	}
 	_, ok := tx.animatedLog.find(key)
@@ -634,7 +648,7 @@ func (tx *frameReactiveTx) hasAnimatedKey(key any) bool {
 }
 
 func (tx *frameReactiveTx) addAnimatedEntry(key any, restore func(), notify func(*notifyPass)) {
-	if tx == nil || !tx.active {
+	if !tx.isActive() {
 		return
 	}
 	if _, ok := tx.animatedLog.find(key); ok {
@@ -647,7 +661,7 @@ func (tx *frameReactiveTx) addAnimatedEntry(key any, restore func(), notify func
 }
 
 func (tx *frameReactiveTx) recordResourceSub(s *resourceSourceSub) {
-	if tx == nil || !tx.active || s == nil {
+	if !tx.isActive() || s == nil {
 		return
 	}
 	if _, ok := tx.resourceLog.find(s); ok {
@@ -661,7 +675,7 @@ func (tx *frameReactiveTx) recordResourceSub(s *resourceSourceSub) {
 }
 
 func (tx *frameReactiveTx) recordEffectState(eff *effectNode) {
-	if tx == nil || !tx.active || eff == nil {
+	if !tx.isActive() || eff == nil {
 		return
 	}
 	if _, ok := tx.effectStateLog.find(eff); ok {
@@ -676,7 +690,7 @@ func (tx *frameReactiveTx) recordEffectState(eff *effectNode) {
 }
 
 func (tx *frameReactiveTx) recordNodeSub(s *nodeSubscriber) {
-	if tx == nil || !tx.active || s == nil {
+	if !tx.isActive() || s == nil {
 		return
 	}
 	if _, ok := tx.nodeSubLog.find(s); ok {
@@ -780,8 +794,7 @@ func (tx *frameReactiveTx) rollbackPhaseAEffectsAndResources(t *treeStore) {
 	}
 
 	// Restore effectStateLog FIRST so pre-frame App/TreeCommit entries keep their queue membership.
-	for i := len(tx.effectStateLog.entries) - 1; i >= 0; i-- {
-		e := tx.effectStateLog.entries[i]
+	for _, e := range slices.Backward(tx.effectStateLog.entries) {
 		eff := e.eff
 		if eff == nil || eff.disposed {
 			continue
@@ -812,8 +825,7 @@ func (tx *frameReactiveTx) rollbackPhaseAEffectsAndResources(t *treeStore) {
 	// Discard pure in-frame candidate effects AFTER effectStateLog restoration.
 	t.discardFrameCandidateEffectsOnRollback()
 
-	for i := len(tx.resourceLog.entries) - 1; i >= 0; i-- {
-		e := tx.resourceLog.entries[i]
+	for _, e := range slices.Backward(tx.resourceLog.entries) {
 		if e.sub == nil || e.sub.disposed {
 			continue
 		}
@@ -866,26 +878,25 @@ func compactTreePendingCommitEffects(t *treeStore) {
 }
 
 func (tx *frameReactiveTx) rollbackPhaseALeafSources(t *treeStore) {
-	for i := len(tx.propsLog.entries) - 1; i >= 0; i-- {
-		if fn := tx.propsLog.entries[i].restoreVal; fn != nil {
+	for _, e := range slices.Backward(tx.propsLog.entries) {
+		if fn := e.restoreVal; fn != nil {
 			fn()
 		}
 	}
-	for i := len(tx.animatedLog.entries) - 1; i >= 0; i-- {
-		if fn := tx.animatedLog.entries[i].restore; fn != nil {
+	for _, e := range slices.Backward(tx.animatedLog.entries) {
+		if fn := e.restore; fn != nil {
 			fn()
 		}
 	}
-	for i := len(tx.envLog.entries) - 1; i >= 0; i-- {
+	for i := range slices.Backward(tx.envLog.entries) {
 		tx.restoreEnvEntry(t, &tx.envLog.entries[i])
 	}
-	for i := len(tx.envParentLog.entries) - 1; i >= 0; i-- {
-		e := tx.envParentLog.entries[i]
+	for _, e := range slices.Backward(tx.envParentLog.entries) {
 		if e.scope != nil {
 			e.scope.parent = e.prevParent
 		}
 	}
-	for i := len(tx.themeLog.entries) - 1; i >= 0; i-- {
+	for i := range slices.Backward(tx.themeLog.entries) {
 		tx.restoreThemeEntry(t, &tx.themeLog.entries[i])
 	}
 }
@@ -1003,7 +1014,7 @@ func isLiveTrackedNodeSub(t *treeStore, s *nodeSubscriber) bool {
 }
 
 func (tx *frameReactiveTx) rollbackPhaseANodeSubscribers(t *treeStore) {
-	for i := len(tx.nodeSubLog.entries) - 1; i >= 0; i-- {
+	for i := range slices.Backward(tx.nodeSubLog.entries) {
 		e := &tx.nodeSubLog.entries[i]
 		s := e.sub
 		if s == nil {
@@ -1048,8 +1059,7 @@ func rebuildTrackerDepIndex(deps []depRecord) map[depNode]int {
 }
 
 func (tx *frameReactiveTx) rollbackPhaseAComputedAndSelectors(t *treeStore) {
-	for i := len(tx.computedLog.entries) - 1; i >= 0; i-- {
-		e := tx.computedLog.entries[i]
+	for _, e := range slices.Backward(tx.computedLog.entries) {
 		if e.core == nil {
 			continue
 		}
@@ -1065,8 +1075,7 @@ func (tx *frameReactiveTx) rollbackPhaseAComputedAndSelectors(t *treeStore) {
 		e.core.state = e.prevState
 	}
 
-	for i := len(tx.trackerLog.entries) - 1; i >= 0; i-- {
-		e := tx.trackerLog.entries[i]
+	for _, e := range slices.Backward(tx.trackerLog.entries) {
 		if e.tracker == nil {
 			continue
 		}
@@ -1079,8 +1088,7 @@ func (tx *frameReactiveTx) rollbackPhaseAComputedAndSelectors(t *treeStore) {
 	}
 
 	compactPendingSel := false
-	for i := len(tx.selectorLog.entries) - 1; i >= 0; i-- {
-		e := tx.selectorLog.entries[i]
+	for _, e := range slices.Backward(tx.selectorLog.entries) {
 		if e.sel == nil {
 			continue
 		}
@@ -1134,6 +1142,11 @@ func (tx *frameReactiveTx) rollbackPhaseBNotify(t *treeStore) {
 	for _, e := range tx.propsLog.entries {
 		if e.notify != nil {
 			e.notify(&pass)
+		}
+		if e.ownerNodeID.Valid() {
+			if n := t.arena.resolve(e.ownerNodeID); isLiveNode(n) {
+				t.markNodeReconcileOwnerDirty(n)
+			}
 		}
 	}
 	for _, e := range tx.animatedLog.entries {
@@ -1288,4 +1301,319 @@ func (t *treeStore) clearEffectsOnClose() {
 	clear(t.frameCandidateEffects)
 	t.frameCandidateEffects = nil
 	t.drainingCommitEffects = false
+	t.activeCommitDrain = nil
+	t.commitDrain = commitEffectDrain{}
+}
+
+// --- Commit-Barrier Effect Queue & Unified Batch-Mount Drain (6 Core Functions) ---
+
+// 1. Check both commit-effect sources (prevents pure props-update frames from short-circuiting).
+func (t *treeStore) hasPendingCommitEffects() bool {
+	return t != nil && (len(t.pendingCommitEffects) > 0 || len(t.frameCandidateEffects) > 0)
+}
+
+// 2. Single consumption and clear point: merges parked and in-frame candidate effects into dst.
+func (t *treeStore) takeCommitEffectBatch(dst []*effectNode) []*effectNode {
+	if t == nil || (len(t.pendingCommitEffects) == 0 && len(t.frameCandidateEffects) == 0) {
+		return dst[:0]
+	}
+	wantCap := len(t.pendingCommitEffects) + len(t.frameCandidateEffects)
+	if cap(dst) < wantCap {
+		dst = make([]*effectNode, 0, wantCap)
+	} else {
+		dst = dst[:0]
+	}
+	takeSlice := func(src *[]*effectNode, expectKind effectQueueKind) {
+		s := *src
+		if len(s) == 0 {
+			return
+		}
+		for _, eff := range s {
+			if !eff.isLiveInQueue(expectKind) {
+				continue
+			}
+			eff.queueKind = effQueueNone
+			eff.preFrameState = computedClean
+			eff.deferToNextCommit = false
+			dst = append(dst, eff)
+		}
+		clear(s)
+		*src = s[:0]
+	}
+	takeSlice(&t.pendingCommitEffects, effQueueTreeCommit)
+	takeSlice(&t.frameCandidateEffects, effQueueFrameCandidate)
+	return dst
+}
+
+// 3. Monotonic idempotent park: only accepts None/App -> TreeCommit.
+func (t *treeStore) parkCommitEffect(n *effectNode) {
+	if t == nil || n == nil || n.disposed {
+		return
+	}
+	switch n.queueKind {
+	case effQueueNone, effQueueApp:
+		n.queueKind = effQueueTreeCommit
+		t.pendingCommitEffects = append(t.pendingCommitEffects, n)
+	case effQueueTreeCommit, effQueueFrameCandidate:
+	}
+}
+
+// 4. In-frame candidate routing: pre-frame App/TreeCommit effects never downgrade to FrameCandidate.
+func (t *treeStore) enqueueFrameCandidateEffect(n *effectNode, dirty bool) {
+	if t == nil || !n.isEligibleForInvalidation() {
+		return
+	}
+	tx := t.app.activeTx()
+	switch n.queueKind {
+	case effQueueNone:
+		n.preFrameState = n.state
+		n.markDirtyOrCheck(dirty)
+		n.queueKind = effQueueFrameCandidate
+		t.frameCandidateEffects = append(t.frameCandidateEffects, n)
+	case effQueueApp:
+		if tx != nil {
+			tx.recordEffectState(n)
+		}
+		n.markDirtyOrCheck(dirty)
+		n.queueKind = effQueueTreeCommit
+		t.pendingCommitEffects = append(t.pendingCommitEffects, n)
+	case effQueueTreeCommit:
+		if tx != nil {
+			tx.recordEffectState(n)
+		}
+		n.markDirtyOrCheck(dirty)
+	case effQueueFrameCandidate:
+		n.markDirtyOrCheck(dirty)
+	}
+}
+
+// 5. Unified tree-scoped effect invalidation (env/theme/migration).
+func (t *treeStore) invalidateTreeEffect(n *effectNode) {
+	if t == nil || !n.isEligibleForInvalidation() {
+		return
+	}
+	if t.isInFrameMutation() {
+		t.enqueueFrameCandidateEffect(n, true)
+		return
+	}
+	if tx := t.app.activeTx(); tx != nil {
+		tx.recordEffectState(n)
+	}
+	n.state = computedDirty
+	if t.app != nil {
+		t.app.enqueueReaction(n)
+		t.app.schedulePostIfReady()
+	}
+}
+
+type effectSeenSet struct {
+	inline [8]*effectNode
+	n      int
+	more   map[*effectNode]struct{}
+}
+
+func (s *effectSeenSet) add(eff *effectNode) bool {
+	if s.more != nil {
+		if _, ok := s.more[eff]; ok {
+			return false
+		}
+		s.more[eff] = struct{}{}
+		return true
+	}
+	for i := range s.n {
+		if s.inline[i] == eff {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = eff
+		s.n++
+		return true
+	}
+	s.more = make(map[*effectNode]struct{}, 16)
+	for i := range s.n {
+		s.more[s.inline[i]] = struct{}{}
+	}
+	s.more[eff] = struct{}{}
+	return true
+}
+
+type commitEffectDrain struct {
+	tree            *treeStore
+	batch           []*effectNode
+	takenCount      int           // [0..takenCount): taken from queues; [takenCount..): newly activated in this mount batch
+	nextIdx         int           // next batch index to run
+	deferredInBatch []*effectNode // deferred items recorded in batch order for order-preserving panic return
+	prevDrain       *commitEffectDrain
+	prevDraining    bool
+}
+
+func (t *treeStore) beginCommitEffectDrain() *commitEffectDrain {
+	if t == nil {
+		return nil
+	}
+	var d *commitEffectDrain
+	if t.activeCommitDrain == nil {
+		d = &t.commitDrain
+		prevBatch := d.batch[:0]
+		prevDef := d.deferredInBatch[:0]
+		*d = commitEffectDrain{
+			batch:           prevBatch,
+			deferredInBatch: prevDef,
+		}
+	} else {
+		d = &commitEffectDrain{}
+	}
+	d.tree = t
+	d.batch = t.takeCommitEffectBatch(d.batch[:0])
+	d.takenCount = len(d.batch)
+	d.prevDrain = t.activeCommitDrain
+	d.prevDraining = t.drainingCommitEffects
+	t.drainingCommitEffects = true
+	return d
+}
+
+func (d *commitEffectDrain) attach() {
+	if d != nil && d.tree != nil {
+		d.tree.activeCommitDrain = d
+	}
+}
+
+func (d *commitEffectDrain) finish(completed *bool) {
+	if d == nil || d.tree == nil {
+		return
+	}
+	t := d.tree
+	t.activeCommitDrain = d.prevDrain
+	t.drainingCommitEffects = d.prevDraining
+	keepBuf := d == &t.commitDrain
+	resetDrainBufs := func() {
+		clear(d.batch)
+		clear(d.deferredInBatch)
+		if keepBuf {
+			d.batch = d.batch[:0]
+			d.deferredInBatch = d.deferredInBatch[:0]
+		} else {
+			d.batch = nil
+			d.deferredInBatch = nil
+		}
+	}
+	if completed != nil && *completed {
+		resetDrainBufs()
+		return
+	}
+	// Preserve original batch order on panic unwind: [deferredInBatch] + [batch[nextIdx:]] + [others].
+	returned := d.returnUnfinishedOnPanic(t)
+	resetDrainBufs()
+	if returned || len(t.pendingCommitEffects) > 0 {
+		if t.app != nil {
+			t.app.pendingOverflowWake = true
+		}
+		if t.win != nil && !t.win.closed {
+			t.win.wakeIfNeedsNextFrame()
+		}
+	}
+}
+
+func (d *commitEffectDrain) returnUnfinishedOnPanic(t *treeStore) bool {
+	hasTail := d.nextIdx < len(d.batch)
+	hasDeferred := len(d.deferredInBatch) > 0
+	if !hasTail && !hasDeferred {
+		return false
+	}
+	capHint := len(d.deferredInBatch) + max(0, len(d.batch)-d.nextIdx) + len(t.pendingCommitEffects)
+	rem := make([]*effectNode, 0, capHint)
+	var seen effectSeenSet
+	returned := false
+	for _, eff := range d.deferredInBatch {
+		if eff.isLiveInQueue(effQueueTreeCommit) && seen.add(eff) {
+			rem = append(rem, eff)
+		}
+	}
+	if hasTail {
+		for _, eff := range d.batch[d.nextIdx:] {
+			if eff == nil || eff.disposed {
+				continue
+			}
+			switch eff.queueKind {
+			case effQueueNone, effQueueApp:
+				eff.queueKind = effQueueTreeCommit
+				if seen.add(eff) {
+					rem = append(rem, eff)
+					returned = true
+				}
+			case effQueueTreeCommit:
+				if seen.add(eff) {
+					rem = append(rem, eff)
+					returned = true
+				}
+			case effQueueFrameCandidate:
+			}
+		}
+	}
+	for _, eff := range t.pendingCommitEffects {
+		if eff.isLiveInQueue(effQueueTreeCommit) && seen.add(eff) {
+			rem = append(rem, eff)
+		}
+	}
+	clear(t.pendingCommitEffects)
+	t.pendingCommitEffects = rem
+	return returned
+}
+
+func (t *treeStore) shouldDeferCommitEffect(eff *effectNode, isTaken bool) bool {
+	if eff.deferToNextCommit {
+		return true
+	}
+	if !isTaken || !t.hasPendingCommitBarrier() {
+		return false
+	}
+	if eff.queueKind != effQueueNone {
+		return true
+	}
+	return t.app != nil && len(t.app.pendingSel) > 0 && eff.hasStaleSelectorDep()
+}
+
+func (t *treeStore) runCommitEffectBatch(d *commitEffectDrain, baseCx *Cx) {
+	if t == nil || d == nil || len(d.batch) == 0 {
+		return
+	}
+	for i := range d.batch {
+		d.nextIdx = i + 1
+		if t.win != nil && t.win.closed {
+			return
+		}
+		eff := d.batch[i]
+		if eff == nil || eff.disposed {
+			continue
+		}
+		if t.shouldDeferCommitEffect(eff, i < d.takenCount) {
+			eff.deferToNextCommit = true
+			t.parkCommitEffect(eff)
+			d.deferredInBatch = append(d.deferredInBatch, eff)
+			continue
+		}
+		// Reset effQueueApp before execution so a barrier-free re-enqueue does not wedge reactionQueued.
+		if eff.queueKind == effQueueApp {
+			eff.queueKind = effQueueNone
+		}
+		eff.deferToNextCommit = false
+		eff.runIfDirty(baseCx)
+	}
+}
+
+// 6. Standalone parked-effect drain entry for Check->Clean paths (caller must already be in phaseDraining).
+func (t *treeStore) drainTreeCommitEffects(baseCx *Cx) {
+	if t == nil || !t.hasPendingCommitEffects() {
+		return
+	}
+	if t.app != nil && t.app.activeReactiveTx != nil {
+		panic("core: frame reactive tx must be committed or rolled back before drainTreeCommitEffects")
+	}
+	drain := t.beginCommitEffectDrain()
+	drain.attach()
+	completed := false
+	defer drain.finish(&completed)
+	t.runCommitEffectBatch(drain, baseCx)
+	completed = true
 }

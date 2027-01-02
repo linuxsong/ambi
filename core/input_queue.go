@@ -82,7 +82,7 @@ func (w *Window) wakeIfPendingDeferredWork() {
 		return
 	}
 	if w.pipeline.lifecycle.hasPostEvents() ||
-		(w.pipeline.tree != nil && len(w.pipeline.tree.observers.pendingVisRemoved) > 0) ||
+		(w.pipeline.tree != nil && (len(w.pipeline.tree.observers.pendingVisRemoved) > 0 || w.pipeline.tree.hasPendingCommitEffects())) ||
 		w.input.hasPendingWork() ||
 		w.hasPendingFocusSettlement() ||
 		w.hasPendingScrollWork() ||
@@ -100,6 +100,7 @@ func (w *Window) wakeIfNeedsNextFrame() {
 	}
 	if w.pipeline.hasUnsettledFrameWork() ||
 		w.pipeline.lifecycle.hasPostEvents() ||
+		(w.pipeline.tree != nil && w.pipeline.tree.hasPendingCommitEffects()) ||
 		w.input.hasPendingWork() ||
 		w.app.hasPendingOnErrors() ||
 		w.hasDueOrPendingTimerWork() ||
@@ -601,8 +602,41 @@ func (w *Window) prepareLogicalFlush(in pendingInput, requireActive bool) bool {
 		r.preInterruptPresentedScrollbarScroll(in.pointer)
 	}
 	if !w.hasLogicalWorkForDiscreteFlush() {
-		completed = true
-		return true
+		if !w.pipeline.hasDrainableCommitEffects() {
+			completed = true
+			return true
+		}
+		flushed = true
+		if w.pipeline.shouldVerifyIncremental() && !w.pipeline.needsAnimationFrame() {
+			if !w.pipeline.hasFrameWork() {
+				w.pipeline.runIdleOracleCheckWithSkipPaint(false)
+			} else if w.pipeline.render.visualStale && !w.pipeline.hasNonVisualFrameWork() {
+				w.pipeline.runIdleOracleCheckWithSkipPaint(true)
+			}
+		}
+		w.app.Batch(func() {
+			phaseTok := w.app.enterPhase(phaseDraining)
+			drainDone := false
+			defer func() {
+				phaseTok.leave(drainDone)
+			}()
+			baseCx := w.pipeline.tree.baseCx()
+			baseCx.now = w.currentNow()
+			w.pipeline.tree.drainTreeCommitEffects(baseCx)
+			drainDone = true
+		})
+		_ = w.drainAppWork()
+		if w.app != nil {
+			w.app.flushOverflowStateWakes()
+		}
+		if r.flush.aborted || r.queue.overflow || !w.isLiveForLogicalFlush(in.kind, requireActive) {
+			completed = true
+			return false
+		}
+		if !w.hasLogicalWorkForDiscreteFlush() {
+			completed = true
+			return true
+		}
 	}
 	flushed = true
 	aborted := false

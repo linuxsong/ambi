@@ -72,6 +72,9 @@ func (c *computedCore) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	}
 	seen[c] = struct{}{}
 	if c.ownerApp == nil {
+		if tx := app.activeTx(); tx != nil {
+			tx.recordComputedState(c)
+		}
 		c.ownerApp = app
 	}
 	for _, rec := range c.deps {

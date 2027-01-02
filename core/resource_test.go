@@ -1650,55 +1650,78 @@ func TestResourceBatchUnmountAndBackground6cDiagnostics(t *testing.T) {
 
 	// 2b. applyFetchError wraps notifyChanged + reportWindowError in beginBatch so a synchronous
 	//     Effect closing the window on ResourceError cannot drop the fromPanic diagnostic.
+	//     When Build does not read the Resource (background Effect), it closes synchronously in endBatch;
+	//     when Build reads the Resource (UI-dirty), the commit barrier defers the mounted Effect until Frame commit.
 	t.Run("apply_fetch_error_panic_batched_against_sync_close", func(t *testing.T) {
-		app := NewApp()
-		defer app.closeApp()
-		var gotErrs []error
-		app.OnError(func(err error) { gotErrs = append(gotErrs, err) })
-		app.postHook = func() { app.drainPost() }
-
-		var hc *headlessCore
-		gate := make(chan struct{})
-		var resPtr **Resource[int]
-		var el Element
-		el, resPtr = mountResHost[int, int](
-			func(ic *InitContext) *Resource[int] {
-				r := NewResource(
-					ic,
-					func(ReadContext) (int, bool) { return 1, true },
-					func(ResourceContext, int) (int, error) {
-						<-gate
-						panic("batch-err-boom")
-					},
-				)
-				Effect(ic, func(cx *Cx) func() {
-					if r.Get(cx).Phase == ResourceError && hc != nil {
-						hc.Close()
-					}
-					return nil
-				})
-				return r
-			},
-			nil, nil, nil, true,
-		)
-		hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: el})
-		close(gate)
-		waitUntil(t, 2*time.Second, func() bool {
-			app.drainExternalPosts()
-			return hc.isClosed()
-		}, "sync effect closed window on ResourceError")
-		_ = resPtr
-		if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "batch-err-boom") {
-			t.Fatalf("OnError = %v, want single batch-err-boom", gotErrs)
-		}
-		foundWinErr := false
-		for _, err := range hc.Errors() {
-			if strings.Contains(err.Error(), "batch-err-boom") {
-				foundWinErr = true
+		for _, readInBuild := range []bool{false, true} {
+			sub := "background_effect_sync_close"
+			if readInBuild {
+				sub = "ui_dirty_mounted_effect_closes_after_commit"
 			}
-		}
-		if !foundWinErr {
-			t.Fatalf("closed hc.Errors() missing batch-err-boom: %v", hc.Errors())
+			t.Run(sub, func(t *testing.T) {
+				app := NewApp()
+				defer app.closeApp()
+				var gotErrs []error
+				app.OnError(func(err error) { gotErrs = append(gotErrs, err) })
+				app.postHook = func() { app.drainPost() }
+
+				var hc *headlessCore
+				gate := make(chan struct{})
+				var resPtr **Resource[int]
+				var el Element
+				el, resPtr = mountResHost[int, int](
+					func(ic *InitContext) *Resource[int] {
+						r := NewResource(
+							ic,
+							func(ReadContext) (int, bool) { return 1, true },
+							func(ResourceContext, int) (int, error) {
+								<-gate
+								panic("batch-err-boom")
+							},
+						)
+						Effect(ic, func(cx *Cx) func() {
+							if r.Get(cx).Phase == ResourceError && hc != nil {
+								hc.Close()
+							}
+							return nil
+						})
+						return r
+					},
+					nil, nil, nil, readInBuild,
+				)
+				hc = newHeadlessCore(corebridge.HeadlessConfig{App: app, Root: el})
+				close(gate)
+				if !readInBuild {
+					waitUntil(t, 2*time.Second, func() bool {
+						app.drainExternalPosts()
+						return hc.isClosed()
+					}, "sync effect closed window on ResourceError")
+				} else {
+					waitUntil(t, 2*time.Second, func() bool {
+						app.drainExternalPosts()
+						return (*resPtr).Peek().Phase == ResourceError
+					}, "resource settled to ResourceError")
+					if hc.isClosed() {
+						t.Fatal("mounted Effect must wait for commit barrier when Build also reads Resource")
+					}
+					hc.Frame()
+					if !hc.isClosed() {
+						t.Fatal("mounted Effect did not close window after Frame commit")
+					}
+				}
+				if len(gotErrs) != 1 || !strings.Contains(gotErrs[0].Error(), "batch-err-boom") {
+					t.Fatalf("OnError = %v, want single batch-err-boom", gotErrs)
+				}
+				foundWinErr := false
+				for _, err := range hc.Errors() {
+					if strings.Contains(err.Error(), "batch-err-boom") {
+						foundWinErr = true
+					}
+				}
+				if !foundWinErr {
+					t.Fatalf("closed hc.Errors() missing batch-err-boom: %v", hc.Errors())
+				}
+			})
 		}
 	})
 

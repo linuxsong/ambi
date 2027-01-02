@@ -130,6 +130,10 @@ func (n *effectNode) activate(cx *Cx) {
 	n.queueKind = effQueueNone
 	n.preFrameState = computedClean
 	n.deferToNextCommit = false
+	if tree := n.ownerTree(); tree != nil && tree.activeCommitDrain != nil {
+		tree.activeCommitDrain.batch = append(tree.activeCommitDrain.batch, n)
+		return
+	}
 	n.runIfDirty(cx)
 }
 
@@ -230,10 +234,90 @@ func (n *effectNode) onInvalidate(pass *notifyPass, dirty bool) {
 	if pass != nil && pass.unwindRollback {
 		return
 	}
+	if tree := n.ownerTree(); tree != nil && tree.isInFrameMutation() {
+		tree.enqueueFrameCandidateEffect(n, dirty)
+		return
+	}
+	// Covers unbound effects (tree == nil) and cross-window mounted effects.
 	if tx := n.app.activeTx(); tx != nil {
 		tx.recordEffectState(n)
 	}
 	pass.addReaction(n, dirty)
+}
+
+type depSeenSet struct {
+	inline [8]depNode
+	n      int
+	more   map[depNode]struct{}
+}
+
+func (s *depSeenSet) add(d depNode) bool {
+	if s.more != nil {
+		if _, ok := s.more[d]; ok {
+			return false
+		}
+		s.more[d] = struct{}{}
+		return true
+	}
+	for i := range s.n {
+		if s.inline[i] == d {
+			return false
+		}
+	}
+	if s.n < len(s.inline) {
+		s.inline[s.n] = d
+		s.n++
+		return true
+	}
+	s.more = make(map[depNode]struct{}, 16)
+	for i := range s.n {
+		s.more[s.inline[i]] = struct{}{}
+	}
+	s.more[d] = struct{}{}
+	return true
+}
+
+func (n *effectNode) hasStaleSelectorDep() bool {
+	if n == nil || len(n.deps) == 0 {
+		return false
+	}
+	var seen depSeenSet
+	return depsHaveStaleSelector(n.deps, &seen)
+}
+
+func depsHaveStaleSelector(deps []depRecord, seen *depSeenSet) bool {
+	for _, rec := range deps {
+		if rec.dep == nil || !seen.add(rec.dep) {
+			continue
+		}
+		if depHasStaleSelector(rec.dep, seen) {
+			return true
+		}
+	}
+	return false
+}
+
+func depHasStaleSelector(dep depNode, seen *depSeenSet) bool {
+	switch d := dep.(type) {
+	case selectorDepMarker:
+		sel := d.selectorCoreNode()
+		if sel == nil {
+			return false
+		}
+		if sel.queued || sel.core.state != computedClean || !sel.core.hasValue {
+			return true
+		}
+		if !seen.add(&sel.core) {
+			return false
+		}
+		return depsHaveStaleSelector(sel.core.deps, seen)
+	case *computedCore:
+		return depsHaveStaleSelector(d.deps, seen)
+	case *ReadTracker:
+		return depsHaveStaleSelector(d.deps, seen)
+	default:
+		return false
+	}
 }
 
 func (n *effectNode) checkDepsChanged() bool {

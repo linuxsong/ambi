@@ -313,18 +313,19 @@ func (s *nodeSubscriber) commitRecordMergeOnPanic() {
 				break
 			}
 		}
-		if !updated {
-			if s.tree == nil || !s.tree.arena.isVerifyArena {
-				if !recordedTx {
-					if tx := s.tree.activeReactiveTx(); tx != nil {
-						tx.recordNodeSub(s)
-					}
-					recordedTx = true
-				}
-				newRec.dep.depSubscribe(s)
-			}
-			s.deps = append(s.deps, newRec)
+		if updated {
+			continue
 		}
+		if s.tree == nil || !s.tree.arena.isVerifyArena {
+			if !recordedTx {
+				recordedTx = true
+				if tx := s.tree.activeReactiveTx(); tx != nil {
+					tx.recordNodeSub(s)
+				}
+			}
+			newRec.dep.depSubscribe(s)
+		}
+		s.deps = append(s.deps, newRec)
 	}
 	s.finishCommitDeps(next)
 	clear(next)
@@ -1022,6 +1023,8 @@ type treeStore struct {
 	pendingCommitEffects     []*effectNode
 	frameCandidateEffects    []*effectNode
 	drainingCommitEffects    bool
+	activeCommitDrain        *commitEffectDrain
+	commitDrain              commitEffectDrain
 	reactiveTx               frameReactiveTx
 	nextOverlayOpenSeq       uint64
 	activeModalID            NodeID
@@ -1756,7 +1759,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 			}
 		}
 	case *effectNode:
-		if s == nil || !s.activated || s.disposed || s.running {
+		if s == nil || !s.isEligibleForInvalidation() {
 			return
 		}
 		slot, ok := s.scope.(*componentSlot)
@@ -1767,9 +1770,7 @@ func (t *treeStore) invalidateSubtreeSubscriber(ancestor, root *RenderNode, sub 
 		if target == nil || !isDescendantOrSelf(target, ancestor) {
 			return
 		}
-		s.state = computedDirty
-		t.app.enqueueReaction(s)
-		t.app.schedulePostIfReady()
+		t.invalidateTreeEffect(s)
 	default:
 	}
 }
@@ -2399,7 +2400,7 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 	if t == nil || st == nil {
 		return
 	}
-	if len(st.pendingUnmount) == 0 && len(st.pendingMount) == 0 {
+	if len(st.pendingUnmount) == 0 && len(st.pendingMount) == 0 && !t.ids.dirty && !t.hasPendingCommitEffects() {
 		t.arena.drainPendingFree(nil)
 		return
 	}
@@ -2413,8 +2414,19 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 	}
 	st.pendingUnmount = st.pendingUnmount[:0]
 	t.arena.drainPendingFree(nil)
+	if t.ids.dirty {
+		t.rebuildIDIndex()
+	}
+	if t.app != nil && t.app.activeReactiveTx != nil {
+		panic("core: frame reactive tx must be committed or rolled back before commitReconcileLifecycle")
+	}
 
 	t.app.withPhase(phaseDraining, func() {
+		drain := t.beginCommitEffectDrain()
+		drain.attach()
+		drainCompleted := false
+		defer drain.finish(&drainCompleted)
+
 		discardPanic := runSlotDiscardsCollectPanic(discardSlots)
 		unmountPanic := runComponentUnmountsCollectPanic(t.app, unmountSlots)
 		if merged := mergePanic(discardPanic, unmountPanic); merged != nil {
@@ -2429,5 +2441,7 @@ func commitReconcileLifecycle(t *treeStore, st *phase1State, baseCx *Cx) {
 			n.cold.comp.commitMount(nodeCx)
 		}
 		st.pendingMount = st.pendingMount[:0]
+		t.runCommitEffectBatch(drain, baseCx)
+		drainCompleted = true
 	})
 }

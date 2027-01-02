@@ -456,10 +456,11 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	}
 	canDrainPost := p.win == nil || p.win.input.dispatchDepth == 0
 	l := &p.lifecycle
-	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || (canDrainPost && l.hasPostEvents())
+	hasCommitEffects := p.tree != nil && p.tree.hasPendingCommitEffects()
+	hasDrainWork := len(l.unmountSlots) > 0 || len(l.discardSlots) > 0 || len(l.pendingOnError) > 0 || len(l.pendingMount) > 0 || hasCommitEffects || (canDrainPost && l.hasPostEvents())
 	if !p.verifyOnly && hasDrainWork {
 		var baseCx *Cx
-		if len(l.pendingMount) > 0 {
+		if len(l.pendingMount) > 0 || hasCommitEffects {
 			baseCx = p.tree.baseCx()
 			baseCx.now = p.now
 		}

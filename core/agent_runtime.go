@@ -395,8 +395,12 @@ func (w *Window) flushDiscreteInputForAgent() {
 			break
 		}
 		needFrame := pipe.hasFrameWork()
+		hasDrainableCommit := pipe.hasDrainableCommitEffects()
 		hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
-		if needFrame || hasPost {
+		if needFrame || hasDrainableCommit || hasPost {
+			if !needFrame && hasDrainableCommit && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
+				pipe.runIdleOracleCheck()
+			}
 			pipe.runBatchedFrameWork(app, needFrame)
 			if !w.agentFlushContinue() {
 				break
@@ -406,6 +410,7 @@ func (w *Window) flushDiscreteInputForAgent() {
 			!app.hasPendingPostWork() &&
 			!w.input.canDrainPendingInputs() &&
 			!pipe.hasFrameWork() &&
+			!pipe.hasDrainableCommitEffects() &&
 			!(w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()) {
 			break
 		}
@@ -796,8 +801,12 @@ func (w *Window) pumpWindowOnceForAgent(app *App) (progressed bool) {
 	if pipe != nil {
 		// Exclude wall-clock continuous-animation-only frames so cooperative pumping never spins.
 		needFrame := pipe.hasFrameWork() || (pipe.manualClock && pipe.needsAnimationFrame())
+		hasDrainableCommit := pipe.hasDrainableCommitEffects()
 		hasPost := w.input.dispatchDepth == 0 && pipe.lifecycle.hasPostEvents()
-		if needFrame || hasPost {
+		if needFrame || hasDrainableCommit || hasPost {
+			if !needFrame && hasDrainableCommit && pipe.shouldVerifyIncremental() && !pipe.needsAnimationFrame() {
+				pipe.runIdleOracleCheck()
+			}
 			w.runPumpFrameStep(app, pipe, needFrame)
 			progressed = true
 			if !w.agentFlushContinue() {

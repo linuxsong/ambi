@@ -861,7 +861,6 @@ func (t *treeStore) runRoot(rootEl Element, forceRun bool) {
 		t.commitFrameReactiveTx()
 		ponrReached = true
 		commitReconcileLifecycle(t, st, baseCx)
-		t.rebuildIDIndex()
 	})
 }
 
@@ -2787,12 +2786,10 @@ func (t *treeStore) scheduleMigratedScopeEffects(n *RenderNode) {
 		return
 	}
 	for _, eff := range n.cold.comp.effects {
-		if eff == nil || !eff.activated || eff.disposed || eff.running || !eff.readsScope {
+		if !eff.isEligibleForInvalidation() || !eff.readsScope {
 			continue
 		}
-		eff.state = computedDirty
-		t.app.enqueueReaction(eff)
-		t.app.schedulePostIfReady()
+		t.invalidateTreeEffect(eff)
 	}
 }
 
@@ -2880,7 +2877,11 @@ func (t *treeStore) reconcileComponent(st *phase1State, elem mountedElement, rc 
 			elem.applyVerifyProps(node.cold.comp, t.app.verifyCtx)
 		}
 	} else if !created {
-		_ = elem.updateSlotProps(node.cold.comp)
+		if elem.updateSlotProps(node.cold.comp) {
+			if tx := t.activeReactiveTx(); tx != nil {
+				tx.recordPropsOwnerNode(node.cold.comp.propsSlot, node.id)
+			}
+		}
 		if migrated || rc.parentMigrated {
 			t.scheduleMigratedScopeEffects(node)
 		}

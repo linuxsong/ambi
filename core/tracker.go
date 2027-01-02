@@ -57,6 +57,9 @@ func (t *ReadTracker) depAssignOwner(app *App, seen map[depNode]struct{}) {
 	}
 	seen[t] = struct{}{}
 	if t.ownerApp == nil {
+		if tx := app.activeTx(); tx != nil {
+			tx.recordTrackerState(t)
+		}
 		t.ownerApp = app
 	}
 	for _, rec := range t.deps {

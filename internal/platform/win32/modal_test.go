@@ -503,3 +503,55 @@ func TestWin32PointerPopNextTerminalEventResumeAndZeroAlloc(t *testing.T) {
 		t.Fatalf("popNextTerminalEvent allocated %v times, want 0", allocs)
 	}
 }
+
+func TestWin32NonActivatingShowCmdRecoverAndPendingLeave(t *testing.T) {
+	if got := win32NonActivatingShowCmd(false); got != swShowNoActivate {
+		t.Fatalf("win32NonActivatingShowCmd(false) = %d, want %d (SW_SHOWNOACTIVATE)", got, swShowNoActivate)
+	}
+	if got := win32NonActivatingShowCmd(true); got != swShowMinNoActive {
+		t.Fatalf("win32NonActivatingShowCmd(true) = %d, want %d (SW_SHOWMINNOACTIVE)", got, swShowMinNoActive)
+	}
+
+	// win32CallRecover / win32MergePanic cover nil, normal, and panic preservation.
+	if got := win32CallRecover(nil); got != nil {
+		t.Fatalf("win32CallRecover(nil) = %v, want nil", got)
+	}
+	if got := win32CallRecover(func() {}); got != nil {
+		t.Fatalf("win32CallRecover(noop) = %v, want nil", got)
+	}
+	if got := win32CallRecover(func() { panic("boom_first") }); got != "boom_first" {
+		t.Fatalf("win32CallRecover(panic) = %v, want boom_first", got)
+	}
+	if got := win32MergePanic("first", "second"); got != "first" {
+		t.Fatalf("win32MergePanic(first, second) = %v, want first", got)
+	}
+	if got := win32MergePanic(nil, "second"); got != "second" {
+		t.Fatalf("win32MergePanic(nil, second) = %v, want second", got)
+	}
+
+	// consumePendingLeave consumes half-retired entry once, rejects active contact / 0 / already-drained IDs.
+	var s win32PointerState
+	if s.consumePendingLeave(0) {
+		t.Fatal("consumePendingLeave(0) must return false")
+	}
+	ti := testTouchInfo(1, pointerFlagInContact, 100, touchMaskNone, 0, 10, 20, rect{})
+	bd := s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	pid := bd.events[0].PointerID
+	if s.consumePendingLeave(pid) {
+		t.Fatal("consumePendingLeave must not remove an active in-contact pointer")
+	}
+	bu := s.handleTouch(&ti, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 10, y: 20}, scale: 1})
+	if bu.pendingLeaveID != pid || !s.hasActive(1) || s.hasActiveContact(1) {
+		t.Fatalf("touchUp half-retire state mismatch: pending=%d active=%v contact=%v",
+			bu.pendingLeaveID, s.hasActive(1), s.hasActiveContact(1))
+	}
+	// If popNextTerminalEvent consumes the half-retired Leave first (e.g. reentrant Close/SetModalBlocked),
+	// consumePendingLeave returns false so dispatchPointerBatch suppresses duplicate Leave.
+	ev, ok := s.popNextTerminalEvent(0)
+	if !ok || ev.Phase != platform.PointerLeave || ev.PointerID != pid {
+		t.Fatalf("popNextTerminalEvent on half-retired touch = (%+v, %v), want Leave(%d)", ev, ok, pid)
+	}
+	if s.consumePendingLeave(pid) {
+		t.Fatal("consumePendingLeave must return false after popNextTerminalEvent already drained entry")
+	}
+}

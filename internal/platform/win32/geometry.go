@@ -23,6 +23,7 @@ const (
 	swShowNoActivate      = 4
 	swShow                = 5
 	swMinimize            = 6
+	swShowMinNoActive     = 7
 	swRestore             = 9
 	wpfRestoreToMaximized = 0x0002
 )
@@ -214,6 +215,16 @@ func win32StateFromFlags(minimized, fullScreen, zoomed bool) platform.WindowStat
 	default:
 		return platform.WindowStateNormal
 	}
+}
+
+// win32NonActivatingShowCmd selects the ShowWindow command for revealing a
+// hidden window without activating it: iconic windows stay minimized instead
+// of being restored by SW_SHOWNOACTIVATE.
+func win32NonActivatingShowCmd(iconic bool) uintptr {
+	if iconic {
+		return swShowMinNoActive
+	}
+	return swShowNoActivate
 }
 
 // win32FullScreenStyle strips standard overlapped frame borders and any active

@@ -1819,6 +1819,8 @@ func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
 		var pv any
 		var rolledBackBlocked bool
 		var rolledBackScope platform.ModalBlockScope
+		var pendingRevealBeforeRetry, pendingRevealAfterRetry bool
+		var visTrueBeforeRetry, visTrueAfterRetry int
 		var childAttachBeforeRetry, childAttachAfterRetry windowAttachState
 		var retryBlocked bool
 		var retryScope platform.ModalBlockScope
@@ -1855,19 +1857,24 @@ func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
 				winS1.children = []*window{winS2}
 
 				// Unblocking S1 from AppExternal -> DirectSheetHost attaches S1, panics inside
-				// VisibilityChanged(true) before reconcileChildAttachments runs, rolls back S1's
-				// local modalBlocked/modalBlockScope, and retry replays reconcileChildAttachments to attach S2.
+				// VisibilityChanged(true) before reconcileChildAttachments runs, keeps pendingReveal
+				// set and rolls back S1's local modalBlocked/modalBlockScope, and retry replays both
+				// VisibilityChanged(true) and reconcileChildAttachments to attach S2.
 				func() {
 					defer func() { pv = recover() }()
 					winS1.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
 				}()
 				rolledBackBlocked = winS1.modalBlocked
 				rolledBackScope = winS1.modalBlockScope
+				pendingRevealBeforeRetry = winS1.pendingReveal
+				visTrueBeforeRetry = h1.visTrue
 				childAttachBeforeRetry = winS2.attach
 
 				winS1.SetModalBlockScope(platform.ModalBlockDirectSheetHost)
 				retryBlocked = winS1.modalBlocked
 				retryScope = winS1.modalBlockScope
+				pendingRevealAfterRetry = winS1.pendingReveal
+				visTrueAfterRetry = h1.visTrue
 				childAttachAfterRetry = winS2.attach
 
 				// finalize() must clear nsWindows even when renderAbandoned == true (prevent UAF).
@@ -1893,12 +1900,17 @@ func TestDarwinModalCanBecomeKeyWindowUnit(t *testing.T) {
 			t.Fatalf("SetModalBlockScope failed to roll back on panic: blocked=%v scope=%v",
 				rolledBackBlocked, rolledBackScope)
 		}
+		if !pendingRevealBeforeRetry || visTrueBeforeRetry != 1 {
+			t.Fatalf("panic inside VisibilityChanged(true) lost pendingReveal: pending=%v visTrue=%d",
+				pendingRevealBeforeRetry, visTrueBeforeRetry)
+		}
 		if childAttachBeforeRetry != attachNone {
 			t.Fatalf("S2 unexpectedly attached before retry: %v", childAttachBeforeRetry)
 		}
-		if !retryBlocked || retryScope != platform.ModalBlockDirectSheetHost || childAttachAfterRetry != attachSheetActive {
-			t.Fatalf("retry after panic did not replay child attachment: blocked=%v scope=%v s2Attach=%v",
-				retryBlocked, retryScope, childAttachAfterRetry)
+		if !retryBlocked || retryScope != platform.ModalBlockDirectSheetHost ||
+			pendingRevealAfterRetry || visTrueAfterRetry != 2 || childAttachAfterRetry != attachSheetActive {
+			t.Fatalf("retry after panic did not replay visibility and child attachment: blocked=%v scope=%v pending=%v visTrue=%d s2Attach=%v",
+				retryBlocked, retryScope, pendingRevealAfterRetry, visTrueAfterRetry, childAttachAfterRetry)
 		}
 		if leakedNSWindow {
 			t.Fatal("finalize() leaked nsWindows entry when renderAbandoned=true")

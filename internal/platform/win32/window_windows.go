@@ -512,14 +512,19 @@ func (w *window) handle(m uint32, wParam, lParam uintptr) uintptr {
 		hwnd := w.hwnd
 		w.destroyed = true
 		w.p.untrackPendingDestroy(w)
-		w.retire()
-		w.p.enterUI()
-		w.h.Closed()
-		w.p.leaveUI()
+		firstPanic := w.retire()
+		firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+			w.p.enterUI()
+			defer w.p.leaveUI()
+			w.h.Closed()
+		}))
 		w.p.drainUIADisconnectQueueForDestroy()
 		// retire already removed hwnd from p.windows, so the trailing WM_NCDESTROY
 		// falls through to DefWindowProcW and needs completeNCDestroy here.
 		w.completeNCDestroy(hwnd)
+		if firstPanic != nil {
+			panic(firstPanic)
+		}
 		return 0
 	case wmSetCursor:
 		if win32ShouldBounceModalCursor(w.modalBlocked, w.ownsDialogOwner(), lParam) {
@@ -1530,7 +1535,7 @@ func (w *window) showWindow(activate bool) {
 		if allowActivate {
 			call(procShowWindow, w.hwnd, swShow)
 		} else {
-			call(procShowWindow, w.hwnd, swShowNoActivate)
+			call(procShowWindow, w.hwnd, win32NonActivatingShowCmd(call(procIsIconic, w.hwnd) != 0))
 			if blocker := w.p.higherPriorityModalBlockerFor(w); blocker != nil && blocker.hwnd != 0 && !w.closed && !w.hidden {
 				call(procSetWindowPos, w.hwnd, blocker.hwnd, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
 			}
@@ -1626,24 +1631,32 @@ func (w *window) Hide() {
 	if initializing && w.geomPhase.isInitializing() {
 		w.geomPhase = win32PhaseIdle
 	}
-	w.cancelAllPointers(false)
-	if w.closed || !w.hidden {
-		return
+	firstPanic := w.cancelAllPointersRecover(false)
+	if !w.closed && w.hidden {
+		firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+			w.p.enterUI()
+			defer w.p.leaveUI()
+			w.h.VisibilityChanged(false)
+		}))
 	}
-	w.p.enterUI()
-	w.h.VisibilityChanged(false)
-	w.p.leaveUI()
+	if firstPanic != nil {
+		panic(firstPanic)
+	}
 }
 
-// retire removes the window from dispatch.
-func (w *window) retire() {
+// retire removes the window from dispatch, returning the first recovered panic
+// from terminal pointer or drag-leave callbacks so resource teardown always
+// runs to completion.
+func (w *window) retire() any {
 	p := w.p
 	w.refreshPlacement()
 	w.reportedState = w.currentState()
 	w.closed = true
 	w.ncCapture = false
-	w.cancelAllPointers(true)
-	w.leaveExternalDragOnClose()
+	firstPanic := w.cancelAllPointersRecover(true)
+	firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+		w.leaveExternalDragOnClose()
+	}))
 	if w.geomPhase.fullScreenStyleActive() && w.menu != 0 {
 		call(procDestroyMenu, w.menu)
 		w.menu = 0
@@ -1666,6 +1679,7 @@ func (w *window) retire() {
 	}
 	delete(p.windows, w.hwnd)
 	p.order = slices.DeleteFunc(p.order, func(o *window) bool { return o == w })
+	return firstPanic
 }
 
 // Close implements platform.Window. The window is hidden and retired,
@@ -1679,12 +1693,14 @@ func (w *window) Close() {
 		call(procEndMenu)
 	}
 	parent := w.parent
-	w.retire()
+	firstPanic := w.retire()
 	w.restoreOwnerFocusBeforeHide(parent)
 	call(procShowWindow, w.hwnd, swHide)
-	w.p.enterUI()
-	w.h.Closed()
-	w.p.leaveUI()
+	firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+		w.p.enterUI()
+		defer w.p.leaveUI()
+		w.h.Closed()
+	}))
 	if w.p.dialog != 0 && w.p.dialogOwner == w.hwnd {
 		w.p.dialog.closeDialog()
 	}
@@ -1692,6 +1708,9 @@ func (w *window) Close() {
 	if !w.destroyed {
 		w.p.trackPendingDestroy(w)
 		w.p.scheduleDestroyFlush()
+	}
+	if firstPanic != nil {
+		panic(firstPanic)
 	}
 }
 

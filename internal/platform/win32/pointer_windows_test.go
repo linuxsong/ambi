@@ -413,3 +413,75 @@ func TestWin32GetPointerTypeFailureCancelsTrackedOnly(t *testing.T) {
 		t.Fatalf("unexpected GetPointerType failure events: %+v active=%v", h.pointers, w.pointers.hasActive(bogusOSID))
 	}
 }
+
+func TestWin32PointerBatchReentrantCloseAndModalBlock(t *testing.T) {
+	_ = withStubDestroyWindow(t)
+
+	// (a) touchUp first event (PointerUp) reentrantly calls Close(): retire() drains the
+	// half-retired entry so PointerLeave arrives before Handler.Closed without duplicating Leave.
+	p1 := &plat{windows: make(map[uintptr]*window)}
+	h1 := &win32PointerSpyHandler{}
+	var w1 *window
+	h1.onPointer = func(e platform.PointerEvent) {
+		if h1.closedCount != 0 {
+			t.Errorf("pointer event %v delivered after Closed", e.Phase)
+		}
+		if e.Phase == platform.PointerUp && !w1.closed {
+			w1.Close()
+		}
+	}
+	w1 = &window{p: p1, h: h1}
+	seedActiveTouch(w1, 1)
+	ti1 := pointerTouchInfo{pointerInfo: pointerInfo{pointerType: ptTouch, pointerID: 1}}
+	bUp := w1.pointers.handleTouch(&ti1, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 12, y: 24}, scale: 1})
+	w1.dispatchPointerBatch(&bUp)
+	if h1.closedCount != 1 || len(h1.pointers) != 2 || len(w1.pointers.entries) != 0 ||
+		h1.pointers[0].Phase != platform.PointerUp || h1.pointers[1].Phase != platform.PointerLeave {
+		t.Fatalf("touchUp reentrant Close = (closed=%d events=%+v active=%d), want 1/[Up Leave]/0",
+			h1.closedCount, h1.pointers, len(w1.pointers.entries))
+	}
+
+	// (b) cancelByOSID/retireAt first event (PointerCancel) reentrantly calls Close():
+	// PointerLeave arrives before Handler.Closed without duplicating Leave.
+	p2 := &plat{windows: make(map[uintptr]*window)}
+	h2 := &win32PointerSpyHandler{}
+	var w2 *window
+	h2.onPointer = func(e platform.PointerEvent) {
+		if h2.closedCount != 0 {
+			t.Errorf("pointer event %v delivered after Closed", e.Phase)
+		}
+		if e.Phase == platform.PointerCancel && !w2.closed {
+			w2.Close()
+		}
+	}
+	w2 = &window{p: p2, h: h2}
+	seedActiveTouch(w2, 2)
+	bCancel := w2.pointers.cancelByOSID(2, 0, time.Time{})
+	w2.dispatchPointerBatch(&bCancel)
+	if h2.closedCount != 1 || len(h2.pointers) != 2 || len(w2.pointers.entries) != 0 ||
+		h2.pointers[0].Phase != platform.PointerCancel || h2.pointers[1].Phase != platform.PointerLeave {
+		t.Fatalf("cancelByOSID reentrant Close = (closed=%d events=%+v active=%d), want 1/[Cancel Leave]/0",
+			h2.closedCount, h2.pointers, len(w2.pointers.entries))
+	}
+
+	// (c) touchUp first event reentrantly calls SetModalBlocked(true): SetModalBlocked drains
+	// the half-retired Leave once, and dispatchPointerBatch skips the duplicate batch Leave.
+	p3 := &plat{windows: make(map[uintptr]*window)}
+	h3 := &win32PointerSpyHandler{}
+	var w3 *window
+	h3.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerUp {
+			w3.SetModalBlocked(true)
+		}
+	}
+	w3 = &window{p: p3, h: h3}
+	seedActiveTouch(w3, 3)
+	ti3 := pointerTouchInfo{pointerInfo: pointerInfo{pointerType: ptTouch, pointerID: 3}}
+	bModal := w3.pointers.handleTouch(&ti3, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 15, y: 30}, scale: 1})
+	w3.dispatchPointerBatch(&bModal)
+	if len(h3.pointers) != 2 || len(w3.pointers.entries) != 0 ||
+		h3.pointers[0].Phase != platform.PointerUp || h3.pointers[1].Phase != platform.PointerLeave {
+		t.Fatalf("touchUp reentrant SetModalBlocked = (events=%+v active=%d), want [Up Leave]/0",
+			h3.pointers, len(w3.pointers.entries))
+	}
+}

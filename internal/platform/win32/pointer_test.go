@@ -170,12 +170,25 @@ func testPenInfo(osID, flags, penFlags, penMask, pressure, rotation uint32, tilt
 	}
 }
 
+func finishPointerBatch(s *win32PointerState, b win32PointerBatch) win32PointerBatch {
+	if b.pendingLeaveID != 0 {
+		s.consumePendingLeave(b.pendingLeaveID)
+	}
+	return b
+}
+
 func drivePen(s *win32PointerState, info *pointerPenInfo, in win32PointerInput) []platform.PointerEvent {
 	var out []platform.PointerEvent
 	for range 2 {
 		res := s.stepPen(info, in)
 		for i := range res.batch.n {
-			out = append(out, res.batch.events[i])
+			ev := res.batch.events[i]
+			if ev.Phase == platform.PointerLeave && res.batch.pendingLeaveID != 0 && ev.PointerID == res.batch.pendingLeaveID {
+				if !s.consumePendingLeave(res.batch.pendingLeaveID) {
+					continue
+				}
+			}
+			out = append(out, ev)
 		}
 		if !res.more {
 			break
@@ -227,7 +240,7 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	}
 
 	// Finger 1 lifts: finger 2 stays active, so touchPrimaryActive stays true and finger 3 is still non-primary.
-	bu1 := s.handleTouch(&ti1, in(wmPointerUp, point{x: 150, y: 300}))
+	bu1 := finishPointerBatch(&s, s.handleTouch(&ti1, in(wmPointerUp, point{x: 150, y: 300})))
 	if bu1.n != 2 || bu1.events[0].Phase != platform.PointerUp || bu1.events[1].Phase != platform.PointerLeave ||
 		bu1.events[0].PointerID != e1.PointerID || bu1.events[0].Pressure != 0 {
 		t.Fatalf("unexpected finger1 up: %+v", bu1)
@@ -249,8 +262,8 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	}
 
 	// Lift both remaining fingers to end the touch batch.
-	s.handleTouch(&ti2, in(wmPointerUp, point{x: 330, y: 465}))
-	s.handleTouch(&ti3, in(wmPointerUp, point{x: 150, y: 300}))
+	finishPointerBatch(&s, s.handleTouch(&ti2, in(wmPointerUp, point{x: 330, y: 465})))
+	finishPointerBatch(&s, s.handleTouch(&ti3, in(wmPointerUp, point{x: 150, y: 300})))
 
 	// New batch: finger 4 becomes primary, and Clicks resets to 1 because multi-touch broke the double-click sequence.
 	ti4 := testTouchInfo(42, pointerFlagInContact, 1200, touchMaskNone, 0, 150, 300, rect{})
@@ -260,7 +273,7 @@ func TestWin32MultiTouchPrimaryAndOSIDReuse(t *testing.T) {
 	}
 
 	// Duplicate leave after up emits nothing.
-	if bl := s.handleTouch(&ti4, in(wmPointerUp, point{x: 150, y: 300})); bl.n != 2 {
+	if bl := finishPointerBatch(&s, s.handleTouch(&ti4, in(wmPointerUp, point{x: 150, y: 300}))); bl.n != 2 {
 		t.Fatalf("finger4 up count = %d, want 2", bl.n)
 	}
 	if bl := s.handleTouch(&ti4, in(wmPointerLeave, point{})); bl.n != 0 {
@@ -288,7 +301,7 @@ func TestWin32TouchSingleFingerMultiClickAndDwTimeFallback(t *testing.T) {
 		if bd.n != 1 || bd.events[0].Clicks != want {
 			t.Fatalf("tap %d clicks = %d, want %d (%+v)", i+1, bd.events[0].Clicks, want, bd)
 		}
-		bu := s.handleTouch(&ti, in(wmPointerUp, uint32(1050+i*150), point{x: 50 + int32(i), y: 60}))
+		bu := finishPointerBatch(&s, s.handleTouch(&ti, in(wmPointerUp, uint32(1050+i*150), point{x: 50 + int32(i), y: 60})))
 		if bu.n != 2 || bu.events[0].Clicks != want || bu.events[1].Phase != platform.PointerLeave {
 			t.Fatalf("tap %d up = %+v", i+1, bu)
 		}
@@ -309,7 +322,7 @@ func TestWin32TouchDuplicateOSIDDownRetiresOldThenStartsFresh(t *testing.T) {
 	if blocked := s.handleTouch(&ti, in); blocked.n != 0 {
 		t.Fatalf("unretired duplicate down should be rejected, got %+v", blocked)
 	}
-	retired := s.retireConflictingPointer(7, platform.PointerTouch, platform.ModCtrl, time.Time{})
+	retired := finishPointerBatch(&s, s.retireConflictingPointer(7, platform.PointerTouch, platform.ModCtrl, time.Time{}))
 	if retired.n != 2 || retired.events[0].Phase != platform.PointerCancel ||
 		retired.events[0].PointerID != first.events[0].PointerID ||
 		retired.events[1].Phase != platform.PointerLeave ||
@@ -351,7 +364,7 @@ func TestWin32CrossTypeOSIDIsolation(t *testing.T) {
 	}
 
 	// Explicit conflict retirement emits [Cancel, Leave] for touch before pen proceeds.
-	retired := s.retireConflictingPointer(5, platform.PointerPen, 0, time.Time{})
+	retired := finishPointerBatch(&s, s.retireConflictingPointer(5, platform.PointerPen, 0, time.Time{}))
 	if retired.n != 2 || retired.events[0].Type != platform.PointerTouch ||
 		retired.events[0].Phase != platform.PointerCancel || retired.events[1].Phase != platform.PointerLeave {
 		t.Fatalf("retireConflictingPointer = %+v, want touch [Cancel, Leave]", retired)
@@ -567,7 +580,7 @@ func TestWin32PenChordedDownAndUpSteps(t *testing.T) {
 		t.Fatalf("unexpected pen up step1: %+v active=%v", step1, s.hasActiveContact(9))
 	}
 	// Canceling between steps breaks the second step cleanly via penStepIndex.
-	if cancelled := s.cancelByOSID(9, 0, time.Time{}); cancelled.n != 2 || cancelled.events[0].Phase != platform.PointerCancel || cancelled.events[1].Phase != platform.PointerLeave {
+	if cancelled := finishPointerBatch(&s, s.cancelByOSID(9, 0, time.Time{})); cancelled.n != 2 || cancelled.events[0].Phase != platform.PointerCancel || cancelled.events[1].Phase != platform.PointerLeave {
 		t.Fatalf("mid-step cancel = %+v", cancelled)
 	}
 	if _, ok := s.penStepIndex(9, step1.trackedID, step1.expectedButtons); ok {
@@ -593,7 +606,7 @@ func TestWin32PointerCaptureChangedAndDrainAllBuffers(t *testing.T) {
 	}
 	// Single-point capture changed emits [Cancel, Leave] only for osID 2.
 	cancelAt := time.Unix(10, 0)
-	cb := s.cancelByOSID(2, platform.ModAlt, cancelAt)
+	cb := finishPointerBatch(&s, s.cancelByOSID(2, platform.ModAlt, cancelAt))
 	if cb.n != 2 || cb.events[0].Phase != platform.PointerCancel || cb.events[1].Phase != platform.PointerLeave ||
 		cb.events[0].Mods != platform.ModAlt || !cb.events[0].Time.Equal(cancelAt) || s.hasActive(2) || len(s.entries) != 2 {
 		t.Fatalf("cancelByOSID(2) = %+v remaining=%d", cb, len(s.entries))
@@ -698,7 +711,7 @@ func TestWin32PointerCapacityLimitAndHoverReuse(t *testing.T) {
 	}
 
 	// After retiring one entry, a new touch is accepted again.
-	s.cancelByOSID(1, 0, time.Time{})
+	finishPointerBatch(&s, s.cancelByOSID(1, 0, time.Time{}))
 	if b := s.handleTouch(&extraTouch, in(wmPointerDown)); b.n != 1 {
 		t.Fatalf("touch after release rejected: %+v", b)
 	}
@@ -755,12 +768,12 @@ func TestWin32PointerEdgeNormalization(t *testing.T) {
 	}
 	// Canceled touch up and active touch leave both emit [Cancel, Leave].
 	ti.pointerInfo.pointerFlags |= pointerFlagCanceled
-	if bc := s.handleTouch(&ti, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 10, y: 20}, scale: 1}); bc.n != 2 || bc.events[0].Phase != platform.PointerCancel || bc.events[1].Phase != platform.PointerLeave {
+	if bc := finishPointerBatch(&s, s.handleTouch(&ti, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 10, y: 20}, scale: 1})); bc.n != 2 || bc.events[0].Phase != platform.PointerCancel || bc.events[1].Phase != platform.PointerLeave {
 		t.Fatalf("canceled touch up = %+v, want [Cancel, Leave]", bc)
 	}
 	ti.pointerInfo.pointerFlags = pointerFlagInContact
 	s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
-	if bl := s.handleTouch(&ti, win32PointerInput{msg: wmPointerLeave}); bl.n != 2 || bl.events[0].Phase != platform.PointerCancel || bl.events[1].Phase != platform.PointerLeave {
+	if bl := finishPointerBatch(&s, s.handleTouch(&ti, win32PointerInput{msg: wmPointerLeave})); bl.n != 2 || bl.events[0].Phase != platform.PointerCancel || bl.events[1].Phase != platform.PointerLeave {
 		t.Fatalf("active touch leave = %+v, want [Cancel, Leave]", bl)
 	}
 	// Explicit nil info is ignored cleanly.
@@ -779,5 +792,50 @@ func TestWin32PointerEdgeNormalization(t *testing.T) {
 	b2 := s.handleTouch(&ti2, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 2, y: 2}, scale: 1})
 	if b1.events[0].PointerID == b2.events[0].PointerID || b2.events[0].PointerID <= 0 {
 		t.Fatalf("wrap collision skip = (%d, %d)", b1.events[0].PointerID, b2.events[0].PointerID)
+	}
+}
+
+func TestWin32PointerHalfRetiredAndCancelModsReset(t *testing.T) {
+	// (a) Half-retired touch after popNextTerminalEvent ignores normal WM_POINTERUPDATE
+	// (never emits Move with Buttons==0), emits only [Leave] on WM_POINTERUP or canceled
+	// WM_POINTERUPDATE, and normal handleTouch/stepPen clear stale frozen cancelMods.
+	var s win32PointerState
+	ti := testTouchInfo(1, pointerFlagInContact, 100, touchMaskNone, 0, 10, 20, rect{})
+	s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+
+	evCancel, ok := s.popNextTerminalEvent(platform.ModShift)
+	if !ok || evCancel.Phase != platform.PointerCancel || !s.cancelModsValid {
+		t.Fatalf("expected Cancel with frozen ModShift, got (%+v, %v, valid=%v)", evCancel, ok, s.cancelModsValid)
+	}
+	// Normal update while half-retired emits nothing and clears cancelModsValid.
+	if bMove := s.handleTouch(&ti, win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 15, y: 25}, scale: 1}); bMove.n != 0 || s.cancelModsValid {
+		t.Fatalf("half-retired touchUpdate = (%+v, modsValid=%v), want empty and modsValid=false", bMove, s.cancelModsValid)
+	}
+	// Follow-up WM_POINTERUP while half-retired emits only [Leave] (never duplicate Up) and removes entry.
+	bUp := s.handleTouch(&ti, win32PointerInput{msg: wmPointerUp, clientPt: point{x: 18, y: 28}, scale: 1})
+	if bUp.n != 1 || bUp.events[0].Phase != platform.PointerLeave || bUp.events[0].X != 18 || bUp.events[0].Y != 28 || s.hasActive(1) {
+		t.Fatalf("half-retired touchUp = %+v active=%v, want [Leave(18,28)] and inactive", bUp, s.hasActive(1))
+	}
+
+	// (b) Canceled WM_POINTERUPDATE on half-retired touch emits only [Leave].
+	s.handleTouch(&ti, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	_, _ = s.popNextTerminalEvent(platform.ModCtrl)
+	tiCanceled := testTouchInfo(1, pointerFlagCanceled, 120, touchMaskNone, 0, 10, 20, rect{})
+	bCancUpd := s.handleTouch(&tiCanceled, win32PointerInput{msg: wmPointerUpdate, clientPt: point{x: 10, y: 20}, scale: 1})
+	if bCancUpd.n != 1 || bCancUpd.events[0].Phase != platform.PointerLeave || s.hasActive(1) {
+		t.Fatalf("half-retired canceled touchUpdate = %+v active=%v, want [Leave] and inactive", bCancUpd, s.hasActive(1))
+	}
+
+	// (c) stepPen also clears stale frozen cancelModsValid when normal pen traffic resumes.
+	ti2 := testTouchInfo(2, pointerFlagInContact, 130, touchMaskNone, 0, 10, 20, rect{})
+	s.handleTouch(&ti2, win32PointerInput{msg: wmPointerDown, clientPt: point{x: 10, y: 20}, scale: 1})
+	_, _ = s.popNextTerminalEvent(platform.ModAlt)
+	if !s.cancelModsValid {
+		t.Fatal("precondition: cancelModsValid must be true")
+	}
+	pen := testPenInfo(20, pointerFlagInRange, penFlagNone, penMaskNone, 0, 0, 0, 0, pointerChangeNone, 140)
+	_ = s.stepPen(&pen, win32PointerInput{msg: wmPointerEnter, clientPt: point{x: 5, y: 5}, scale: 1})
+	if s.cancelModsValid {
+		t.Fatal("stepPen must clear stale cancelModsValid")
 	}
 }

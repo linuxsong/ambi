@@ -587,13 +587,16 @@ func (w *window) detachTreeOnClose() {
 	}
 }
 
+func (w *window) isActiveVisibleSheet() bool {
+	return !w.closed && !w.hidden && w.attach == attachSheetActive
+}
+
 func (w *window) attachSheet() {
 	if !w.canAttachSheetNow() {
 		return
 	}
 	p := w.parent
 	revealNotify := w.pendingReveal
-	w.pendingReveal = false
 	if !w.sheetHeld {
 		w.destroyHolds.Add(1)
 		w.sheetHeld = true
@@ -612,6 +615,11 @@ func (w *window) attachSheet() {
 	w.syncOcclusion()
 	if revealNotify && w.live() && !w.hidden {
 		w.h.VisibilityChanged(true)
+		if w.isActiveVisibleSheet() {
+			w.pendingReveal = false
+		}
+	} else {
+		w.pendingReveal = false
 	}
 	if !w.closed && !w.hidden {
 		w.reconcileChildAttachments()
@@ -824,7 +832,7 @@ func (a *app) reconcileQueuedSheets() {
 			continue
 		}
 		w.reconcileNativeAttachment()
-		if !w.closed && !w.hidden && w.attach == attachSheetActive {
+		if w.isActiveVisibleSheet() {
 			w.reconcileChildAttachments()
 		}
 	}
@@ -1047,7 +1055,13 @@ func (w *window) SetModalBlockScope(scope platform.ModalBlockScope) {
 			if w.attach == attachSheetQueued {
 				w.reconcileNativeAttachment()
 			}
-			if !w.closed && !w.hidden && w.attach == attachSheetActive {
+			if w.isActiveVisibleSheet() && w.pendingReveal && w.live() {
+				w.h.VisibilityChanged(true)
+				if w.isActiveVisibleSheet() {
+					w.pendingReveal = false
+				}
+			}
+			if w.isActiveVisibleSheet() {
 				w.reconcileChildAttachments()
 			}
 		}

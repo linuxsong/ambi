@@ -260,6 +260,11 @@ func (w *window) dispatchPointerBatch(batch *win32PointerBatch) {
 		if w.closed {
 			return
 		}
+		if ev.Phase == platform.PointerLeave && batch.pendingLeaveID != 0 && ev.PointerID == batch.pendingLeaveID {
+			if !w.pointers.consumePendingLeave(batch.pendingLeaveID) {
+				continue
+			}
+		}
 		isTerminal := ev.Phase == platform.PointerCancel || ev.Phase == platform.PointerLeave
 		if !isTerminal && (w.hidden || w.modalBlocked) {
 			return
@@ -287,5 +292,28 @@ func (w *window) cancelAllPointers(closing bool) {
 			return
 		}
 		w.dispatchPointerEvent(ev)
+	}
+}
+
+// cancelAllPointersRecover drains all pending terminal pointer events like
+// cancelAllPointers, isolating per-event handler panics so teardown paths
+// always finish retiring every pointer and window resource before rethrowing
+// the first panic.
+func (w *window) cancelAllPointersRecover(closing bool) any {
+	if len(w.pointers.entries) == 0 {
+		return nil
+	}
+	var firstPanic any
+	for {
+		if !closing && w.closed {
+			return firstPanic
+		}
+		ev, ok := w.pointers.popNextTerminalEvent(w.mods())
+		if !ok {
+			return firstPanic
+		}
+		firstPanic = win32MergePanic(firstPanic, win32CallRecover(func() {
+			w.dispatchPointerEvent(ev)
+		}))
 	}
 }

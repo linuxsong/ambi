@@ -286,15 +286,45 @@ func (s *win32PointerState) pointerIDInUse(id int) bool {
 	return false
 }
 
+func (s *win32PointerState) clearCancelMods() {
+	s.cancelMods = 0
+	s.cancelModsValid = false
+}
+
+func (s *win32PointerState) markHalfRetired(idx int) {
+	entry := &s.entries[idx]
+	entry.inContact = false
+	entry.buttons = platform.PointerButtonsNone
+	entry.downClicks = [platform.PointerButtonCount]int{}
+	if entry.typ == platform.PointerTouch && !s.hasActiveTouchContact() {
+		s.touchPrimaryActive = false
+	}
+}
+
+func (s *win32PointerState) consumePendingLeave(pointerID int) bool {
+	if pointerID == 0 {
+		return false
+	}
+	for i := range s.entries {
+		if s.entries[i].pointerID == pointerID {
+			if s.entries[i].isContact() {
+				return false
+			}
+			s.removeAt(i)
+			return true
+		}
+	}
+	return false
+}
+
 func (s *win32PointerState) removeAt(idx int) win32PointerEntry {
 	entry := s.entries[idx]
 	s.entries = slices.Delete(s.entries, idx, idx+1)
-	if entry.typ == platform.PointerTouch && !s.hasActiveType(platform.PointerTouch) {
+	if entry.typ == platform.PointerTouch && !s.hasActiveTouchContact() {
 		s.touchPrimaryActive = false
 	}
 	if len(s.entries) == 0 {
-		s.cancelMods = 0
-		s.cancelModsValid = false
+		s.clearCancelMods()
 	}
 	return entry
 }
@@ -308,15 +338,23 @@ func (s *win32PointerState) resetClicksFor(typ platform.PointerType) {
 }
 
 // retireAt is the single retirement primitive for active entries: contacts
-// always emit [PointerCancel, PointerLeave], while hovering entries emit
-// [PointerLeave].
+// mark the entry half-retired and return [PointerCancel, PointerLeave] with
+// pendingLeaveID so reentrant teardown during PointerCancel delivers the
+// trailing PointerLeave before Handler.Closed without duplicating it; hovering
+// or already half-retired entries remove immediately and emit [PointerLeave].
 func (s *win32PointerState) retireAt(idx int, mods platform.Modifiers, at time.Time) win32PointerBatch {
 	var out win32PointerBatch
-	old := s.removeAt(idx)
-	if old.isContact() {
-		s.resetClicksFor(old.typ)
-		out.add(cancelEventForEntry(old, mods, at))
+	entry := &s.entries[idx]
+	if entry.isContact() {
+		snapshot := *entry
+		s.markHalfRetired(idx)
+		s.resetClicksFor(snapshot.typ)
+		out.add(cancelEventForEntry(snapshot, mods, at))
+		out.add(leaveEventForEntry(snapshot, mods, at))
+		out.pendingLeaveID = snapshot.pointerID
+		return out
 	}
+	old := s.removeAt(idx)
 	out.add(leaveEventForEntry(old, mods, at))
 	return out
 }
@@ -347,8 +385,9 @@ type win32PointerInput struct {
 }
 
 type win32PointerBatch struct {
-	events [2]platform.PointerEvent
-	n      int
+	events         [2]platform.PointerEvent
+	n              int
+	pendingLeaveID int
 }
 
 func (b *win32PointerBatch) add(ev platform.PointerEvent) {
@@ -363,6 +402,7 @@ func (s *win32PointerState) handleTouch(info *pointerTouchInfo, in win32PointerI
 	if info == nil {
 		return out
 	}
+	s.clearCancelMods()
 	pi := &info.pointerInfo
 	x, y := logicalPoint(in.clientPt, in.scale)
 	cw, ch := touchContactSize(info, in.scale)
@@ -462,6 +502,9 @@ func (s *win32PointerState) touchUpdate(
 		return s.retireAt(idx, in.mods, in.at)
 	}
 	entry := &s.entries[idx]
+	if !entry.isContact() {
+		return out
+	}
 	entry.lastX, entry.lastY = x, y
 	out.add(platform.PointerEvent{
 		Phase:         platform.PointerMove,
@@ -489,28 +532,35 @@ func (s *win32PointerState) touchUp(
 	if idx < 0 {
 		return out
 	}
+	entry := &s.entries[idx]
+	entry.lastX, entry.lastY = x, y
 	if canceled {
-		s.entries[idx].lastX, s.entries[idx].lastY = x, y
 		return s.retireAt(idx, in.mods, in.at)
 	}
-	entry := s.removeAt(idx)
-	entry.lastX, entry.lastY = x, y
+	if !entry.isContact() {
+		old := s.removeAt(idx)
+		out.add(leaveEventForEntry(old, in.mods, in.at))
+		return out
+	}
+	snapshot := *entry
+	s.markHalfRetired(idx)
 	out.add(platform.PointerEvent{
 		Phase:         platform.PointerUp,
 		Type:          platform.PointerTouch,
-		Primary:       entry.primary,
+		Primary:       snapshot.primary,
 		Button:        platform.PointerButtonPrimary,
 		Buttons:       platform.PointerButtonsNone,
-		PointerID:     entry.pointerID,
+		PointerID:     snapshot.pointerID,
 		X:             x,
 		Y:             y,
-		Clicks:        entry.downClicks[0],
+		Clicks:        snapshot.downClicks[0],
 		Mods:          in.mods,
 		ContactWidth:  cw,
 		ContactHeight: ch,
 		Time:          in.at,
 	})
-	out.add(leaveEventForEntry(entry, in.mods, in.at))
+	out.add(leaveEventForEntry(snapshot, in.mods, in.at))
+	out.pendingLeaveID = snapshot.pointerID
 	return out
 }
 
@@ -533,6 +583,7 @@ func (s *win32PointerState) stepPen(info *pointerPenInfo, in win32PointerInput) 
 	if info == nil {
 		return penStepResult{}
 	}
+	s.clearCancelMods()
 	pi := &info.pointerInfo
 	x, y := logicalPoint(in.clientPt, in.scale)
 	axes := extractPenAxes(info)
@@ -743,7 +794,8 @@ func (s *win32PointerState) penUpStep(
 
 	snapshot := *entry
 	if !inRange {
-		s.removeAt(idx)
+		s.markHalfRetired(idx)
+		res.batch.pendingLeaveID = snapshot.pointerID
 	} else {
 		entry.inContact = false
 		entry.buttons = platform.PointerButtonsNone
@@ -1033,4 +1085,22 @@ func leaveEventForEntry(entry win32PointerEntry, mods platform.Modifiers, at tim
 		Mods:      mods,
 		Time:      at,
 	}
+}
+
+func win32CallRecover(fn func()) (caught any) {
+	if fn == nil {
+		return nil
+	}
+	defer func() {
+		caught = recover()
+	}()
+	fn()
+	return nil
+}
+
+func win32MergePanic(first, next any) any {
+	if first != nil {
+		return first
+	}
+	return next
 }

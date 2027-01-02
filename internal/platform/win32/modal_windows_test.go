@@ -589,3 +589,105 @@ func TestWin32DeferredInitialStateModalAndGeometryGuards(t *testing.T) {
 		}
 	}
 }
+
+func TestWin32TeardownCompletesOnPointerCancelPanic(t *testing.T) {
+	_ = withStubDestroyWindow(t)
+
+	// (a) Hide() post-hide cancelAllPointers panic still drains remaining pointers,
+	// delivers VisibilityChanged(false), restores p.uiBusy == 0, and rethrows first panic.
+	pHide := &plat{windows: make(map[uintptr]*window)}
+	hHide := &win32PointerSpyHandler{}
+	var wHide *window
+	hHide.onDrag = func(e platform.ExternalDragEvent) {
+		if e.Kind == platform.ExternalDragLeave {
+			// Seed pointer after Hide()'s pre-hide cancelAllPointers so post-hide
+			// cancelAllPointersRecover runs after w.hidden = true.
+			seedActiveTouch(wHide, 10)
+		}
+	}
+	hHide.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			panic("hide_post_pointer_boom")
+		}
+	}
+	wHide = &window{p: pHide, h: hHide, ready: true}
+	wHide.drop = &dropTargetState{w: wHide, active: true}
+	var pvHide any
+	func() {
+		defer func() { pvHide = recover() }()
+		wHide.Hide()
+	}()
+	if pvHide != "hide_post_pointer_boom" {
+		t.Fatalf("Hide panic = %v, want hide_post_pointer_boom", pvHide)
+	}
+	if !wHide.hidden || len(wHide.pointers.entries) != 0 || pHide.uiBusy != 0 ||
+		len(hHide.visibility) != 1 || hHide.visibility[0] {
+		t.Fatalf("Hide post-panic state = (hidden=%v entries=%d uiBusy=%d vis=%v), want true/0/0/[false]",
+			wHide.hidden, len(wHide.pointers.entries), pHide.uiBusy, hHide.visibility)
+	}
+
+	// (b) Close() pointer cancel panic still finishes retiring every pointer,
+	// removes window from p.windows/p.order, invokes Handler.Closed, sets destroyPending,
+	// restores p.uiBusy == 0, and rethrows the first panic.
+	pClose := &plat{windows: make(map[uintptr]*window)}
+	hClose := &win32PointerSpyHandler{}
+	cancelPanics := 0
+	hClose.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			cancelPanics++
+			if cancelPanics == 1 {
+				panic("close_first_pointer_boom")
+			}
+			panic("close_second_pointer_boom")
+		}
+	}
+	wClose := &window{p: pClose, h: hClose, hwnd: 0x4001, ready: true}
+	pClose.windows[wClose.hwnd] = wClose
+	pClose.order = []*window{wClose}
+	seedActiveTouch(wClose, 21)
+	seedActiveTouch(wClose, 22)
+	var pvClose any
+	func() {
+		defer func() { pvClose = recover() }()
+		wClose.Close()
+	}()
+	if pvClose != "close_first_pointer_boom" {
+		t.Fatalf("Close panic = %v, want close_first_pointer_boom", pvClose)
+	}
+	if !wClose.closed || !wClose.destroyPending || hClose.closedCount != 1 ||
+		len(wClose.pointers.entries) != 0 || len(hClose.pointers) != 4 ||
+		len(pClose.windows) != 0 || len(pClose.order) != 0 || pClose.uiBusy != 0 {
+		t.Fatalf("Close post-panic state = (closed=%v destroyPending=%v closedCnt=%d entries=%d events=%d wins=%d order=%d uiBusy=%d)",
+			wClose.closed, wClose.destroyPending, hClose.closedCount, len(wClose.pointers.entries),
+			len(hClose.pointers), len(pClose.windows), len(pClose.order), pClose.uiBusy)
+	}
+
+	// (c) External WM_DESTROY pointer cancel panic still completes retire, Handler.Closed,
+	// completeNCDestroy, restores p.uiBusy == 0, and rethrows the first panic.
+	pDestroy := &plat{windows: make(map[uintptr]*window)}
+	hDestroy := &win32PointerSpyHandler{}
+	hDestroy.onPointer = func(e platform.PointerEvent) {
+		if e.Phase == platform.PointerCancel {
+			panic("destroy_pointer_boom")
+		}
+	}
+	wDestroy := &window{p: pDestroy, h: hDestroy, hwnd: 0x4002, ready: true}
+	pDestroy.windows[wDestroy.hwnd] = wDestroy
+	pDestroy.order = []*window{wDestroy}
+	seedActiveTouch(wDestroy, 31)
+	var pvDestroy any
+	func() {
+		defer func() { pvDestroy = recover() }()
+		_ = wDestroy.handle(wmDestroy, 0, 0)
+	}()
+	if pvDestroy != "destroy_pointer_boom" {
+		t.Fatalf("WM_DESTROY panic = %v, want destroy_pointer_boom", pvDestroy)
+	}
+	if !wDestroy.closed || !wDestroy.destroyed || hDestroy.closedCount != 1 ||
+		len(wDestroy.pointers.entries) != 0 || len(pDestroy.windows) != 0 ||
+		len(pDestroy.order) != 0 || pDestroy.uiBusy != 0 {
+		t.Fatalf("WM_DESTROY post-panic state = (closed=%v destroyed=%v closedCnt=%d entries=%d wins=%d order=%d uiBusy=%d)",
+			wDestroy.closed, wDestroy.destroyed, hDestroy.closedCount, len(wDestroy.pointers.entries),
+			len(pDestroy.windows), len(pDestroy.order), pDestroy.uiBusy)
+	}
+}

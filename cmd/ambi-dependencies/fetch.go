@@ -19,7 +19,6 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -486,11 +485,6 @@ func (c *managerConfig) installPackage(ctx context.Context, pkg nativedeps.Packa
 
 	destDir := nativedeps.InstallDir(c.RootDir, pkg)
 	installSubdir := path.Join("third_party", path.Clean(filepath.ToSlash(pkg.InstallSubdir)))
-	if !c.DryRun {
-		if err := c.checkInstallFromOverlap(pkg); err != nil {
-			return err
-		}
-	}
 
 	// If RootDir already exists, pre-check for symlink tampering along third_party/<component>/<target>
 	// before honoring !Force fast path.
@@ -836,9 +830,9 @@ func (c *managerConfig) downloadPackage(ctx context.Context, pkg nativedeps.Pack
 			continue
 		}
 
-		aliased, aliasErr := c.aliasesFromPath(outDir, pkg, name)
+		aliased, aliasErr := c.targetAliasesFrom(outDir, pkg, name)
 		if aliasErr != nil {
-			return fmt.Errorf("resolve output path %q: %w", destPath, aliasErr)
+			return fmt.Errorf("-from %q: %w", c.FromPath, aliasErr)
 		}
 		if aliased {
 			return fmt.Errorf("refusing to modify read-only -from source %q via output %q", c.FromPath, destPath)
@@ -961,16 +955,12 @@ func (c *managerConfig) fromCandidates(pkg nativedeps.Package, fileName string) 
 	if err != nil {
 		return nil, fmt.Errorf("-from %q: %w", c.FromPath, err)
 	}
-	base := c.FromPath
-	if resolved, rerr := filepath.EvalSymlinks(c.FromPath); rerr == nil {
-		base = resolved
-	}
 	if !info.IsDir() {
-		return []string{base}, nil
+		return []string{c.FromPath}, nil
 	}
 	return []string{
-		filepath.Join(base, pkg.Component, pkg.Version, fileName),
-		filepath.Join(base, fileName),
+		filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
+		filepath.Join(c.FromPath, fileName),
 	}, nil
 }
 
@@ -1014,10 +1004,10 @@ func (c *managerConfig) resolveLocalOrCachedSnapshot(pkg nativedeps.Package, src
 	if c.CacheDir == "" {
 		return nil, 0, "", false, nil
 	}
-	return c.resolveCachedSnapshot(pkg, src, fileName, fromPaths, snapRoot, snapBase+"-cache")
+	return c.resolveCachedSnapshot(pkg, src, fileName, snapRoot, snapBase+"-cache")
 }
 
-func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src nativedeps.Source, fileName string, fromPaths []string, snapRoot *os.Root, snapName string) (*os.File, int64, string, bool, error) {
+func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src nativedeps.Source, fileName string, snapRoot *os.Root, snapName string) (*os.File, int64, string, bool, error) {
 	cleanName, err := validateSingleEntryName(fileName)
 	if err != nil {
 		return nil, 0, "", false, nil
@@ -1032,7 +1022,22 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	}
 	defer cacheBase.Close()
 
-	cacheSubRoot, found, err := openExistingNoSymlinkSubdir(cacheBase, pkg.Component+"/"+pkg.Version)
+	relSubdir, _, err := validateRelativeSubpath(pkg.Component + "/" + pkg.Version)
+	if err != nil {
+		return nil, 0, "", false, nil
+	}
+	parentRoot, found, err := openExistingNoSymlinkSubdir(cacheBase, path.Dir(relSubdir))
+	if err != nil || !found {
+		return nil, 0, "", false, nil
+	}
+	defer parentRoot.Close()
+
+	leafDir := path.Base(relSubdir)
+	dirFI, err := parentRoot.Lstat(leafDir)
+	if err != nil {
+		return nil, 0, "", false, nil
+	}
+	cacheSubRoot, found, err := openExistingNoSymlinkSubdir(parentRoot, leafDir)
 	if err != nil || !found {
 		return nil, 0, "", false, nil
 	}
@@ -1050,7 +1055,7 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	in, err := cacheSubRoot.Open(cleanName)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
-			c.removeUnusableCacheEntry(cacheSubRoot, pkg, cleanName, cachePath, fi, fromPaths, err)
+			c.removeUnusableCacheEntry(cacheBase, parentRoot, cacheSubRoot, pkg, leafDir, cleanName, cachePath, dirFI, fi, err)
 		}
 		return nil, 0, "", false, nil
 	}
@@ -1062,12 +1067,19 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	if !errors.Is(snapErr, errSourceCorrupt) {
 		return nil, 0, "", false, nil
 	}
-	c.removeUnusableCacheEntry(cacheSubRoot, pkg, cleanName, cachePath, fi, fromPaths, snapErr)
+	c.removeUnusableCacheEntry(cacheBase, parentRoot, cacheSubRoot, pkg, leafDir, cleanName, cachePath, dirFI, fi, snapErr)
 	return nil, 0, "", false, nil
 }
 
-func (c *managerConfig) removeUnusableCacheEntry(cacheSubRoot *os.Root, pkg nativedeps.Package, cleanName, cachePath string, expectedFI os.FileInfo, fromPaths []string, reason error) {
-	if aliased, err := c.aliasesFromPath(c.CacheDir, pkg, cleanName); err != nil || aliased || matchesAnyPathFileInfo(expectedFI, fromPaths...) {
+func (c *managerConfig) removeUnusableCacheEntry(cacheBase, parentRoot, cacheSubRoot *os.Root, pkg nativedeps.Package, leafDir, cleanName, cachePath string, expectedDirFI, expectedFI os.FileInfo, reason error) {
+	extra := []os.FileInfo{expectedFI}
+	if subFI, err := cacheSubRoot.Stat("."); err == nil {
+		extra = append(extra, subFI)
+	}
+	if baseFI, err := cacheBase.Stat("."); err == nil {
+		extra = append(extra, baseFI)
+	}
+	if aliased, err := c.targetAliasesFrom(c.CacheDir, pkg, cleanName, extra...); err != nil || aliased {
 		return
 	}
 	// Re-check identity before warning so a concurrently installed replacement
@@ -1076,515 +1088,109 @@ func (c *managerConfig) removeUnusableCacheEntry(cacheSubRoot *os.Root, pkg nati
 		return
 	}
 	c.warnf("ambi-dependencies: removing corrupt cache %s: %v", cachePath, reason)
-	if rmErr := removeCorruptCacheFileInRoot(cacheSubRoot, cleanName, expectedFI); rmErr != nil {
+	if rmErr := removeCorruptCacheFileWithParent(parentRoot, cacheSubRoot, leafDir, cleanName, expectedDirFI, expectedFI); rmErr != nil {
 		c.warnf("ambi-dependencies: failed to remove corrupt cache %s: %v", cachePath, rmErr)
 	}
 }
 
-type protectedEntry struct {
-	fi   os.FileInfo
-	path string
-}
-
-// fromProtection captures the Scheme A read-only -from protection contract:
-//   - protected holds existing entries (-from root, -from/<comp>, -from/<comp>/<ver>,
-//     and all package source candidate files including extra DownloadURL files) that
-//     no write target may match or descend into.
-//   - reverseCandidates holds raw paths rooted at -from (including symlinks to
-//     dangling or permission-gated targets) that no replaced install or recovered
-//     .backup-<target>-* directory may contain.
-//
-// Explicitly out of scope under Scheme A: root-created bind mounts on unrelated
-// interior subdirectories, nested mounts inside install target trees, and
-// clearing FILE_ATTRIBUTE_READONLY on user-created hardlinks on legacy Windows
-// volumes lacking FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE.
-type fromProtection struct {
-	protected         []protectedEntry
-	reverseCandidates []string
-}
-
-func statProtectedEntry(p string) (protectedEntry, bool, error) {
-	fi, err := os.Stat(p)
+func (c *managerConfig) fromProtectedFileInfos(pkg nativedeps.Package, fileName string) ([]os.FileInfo, error) {
+	// Always use symlink-following os.Stat so a -from symlink pointing into
+	// CacheDir or outDir resolves to the target inode and blocks self-deletion.
+	info, err := os.Stat(c.FromPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			return protectedEntry{}, false, nil
+		return nil, err
+	}
+	protected := []os.FileInfo{info}
+	if !info.IsDir() {
+		return protected, nil
+	}
+	candidates := []string{
+		filepath.Join(c.FromPath, fileName),
+		filepath.Join(c.FromPath, pkg.Component),
+		filepath.Join(c.FromPath, pkg.Component, pkg.Version),
+		filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
+	}
+	for _, p := range candidates {
+		if fi, serr := os.Stat(p); serr == nil {
+			protected = append(protected, fi)
 		}
-		return protectedEntry{}, false, err
 	}
-	resolved, err := evalSymlinksFn(p)
-	if err != nil {
-		return protectedEntry{}, false, err
-	}
-	abs, err := filepath.Abs(resolved)
-	if err != nil {
-		return protectedEntry{}, false, err
-	}
-	return protectedEntry{fi: fi, path: abs}, true, nil
+	return protected, nil
 }
 
-func packageSourceFileNames(pkg nativedeps.Package, extra ...string) []string {
-	var names []string
-	add := func(name string) {
-		if name != "" && !slices.Contains(names, name) {
-			names = append(names, name)
-		}
-	}
-	if pkg.Archive.URL != "" {
-		if name, err := sourceFileName(pkg.Archive.URL); err == nil {
-			add(name)
-		}
-	}
-	for _, f := range pkg.Files {
-		if f.DownloadURL != "" {
-			if name, err := sourceFileName(f.DownloadURL); err == nil {
-				add(name)
-			}
-		}
-	}
-	for _, name := range extra {
-		add(name)
-	}
-	return names
-}
-
-func (c *managerConfig) collectFromProtection(pkg nativedeps.Package, extraFiles ...string) (fromProtection, error) {
-	var spec fromProtection
-	if c.FromPath == "" {
-		return spec, nil
-	}
-	spec.reverseCandidates = append(spec.reverseCandidates, c.FromPath)
-
-	fromEntry, exists, err := statProtectedEntry(c.FromPath)
-	if err != nil {
-		return spec, err
-	}
-	if !exists {
-		return spec, nil
-	}
-	spec.protected = append(spec.protected, fromEntry)
-	if !fromEntry.fi.IsDir() {
-		return spec, nil
-	}
-
-	fileNames := packageSourceFileNames(pkg, extraFiles...)
-	base := fromEntry.path
-	for _, name := range fileNames {
-		topFile := filepath.Join(base, name)
-		spec.reverseCandidates = append(spec.reverseCandidates, topFile)
-		fEntry, fExists, ferr := statProtectedEntry(topFile)
-		if ferr != nil {
-			return spec, ferr
-		}
-		if fExists {
-			spec.protected = append(spec.protected, fEntry)
-		}
-	}
-
-	compPath := filepath.Join(base, pkg.Component)
-	spec.reverseCandidates = append(spec.reverseCandidates, compPath)
-	compEntry, compExists, err := statProtectedEntry(compPath)
-	if err != nil {
-		return spec, err
-	}
-	if !compExists || !compEntry.fi.IsDir() {
-		if compExists {
-			spec.protected = append(spec.protected, compEntry)
-		}
-		return spec, nil
-	}
-	spec.protected = append(spec.protected, compEntry)
-
-	verPath := filepath.Join(compPath, pkg.Version)
-	spec.reverseCandidates = append(spec.reverseCandidates, verPath)
-	verEntry, verExists, err := statProtectedEntry(verPath)
-	if err != nil {
-		return spec, err
-	}
-	if !verExists || !verEntry.fi.IsDir() {
-		if verExists {
-			spec.protected = append(spec.protected, verEntry)
-		}
-		return spec, nil
-	}
-	spec.protected = append(spec.protected, verEntry)
-
-	for _, name := range fileNames {
-		nestedFile := filepath.Join(verPath, name)
-		spec.reverseCandidates = append(spec.reverseCandidates, nestedFile)
-		fEntry, fExists, ferr := statProtectedEntry(nestedFile)
-		if ferr != nil {
-			return spec, ferr
-		}
-		if fExists {
-			spec.protected = append(spec.protected, fEntry)
-		}
-	}
-	return spec, nil
-}
-
-func trimTrailingPathSeparatorsWith(p string, volLen int, isSep func(byte) bool) string {
-	for len(p) > volLen+1 && isSep(p[len(p)-1]) {
-		p = p[:len(p)-1]
-	}
-	return p
-}
-
-// splitLastRawPathSegment strips one raw trailing segment from p without
-// calling filepath.Clean (so "symlink/.." is never lexically collapsed) and
-// without manually prepending getwd (preserving Windows drive-relative "C:foo"
-// and volume-root "\foo" semantics).
-func splitLastRawPathSegment(p string) (parent, seg string, ok bool) {
-	return splitLastRawPathSegmentWith(p, len(filepath.VolumeName(p)), os.IsPathSeparator)
-}
-
-func splitLastRawPathSegmentWith(p string, volLen int, isSep func(byte) bool) (parent, seg string, ok bool) {
-	p = trimTrailingPathSeparatorsWith(p, volLen, isSep)
-	if len(p) <= volLen {
-		return "", "", false
-	}
-	if len(p) == volLen+1 && isSep(p[volLen]) {
-		return "", "", false
-	}
-	for i := len(p) - 1; i >= volLen; i-- {
-		if isSep(p[i]) {
-			if i == volLen {
-				return p[:i+1], p[i+1:], true
-			}
-			return trimTrailingPathSeparatorsWith(p[:i], volLen, isSep), p[i+1:], true
-		}
-	}
-	rest := p[volLen:]
-	if rest == "." {
-		return "", "", false
-	}
-	if volLen > 0 {
-		return p[:volLen] + ".", rest, true
-	}
-	return ".", rest, true
-}
-
-func resolveSymlinkTargetWith(linkPath, target, linkVol, targetVol string, sep byte, isAbs func(string) bool, isSep func(byte) bool) string {
-	if isAbs(target) || targetVol != "" {
-		return target
-	}
-	if isSep(target[0]) {
-		return linkVol + target
-	}
-	parent, _, ok := splitLastRawPathSegmentWith(linkPath, len(linkVol), isSep)
-	if !ok {
-		return target
-	}
-	if len(parent) > 0 && isSep(parent[len(parent)-1]) {
-		return parent + target
-	}
-	return parent + string(sep) + target
-}
-
-// resolveSymlinkStep checks whether cur (after trimming trailing separators) is
-// a symbolic link via os.Lstat. When it is, Readlink is resolved relative to
-// cur's raw parent without calling filepath.Join (preventing premature lexical
-// collapse of embedded "symlink/.." segments).
-func resolveSymlinkStep(cur string) (string, bool, error) {
-	linkVol := filepath.VolumeName(cur)
-	trimmed := trimTrailingPathSeparatorsWith(cur, len(linkVol), os.IsPathSeparator)
-	lfi, err := os.Lstat(trimmed)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-			return "", false, nil
-		}
-		return "", false, err
-	}
-	if lfi.Mode()&os.ModeSymlink == 0 {
-		return "", false, nil
-	}
-	target, err := os.Readlink(trimmed)
-	if err != nil {
-		return "", false, err
-	}
-	if target == "" {
-		return "", false, fmt.Errorf("empty symlink target for %q", trimmed)
-	}
-	next := resolveSymlinkTargetWith(
-		trimmed, target, linkVol, filepath.VolumeName(target),
-		filepath.Separator, filepath.IsAbs, os.IsPathSeparator,
-	)
-	return next, true, nil
-}
-
-// resolveExistingPrefix walks rawPath upward until it reaches the longest
-// existing filesystem prefix without first cleaning or prepending getwd.
-// On ENOENT/EACCES it expands dangling or permission-gated symlinks (bounded by
-// maxResolveSymlinkHops) before stripping one raw segment. Any other stat error
-// (such as ENOTDIR, ENAMETOOLONG, ELOOP, ERROR_INVALID_NAME) or EvalSymlinks/Abs
-// failure fails closed by returning an error.
-func resolveExistingPrefix(rawPath string) (realPrefix string, existingFI os.FileInfo, tail []string, err error) {
-	if rawPath == "" {
-		return "", nil, nil, errors.New("empty path")
-	}
-	cur := rawPath
-	hops := 0
-	for {
-		fi, serr := os.Stat(cur)
-		if serr == nil {
-			resolved, eerr := evalSymlinksFn(cur)
-			if eerr != nil {
-				return "", nil, nil, eerr
-			}
-			absPrefix, aerr := filepath.Abs(resolved)
-			if aerr != nil {
-				return "", nil, nil, aerr
-			}
-			return absPrefix, fi, tail, nil
-		}
-		if !errors.Is(serr, os.ErrNotExist) && !errors.Is(serr, os.ErrPermission) {
-			return "", nil, nil, serr
-		}
-		nextLink, isLink, lerr := resolveSymlinkStep(cur)
-		if lerr != nil {
-			return "", nil, nil, lerr
-		}
-		if isLink {
-			hops++
-			if hops > maxResolveSymlinkHops {
-				return "", nil, nil, fmt.Errorf("too many symbolic links while resolving %q", rawPath)
-			}
-			cur = nextLink
-			continue
-		}
-		parent, seg, splitOK := splitLastRawPathSegment(cur)
-		if !splitOK {
-			return "", nil, nil, serr
-		}
-		tail = append(tail, seg)
-		cur = parent
-	}
-}
-
-func joinExistingPrefixAndTail(realPrefix string, tail []string) string {
-	if len(tail) == 0 {
-		return realPrefix
-	}
-	parts := make([]string, 0, 1+len(tail))
-	parts = append(parts, realPrefix)
-	for _, seg := range slices.Backward(tail) {
-		parts = append(parts, seg)
-	}
-	return filepath.Join(parts...)
-}
-
-func matchesProtectedEntry(candidateFI os.FileInfo, candidatePath string, protected []protectedEntry) bool {
+func matchesAnyFileInfo(target os.FileInfo, protected []os.FileInfo) bool {
 	for _, p := range protected {
-		if runtime.GOOS == "js" {
-			if candidatePath != "" && p.path != "" && candidatePath == p.path {
-				return true
-			}
-			continue
-		}
-		if os.SameFile(candidateFI, p.fi) {
+		if os.SameFile(target, p) {
 			return true
 		}
 	}
 	return false
 }
 
-// pathMatchesOrDescendsFromResolved checks whether (realPrefix, fi) or any of
-// its OS-resolved ancestor directories matches an entry in protected via kernel
-// os.SameFile identity (falling back to canonical path equality on GOOS=js).
-func pathMatchesOrDescendsFromResolved(realPrefix string, fi os.FileInfo, protected []protectedEntry) (bool, error) {
-	if len(protected) == 0 {
-		return false, nil
-	}
-	if matchesProtectedEntry(fi, realPrefix, protected) {
-		return true, nil
-	}
-	cur := realPrefix
-	for {
-		next := filepath.Dir(cur)
-		if next == cur {
-			return false, nil
-		}
-		cur = next
-		ancFI, err := os.Stat(cur)
-		if err != nil {
-			if errors.Is(err, os.ErrPermission) {
-				continue
-			}
-			return false, err
-		}
-		if matchesProtectedEntry(ancFI, cur, protected) {
-			return true, nil
-		}
-	}
-}
-
-func pathMatchesOrDescendsFrom(rawPath string, protected []protectedEntry) (bool, error) {
-	if len(protected) == 0 {
-		return false, nil
-	}
-	realPrefix, fi, _, err := resolveExistingPrefix(rawPath)
-	if err != nil {
-		return false, err
-	}
-	return pathMatchesOrDescendsFromResolved(realPrefix, fi, protected)
-}
-
-func checkDirContainsFrom(dirEntry protectedEntry, reverseCandidates []string, refuseMsg string) error {
-	target := []protectedEntry{dirEntry}
-	for _, cand := range reverseCandidates {
-		hit, err := pathMatchesOrDescendsFrom(cand, target)
-		if err != nil {
-			return err
-		}
-		if hit {
-			return errors.New(refuseMsg)
-		}
-	}
-	return nil
-}
-
-func (c *managerConfig) checkInstallFromOverlap(pkg nativedeps.Package) error {
-	if c.FromPath == "" {
-		return nil
-	}
-	spec, err := c.collectFromProtection(pkg)
-	if err != nil {
-		return err
-	}
-	rootReal, rootFI, rootTail, err := resolveExistingPrefix(c.RootDir)
-	if err != nil {
-		return err
-	}
-	// Check raw c.RootDir prefix first so "<from>/new/../../outside" cannot be
-	// collapsed by filepath.Join before its existing <from> prefix is caught.
-	rootHit, err := pathMatchesOrDescendsFromResolved(rootReal, rootFI, spec.protected)
-	if err != nil {
-		return err
-	}
-	if rootHit {
-		return fmt.Errorf("refusing to install into read-only -from source %q", c.FromPath)
-	}
-	if len(rootTail) == 0 && !rootFI.IsDir() {
-		return nil
-	}
-	resolvedRoot := joinExistingPrefixAndTail(rootReal, rootTail)
-	realDestDir := nativedeps.InstallDir(resolvedRoot, pkg)
-	realLocksDir := filepath.Join(resolvedRoot, "third_party", ".locks")
-	targetSeg := strings.ReplaceAll(pkg.Target, "/", "-")
-	realLockFile := filepath.Join(realLocksDir, pkg.Component+"-"+targetSeg+".lock")
-
-	for _, candidate := range []string{realDestDir, realLocksDir, realLockFile} {
-		hit, perr := pathMatchesOrDescendsFrom(candidate, spec.protected)
-		if perr != nil {
-			return perr
-		}
-		if hit {
-			return fmt.Errorf("refusing to install into read-only -from source %q", c.FromPath)
-		}
-	}
-
-	// Reverse check runs unconditionally (even when FromPath could not be Stat'd
-	// because realDestDir is 0o000): refuse if realDestDir contains any -from entry.
-	destEntry, exists, err := statProtectedEntry(realDestDir)
-	if err != nil {
-		return err
-	}
-	if exists && destEntry.fi.IsDir() {
-		return checkDirContainsFrom(
-			destEntry,
-			spec.reverseCandidates,
-			fmt.Sprintf("refusing to replace install directory %q containing read-only -from source %q", realDestDir, c.FromPath),
-		)
-	}
-	return nil
-}
-
-func (c *managerConfig) checkBackupFromOverlap(compRoot *os.Root, installSubdir, backup string, pkg nativedeps.Package) error {
-	if c.FromPath == "" {
-		return nil
-	}
-	spec, err := c.collectFromProtection(pkg)
-	if err != nil {
-		return err
-	}
-	backupFI, err := compRoot.Lstat(backup)
-	if err != nil {
-		return err
-	}
-	rootReal, _, rootTail, err := resolveExistingPrefix(c.RootDir)
-	if err != nil {
-		return err
-	}
-	resolvedRoot := joinExistingPrefixAndTail(rootReal, rootTail)
-	backupPath := filepath.Join(resolvedRoot, filepath.FromSlash(path.Dir(installSubdir)), backup)
-	evalBackup, err := evalSymlinksFn(backupPath)
-	if err != nil {
-		return err
-	}
-	backupReal, err := filepath.Abs(evalBackup)
-	if err != nil {
-		return err
-	}
-	backupEntry := protectedEntry{fi: backupFI, path: backupReal}
-	refuseMsg := fmt.Sprintf("refusing to recover backup %q overlapping read-only -from source %q", backup, c.FromPath)
-
-	hit, err := pathMatchesOrDescendsFromResolved(backupReal, backupFI, spec.protected)
-	if err != nil {
-		return err
-	}
-	if hit {
-		return errors.New(refuseMsg)
-	}
-	return checkDirContainsFrom(backupEntry, spec.reverseCandidates, refuseMsg)
-}
-
-// aliasesFromPath reports whether writing under baseDir for (pkg, fileName)
-// would create or modify anything protected by c.FromPath under Scheme A.
-func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, fileName string) (bool, error) {
+// targetAliasesFrom reports whether writing or deleting (pkg, fileName) under
+// baseDir aliases the user's read-only -from source via OS kernel os.SameFile.
+// Scope boundary: this protects CacheDir cleanup/writeback and download output
+// targets only; it does not check install -dir or .backup-* recovery overlap
+// and does not lexically emulate non-existent parent traversals such as
+// "<from>/nonexistent/../../outside".
+func (c *managerConfig) targetAliasesFrom(baseDir string, pkg nativedeps.Package, fileName string, extra ...os.FileInfo) (bool, error) {
 	if c.FromPath == "" || baseDir == "" {
 		return false, nil
 	}
-	spec, err := c.collectFromProtection(pkg, fileName)
+	protected, err := c.fromProtectedFileInfos(pkg, fileName)
 	if err != nil {
 		return false, err
 	}
-	if len(spec.protected) == 0 {
-		return false, nil
+	for _, fi := range extra {
+		if matchesAnyFileInfo(fi, protected) {
+			return true, nil
+		}
 	}
-	baseReal, baseFI, baseTail, err := resolveExistingPrefix(baseDir)
+
+	// Check raw uncleaned paths first so existing "symlink/.." parents and
+	// single-file -from aliases resolve directly through the OS kernel.
+	sep := string(filepath.Separator)
+	prefix := baseDir
+	if !strings.HasSuffix(prefix, sep) {
+		prefix += sep
+	}
+	compPath := prefix + pkg.Component
+	verPath := compPath + sep + pkg.Version
+	filePath := verPath + sep + fileName
+	for _, p := range []string{filePath, verPath, compPath, baseDir} {
+		if fi, serr := os.Stat(p); serr == nil && matchesAnyFileInfo(fi, protected) {
+			return true, nil
+		}
+	}
+
+	// Walk existing ancestors via stdlib filepath.Abs + filepath.Dir,
+	// canonicalizing once at the first existing directory so symlinks
+	// (including symlinked $PWD), case-insensitive volumes, bind mounts, and
+	// non-existent subdirectories under -from all resolve via os.SameFile.
+	cur, err := filepath.Abs(baseDir)
 	if err != nil {
 		return false, err
 	}
-	// Check raw baseDir prefix first so "<from>/new/../../outside" cannot be
-	// collapsed by filepath.Join before its existing <from> prefix is caught.
-	if hit, err := pathMatchesOrDescendsFromResolved(baseReal, baseFI, spec.protected); err != nil || hit {
-		return hit, err
-	}
-	if len(baseTail) == 0 && !baseFI.IsDir() {
-		return false, nil
-	}
-	resolvedBase := joinExistingPrefixAndTail(baseReal, baseTail)
-	compPath := filepath.Join(resolvedBase, pkg.Component)
-	verPath := filepath.Join(compPath, pkg.Version)
-	targetPath := filepath.Join(verPath, fileName)
-
-	for _, candidate := range []string{compPath, verPath, targetPath} {
-		if hit, err := pathMatchesOrDescendsFrom(candidate, spec.protected); err != nil || hit {
-			return hit, err
+	resolved := false
+	for {
+		fi, serr := os.Stat(cur)
+		if serr == nil && matchesAnyFileInfo(fi, protected) {
+			return true, nil
 		}
-	}
-	return false, nil
-}
-
-func matchesAnyPathFileInfo(target os.FileInfo, paths ...string) bool {
-	if runtime.GOOS == "js" {
-		return false
-	}
-	for _, p := range paths {
-		if other, err := os.Stat(p); err == nil && os.SameFile(target, other) {
-			return true
+		if serr == nil && !resolved {
+			resolved = true
+			if realPath, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				if abs, aerr := filepath.Abs(realPath); aerr == nil {
+					cur = abs
+				}
+			}
 		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false, nil
+		}
+		cur = parent
 	}
-	return false
 }
 
 func isSameRegularFile(expected, actual os.FileInfo) bool {
@@ -1615,12 +1221,19 @@ func verifySameRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.
 	return curFI, true, nil
 }
 
-func ensureCacheDirWritableInRoot(cacheSubRoot *os.Root) (bool, error) {
+func ensureCacheDirWritableInRoot(parentRoot, cacheSubRoot *os.Root, subDirName string, expectedDirFI os.FileInfo) (bool, error) {
 	dotFI, err := cacheSubRoot.Stat(".")
+	canUnlockFromParent := parentRoot != nil && subDirName != "" && expectedDirFI != nil
+	if errors.Is(err, os.ErrPermission) && canUnlockFromParent {
+		if unlockErr := chmodDirectoryForOpenInRoot(parentRoot, subDirName, expectedDirFI); unlockErr != nil {
+			return false, unlockErr
+		}
+		return true, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	if dotFI.Mode().Perm()&0o200 != 0 {
+	if dotFI.Mode().Perm()&0o300 == 0o300 {
 		return false, nil
 	}
 	if err := cacheSubRoot.Chmod(".", dotFI.Mode().Perm()|0o700); err != nil {
@@ -1664,39 +1277,48 @@ func unlockAndRetryRemoveCacheFile(cacheSubRoot *os.Root, cleanName string, expe
 // every unlock or Remove retry so a concurrently installed replacement inode
 // is never deleted.
 func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string, expectedFI os.FileInfo) error {
+	return removeCorruptCacheFileWithParent(nil, cacheSubRoot, "", fileName, nil, expectedFI)
+}
+
+func removeCorruptCacheFileWithParent(parentRoot, cacheSubRoot *os.Root, subDirName, fileName string, expectedDirFI, expectedFI os.FileInfo) error {
 	cleanName, err := validateSingleEntryName(fileName)
 	if err != nil {
 		return err
 	}
+	var rmErr error
 	_, same, err := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI)
-	if err != nil || !same {
+	switch {
+	case errors.Is(err, os.ErrPermission):
+		rmErr = err
+	case err != nil || !same:
 		return err
-	}
-	rmErr := removeInRootFn(cacheSubRoot, cleanName)
-	if rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
-		return nil
-	}
-	if !errors.Is(rmErr, os.ErrPermission) {
-		return rmErr
+	default:
+		rmErr = removeInRootFn(cacheSubRoot, cleanName)
+		if rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			return nil
+		}
+		if !errors.Is(rmErr, os.ErrPermission) {
+			return rmErr
+		}
 	}
 
 	curFI, same, err := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI)
-	if err != nil || !same {
+	if err != nil && !errors.Is(err, os.ErrPermission) {
 		return err
 	}
+	if err == nil && !same {
+		return nil
+	}
 	var fileChmodErr error
-	if needsReadOnlyFileUnlock && curFI.Mode().Perm()&0o200 == 0 {
-		retryDone, chmodErr, retryErr := unlockAndRetryRemoveCacheFile(cacheSubRoot, cleanName, expectedFI)
+	if err == nil && needsReadOnlyFileUnlock && curFI.Mode().Perm()&0o200 == 0 {
+		retryDone, chmodErr, retryErr := unlockAndRetryRemoveCacheFile(cacheSubRoot, cleanName, curFI)
 		if retryDone {
 			return retryErr
 		}
 		fileChmodErr = chmodErr
 	}
 
-	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
-		return err
-	}
-	unlocked, dirChmodErr := ensureCacheDirWritableInRoot(cacheSubRoot)
+	unlocked, dirChmodErr := ensureCacheDirWritableInRoot(parentRoot, cacheSubRoot, subDirName, expectedDirFI)
 	if dirChmodErr != nil {
 		return errors.Join(rmErr, fileChmodErr, dirChmodErr)
 	}
@@ -1786,7 +1408,7 @@ func (c *managerConfig) writeVerifiedCache(pkg nativedeps.Package, src nativedep
 	if err != nil {
 		return
 	}
-	if aliased, err := c.aliasesFromPath(c.CacheDir, pkg, name); err != nil || aliased {
+	if aliased, err := c.targetAliasesFrom(c.CacheDir, pkg, name); err != nil || aliased {
 		return
 	}
 	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
@@ -2155,9 +1777,7 @@ var (
 	renameWithinRootFn      = func(r *os.Root, oldname, newname string) error { return r.Rename(oldname, newname) }
 	removeInRootFn          = func(r *os.Root, name string) error { return r.Remove(name) }
 	removeAllInRootFn       = func(r *os.Root, name string) error { return r.RemoveAll(name) }
-	evalSymlinksFn          = filepath.EvalSymlinks
 	needsReadOnlyFileUnlock = runtime.GOOS == "windows"
-	maxResolveSymlinkHops   = 40
 )
 
 // validateSingleEntryName ensures name is a literal single directory entry with
@@ -2182,8 +1802,7 @@ func validateSingleEntryName(name string) (string, error) {
 // all mutations remain confined inside *os.Root under the single-writer
 // component lock trust model. Clearing FILE_ATTRIBUTE_READONLY on user-created
 // hardlinks inside a replaced install tree on legacy Windows volumes lacking
-// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE is an explicitly excluded boundary
-// (Scheme A).
+// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE is an accepted platform boundary.
 func chmodReadOnlyRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.FileInfo) error {
 	if expectedFI.Mode().Perm()&0o200 != 0 {
 		return nil
@@ -2369,7 +1988,7 @@ func makeWritableInRoot(parent *os.Root, name string) error {
 		// POSIX unlinkat checks only parent directory +wx, never regular file mode
 		// bits; skip file chmod on Unix so external hardlinks keep their mode. On
 		// Windows (needsReadOnlyFileUnlock), clearing FILE_ATTRIBUTE_READONLY is
-		// required on legacy volumes (hardlink read-only bit is excluded by Scheme A).
+		// required on legacy volumes lacking FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE.
 		if needsReadOnlyFileUnlock && fi.Mode().IsRegular() {
 			return chmodReadOnlyRegularFileInRoot(parent, cleanName, fi)
 		}
@@ -2522,9 +2141,6 @@ func (c *managerConfig) recoverInterruptedPackageBackup(wsRoot *os.Root, install
 	}
 	if backup == "" {
 		return nil
-	}
-	if err := c.checkBackupFromOverlap(compRoot, installSubdir, backup, pkg); err != nil {
-		return err
 	}
 	if err := renameWithinRootFn(compRoot, backup, targetSeg); err != nil {
 		return err

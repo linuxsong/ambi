@@ -943,7 +943,7 @@ func (a *App) onFilePanelPlatformDoneOnUI(entry *activeFilePanel, tr *inboundOwn
 	}
 	if (entry.callerCtx != nil && entry.callerCtx.Err() != nil) ||
 		entry.cancelCause.Load() != int32(cancelNone) ||
-		(entry.parentWin != nil && entry.parentWin.closed) ||
+		(entry.parentWin != nil && entry.parentWin.isClosingForModal()) ||
 		(entry.isCx && !a.isFileDialogOwnerLive(entry)) {
 		entry.cancelCause.CompareAndSwap(int32(cancelNone), int32(cancelByCtx))
 		releaseAndDeliverErr(ErrCanceled)

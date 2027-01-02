@@ -1271,29 +1271,27 @@ func (w *Window) Hide() {
 	if _, permit := w.admitWindowOutbound(); permit == outboundNative || permit == outboundHeadless {
 		w.ime.pendingNativeOp = imeNativeOpHide
 	}
-	completed := false
-	var syncPanic any
+	var firstPanic any
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
-		if completed {
-			flushPanic := callRecover(w.flushPendingNativeWindowOp)
-			if merged := mergePanic(syncPanic, flushPanic); merged != nil {
-				panic(merged)
-			}
+		if firstPanic == nil || (!w.closed && w.effectiveHidden()) {
+			firstPanic = mergePanic(firstPanic, callRecover(w.flushPendingNativeWindowOp))
 		} else if w.ime.convergeDepth == 0 {
 			w.ime.pendingNativeOp = imeNativeOpNone
 		}
+		if firstPanic != nil {
+			panic(firstPanic)
+		}
 	}()
 	w.meta.modalFlags &^= winModalHiddenByParent
-	w.hide()
+	firstPanic = mergePanic(firstPanic, callRecover(w.hide))
 	if !w.closed && w.effectiveHidden() {
-		w.hideSubtreeByParent()
+		firstPanic = mergePanic(firstPanic, w.hideSubtreeByParent())
 		if !w.closed && w.effectiveHidden() && w.app != nil {
-			syncPanic = callRecover(w.app.syncModalState)
+			firstPanic = mergePanic(firstPanic, callRecover(w.app.syncModalState))
 		}
 	}
-	completed = true
 }
 
 // Close closes w unconditionally, bypassing OnCloseRequest.

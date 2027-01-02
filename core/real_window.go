@@ -641,6 +641,7 @@ func (wh *realWindowHost) handleClosed() {
 		defer func() {
 			if !postCloseDone {
 				a.drainDeferredParentClosesSafe()
+				a.schedulePendingUtilityCloseIfNeeded(postClose.wasPrimary, wh.rollbackInProgress)
 			}
 		}()
 		if unwinding || priorPanic != nil {

@@ -929,7 +929,14 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	win.closeSelf = func() {
 		owns := win.meta.modalFlags&winModalDeferredCloseOwnedApp != 0
 		win.meta.modalFlags &^= winModalDeferredCloseOwnedApp
+		completed := false
+		defer func() {
+			if !completed && owns && !win.closed && !win.isActivelyClosingForModal() {
+				win.meta.modalFlags |= winModalDeferredCloseOwnedApp
+			}
+		}()
 		hc.closeInternal(owns)
+		completed = true
 	}
 	app.postMu.Lock()
 	win.async.countedDrainable = true
@@ -1258,9 +1265,11 @@ func (w *Window) destroyCore(hooks windowDestroyHooks) {
 					}))
 					if merged != nil {
 						app.drainDeferredParentClosesSafe()
+						app.schedulePendingUtilityCloseIfNeeded(postClose.wasPrimary, isRollback)
 					}
 				} else {
 					app.drainDeferredParentClosesSafe()
+					app.schedulePendingUtilityCloseIfNeeded(postClose.wasPrimary, isRollback)
 				}
 			}
 		}

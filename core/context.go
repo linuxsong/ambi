@@ -433,6 +433,7 @@ type App struct {
 	modalSyncDirty         bool
 	modalSyncScheduled     bool
 	closingUtilities       bool
+	pendingUtilityClose    bool
 	modalBouncing          bool
 }
 

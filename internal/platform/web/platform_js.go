@@ -778,7 +778,7 @@ func (p *Platform) applyPageLifecycle(msg ControlMessage) {
 		p.abortOpenURLOnSuspend()
 		p.setDocVisible(false)
 	case LifecycleResume:
-		p.openURL.setSuspended(false)
+		p.openURL.setSuspended(false, p.recoveryEpoch)
 		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
 		if w := p.win; w != nil && !w.closed {

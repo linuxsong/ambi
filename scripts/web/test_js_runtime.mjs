@@ -8691,7 +8691,9 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
   const okCases = [
     ["http://127.0.0.1:8080/target", "http:"],
     ["https://example.com/a?b=1#c", "https:"],
+    ["https://user:pass@example.com:8080/auth", "https:"],
     ["HTTPS://[::1]:8443/v6", "https:"],
+    ["http://[2001:db8::1]/index", "http:"],
     ["mailto:user@example.com?subject=hi", "mailto:"],
     ["tel:+1-555-0100", "tel:"],
     ["https://example.com/" + "a".repeat(8192 - "https://example.com/".length), "https:"],
@@ -8722,10 +8724,31 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     "https:example.com",
     "https:///path-only",
     "https://evil.com\\@good.com/",
+    "https://example.com:0/path",
+    "https://example.com:080/path",
+    "https://example.com:/path",
+    "https://example.com:65536/path",
+    "https://example.com:8a/path",
+    "https://example.com:80:90/path",
+    "https://:8080/path",
+    "https://./path",
+    "https://../path",
+    "https://exa%25mple.com/",
+    "https://exa%C2%85mple.com/",
+    "https://exa%01mple.com/",
+    "https://example.com/%zz",
+    "https://example.com/%2",
+    "https://[::1]:0/path",
+    "https://[::1]:/path",
+    "https://[::1]bad/path",
+    "https://[fe80::1%25en0]/path",
     "mailto:",
     "mailto://user@example.com",
+    "mailto:/user@example.com",
+    "mailto:?subject=hi",
     "tel:",
     "tel://+15550100",
+    "tel:/123",
   ];
   for (const raw of badCases) {
     assert.equal(validateHostOpenURL(raw), null, `expected rejected URL: ${String(raw)}`);
@@ -8745,21 +8768,24 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     rt.host.setOpenURLHandler((msg) => received.push(msg));
     assert.equal(rt.getState().hasOpenURLHandler, true);
 
-    // Invalid reqID or url rejected cleanly.
-    assert.equal(rt.host.openURL(0, "https://example.com"), false);
-    assert.equal(rt.host.openURL(-1, "https://example.com"), false);
-    assert.equal(rt.host.openURL(Number.MAX_SAFE_INTEGER + 1, "https://example.com"), false);
-    assert.equal(rt.host.openURL(1, ""), false);
-    assert.equal(rt.host.openURL(1, "https://example.com/\uD800"), false);
-    assert.equal(rt.host.openURL(1, "https://example.com/" + "x".repeat(8192)), false);
+    // Invalid reqID, epoch, or url rejected cleanly.
+    assert.equal(rt.host.openURL(0, "https://example.com", 0), false);
+    assert.equal(rt.host.openURL(-1, "https://example.com", 0), false);
+    assert.equal(rt.host.openURL(Number.MAX_SAFE_INTEGER + 1, "https://example.com", 0), false);
+    assert.equal(rt.host.openURL(1, "https://example.com", -1), false);
+    assert.equal(rt.host.openURL(1, "https://example.com", 0x100000000), false);
+    assert.equal(rt.host.openURL(1, "https://example.com"), false);
+    assert.equal(rt.host.openURL(1, "", 0), false);
+    assert.equal(rt.host.openURL(1, "https://example.com/\uD800", 0), false);
+    assert.equal(rt.host.openURL(1, "https://example.com/" + "x".repeat(8192), 0), false);
     rt.host.cancelOpenURL(0);
     assert.equal(posted.length, 0);
 
-    // Valid openURL and cancelOpenURL forwarded.
-    assert.equal(rt.host.openURL(7, "https://example.com/ok"), true);
+    // Valid openURL (with epoch) and cancelOpenURL forwarded.
+    assert.equal(rt.host.openURL(7, "https://example.com/ok", 2), true);
     rt.host.cancelOpenURL(7);
     assert.deepEqual(posted, [
-      { type: "openURL", reqID: 7, url: "https://example.com/ok" },
+      { type: "openURL", reqID: 7, url: "https://example.com/ok", epoch: 2 },
       { type: "cancelOpenURL", reqID: 7 },
     ]);
 
@@ -8772,7 +8798,7 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     // localStop clears openURLHandler immediately and blocks subsequent dispatches.
     rt.localStop();
     assert.equal(rt.getState().hasOpenURLHandler, false);
-    assert.equal(rt.host.openURL(8, "https://example.com/after-stop"), false);
+    assert.equal(rt.host.openURL(8, "https://example.com/after-stop", 0), false);
     rt.host.cancelOpenURL(8);
     rt.host.setOpenURLHandler(() => {});
     assert.equal(rt.getState().hasOpenURLHandler, false);
@@ -8805,6 +8831,17 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
       doc.activeElement = canvas;
     };
     const body = makeFakeElement("body");
+    if (opts.noParentAppend) {
+      body.appendChild = undefined;
+    } else if (opts.throwOnRelayAppend) {
+      const origAppend = body.appendChild.bind(body);
+      body.appendChild = (child) => {
+        if (child && child.className === "ambi-openurl-relay") {
+          throw new Error("append failed");
+        }
+        return origAppend(child);
+      };
+    }
     const doc = {
       visibilityState: "visible",
       activeElement: canvas,
@@ -8871,29 +8908,32 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
 
   // 3. Direct path: missing userActivation API and isActive===true; null return from window.open is OK;
   //    mailto/tel use temporary <a target="_blank" rel="noopener noreferrer">; exceptions map to UNAVAILABLE;
-  //    invalid URLs map to INVALID without calling window.open.
+  //    invalid URLs map to INVALID without calling window.open; duplicate reqID ignored idempotently.
   {
     const hNoAPI = makeOpenURLHarness({ noUserActivation: true });
-    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 1, url: "https://example.com/no-api" } });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 1, url: "https://example.com/no-api", epoch: 0 } });
     assert.deepEqual(hNoAPI.openedCalls, [
       { url: "https://example.com/no-api", target: "_blank", features: "noopener,noreferrer" },
     ]);
     assert.deepEqual(hNoAPI.openURLResults(1), [{ type: "openURLResult", reqID: 1, errCode: 0 }]);
     assert.equal(hNoAPI.ctrl.getState().openURLRelayActive, false);
-    // Invalid reqID ignored; invalid URL rejected without calling win.open.
-    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 0, url: "https://example.com" } });
-    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 2, url: "javascript:alert(1)" } });
+    // Duplicate reqID and invalid reqID/epoch ignored without calling win.open or replying twice.
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 1, url: "https://example.com/dup", epoch: 0 } });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 0, url: "https://example.com", epoch: 0 } });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 2, url: "https://example.com", epoch: -1 } });
+    hNoAPI.worker.onmessage({ data: { type: "openURL", reqID: 2, url: "javascript:alert(1)", epoch: 0 } });
     assert.equal(hNoAPI.openedCalls.length, 1);
+    assert.deepEqual(hNoAPI.openURLResults(1), [{ type: "openURLResult", reqID: 1, errCode: 0 }]);
     assert.deepEqual(hNoAPI.openURLResults(2), [{ type: "openURLResult", reqID: 2, errCode: 3 }]);
     hNoAPI.ctrl.finalize(0, "");
   }
   {
     const hActive = makeOpenURLHarness({ userActive: true });
-    hActive.worker.onmessage({ data: { type: "openURL", reqID: 10, url: "http://127.0.0.1:8080/ok" } });
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 10, url: "http://127.0.0.1:8080/ok", epoch: 0 } });
     assert.deepEqual(hActive.openURLResults(10), [{ type: "openURLResult", reqID: 10, errCode: 0 }]);
 
-    hActive.worker.onmessage({ data: { type: "openURL", reqID: 11, url: "mailto:user@example.com?subject=hi" } });
-    hActive.worker.onmessage({ data: { type: "openURL", reqID: 12, url: "tel:+1-555-0100" } });
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 11, url: "mailto:user@example.com?subject=hi", epoch: 0 } });
+    hActive.worker.onmessage({ data: { type: "openURL", reqID: 12, url: "tel:+1-555-0100", epoch: 0 } });
     const anchors = hActive.createdElements.filter((e) => e.tagName === "A");
     assert.equal(anchors.length, 2);
     for (const a of anchors) {
@@ -8908,32 +8948,45 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
   }
   {
     const hThrow = makeOpenURLHarness({ userActive: true, throwOnOpen: true, onElClick(el) { if (el.tagName === "A") throw new Error("anchor click failed"); } });
-    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 20, url: "https://example.com/throw" } });
-    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 21, url: "mailto:a@b.com" } });
+    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 20, url: "https://example.com/throw", epoch: 0 } });
+    hThrow.worker.onmessage({ data: { type: "openURL", reqID: 21, url: "mailto:a@b.com", epoch: 0 } });
     assert.deepEqual(hThrow.openURLResults(20), [{ type: "openURLResult", reqID: 20, errCode: 2 }]);
     assert.deepEqual(hThrow.openURLResults(21), [{ type: "openURLResult", reqID: 21, errCode: 2 }]);
     hThrow.ctrl.finalize(0, "");
   }
   {
     const hMissing = makeOpenURLHarness({ userActive: true, noWinOpen: true, noCreateElement: true });
-    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 22, url: "https://example.com/no-open" } });
-    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 23, url: "mailto:a@b.com" } });
+    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 22, url: "https://example.com/no-open", epoch: 0 } });
+    hMissing.worker.onmessage({ data: { type: "openURL", reqID: 23, url: "mailto:a@b.com", epoch: 0 } });
     assert.deepEqual(hMissing.openURLResults(22), [{ type: "openURLResult", reqID: 22, errCode: 2 }]);
     assert.deepEqual(hMissing.openURLResults(23), [{ type: "openURLResult", reqID: 23, errCode: 2 }]);
     hMissing.ctrl.finalize(0, "");
   }
   {
     const hNoDocRelay = makeOpenURLHarness({ userActive: false, noCreateElement: true });
-    hNoDocRelay.worker.onmessage({ data: { type: "openURL", reqID: 24, url: "https://example.com/no-doc-relay" } });
+    hNoDocRelay.worker.onmessage({ data: { type: "openURL", reqID: 24, url: "https://example.com/no-doc-relay", epoch: 0 } });
     assert.deepEqual(hNoDocRelay.openURLResults(24), [{ type: "openURLResult", reqID: 24, errCode: 2 }]);
     hNoDocRelay.ctrl.finalize(0, "");
+
+    const hNoParentAppend = makeOpenURLHarness({ userActive: false, noParentAppend: true });
+    hNoParentAppend.worker.onmessage({ data: { type: "openURL", reqID: 25, url: "https://example.com/no-parent-append", epoch: 0 } });
+    assert.deepEqual(hNoParentAppend.openURLResults(25), [{ type: "openURLResult", reqID: 25, errCode: 2 }]);
+    assert.equal(hNoParentAppend.ctrl.getState().openURLRelayActive, false);
+    hNoParentAppend.ctrl.finalize(0, "");
+
+    const hAppendThrow = makeOpenURLHarness({ userActive: false, throwOnRelayAppend: true });
+    hAppendThrow.worker.onmessage({ data: { type: "openURL", reqID: 26, url: "https://example.com/append-throw", epoch: 0 } });
+    assert.deepEqual(hAppendThrow.openURLResults(26), [{ type: "openURLResult", reqID: 26, errCode: 2 }]);
+    assert.equal(hAppendThrow.ctrl.getState().openURLRelayActive, false);
+    hAppendThrow.ctrl.finalize(0, "");
   }
 
   // 4. Route B independent openURLRelay (!isActive):
   //    - Real <a href target="_blank" rel="noopener noreferrer">Open link</a> + Cancel button
   //    - Strictly isolated from file pendingDialogs / relayBar (can coexist cleanly)
-  //    - Single reply per reqID, Escape (with IME composing guard & coexistence priority),
-  //      cancelOpenURL (active & queued), 64 cap, FocusArbiter focus restoration & external preservation.
+  //    - Duplicate reqID idempotency, stale recoveryEpoch rejection across BFCache,
+  //      Escape (with IME composing guard & coexistence priority), cancelOpenURL (active & queued),
+  //      64 cap, FocusArbiter focus restoration & external preservation.
   {
     const h = makeOpenURLHarness({ userActive: false });
 
@@ -8941,7 +8994,9 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     h.worker.onmessage({ data: { type: "openFileDialog", reqID: 1, multiple: false, acceptSuffixes: [], fsaSuffixes: [], fsaLossless: false } });
     assert.equal(h.ctrl.getState().relayActive, true);
 
-    h.worker.onmessage({ data: { type: "openURL", reqID: 101, url: "https://example.com/relay-1" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 101, url: "https://example.com/relay-1", epoch: 0 } });
+    // Duplicate reqID 101 must NOT enqueue a second slot or emit duplicate results.
+    h.worker.onmessage({ data: { type: "openURL", reqID: 101, url: "https://example.com/relay-1-dup", epoch: 0 } });
     assert.equal(h.ctrl.getState().relayActive, true);
     assert.equal(h.ctrl.getState().openURLRelayActive, true);
     assert.equal(h.ctrl.getState().openURLRelayQueueLen, 0);
@@ -8979,14 +9034,15 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     h.winTarget.emit("keyup", makePreventableEvent({ key: "Escape", code: "Escape" }));
 
     // Clicking <a> settles OK (0) strictly once, restores focus, and advances queued item.
-    h.worker.onmessage({ data: { type: "openURL", reqID: 102, url: "https://example.com/relay-2" } });
-    h.worker.onmessage({ data: { type: "openURL", reqID: 103, url: "https://example.com/relay-3" } });
-    h.worker.onmessage({ data: { type: "openURL", reqID: 104, url: "https://example.com/relay-4" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 102, url: "https://example.com/relay-2", epoch: 0 } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 103, url: "https://example.com/relay-3", epoch: 0 } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 104, url: "https://example.com/relay-4", epoch: 0 } });
     assert.equal(h.ctrl.getState().openURLRelayActive, true);
     assert.equal(h.ctrl.getState().openURLRelayQueueLen, 2);
 
-    // cancelOpenURL on queued item (reqID 103) cancels only 103 without touching active 102.
+    // cancelOpenURL on queued item (reqID 103) is idempotent and does not touch active 102.
     h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 0 } }); // invalid ignored
+    h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 103 } });
     h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 103 } });
     assert.deepEqual(h.openURLResults(103), [{ type: "openURLResult", reqID: 103, errCode: 1 }]);
     assert.equal(h.ctrl.getState().openURLRelayActive, true);
@@ -9024,10 +9080,11 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     // openURLRelay was never focused (hadFocus=false), cancelOpenURL must NOT steal focus.
     const extInput = makeFakeElement("input");
     h.body.appendChild(extInput);
-    h.worker.onmessage({ data: { type: "openURL", reqID: 105, url: "https://example.com/relay-5" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 105, url: "https://example.com/relay-5", epoch: 0 } });
     h.doc.activeElement = extInput;
     h.docTarget.emit("focusin", { target: extInput });
     h.canvas.focused = false;
+    h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 105 } });
     h.worker.onmessage({ data: { type: "cancelOpenURL", reqID: 105 } });
     assert.deepEqual(h.openURLResults(105), [{ type: "openURLResult", reqID: 105, errCode: 1 }]);
     assert.equal(h.doc.activeElement, extInput);
@@ -9035,15 +9092,17 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
 
     // Pending capacity cap (64) rejects 65th with UNAVAILABLE (2).
     for (let i = 0; i < 64; i += 1) {
-      h.worker.onmessage({ data: { type: "openURL", reqID: 200 + i, url: `https://example.com/q/${i}` } });
+      h.worker.onmessage({ data: { type: "openURL", reqID: 200 + i, url: `https://example.com/q/${i}`, epoch: 0 } });
     }
     assert.equal(h.ctrl.getState().openURLRelayActive, true);
     assert.equal(h.ctrl.getState().openURLRelayQueueLen, 63);
-    h.worker.onmessage({ data: { type: "openURL", reqID: 300, url: "https://example.com/overflow" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 300, url: "https://example.com/overflow", epoch: 0 } });
     assert.deepEqual(h.openURLResults(300), [{ type: "openURLResult", reqID: 300, errCode: 2 }]);
 
     // BFCache pagehide(persisted=true) aborts active + all 63 queued items with ABORTED (1),
-    // does not steal focus, rejects new requests while suspended, and pageshow restores availability.
+    // does not steal focus, rejects current-epoch requests while suspended, and pageshow increments
+    // recoveryEpoch so stale-epoch requests arriving after resume are silently dropped without
+    // mounting a ghost relay bar or advancing lastOpenURLReqID.
     const relayBeforeSuspend = h.createdElements.filter((e) => e.className === "ambi-openurl-relay").at(-1);
     const linkBeforeSuspend = relayBeforeSuspend.children.find((c) => c.tagName === "A");
     h.doc.activeElement = linkBeforeSuspend;
@@ -9054,13 +9113,20 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     for (let i = 0; i < 64; i += 1) {
       assert.deepEqual(h.openURLResults(200 + i), [{ type: "openURLResult", reqID: 200 + i, errCode: 1 }]);
     }
-    h.worker.onmessage({ data: { type: "openURL", reqID: 301, url: "https://example.com/during-suspend" } });
+    h.worker.onmessage({ data: { type: "openURL", reqID: 301, url: "https://example.com/during-suspend", epoch: 0 } });
     assert.deepEqual(h.openURLResults(301), [{ type: "openURLResult", reqID: 301, errCode: 1 }]);
     assert.equal(h.ctrl.getState().openURLRelayActive, false);
 
-    // Resume via pageshow(persisted=true) restores OpenURL relay immediately.
+    // Resume via pageshow(persisted=true) advances recoveryEpoch to 1.
     h.winTarget.emit("pageshow", { persisted: true });
-    h.worker.onmessage({ data: { type: "openURL", reqID: 302, url: "https://example.com/after-resume" } });
+    assert.equal(h.ctrl.getState().recoveryEpoch, 1);
+    // Late stale-epoch (epoch=0) request with higher reqID=999 must be dropped silently
+    // (no ghost relay bar, no openURLResult, and must not advance lastOpenURLReqID).
+    h.worker.onmessage({ data: { type: "openURL", reqID: 999, url: "https://example.com/stale-epoch", epoch: 0 } });
+    assert.equal(h.ctrl.getState().openURLRelayActive, false);
+    assert.deepEqual(h.openURLResults(999), []);
+    // Fresh epoch=1 request with reqID=302 still mounts normally.
+    h.worker.onmessage({ data: { type: "openURL", reqID: 302, url: "https://example.com/after-resume", epoch: 1 } });
     assert.equal(h.ctrl.getState().openURLRelayActive, true);
 
     // finalize() unmounts relay synchronously with zero extra openURLResult.
@@ -9073,7 +9139,7 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
   // 5. mountFatal() and hard pagehide(persisted=false) unmount openURLRelay synchronously with zero replies.
   {
     const hFatal = makeOpenURLHarness({ userActive: false });
-    hFatal.worker.onmessage({ data: { type: "openURL", reqID: 401, url: "https://example.com/fatal" } });
+    hFatal.worker.onmessage({ data: { type: "openURL", reqID: 401, url: "https://example.com/fatal", epoch: 0 } });
     assert.equal(hFatal.ctrl.getState().openURLRelayActive, true);
     const beforeFatal = hFatal.openURLResults().length;
     hFatal.worker.onmessage({ data: { type: "showFatal", title: "Err", message: "boom" } });
@@ -9082,7 +9148,7 @@ async function testOpenURLProtocolAndRelay(hostMod, workerMod) {
     hFatal.ctrl.finalize(0, "");
 
     const hUnload = makeOpenURLHarness({ userActive: false });
-    hUnload.worker.onmessage({ data: { type: "openURL", reqID: 402, url: "https://example.com/unload" } });
+    hUnload.worker.onmessage({ data: { type: "openURL", reqID: 402, url: "https://example.com/unload", epoch: 0 } });
     assert.equal(hUnload.ctrl.getState().openURLRelayActive, true);
     const beforeUnload = hUnload.openURLResults().length;
     hUnload.winTarget.emit("pagehide", { persisted: false });
@@ -9579,17 +9645,23 @@ async function main() {
 
     // OpenURL protocol & independent relay bar checks (D3612 precise coverage).
     ["host:openurl_validate_control_reject", hostCov, hostSource, "if (cp < 0x20 || (cp >= 0x7f && cp <= 0x9f)) return true;", "function hasOpenURLControlChars(str) {", "return true;"],
-    ["host:openurl_validate_http_ok", hostCov, hostSource, "if (authority === \"\" || authority.includes(\"\\\\\")) {\n      return null;\n    }\n    return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
-    ["host:openurl_validate_opaque_ok", hostCov, hostSource, "if (rest.startsWith(\"//\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }\n  return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
-    ["host:openurl_validate_opaque_reject", hostCov, hostSource, "if (rest.startsWith(\"//\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }", "export function validateHostOpenURL(raw) {", "return null;"],
+    ["host:openurl_validate_bad_percent", hostCov, hostSource, "if (i + 2 >= str.length || !isASCIIHexChar(str.charCodeAt(i + 1)) || !isASCIIHexChar(str.charCodeAt(i + 2))) {\n      return true;", "function hasInvalidPercentEscape(str) {", "return true;"],
+    ["host:openurl_validate_authority_port", hostCov, hostSource, "return colonIdx < 0 || parseStrictPortJS(hostPort.slice(colonIdx + 1));", "function hasValidOpenURLAuthorityPort(authority) {"],
+    ["host:openurl_validate_http_ok", hostCov, hostSource, "if (authority === \"\" || authority.includes(\"\\\\\") || !hasValidOpenURLAuthorityPort(authority)) {\n      return null;\n    }\n    return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
+    ["host:openurl_validate_opaque_ok", hostCov, hostSource, "if (rest.startsWith(\"/\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }\n  return { href: parsed.href, protocol };", "export function validateHostOpenURL(raw) {", "return { href: parsed.href, protocol };"],
+    ["host:openurl_validate_opaque_reject", hostCov, hostSource, "if (rest.startsWith(\"/\") || parsed.pathname.trim() === \"\") {\n    return null;\n  }", "export function validateHostOpenURL(raw) {", "return null;"],
     ["host:openurl_direct_win_open", hostCov, hostSource, "win.open(validated.href, \"_blank\", \"noopener,noreferrer\");", "function openValidatedURLDirect(validated) {"],
     ["host:openurl_direct_win_open_catch", hostCov, hostSource, "} catch {\n        return OPEN_URL_ERR_UNAVAILABLE;\n      }\n    }", "function openValidatedURLDirect(validated) {", "return OPEN_URL_ERR_UNAVAILABLE;"],
     ["host:openurl_direct_anchor_click", hostCov, hostSource, "link.click();\n      return OPEN_URL_ERR_NONE;", "function openValidatedURLDirect(validated) {"],
     ["host:openurl_direct_anchor_catch", hostCov, hostSource, "} catch {\n      return OPEN_URL_ERR_UNAVAILABLE;\n    } finally {", "function openValidatedURLDirect(validated) {", "return OPEN_URL_ERR_UNAVAILABLE;"],
+    ["host:openurl_relay_no_parent_reject", hostCov, hostSource, "if (!parent || typeof parent.appendChild !== \"function\") {\n      ctrl.abort();\n      settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);\n      return;\n    }", "function mountOpenURLRelay(item) {", "settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);"],
+    ["host:openurl_relay_append_catch", hostCov, hostSource, "try {\n      parent.appendChild(bar);\n    } catch {\n      ctrl.abort();\n      settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);\n      return;\n    }", "function mountOpenURLRelay(item) {", "settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);"],
     ["host:openurl_relay_mount", hostCov, hostSource, "openURLRelay = state;", "function mountOpenURLRelay(item) {"],
     ["host:openurl_relay_link_click", hostCov, hostSource, "settleOpenURLItem(state, OPEN_URL_ERR_NONE);", "function mountOpenURLRelay(item) {"],
     ["host:openurl_relay_cancel_click", hostCov, hostSource, "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function mountOpenURLRelay(item) {"],
     ["host:openurl_relay_escape_dismiss", hostCov, hostSource, "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function handleKeyDown(ev) {"],
+    ["host:openurl_stale_epoch_drop", hostCov, hostSource, "if (msg.epoch !== recoveryEpoch) return;", "function handleOpenURL(msg) {", "return;"],
+    ["host:openurl_duplicate_reqid_drop", hostCov, hostSource, "if (msg.reqID <= lastOpenURLReqID) return;", "function handleOpenURL(msg) {", "return;"],
     ["host:openurl_relay_queue_push", hostCov, hostSource, "openURLRelayQueue.push(item);", "function handleOpenURL(msg) {"],
     ["host:openurl_relay_cap_reject", hostCov, hostSource, "if (pendingTotal >= MAX_OPEN_URL_PENDING) {\n      replyOpenURL(msg.reqID, OPEN_URL_ERR_UNAVAILABLE);", "function handleOpenURL(msg) {", "replyOpenURL(msg.reqID, OPEN_URL_ERR_UNAVAILABLE);"],
     ["host:openurl_cancel_active", hostCov, hostSource, "if (openURLRelay && openURLRelay.reqID === reqID) {\n      dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);", "function handleCancelOpenURL(reqID) {", "dismissOpenURLRelay(OPEN_URL_ERR_ABORTED, true);"],
@@ -9601,7 +9673,7 @@ async function main() {
     ["host:openurl_release_sync_fatal", hostCov, hostSource, "releaseAllOpenURLResourcesSync();", "function mountFatal(title, message) {"],
     ["host:openurl_release_sync_unload", hostCov, hostSource, "releaseAllOpenURLResourcesSync();", "function bindWindowInputs(signal) {"],
     ["worker:openurl_set_handler", workerCov, workerSource, "openURLHandler = typeof fn === \"function\" ? fn : null;", "setOpenURLHandler(fn) {"],
-    ["worker:openurl_post", workerCov, workerSource, "post({ type: \"openURL\", reqID, url });", "openURL(reqID, url) {"],
+    ["worker:openurl_post", workerCov, workerSource, "post({ type: \"openURL\", reqID, url, epoch });", "openURL(reqID, url, epoch) {"],
     ["worker:openurl_cancel_post", workerCov, workerSource, "post({ type: \"cancelOpenURL\", reqID });", "cancelOpenURL(reqID) {"],
     ["worker:openurl_result_dispatch", workerCov, workerSource, "openURLHandler({ type: \"openURLResult\", reqID: data.reqID, errCode: data.errCode });", "function enqueueStructuredMessage(data) {"],
     ["worker:openurl_local_stop_clear", workerCov, workerSource, "openURLHandler = null;", "function localStop() {"],

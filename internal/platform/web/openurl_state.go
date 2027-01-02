@@ -46,7 +46,7 @@ func hasUnicodeControlRune(s string) bool {
 }
 
 func isValidOpenURLPort(port string) bool {
-	if port == "" || len(port) > 5 {
+	if port == "" || len(port) > 5 || port[0] == '0' {
 		return false
 	}
 	n := 0
@@ -61,10 +61,15 @@ func isValidOpenURLPort(port string) bool {
 }
 
 func isValidOpenURLHostName(host string) bool {
-	if host == "" || host == "." || host == ".." {
+	if host == "" || host == "." || host == ".." || hasUnicodeControlRune(host) {
 		return false
 	}
-	return !strings.ContainsAny(host, " \t\r\n\\[]<>\"{}|^/?#@")
+	for i := range len(host) {
+		if host[i] < 0x20 || host[i] == 0x7f {
+			return false
+		}
+	}
+	return !strings.ContainsAny(host, " \t\r\n%\\[]<>\"{}|^/?#@")
 }
 
 func isValidOpenURLHost(host string) bool {
@@ -119,7 +124,7 @@ func validateHTTPWebOpenURL(rawURL string, u *url.URL) error {
 
 func validateOpaqueWebOpenURL(rawURL string, u *url.URL) error {
 	rest := rawURL[len(u.Scheme)+1:]
-	if strings.HasPrefix(rest, "//") || u.Path != "" || strings.TrimSpace(u.Opaque) == "" {
+	if strings.HasPrefix(rest, "/") || u.Path != "" || strings.TrimSpace(u.Opaque) == "" {
 		return errOpenURLInvalidTarget
 	}
 	return nil
@@ -188,26 +193,27 @@ func (e *pendingOpenURL) stop() {
 }
 
 // webOpenURLState owns Worker-side pending OpenURL request IDs, cancel hooks,
-// and BFCache suspension gating. Its mutex is a pure leaf lock: callers stop
-// cancellation hooks and settle OutboundHandles outside mu.
+// and BFCache suspension/epoch gating. Its mutex is a pure leaf lock: callers
+// stop cancellation hooks and settle OutboundHandles outside mu.
 type webOpenURLState struct {
 	mu        sync.Mutex
 	nextReqID uint64
+	epoch     uint32
 	suspended bool
 	pending   map[uint64]*pendingOpenURL
 }
 
-func (s *webOpenURLState) allocate(handle *platform.OutboundHandle) (uint64, error) {
+func (s *webOpenURLState) allocate(handle *platform.OutboundHandle) (uint64, uint32, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.suspended {
-		return 0, platform.ErrCanceled
+		return 0, 0, platform.ErrCanceled
 	}
 	if len(s.pending) >= maxPendingOpenURL {
-		return 0, fmt.Errorf("platform/web: OpenURL pending limit (%d) exceeded: %w", maxPendingOpenURL, platform.ErrUnavailable)
+		return 0, 0, fmt.Errorf("platform/web: OpenURL pending limit (%d) exceeded: %w", maxPendingOpenURL, platform.ErrUnavailable)
 	}
 	if s.nextReqID >= maxSafeJSInt {
-		return 0, fmt.Errorf("platform/web: OpenURL request ID exhausted: %w", platform.ErrUnavailable)
+		return 0, 0, fmt.Errorf("platform/web: OpenURL request ID exhausted: %w", platform.ErrUnavailable)
 	}
 	s.nextReqID++
 	reqID := s.nextReqID
@@ -218,7 +224,14 @@ func (s *webOpenURLState) allocate(handle *platform.OutboundHandle) (uint64, err
 		reqID:  reqID,
 		handle: handle,
 	}
-	return reqID, nil
+	return reqID, s.epoch, nil
+}
+
+func (s *webOpenURLState) has(reqID uint64) bool {
+	s.mu.Lock()
+	_, ok := s.pending[reqID]
+	s.mu.Unlock()
+	return ok
 }
 
 func (s *webOpenURLState) bindCancel(reqID uint64, stop func() bool) bool {
@@ -262,12 +275,16 @@ func (s *webOpenURLState) takeAllLocked() []*pendingOpenURL {
 	return entries
 }
 
-// setSuspended updates the BFCache suspension state. Entering suspend detaches
-// and returns all currently pending entries in FIFO reqID order so the caller
-// settles them with ErrCanceled outside mu without advancing OutboundBarrier.
-func (s *webOpenURLState) setSuspended(suspended bool) []*pendingOpenURL {
+// setSuspended updates the BFCache suspension state and monotonic recovery
+// epoch. Entering suspend detaches and returns all currently pending entries in
+// FIFO reqID order so the caller settles them with ErrCanceled outside mu
+// without advancing OutboundBarrier.
+func (s *webOpenURLState) setSuspended(suspended bool, epoch uint32) []*pendingOpenURL {
 	s.mu.Lock()
 	s.suspended = suspended
+	if epoch > s.epoch {
+		s.epoch = epoch
+	}
 	var detached []*pendingOpenURL
 	if suspended {
 		detached = s.takeAllLocked()

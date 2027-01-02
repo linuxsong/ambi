@@ -2095,9 +2095,13 @@ type PermissionPlatform interface {
 //   - iOS: UIApplication.open(_:options:completionHandler:) for external URLs
 //     (and ErrUnsupported where arbitrary local-path launching is unavailable)
 //     under OutboundBarrier once the iOS backend exists.
-//   - Web (js/wasm): ErrUnsupported settled asynchronously via
-//     OutboundBarrier.SettleImmediate (workers have no unrestricted native
-//     launcher; BFCache suspend/resume does not advance the exit barrier).
+//   - Web (js/wasm): OpenURL validates the http/https/mailto/tel allowlist and
+//     forwards to the main thread under OutboundBarrier (direct window.open /
+//     anchor launch when transient user activation is active, or an independent
+//     accessible relay bar when inactive; BFCache suspend cancels pending
+//     OpenURL requests without advancing the exit barrier, and resume restores
+//     availability). OpenFile settles ErrUnsupported asynchronously via
+//     OutboundBarrier.SettleImmediate.
 //
 // OutboundBarrier exit-barrier contract:
 //   - done runs asynchronously on the UI thread at most once (never

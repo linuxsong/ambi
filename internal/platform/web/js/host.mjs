@@ -141,7 +141,7 @@ const OPEN_URL_ERR_NONE = 0;
 const OPEN_URL_ERR_ABORTED = 1;
 const OPEN_URL_ERR_UNAVAILABLE = 2;
 const OPEN_URL_ERR_INVALID = 3;
-const OPEN_URL_ERR_UNSUPPORTED = 4;
+// Code 4 is reserved for OpenURLErrUnsupported on the Go side.
 const MAX_OPEN_URL_PENDING = 64;
 const OPEN_URL_ALLOWED_SCHEMES = new Set(["http:", "https:", "mailto:", "tel:"]);
 
@@ -217,11 +217,32 @@ function hasOpenURLControlChars(str) {
   return false;
 }
 
+function hasInvalidPercentEscape(str) {
+  for (let i = 0; i < str.length; i += 1) {
+    if (str.charCodeAt(i) !== 0x25) continue;
+    if (i + 2 >= str.length || !isASCIIHexChar(str.charCodeAt(i + 1)) || !isASCIIHexChar(str.charCodeAt(i + 2))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function hasValidOpenURLAuthorityPort(authority) {
+  const atIdx = authority.lastIndexOf("@");
+  const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+  if (hostPort.charCodeAt(0) === 0x5b) {
+    const tail = hostPort.slice(hostPort.indexOf("]") + 1);
+    return tail === "" || (tail.charCodeAt(0) === 0x3a && parseStrictPortJS(tail.slice(1)));
+  }
+  const colonIdx = hostPort.indexOf(":");
+  return colonIdx < 0 || parseStrictPortJS(hostPort.slice(colonIdx + 1));
+}
+
 export function validateHostOpenURL(raw) {
   if (typeof raw !== "string" || raw === "" || !isWellFormedUTF8WithinLimit(raw, MAX_HOST_URL_BYTES)) {
     return null;
   }
-  if (raw.trim() !== raw || hasOpenURLControlChars(raw)) {
+  if (raw.trim() !== raw || hasOpenURLControlChars(raw) || hasInvalidPercentEscape(raw)) {
     return null;
   }
   let parsed;
@@ -236,18 +257,24 @@ export function validateHostOpenURL(raw) {
   }
   const rest = raw.slice(protocol.length);
   if (protocol === "http:" || protocol === "https:") {
-    if (!rest.startsWith("//") || parsed.hostname === "") {
+    if (
+      !rest.startsWith("//") ||
+      parsed.hostname === "" ||
+      parsed.hostname === "." ||
+      parsed.hostname === ".." ||
+      parsed.port === "0"
+    ) {
       return null;
     }
     const afterSlashes = rest.slice(2);
     const authEnd = afterSlashes.search(/[/?#]/);
     const authority = authEnd < 0 ? afterSlashes : afterSlashes.slice(0, authEnd);
-    if (authority === "" || authority.includes("\\")) {
+    if (authority === "" || authority.includes("\\") || !hasValidOpenURLAuthorityPort(authority)) {
       return null;
     }
     return { href: parsed.href, protocol };
   }
-  if (rest.startsWith("//") || parsed.pathname.trim() === "") {
+  if (rest.startsWith("/") || parsed.pathname.trim() === "") {
     return null;
   }
   return { href: parsed.href, protocol };
@@ -5137,6 +5164,7 @@ export function createHostController(env = {}) {
   // Independent OpenURL relay state (never mixed with file pendingDialogs / relayBar).
   let openURLRelay = null;
   const openURLRelayQueue = [];
+  let lastOpenURLReqID = 0;
 
   let textBridge = null;
   let ariaBridge = null;
@@ -6384,14 +6412,26 @@ export function createHostController(env = {}) {
     bar.appendChild(link);
     bar.appendChild(cancelBtn);
     const parent = container || doc.body;
-    if (parent && typeof parent.appendChild === "function") {
+    if (!parent || typeof parent.appendChild !== "function") {
+      ctrl.abort();
+      settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);
+      return;
+    }
+    try {
       parent.appendChild(bar);
+    } catch {
+      ctrl.abort();
+      settleOpenURLItem(item, OPEN_URL_ERR_UNAVAILABLE);
+      return;
     }
     openURLRelay = state;
   }
 
   function handleOpenURL(msg) {
-    if (!isPositiveSafeInt(msg.reqID)) return;
+    if (!isPositiveSafeInt(msg.reqID) || !isValidRecoveryEpoch(msg.epoch)) return;
+    if (msg.epoch !== recoveryEpoch) return;
+    if (msg.reqID <= lastOpenURLReqID) return;
+    lastOpenURLReqID = msg.reqID;
     if (isFileHostStopped() || pageSuspended) {
       replyOpenURL(msg.reqID, OPEN_URL_ERR_ABORTED);
       return;

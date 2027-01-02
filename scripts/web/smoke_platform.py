@@ -3304,6 +3304,8 @@ def run_session_k_openurl(browser, label: str, url: str) -> None:
     popups.clear()
     page.mouse.click(110, 120)
     http_mode = _wait_click_or_relay_open(page, logs, direct_mark, "direct-http", label)
+    assert http_mode == "direct", f"[{label}] expected real pointer click to take direct path without relay bar, got {http_mode!r}"
+    assert page.evaluate("() => document.querySelectorAll('div.ambi-openurl-relay').length") == 0, f"[{label}] direct click unexpectedly mounted openURLRelay"
     _wait_openurl_popup_and_verify(context, page, popups, "/openurl-target.html?case=direct-http", label)
 
     mailto_mark = len(logs)

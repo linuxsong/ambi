@@ -28,7 +28,7 @@ func (p *Platform) OpenURL(ctx context.Context, rawURL string, _ platform.Window
 		h.Settle(platform.ErrUnavailable, p.Post)
 		return
 	}
-	reqID, err := p.openURL.allocate(h)
+	reqID, epoch, err := p.openURL.allocate(h)
 	if err != nil {
 		h.Settle(err, p.Post)
 		return
@@ -40,7 +40,7 @@ func (p *Platform) OpenURL(ctx context.Context, rawURL string, _ platform.Window
 		}
 		return
 	}
-	if !p.callHostBool("openURL", float64(reqID), rawURL) {
+	if !p.callHostBool("openURL", float64(reqID), rawURL, float64(epoch)) {
 		if entry, taken := p.openURL.take(reqID); taken {
 			entry.stop()
 			entry.handle.Settle(platform.ErrUnavailable, p.Post)
@@ -54,14 +54,13 @@ func (p *Platform) registerOpenURLCancel(ctx context.Context, reqID uint64) {
 	if ctx == nil || ctx.Done() == nil {
 		return
 	}
+	// Never take or settle here: once dispatched to the main thread, host
+	// openURLResult is the single settlement authority so direct opens preserve
+	// their real outcome and relay cancellations free main-thread slots before
+	// invoking the user callback.
 	stop := context.AfterFunc(ctx, func() {
-		entry, taken := p.openURL.take(reqID)
-		if !taken {
-			return
-		}
-		entry.handle.Settle(platform.ErrCanceled, p.Post)
 		p.Post(func() {
-			if p.state.Load() == platRunning {
+			if p.state.Load() == platRunning && p.openURL.has(reqID) {
 				p.callHostSafe("cancelOpenURL", float64(reqID))
 			}
 		})
@@ -97,7 +96,7 @@ func (p *Platform) handleJSOpenURL(args []js.Value) any {
 }
 
 func (p *Platform) abortOpenURLOnSuspend() {
-	entries := p.openURL.setSuspended(true)
+	entries := p.openURL.setSuspended(true, p.recoveryEpoch)
 	for _, e := range entries {
 		e.stop()
 		e.handle.Settle(platform.ErrCanceled, p.Post)

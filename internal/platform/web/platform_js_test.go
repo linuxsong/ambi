@@ -20,6 +20,7 @@ import (
 type mockOpenURLCall struct {
 	reqID uint64
 	url   string
+	epoch uint32
 }
 
 type mockHost struct {
@@ -49,7 +50,8 @@ type mockHost struct {
 	openURLCancels    []uint64
 	openURLRetFalse   bool
 	openURLAutoOK     bool
-	onOpenURLDispatch func(reqID uint64, rawURL string)
+	onOpenURLDispatch func(reqID uint64, rawURL string, epoch uint32)
+	onOpenURLCancel   func(reqID uint64)
 	axPatches         []js.Value
 	axClears          []uint64
 	axClearLinks      []uint64
@@ -260,9 +262,13 @@ func newMockHost(initObj map[string]any) *mockHost {
 		}
 		reqID := uint64(args[0].Float())
 		rawURL := args[1].String()
-		m.openURLCalls = append(m.openURLCalls, mockOpenURLCall{reqID: reqID, url: rawURL})
+		var epoch uint32
+		if len(args) > 2 && args[2].Type() == js.TypeNumber {
+			epoch = uint32(args[2].Float())
+		}
+		m.openURLCalls = append(m.openURLCalls, mockOpenURLCall{reqID: reqID, url: rawURL, epoch: epoch})
 		if m.onOpenURLDispatch != nil {
-			m.onOpenURLDispatch(reqID, rawURL)
+			m.onOpenURLDispatch(reqID, rawURL, epoch)
 		}
 		if m.openURLAutoOK && m.onOpenURL.Type() == js.TypeFunction {
 			m.sendOpenURLResult(reqID, OpenURLErrNone)
@@ -270,7 +276,11 @@ func newMockHost(initObj map[string]any) *mockHost {
 		return true
 	})
 	add("cancelOpenURL", func(args []js.Value) any {
-		m.openURLCancels = append(m.openURLCancels, uint64(args[0].Float()))
+		reqID := uint64(args[0].Float())
+		m.openURLCancels = append(m.openURLCancels, reqID)
+		if m.onOpenURLCancel != nil {
+			m.onOpenURLCancel(reqID)
+		}
 		return nil
 	})
 	add("showFatal", func(args []js.Value) any {
@@ -3312,6 +3322,9 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 								p.recoveryEpoch, p.outbound.IsQuitting(), p.outbound.IsShuttingDown())
 						}
 						p.OpenURL(context.Background(), "https://example.com/r", w, func(err error) { resumeErrs[0] = err })
+						if last := mh.openURLCalls[len(mh.openURLCalls)-1]; last.epoch != 1 {
+							t.Errorf("post-resume OpenURL epoch = %d, want 1", last.epoch)
+						}
 						p.OpenFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[1] = err })
 						p.RevealFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[2] = err })
 						p.TrashFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[3] = err })
@@ -3618,18 +3631,37 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 
 		p := newWithHost(mh.obj)
 		var (
-			validErrs   [4]error
-			badScheme   error
-			customErr   error
-			codeErrs    [6]error
-			cancelErr   error
-			cancelCount int
-			flipErr     error
-			hostFailErr error
-			capErr      error
+			validErrs        [4]error
+			badScheme        error
+			customErr        error
+			codeErrs         [6]error
+			cancelErr        error
+			cancelCount      int
+			directLateErr    error
+			directLateCount  int
+			retryInDoneErr   error
+			retryInDoneOrder []string
+			syncRaceCount    int
+			syncRaceErr      error
+			lateCancelCount  int
+			lateCancelErr    error
+			flipErr          error
+			hostFailErr      error
+			capErr           error
 		)
 		runtimeCtx, runtimeCancel := context.WithCancel(context.Background())
+		directLateCtx, directLateCancel := context.WithCancel(context.Background())
 		ffCtx, ffCancel := context.WithCancel(context.Background())
+
+		// Simulate main-thread relay slots for cancelOpenURL settlement ordering checks.
+		hostRelaySlots := make(map[uint64]struct{})
+		mh.onOpenURLCancel = func(reqID uint64) {
+			if _, pending := hostRelaySlots[reqID]; pending {
+				delete(hostRelaySlots, reqID)
+				retryInDoneOrder = append(retryInDoneOrder, "host_cancel_freed")
+				mh.sendOpenURLResult(reqID, OpenURLErrAborted)
+			}
+		}
 
 		if err := p.Run(func() {
 			if mh.onOpenURL.Type() != js.TypeFunction {
@@ -3643,7 +3675,7 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 				t.Fatalf("rejected URLs dispatched to host: %+v", mh.openURLCalls)
 			}
 
-			// Valid allowlisted schemes dispatch to host and settle on openURLResult(OK).
+			// Valid allowlisted schemes dispatch to host with epoch=0 and settle on openURLResult(OK).
 			mh.openURLAutoOK = true
 			urls := [4]string{
 				"http://127.0.0.1:8080/a",
@@ -3691,20 +3723,33 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 			mh.onOpenURL.Invoke(badReq)
 			mh.sendOpenURLResult(999999, OpenURLErrNone)
 
-			// Runtime ctx cancellation sends cancelOpenURL and settles ErrCanceled once;
-			// late openURLResult for the same reqID is ignored.
+			// Runtime ctx cancellation sends cancelOpenURL; host openURLResult(Aborted)
+			// is the single settlement authority so main-thread slot is freed before done runs.
 			cancelStart := len(mh.openURLCalls)
 			p.OpenURL(runtimeCtx, "https://example.com/cancel-live", nil, func(err error) {
 				cancelCount++
 				cancelErr = err
 			})
 			canceledReqID := mh.openURLCalls[cancelStart].reqID
+			hostRelaySlots[canceledReqID] = struct{}{}
 			runtimeCancel()
+
+			// Direct-open success followed by a late ctx cancel must preserve OK (nil),
+			// never overwrite it with ErrCanceled even when cancel arrives before result delivery.
+			directStart := len(mh.openURLCalls)
+			p.OpenURL(directLateCtx, "https://example.com/direct-late-cancel", nil, func(err error) {
+				directLateCount++
+				directLateErr = err
+			})
+			directReqID := mh.openURLCalls[directStart].reqID
+			// Host already launched directly (not in hostRelaySlots), cancel fires first, then host replies OK.
+			directLateCancel()
 
 			// Fire-and-forget with cancelable ctx also dispatches cancelOpenURL on cancel.
 			ffStart := len(mh.openURLCalls)
 			p.OpenURL(ffCtx, "https://example.com/ff-cancel", nil, nil)
 			ffReqID := mh.openURLCalls[ffStart].reqID
+			hostRelaySlots[ffReqID] = struct{}{}
 			ffCancel()
 
 			// Context flipping to canceled right before irreversible host call dispatches nothing.
@@ -3716,33 +3761,30 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 				t.Fatalf("pre-dispatch canceled ctx called host openURL")
 			}
 
-			// If host settles synchronously while ctx cancels concurrently, AfterFunc sees taken==false
-			// and does not emit a duplicate cancelOpenURL or second callback.
+			// If host settles synchronously during dispatch while ctx cancels concurrently,
+			// callback fires exactly once with nil and cancelOpenURL is never emitted for it.
 			raceCtx, raceCancel := context.WithCancel(context.Background())
-			raceCancelFired := false
-			mh.onOpenURLDispatch = func(reqID uint64, _ string) {
+			var syncRaceReqID uint64
+			mh.onOpenURLDispatch = func(reqID uint64, _ string, _ uint32) {
 				mh.onOpenURLDispatch = nil
+				syncRaceReqID = reqID
 				mh.sendOpenURLResult(reqID, OpenURLErrNone)
 				raceCancel()
 			}
 			p.OpenURL(raceCtx, "https://example.com/sync-settle-race", nil, func(err error) {
-				raceCancelFired = true
-				if err != nil {
-					t.Errorf("sync-settle-race err = %v, want nil", err)
-				}
+				syncRaceCount++
+				syncRaceErr = err
 			})
 
 			// If ctx cancels after AfterFunc is registered and entry is already taken by host,
-			// the AfterFunc callback observes taken==false cleanly.
+			// the posted closure observes has(reqID)==false and skips cancelOpenURL cleanly.
 			lateCtx, lateCancel := context.WithCancel(context.Background())
 			lateStart := len(mh.openURLCalls)
 			p.OpenURL(lateCtx, "https://example.com/late-cancel", nil, func(err error) {
-				if err != nil {
-					t.Errorf("late-cancel err = %v, want nil", err)
-				}
+				lateCancelCount++
+				lateCancelErr = err
 			})
 			lateReqID := mh.openURLCalls[lateStart].reqID
-			// Force AfterFunc to run even after take by detaching stopCancel in test.
 			p.openURL.mu.Lock()
 			if e := p.openURL.pending[lateReqID]; e != nil {
 				e.stopCancel = nil
@@ -3750,7 +3792,6 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 			p.openURL.mu.Unlock()
 			mh.sendOpenURLResult(lateReqID, OpenURLErrNone)
 			lateCancel()
-			_ = raceCancelFired
 
 			// Host bridge returning false rolls back pending entry and settles ErrUnavailable.
 			mh.openURLRetFalse = true
@@ -3759,26 +3800,60 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 			})
 			mh.openURLRetFalse = false
 
-			// Fill pending capacity to 64, verify 65th fails with ErrUnavailable, then resolve all 64.
+			// Fill pending capacity to 64 (1 cancelable + 63 fire-and-forget); verify 65th fails
+			// with ErrUnavailable, then cancel slot 0 and retry inside its done(ErrCanceled):
+			// cancelOpenURL must free the host slot before done runs so the retry succeeds.
 			p.Post(func() {
-				// Late result for canceled reqID must not double-invoke callback.
+				// Deliver authoritative OK for directReqID after its late cancelOpenURL ran.
+				mh.sendOpenURLResult(directReqID, OpenURLErrNone)
+				// Late result for already-aborted canceledReqID must not double-invoke callback.
 				mh.sendOpenURLResult(canceledReqID, OpenURLErrNone)
 				if !slices.Contains(mh.openURLCancels, canceledReqID) || !slices.Contains(mh.openURLCancels, ffReqID) {
 					t.Errorf("missing cancelOpenURL calls: got=%v want=%d,%d", mh.openURLCancels, canceledReqID, ffReqID)
 				}
+				if slices.Contains(mh.openURLCancels, syncRaceReqID) || slices.Contains(mh.openURLCancels, lateReqID) {
+					t.Errorf("unexpected cancelOpenURL for already-settled reqs: got=%v bad=%d,%d", mh.openURLCancels, syncRaceReqID, lateReqID)
+				}
+
+				retryInDoneOrder = nil
+				retryCtx, retryCancel := context.WithCancel(context.Background())
 				capStart := len(mh.openURLCalls)
-				for range maxPendingOpenURL {
+				p.OpenURL(retryCtx, "https://example.com/cap-slot-0", nil, func(err error) {
+					if !errors.Is(err, platform.ErrCanceled) {
+						t.Errorf("cap slot 0 err = %v, want ErrCanceled", err)
+						return
+					}
+					retryInDoneOrder = append(retryInDoneOrder, "done_canceled")
+					if len(hostRelaySlots) >= maxPendingOpenURL {
+						t.Errorf("host relay slots still full (%d) inside done(ErrCanceled)", len(hostRelaySlots))
+					}
+					mh.openURLAutoOK = true
+					p.OpenURL(context.Background(), "https://example.com/retry-in-done", nil, func(rErr error) {
+						retryInDoneErr = rErr
+						retryInDoneOrder = append(retryInDoneOrder, "retry_ok")
+						p.Post(func() {
+							p.Quit()
+						})
+					})
+					mh.openURLAutoOK = false
+				})
+				slot0ReqID := mh.openURLCalls[capStart].reqID
+				hostRelaySlots[slot0ReqID] = struct{}{}
+				for range maxPendingOpenURL - 1 {
+					idx := len(mh.openURLCalls)
 					p.OpenURL(context.Background(), "https://example.com/cap", nil, nil)
+					hostRelaySlots[mh.openURLCalls[idx].reqID] = struct{}{}
 				}
 				p.OpenURL(context.Background(), "https://example.com/cap-overflow", nil, func(err error) {
 					capErr = err
 				})
-				for _, call := range mh.openURLCalls[capStart:] {
+				// Cancel slot 0 while all 64 slots are occupied; host frees slot 0 before done runs.
+				retryCancel()
+				// Resolve the remaining 63 slots cleanly once retry schedules.
+				for _, call := range mh.openURLCalls[capStart+1:] {
+					delete(hostRelaySlots, call.reqID)
 					mh.sendOpenURLResult(call.reqID, OpenURLErrNone)
 				}
-				p.Post(func() {
-					p.Quit()
-				})
 			})
 		}); err != nil {
 			t.Fatal(err)
@@ -3808,6 +3883,18 @@ func TestWebOpenURLBridgeLifecycleAndErrors(t *testing.T) {
 		}
 		if cancelCount != 1 || !errors.Is(cancelErr, platform.ErrCanceled) {
 			t.Fatalf("runtime cancel = (count=%d, err=%v), want (1, ErrCanceled)", cancelCount, cancelErr)
+		}
+		if directLateCount != 1 || directLateErr != nil {
+			t.Fatalf("direct-open late cancel = (count=%d, err=%v), want (1, nil)", directLateCount, directLateErr)
+		}
+		if syncRaceCount != 1 || syncRaceErr != nil {
+			t.Fatalf("sync-settle-race = (count=%d, err=%v), want (1, nil)", syncRaceCount, syncRaceErr)
+		}
+		if lateCancelCount != 1 || lateCancelErr != nil {
+			t.Fatalf("late-cancel = (count=%d, err=%v), want (1, nil)", lateCancelCount, lateCancelErr)
+		}
+		if retryInDoneErr != nil || !slices.Equal(retryInDoneOrder, []string{"host_cancel_freed", "done_canceled", "retry_ok"}) {
+			t.Fatalf("retry-in-done = (err=%v, order=%v), want (nil, [host_cancel_freed done_canceled retry_ok])", retryInDoneErr, retryInDoneOrder)
 		}
 		if !errors.Is(flipErr, platform.ErrCanceled) {
 			t.Fatalf("flipCancelContext err = %v, want ErrCanceled", flipErr)

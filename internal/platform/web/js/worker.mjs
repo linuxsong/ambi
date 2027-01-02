@@ -29,12 +29,6 @@ const FILE_ERR_DATA_TOO_LARGE = 5;
 const FILE_ERR_CLOSED = 6;
 const FILE_ERR_IO = 7;
 
-const OPEN_URL_ERR_NONE = 0;
-const OPEN_URL_ERR_ABORTED = 1;
-const OPEN_URL_ERR_UNAVAILABLE = 2;
-const OPEN_URL_ERR_INVALID = 3;
-const OPEN_URL_ERR_UNSUPPORTED = 4;
-
 const MAX_AGENT_QUEUE_LEN = 256;
 const MAX_AGENT_CLOSE_QUEUE_LEN = 64;
 const MAX_AGENT_LINE_BYTES = 16 * 1024 * 1024;
@@ -2125,18 +2119,19 @@ export function createWorkerRuntime(deps = {}) {
       if (hostDisposed || terminalSent) return;
       openURLHandler = typeof fn === "function" ? fn : null;
     },
-    openURL(reqID, url) {
+    openURL(reqID, url, epoch) {
       if (
         hostDisposed ||
         terminalSent ||
         !isPositiveSafeInt(reqID) ||
+        !isValidRecoveryEpoch(epoch) ||
         typeof url !== "string" ||
         url === "" ||
         !isWellFormedUTF8WithinLimit(url, MAX_HOST_URL_BYTES)
       ) {
         return false;
       }
-      post({ type: "openURL", reqID, url });
+      post({ type: "openURL", reqID, url, epoch });
       return true;
     },
     cancelOpenURL(reqID) {

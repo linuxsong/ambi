@@ -57,6 +57,7 @@ func TestWebOpenURLValidationAllowlistAndRejections(t *testing.T) {
 		{name: "http_backslash_authority", url: `https://evil.com\@good.com/`},
 		{name: "http_backslash_bare_host", url: `https://evil.com\foo`},
 		{name: "http_port_zero", url: "https://example.com:0/path"},
+		{name: "http_port_leading_zero", url: "https://example.com:080/path"},
 		{name: "http_port_overflow", url: "https://example.com:65536/path"},
 		{name: "http_port_too_long", url: "https://example.com:123456/path"},
 		{name: "http_port_empty_colon", url: "https://example.com:/path"},
@@ -65,10 +66,15 @@ func TestWebOpenURLValidationAllowlistAndRejections(t *testing.T) {
 		{name: "http_empty_name_with_port", url: "https://:8080/path"},
 		{name: "http_dot_host", url: "https://./path"},
 		{name: "http_dotdot_host", url: "https://../path"},
+		{name: "http_percent_encoded_percent_in_host", url: "https://exa%25mple.com/"},
+		{name: "http_percent_encoded_c1_in_host", url: "https://exa%C2%85mple.com/"},
+		{name: "http_percent_encoded_ctl_in_host", url: "https://exa%01mple.com/"},
+		{name: "http_invalid_percent_escape", url: "https://example.com/%zz"},
 		{name: "http_ipv6_missing_bracket", url: "https://[::1/path"},
 		{name: "http_ipv6_empty_brackets", url: "https://[]/path"},
 		{name: "http_ipv6_bad_tail", url: "https://[::1]bad/path"},
 		{name: "http_ipv6_bad_port", url: "https://[::1]:0/path"},
+		{name: "http_ipv6_empty_colon", url: "https://[::1]:/path"},
 		{name: "http_ipv6_zone", url: "https://[fe80::1%25en0]/path"},
 		{name: "http_ipv6_invalid_addr", url: "https://[not-ipv6]/path"},
 		{name: "mailto_empty", url: "mailto:"},
@@ -77,6 +83,7 @@ func TestWebOpenURLValidationAllowlistAndRejections(t *testing.T) {
 		{name: "mailto_only_query", url: "mailto:?subject=hi"},
 		{name: "tel_empty", url: "tel:"},
 		{name: "tel_slashes", url: "tel://+15550100"},
+		{name: "tel_single_slash", url: "tel:/123"},
 	}
 	for _, tc := range rejectedCases {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
@@ -128,6 +135,12 @@ func TestWebOpenURLHostHelpersDirectBoundaries(t *testing.T) {
 	if !isValidOpenURLHost("[::1]:8443") {
 		t.Fatal("canonical ipv6 host with port must be valid")
 	}
+	if isValidOpenURLHostName("bad\x01host") {
+		t.Fatal("host containing ASCII control character must be invalid")
+	}
+	if isValidOpenURLHostName("bad%host") {
+		t.Fatal("host containing percent character must be invalid")
+	}
 }
 
 func TestWebOpenURLErrorCodeMapping(t *testing.T) {
@@ -161,19 +174,22 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		var s webOpenURLState
 		ids := make([]uint64, 0, maxPendingOpenURL)
 		for i := range maxPendingOpenURL {
-			id, err := s.allocate(nil)
+			id, epoch, err := s.allocate(nil)
 			if err != nil {
 				t.Fatalf("allocate #%d failed: %v", i, err)
 			}
-			if id != uint64(i+1) {
-				t.Fatalf("reqID = %d, want %d", id, i+1)
+			if id != uint64(i+1) || epoch != 0 {
+				t.Fatalf("allocate = (%d, epoch=%d), want (%d, 0)", id, epoch, i+1)
 			}
 			ids = append(ids, id)
+		}
+		if !s.has(ids[0]) || s.has(999999) {
+			t.Fatalf("unexpected has() result: first=%v missing=%v", s.has(ids[0]), s.has(999999))
 		}
 		if s.pendingCount() != maxPendingOpenURL {
 			t.Fatalf("pendingCount = %d, want %d", s.pendingCount(), maxPendingOpenURL)
 		}
-		if _, err := s.allocate(nil); !errors.Is(err, platform.ErrUnavailable) {
+		if _, _, err := s.allocate(nil); !errors.Is(err, platform.ErrUnavailable) {
 			t.Fatalf("65th allocate err = %v, want ErrUnavailable", err)
 		}
 		// Taking one frees a slot for the next monotonic reqID.
@@ -181,10 +197,13 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		if !ok || e.reqID != ids[0] {
 			t.Fatalf("take(%d) = (%v, %v)", ids[0], e, ok)
 		}
+		if s.has(ids[0]) {
+			t.Fatal("has() must return false after take()")
+		}
 		if _, ok := s.take(ids[0]); ok {
 			t.Fatal("second take of same reqID must fail")
 		}
-		nextID, err := s.allocate(nil)
+		nextID, _, err := s.allocate(nil)
 		if err != nil || nextID != maxPendingOpenURL+1 {
 			t.Fatalf("post-free allocate = (%d, %v), want (%d, nil)", nextID, err, maxPendingOpenURL+1)
 		}
@@ -192,7 +211,7 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 
 	t.Run("reqid_safe_js_int_exhaustion", func(t *testing.T) {
 		s := webOpenURLState{nextReqID: maxSafeJSInt}
-		if _, err := s.allocate(nil); !errors.Is(err, platform.ErrUnavailable) {
+		if _, _, err := s.allocate(nil); !errors.Is(err, platform.ErrUnavailable) {
 			t.Fatalf("allocate at maxSafeJSInt err = %v, want ErrUnavailable", err)
 		}
 	})
@@ -207,7 +226,7 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		if !ok || h1 == nil {
 			t.Fatal("barrier.Begin failed")
 		}
-		id1, err := s.allocate(h1)
+		id1, _, err := s.allocate(h1)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,21 +260,21 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		}
 	})
 
-	t.Run("bfcache_suspend_resume_fifo_and_rejection", func(t *testing.T) {
+	t.Run("bfcache_suspend_resume_fifo_epoch_and_rejection", func(t *testing.T) {
 		var s webOpenURLState
-		id1, err := s.allocate(nil)
-		if err != nil {
-			t.Fatal(err)
+		id1, ep1, err := s.allocate(nil)
+		if err != nil || ep1 != 0 {
+			t.Fatalf("allocate #1 = (%d, ep=%d, err=%v)", id1, ep1, err)
 		}
-		id2, err := s.allocate(nil)
-		if err != nil {
-			t.Fatal(err)
+		id2, ep2, err := s.allocate(nil)
+		if err != nil || ep2 != 0 {
+			t.Fatalf("allocate #2 = (%d, ep=%d, err=%v)", id2, ep2, err)
 		}
 		var stops atomic.Int32
 		s.bindCancel(id1, func() bool { stops.Add(1); return true })
 		s.bindCancel(id2, func() bool { stops.Add(1); return true })
 
-		detached := s.setSuspended(true)
+		detached := s.setSuspended(true, 0)
 		if len(detached) != 2 || detached[0].reqID != id1 || detached[1].reqID != id2 {
 			t.Fatalf("detached order = %+v, want [%d %d]", detached, id1, id2)
 		}
@@ -265,15 +284,15 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		if stops.Load() != 2 || s.pendingCount() != 0 {
 			t.Fatalf("stops=%d pending=%d", stops.Load(), s.pendingCount())
 		}
-		if _, err := s.allocate(nil); !errors.Is(err, platform.ErrCanceled) {
+		if _, _, err := s.allocate(nil); !errors.Is(err, platform.ErrCanceled) {
 			t.Fatalf("allocate while suspended = %v, want ErrCanceled", err)
 		}
-		if extra := s.setSuspended(false); len(extra) != 0 {
+		if extra := s.setSuspended(false, 2); len(extra) != 0 {
 			t.Fatalf("resume returned unexpected entries: %d", len(extra))
 		}
-		id3, err := s.allocate(nil)
-		if err != nil || id3 != id2+1 {
-			t.Fatalf("allocate after resume = (%d, %v), want (%d, nil)", id3, err, id2+1)
+		id3, ep3, err := s.allocate(nil)
+		if err != nil || id3 != id2+1 || ep3 != 2 {
+			t.Fatalf("allocate after resume = (%d, ep=%d, err=%v), want (%d, ep=2, nil)", id3, ep3, err, id2+1)
 		}
 	})
 
@@ -285,7 +304,7 @@ func TestWebOpenURLStateCapacityExhaustionAndLifecycle(t *testing.T) {
 		for range 32 {
 			wg.Go(func() {
 				ctx, cancel := context.WithCancel(context.Background())
-				id, err := s.allocate(nil)
+				id, _, err := s.allocate(nil)
 				if err != nil {
 					cancel()
 					return

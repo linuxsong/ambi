@@ -814,6 +814,10 @@ func (c *managerConfig) downloadPackage(ctx context.Context, pkg nativedeps.Pack
 			continue
 		}
 
+		if c.aliasesFromPath(outDir, pkg, name) {
+			return fmt.Errorf("refusing to modify read-only -from source %q via output %q", c.FromPath, destPath)
+		}
+
 		sr, err := ensureSnapRoot()
 		if err != nil {
 			return err
@@ -980,6 +984,10 @@ func (c *managerConfig) resolveLocalOrCachedSnapshot(pkg nativedeps.Package, src
 }
 
 func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src nativedeps.Source, fileName string, fromPaths []string, snapRoot *os.Root, snapName string) (*os.File, int64, string, bool, error) {
+	cleanName, err := validateSingleEntryName(fileName)
+	if err != nil {
+		return nil, 0, "", false, nil
+	}
 	info, err := os.Stat(c.CacheDir)
 	if err != nil || !info.IsDir() {
 		return nil, 0, "", false, nil
@@ -996,7 +1004,7 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	}
 	defer cacheSubRoot.Close()
 
-	fi, err := cacheSubRoot.Lstat(fileName)
+	fi, err := cacheSubRoot.Lstat(cleanName)
 	if err != nil {
 		return nil, 0, "", false, nil
 	}
@@ -1004,8 +1012,8 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 		return nil, 0, "", false, nil
 	}
 
-	cachePath := filepath.Join(c.CacheDir, pkg.Component, pkg.Version, fileName)
-	in, err := cacheSubRoot.Open(fileName)
+	cachePath := filepath.Join(c.CacheDir, pkg.Component, pkg.Version, cleanName)
+	in, err := cacheSubRoot.Open(cleanName)
 	if err != nil {
 		return nil, 0, "", false, nil
 	}
@@ -1017,44 +1025,139 @@ func (c *managerConfig) resolveCachedSnapshot(pkg nativedeps.Package, src native
 	if !errors.Is(snapErr, errSourceCorrupt) {
 		return nil, 0, "", false, nil
 	}
-	if matchesAnyFileInfo(fi, fromPaths) {
+	if c.aliasesFromPath(c.CacheDir, pkg, cleanName) || matchesAnyPathFileInfo(fi, fromPaths...) {
+		return nil, 0, "", false, nil
+	}
+	// Re-check identity before warning so a concurrently installed replacement
+	// inode is neither logged as corrupt nor deleted.
+	if _, same, checkErr := verifySameRegularFileInRoot(cacheSubRoot, cleanName, fi); checkErr != nil || !same {
 		return nil, 0, "", false, nil
 	}
 	c.warnf("ambi-dependencies: removing corrupt cache %s: %v", cachePath, snapErr)
-	if rmErr := removeCorruptCacheFileInRoot(cacheSubRoot, fileName); rmErr != nil {
+	if rmErr := removeCorruptCacheFileInRoot(cacheSubRoot, cleanName, fi); rmErr != nil {
 		c.warnf("ambi-dependencies: failed to remove corrupt cache %s: %v", cachePath, rmErr)
 	}
 	return nil, 0, "", false, nil
 }
 
-func matchesAnyFileInfo(fi os.FileInfo, paths []string) bool {
+// aliasesFromPath reports whether any existing directory along baseDir/<comp>/<ver>
+// or the target file itself refers to the same filesystem entry as c.FromPath
+// or its derived candidates (checked via os.SameFile).
+func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, fileName string) bool {
+	if c.FromPath == "" || baseDir == "" {
+		return false
+	}
+	fromFI, err := os.Stat(c.FromPath)
+	if err != nil {
+		return false
+	}
+	compDir := filepath.Join(baseDir, pkg.Component)
+	verDir := filepath.Join(compDir, pkg.Version)
+	targetFile := filepath.Join(verDir, fileName)
+
+	if fromFI.IsDir() {
+		if matchesAnyPathFileInfo(fromFI, baseDir, compDir, verDir) {
+			return true
+		}
+		targetFI, terr := os.Stat(targetFile)
+		if terr != nil {
+			return false
+		}
+		return matchesAnyPathFileInfo(
+			targetFI,
+			filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
+			filepath.Join(c.FromPath, fileName),
+		)
+	}
+	return matchesAnyPathFileInfo(fromFI, targetFile)
+}
+
+func matchesAnyPathFileInfo(target os.FileInfo, paths ...string) bool {
 	for _, p := range paths {
-		if other, err := os.Stat(p); err == nil && os.SameFile(fi, other) {
+		if other, err := os.Stat(p); err == nil && os.SameFile(target, other) {
 			return true
 		}
 	}
 	return false
 }
 
-func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string) error {
-	fi, err := cacheSubRoot.Lstat(fileName)
+func isSameRegularFile(expected, actual os.FileInfo) bool {
+	return actual.Mode()&os.ModeSymlink == 0 && actual.Mode().IsRegular() && os.SameFile(expected, actual)
+}
+
+func isSameDirectory(expected, actual os.FileInfo) bool {
+	return actual.Mode()&os.ModeSymlink == 0 && actual.IsDir() && os.SameFile(expected, actual)
+}
+
+func verifySameRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.FileInfo) (os.FileInfo, bool, error) {
+	curFI, err := root.Lstat(cleanName)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return nil, false, nil
 	}
+	if err != nil {
+		return nil, false, err
+	}
+	if !isSameRegularFile(expectedFI, curFI) {
+		return nil, false, nil
+	}
+	return curFI, true, nil
+}
+
+// removeCorruptCacheFileInRoot removes a single corrupt regular cache file
+// inside cacheSubRoot only while it still matches expectedFI (same inode,
+// non-symlink regular file). It never calls RemoveAll and re-verifies identity
+// before every permission unlock or Remove retry so a concurrently written
+// replacement inode is never deleted.
+func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string, expectedFI os.FileInfo) error {
+	cleanName, err := validateSingleEntryName(fileName)
 	if err != nil {
 		return err
 	}
-	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-		return fmt.Errorf("refusing to remove non-regular cache entry %q", fileName)
+	_, same, err := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI)
+	if err != nil || !same {
+		return err
 	}
-	rmErr := removeAllWritableInRoot(cacheSubRoot, fileName)
-	if rmErr == nil || !errors.Is(rmErr, os.ErrPermission) {
+	rmErr := removeInRootFn(cacheSubRoot, cleanName)
+	if rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+		return nil
+	}
+	if !errors.Is(rmErr, os.ErrPermission) {
 		return rmErr
+	}
+
+	curFI, same, err := verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI)
+	if err != nil || !same {
+		return err
+	}
+	if curFI.Mode().Perm()&0o200 == 0 {
+		if chmodErr := chmodReadOnlyRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); chmodErr != nil {
+			return chmodErr
+		}
+		if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
+			return err
+		}
+		retryErr := removeInRootFn(cacheSubRoot, cleanName)
+		if retryErr == nil || errors.Is(retryErr, os.ErrNotExist) {
+			return nil
+		}
+		if !errors.Is(retryErr, os.ErrPermission) {
+			return retryErr
+		}
+	}
+
+	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
+		return err
 	}
 	if chmodErr := cacheSubRoot.Chmod(".", 0o700); chmodErr != nil {
 		return rmErr
 	}
-	return removeAllWritableInRoot(cacheSubRoot, fileName)
+	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
+		return err
+	}
+	if retryErr := removeInRootFn(cacheSubRoot, cleanName); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
+		return retryErr
+	}
+	return nil
 }
 
 func copyPathToVerifiedSnapshot(srcPath string, src nativedeps.Source, snapRoot *os.Root, snapName string) (*os.File, int64, error) {
@@ -1129,6 +1232,9 @@ func (c *managerConfig) writeVerifiedCache(pkg nativedeps.Package, src nativedep
 	}
 	name, err := sourceFileName(src.URL)
 	if err != nil {
+		return
+	}
+	if c.aliasesFromPath(c.CacheDir, pkg, name) {
 		return
 	}
 	if err := os.MkdirAll(c.CacheDir, 0o755); err != nil {
@@ -1495,7 +1601,126 @@ func removeStagedFilesInRoot(root *os.Root, files []nativedeps.File) {
 var (
 	swapDirsFn         = swapDirsAtomic
 	renameWithinRootFn = func(r *os.Root, oldname, newname string) error { return r.Rename(oldname, newname) }
+	removeInRootFn     = func(r *os.Root, name string) error { return r.Remove(name) }
 )
+
+// validateSingleEntryName ensures name is a literal single directory entry with
+// no path separators or lexical shortcuts (rejecting "link/", "./foo", and
+// "a/../victim" so *os.Root operations never resolve terminal slashes).
+func validateSingleEntryName(name string) (string, error) {
+	if strings.ContainsAny(name, "/\\") {
+		return "", fmt.Errorf("invalid entry name %q", name)
+	}
+	clean, parts, err := validateRelativeSubpath(name)
+	if err != nil || len(parts) != 1 || clean != name {
+		return "", fmt.Errorf("invalid entry name %q", name)
+	}
+	return clean, nil
+}
+
+// chmodOpenRegularFile opens cleanName via root.Open, confirms via f.Stat and
+// os.SameFile that the opened fd still points to expectedFI, and applies
+// f.Chmod(0o600) (Unix fchmod, zero symlink traversal). It returns done=false
+// when Open fails (e.g. a 0o000 unreadable file) so the caller can fall back.
+func chmodOpenRegularFile(root *os.Root, cleanName string, expectedFI os.FileInfo) (bool, error) {
+	f, err := root.Open(cleanName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, nil
+	}
+	defer f.Close()
+	fstat, serr := f.Stat()
+	if serr != nil {
+		return true, serr
+	}
+	if !isSameRegularFile(expectedFI, fstat) {
+		return true, fmt.Errorf("file %q changed unexpectedly during chmod", cleanName)
+	}
+	return true, f.Chmod(0o600)
+}
+
+// chmodReadOnlyRegularFileInRoot restores 0o600 owner write permission on a
+// read-only regular file pinned inside root. On Unix it prefers fd-pinned
+// f.Chmod(0o600) via root.Open + os.SameFile; on Windows or when Open fails
+// (e.g. 0o000 files) it re-checks Lstat + os.SameFile and falls back to
+// root.Chmod. All operations remain confined inside the *os.Root sandbox under
+// the single-writer component lock trust model.
+func chmodReadOnlyRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.FileInfo) error {
+	if expectedFI.Mode().Perm()&0o200 != 0 {
+		return nil
+	}
+	if runtime.GOOS != "windows" {
+		if done, err := chmodOpenRegularFile(root, cleanName, expectedFI); done {
+			return err
+		}
+	}
+	curFI, lerr := root.Lstat(cleanName)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return nil
+	}
+	if lerr != nil {
+		return lerr
+	}
+	if !isSameRegularFile(expectedFI, curFI) {
+		return fmt.Errorf("file %q changed unexpectedly during chmod", cleanName)
+	}
+	if chmodErr := root.Chmod(cleanName, 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+		return chmodErr
+	}
+	return nil
+}
+
+// openWritableSubdirInRoot opens cleanName inside parent pinned to expectedFI
+// and restores 0o700 owner permissions on the opened directory handle when
+// needed. When OpenRoot fails with os.ErrPermission (e.g. a 0o000 directory),
+// it re-verifies identity via Lstat, restores 0o700 via parent.Chmod inside
+// *os.Root, and re-opens with os.SameFile verification. All operations stay
+// confined inside *os.Root under the single-writer component lock trust model.
+func openWritableSubdirInRoot(parent *os.Root, cleanName string, expectedFI os.FileInfo) (*os.Root, error) {
+	childRoot, err := parent.OpenRoot(cleanName)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if !errors.Is(err, os.ErrPermission) {
+			return nil, err
+		}
+		curFI, lerr := parent.Lstat(cleanName)
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, nil
+		}
+		if lerr != nil {
+			return nil, lerr
+		}
+		if !isSameDirectory(expectedFI, curFI) {
+			return nil, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
+		}
+		if chmodErr := parent.Chmod(cleanName, 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+			return nil, chmodErr
+		}
+		childRoot, err = parent.OpenRoot(cleanName)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	dotFI, serr := childRoot.Stat(".")
+	if serr != nil || (runtime.GOOS != "js" && !os.SameFile(expectedFI, dotFI)) {
+		_ = childRoot.Close()
+		return nil, fmt.Errorf("directory %q changed unexpectedly during removal", cleanName)
+	}
+	if dotFI.Mode().Perm()&0o700 != 0o700 {
+		if chmodErr := childRoot.Chmod(".", 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
+			_ = childRoot.Close()
+			return nil, chmodErr
+		}
+	}
+	return childRoot, nil
+}
 
 // removeAllWritableInRoot removes name inside parent without leaving the
 // *os.Root sandbox. If the initial RemoveAll fails (e.g. read-only files on
@@ -1504,24 +1729,29 @@ var (
 // (0o600) before retrying RemoveAll. Symbolic links are never followed or
 // chmodded.
 func removeAllWritableInRoot(parent *os.Root, name string) error {
-	if _, parts, err := validateRelativeSubpath(name); err != nil || len(parts) != 1 {
+	cleanName, err := validateSingleEntryName(name)
+	if err != nil {
 		return fmt.Errorf("invalid removal target %q", name)
 	}
-	err := parent.RemoveAll(name)
+	err = parent.RemoveAll(cleanName)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
-	if unlockErr := makeWritableInRoot(parent, name); unlockErr != nil {
+	if unlockErr := makeWritableInRoot(parent, cleanName); unlockErr != nil {
 		return unlockErr
 	}
-	if retryErr := parent.RemoveAll(name); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
+	if retryErr := parent.RemoveAll(cleanName); retryErr != nil && !errors.Is(retryErr, os.ErrNotExist) {
 		return retryErr
 	}
 	return nil
 }
 
 func makeWritableInRoot(parent *os.Root, name string) error {
-	fi, err := parent.Lstat(name)
+	cleanName, err := validateSingleEntryName(name)
+	if err != nil {
+		return err
+	}
+	fi, err := parent.Lstat(cleanName)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -1534,28 +1764,15 @@ func makeWritableInRoot(parent *os.Root, name string) error {
 	}
 	if !fi.IsDir() {
 		if fi.Mode().IsRegular() {
-			if chmodErr := parent.Chmod(name, 0o600); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
-				return chmodErr
-			}
+			return chmodReadOnlyRegularFileInRoot(parent, cleanName, fi)
 		}
 		return nil
 	}
-	if chmodErr := parent.Chmod(name, 0o700); chmodErr != nil && !errors.Is(chmodErr, os.ErrNotExist) {
-		return chmodErr
-	}
-	childRoot, err := parent.OpenRoot(name)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	childRoot, err := openWritableSubdirInRoot(parent, cleanName, fi)
+	if err != nil || childRoot == nil {
 		return err
 	}
 	defer childRoot.Close()
-	if runtime.GOOS != "js" {
-		if dotFI, serr := childRoot.Stat("."); serr != nil || !os.SameFile(fi, dotFI) {
-			return fmt.Errorf("directory %q changed unexpectedly during removal", name)
-		}
-	}
 	dirF, err := childRoot.Open(".")
 	if err != nil {
 		return err
@@ -1793,40 +2010,51 @@ func writeReaderToRootVerified(dirRoot *os.Root, fileName string, src io.Reader,
 }
 
 // replaceRegularFileInRoot atomically renames tmpName onto fileName inside
-// dirRoot while refusing to overwrite symbolic links. When replacing an
-// existing read-only regular file (e.g. FILE_ATTRIBUTE_READONLY on Windows)
-// fails with a permission error or read-only mode, it re-verifies that
-// fileName is still a non-symlink regular file, restores 0o600 write
-// permission, and retries the rename.
+// dirRoot while refusing to overwrite symbolic links or non-regular files (such
+// as directories or FIFOs). When replacing an existing read-only regular file
+// (e.g. FILE_ATTRIBUTE_READONLY on Windows) fails with os.ErrPermission, it
+// re-verifies that fileName is still a read-only non-symlink regular file,
+// restores 0o600 owner write permission via handle-pinned chmod where supported
+// (falling back to root.Chmod within the *os.Root sandbox under the
+// single-writer component lock model), and retries the rename once.
 func replaceRegularFileInRoot(dirRoot *os.Root, tmpName, fileName string) error {
-	existingFI, lerr := dirRoot.Lstat(fileName)
+	cleanName, err := validateSingleEntryName(fileName)
+	if err != nil {
+		return err
+	}
+	existingFI, lerr := dirRoot.Lstat(cleanName)
 	if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
 		return lerr
 	}
-	if lerr == nil && existingFI.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to overwrite symlink %q", fileName)
+	if lerr == nil {
+		if existingFI.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", cleanName)
+		}
+		if !existingFI.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %q", cleanName)
+		}
 	}
-	renameErr := renameWithinRootFn(dirRoot, tmpName, fileName)
+	renameErr := renameWithinRootFn(dirRoot, tmpName, cleanName)
 	if renameErr == nil {
 		return nil
 	}
-	fi, lerr := dirRoot.Lstat(fileName)
+	fi, lerr := dirRoot.Lstat(cleanName)
 	if lerr != nil {
 		return renameErr
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("refusing to overwrite symlink %q", fileName)
+		return fmt.Errorf("refusing to overwrite symlink %q", cleanName)
 	}
 	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("refusing to overwrite non-regular file %q", cleanName)
+	}
+	if !errors.Is(renameErr, os.ErrPermission) || fi.Mode().Perm()&0o200 != 0 {
 		return renameErr
 	}
-	if !errors.Is(renameErr, os.ErrPermission) && fi.Mode().Perm()&0o200 != 0 {
+	if chmodErr := chmodReadOnlyRegularFileInRoot(dirRoot, cleanName, fi); chmodErr != nil {
 		return renameErr
 	}
-	if chmodErr := dirRoot.Chmod(fileName, 0o600); chmodErr != nil {
-		return renameErr
-	}
-	return renameWithinRootFn(dirRoot, tmpName, fileName)
+	return renameWithinRootFn(dirRoot, tmpName, cleanName)
 }
 
 const componentLockPollInterval = 15 * time.Millisecond

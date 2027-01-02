@@ -2502,40 +2502,105 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 		}
 	})
 
-	t.Run("same_from_and_cache_dir_protects_from_source", func(t *testing.T) {
-		pkg, _, _ := makeTarGzPkgAndClient(t, []byte("shared-dir-payload"), nil)
-
-		sharedDir := t.TempDir()
-		subDir := filepath.Join(sharedDir, pkg.Component, pkg.Version)
-		if err := os.MkdirAll(subDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		corruptShared := filepath.Join(subDir, "demo.tar.gz")
-		if err := os.WriteFile(corruptShared, []byte("shared-from-bad"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-
-		snapDir := t.TempDir()
-		snapRoot, err := os.OpenRoot(snapDir)
+	t.Run("concurrent_cache_replacement_preserves_new_inode", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer snapRoot.Close()
+		defer root.Close()
 
-		var stderr bytes.Buffer
-		cfg := managerConfig{
-			CacheDir: sharedDir,
-			FromPath: sharedDir,
-			Stderr:   &stderr,
+		// 1. Replacement already landed before removeCorruptCacheFileInRoot runs:
+		// must return nil without removing or chmodding the new verified inode.
+		corruptPath := filepath.Join(dir, "demo.tar.gz")
+		if err := os.WriteFile(corruptPath, []byte("corrupt-old"), 0o444); err != nil {
+			t.Fatal(err)
 		}
-		if _, _, _, found, err := cfg.resolveLocalOrCachedSnapshot(pkg, pkg.Archive, snapRoot, "shared"); err != nil || found {
-			t.Fatalf("resolveLocalOrCachedSnapshot = (%v, %v), want (false, nil)", found, err)
+		oldFI, err := root.Lstat("demo.tar.gz")
+		if err != nil {
+			t.Fatal(err)
 		}
-		if stderr.Len() != 0 {
-			t.Fatalf("unexpected removal warning when -from aliases CacheDir: %q", stderr.String())
+		replacementPath := filepath.Join(dir, "demo.tar.gz.fresh")
+		freshBytes := []byte("fresh-verified-replacement")
+		if err := os.WriteFile(replacementPath, freshBytes, 0o444); err != nil {
+			t.Fatal(err)
 		}
-		if got, err := os.ReadFile(corruptShared); err != nil || string(got) != "shared-from-bad" {
-			t.Fatalf("-from aliased file was modified or deleted: err=%v data=%q", err, got)
+		if err := os.Rename(replacementPath, corruptPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := removeCorruptCacheFileInRoot(root, "demo.tar.gz", oldFI); err != nil {
+			t.Fatalf("removeCorruptCacheFileInRoot after concurrent replacement = %v, want nil", err)
+		}
+		if got, rerr := os.ReadFile(corruptPath); rerr != nil || !bytes.Equal(got, freshBytes) {
+			t.Fatalf("concurrent replacement inode was lost: err=%v data=%q", rerr, got)
+		}
+
+		// 2. Concurrent replacement occurs after first Remove fails with ErrPermission:
+		// identity re-check must abort before chmod/retry so new inode stays intact.
+		racePath := filepath.Join(dir, "race.tar.gz")
+		if err := os.WriteFile(racePath, []byte("corrupt-race"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		raceOldFI, err := root.Lstat("race.tar.gz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		origRemove := removeInRootFn
+		t.Cleanup(func() { removeInRootFn = origRemove })
+		removeCalls := 0
+		removeInRootFn = func(r *os.Root, name string) error {
+			removeCalls++
+			if removeCalls == 1 {
+				tmpFresh := filepath.Join(dir, "race.tar.gz.fresh")
+				if werr := os.WriteFile(tmpFresh, freshBytes, 0o444); werr != nil {
+					t.Fatal(werr)
+				}
+				if renErr := os.Rename(tmpFresh, racePath); renErr != nil {
+					t.Fatal(renErr)
+				}
+				return os.ErrPermission
+			}
+			return r.Remove(name)
+		}
+		if err := removeCorruptCacheFileInRoot(root, "race.tar.gz", raceOldFI); err != nil {
+			t.Fatalf("removeCorruptCacheFileInRoot on concurrent retry race = %v, want nil", err)
+		}
+		if removeCalls != 1 {
+			t.Fatalf("remove calls after concurrent inode swap = %d, want 1", removeCalls)
+		}
+		if got, rerr := os.ReadFile(racePath); rerr != nil || !bytes.Equal(got, freshBytes) {
+			t.Fatalf("concurrently replaced file was deleted or modified: err=%v data=%q", rerr, got)
+		}
+		if fi, serr := os.Stat(racePath); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444) {
+			t.Fatalf("concurrently replaced file permissions changed: err=%v perm=%o", serr, fi.Mode().Perm())
+		}
+
+		// 3. Single read-only file failing first Remove with ErrPermission (e.g.
+		// Windows FILE_ATTRIBUTE_READONLY) unlocks file mode and removes on retry.
+		unlockPath := filepath.Join(dir, "readonly-corrupt.tar.gz")
+		if err := os.WriteFile(unlockPath, []byte("corrupt-ro"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		unlockFI, err := root.Lstat("readonly-corrupt.tar.gz")
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlockCalls := 0
+		removeInRootFn = func(r *os.Root, name string) error {
+			unlockCalls++
+			if unlockCalls == 1 {
+				return os.ErrPermission
+			}
+			return r.Remove(name)
+		}
+		if err := removeCorruptCacheFileInRoot(root, "readonly-corrupt.tar.gz", unlockFI); err != nil {
+			t.Fatalf("removeCorruptCacheFileInRoot readonly file unlock retry failed: %v", err)
+		}
+		if unlockCalls != 2 {
+			t.Fatalf("readonly file remove calls = %d, want 2", unlockCalls)
+		}
+		if _, serr := os.Lstat(unlockPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("readonly corrupt cache file still exists after unlock retry: %v", serr)
 		}
 	})
 
@@ -2588,6 +2653,157 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
+	soBytes := []byte("alias-protected-payload")
+	tarBytes := buildTestTarGz(t, map[string][]byte{"demo.so": soBytes})
+	pkg := nativedeps.Package{
+		Component:     "wgpu",
+		Target:        "linux/amd64",
+		Version:       "v29.0.1.1",
+		InstallSubdir: "wgpu/linux-amd64",
+		PrimaryFile:   "demo.so",
+		PrimarySHA256: sha256Hex(soBytes),
+		Archive: nativedeps.Source{
+			URL:    "https://heal.test/dl/demo.tar.gz",
+			SHA256: sha256Hex(tarBytes),
+			Size:   int64(len(tarBytes)),
+			Format: nativedeps.FormatTarGz,
+		},
+		Files: []nativedeps.File{
+			{Path: "demo.so", ArchivePath: "demo.so", SHA256: sha256Hex(soBytes), Size: int64(len(soBytes)), Executable: true},
+		},
+	}
+	client := newTestHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(tarBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(tarBytes)
+	}))
+
+	t.Run("install_skips_corrupt_deletion_and_cache_writeback_when_cache_aliases_from", func(t *testing.T) {
+		// 1. Existing corrupt file inside shared CacheDir == FromPath: neither
+		// deleted during cache lookup nor overwritten by writeVerifiedCache.
+		sharedDir := t.TempDir()
+		subDir := filepath.Join(sharedDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corruptPath := filepath.Join(subDir, "demo.tar.gz")
+		corruptData := []byte("readonly-from-corrupt-bytes")
+		if err := os.WriteFile(corruptPath, corruptData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rootDir := t.TempDir()
+		var stderr bytes.Buffer
+		cfg := managerConfig{
+			RootDir:    rootDir,
+			CacheDir:   sharedDir,
+			FromPath:   sharedDir,
+			Stdout:     io.Discard,
+			Stderr:     &stderr,
+			HTTPClient: client,
+		}
+		if err := cfg.installPackage(context.Background(), pkg); err != nil {
+			t.Fatalf("installPackage with CacheDir == FromPath failed: %v", err)
+		}
+		if err := nativedeps.VerifyInstalled(rootDir, pkg); err != nil {
+			t.Fatalf("VerifyInstalled failed: %v", err)
+		}
+		if stderr.Len() != 0 {
+			t.Fatalf("unexpected cache removal warning when CacheDir aliases -from: %q", stderr.String())
+		}
+		if got, err := os.ReadFile(corruptPath); err != nil || !bytes.Equal(got, corruptData) {
+			t.Fatalf("-from file was modified or deleted during install: err=%v data=%q", err, got)
+		}
+
+		// 2. Empty shared CacheDir == FromPath: writeVerifiedCache must not even
+		// create subdirectories inside the user's -from directory.
+		emptyShared := t.TempDir()
+		rootDir2 := t.TempDir()
+		cfgEmpty := managerConfig{
+			RootDir:    rootDir2,
+			CacheDir:   emptyShared,
+			FromPath:   emptyShared,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfgEmpty.installPackage(context.Background(), pkg); err != nil {
+			t.Fatalf("installPackage with empty CacheDir == FromPath failed: %v", err)
+		}
+		if entries, err := os.ReadDir(emptyShared); err != nil || len(entries) != 0 {
+			t.Fatalf("writeVerifiedCache created entries inside -from directory: %v (err=%v)", entries, err)
+		}
+	})
+
+	t.Run("download_refuses_output_dir_or_target_file_aliasing_from_source", func(t *testing.T) {
+		// 1. Directory alias with corrupt file: refused without modifying -from.
+		sharedDir := t.TempDir()
+		subDir := filepath.Join(sharedDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		corruptPath := filepath.Join(subDir, "demo.tar.gz")
+		corruptData := []byte("do-not-touch-from")
+		if err := os.WriteFile(corruptPath, corruptData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg := managerConfig{
+			CacheDir:   sharedDir,
+			FromPath:   sharedDir,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfg.downloadPackage(context.Background(), pkg, sharedDir); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("downloadPackage(outDir == FromPath) = %v, want -from refusal", err)
+		}
+		if got, err := os.ReadFile(corruptPath); err != nil || !bytes.Equal(got, corruptData) {
+			t.Fatalf("-from corrupt file was modified by refused download: err=%v data=%q", err, got)
+		}
+
+		// 2. Empty directory alias: refused before creating any subdirectory.
+		emptyShared := t.TempDir()
+		cfgEmpty := managerConfig{
+			CacheDir:   emptyShared,
+			FromPath:   emptyShared,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfgEmpty.downloadPackage(context.Background(), pkg, emptyShared); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("downloadPackage(empty outDir == FromPath) = %v, want -from refusal", err)
+		}
+		if entries, err := os.ReadDir(emptyShared); err != nil || len(entries) != 0 {
+			t.Fatalf("refused download created entries inside -from directory: %v (err=%v)", entries, err)
+		}
+
+		// 3. Single-file -from aliasing target file inside outDir: refused without modifying file.
+		outDir := t.TempDir()
+		targetSub := filepath.Join(outDir, pkg.Component, pkg.Version)
+		if err := os.MkdirAll(targetSub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		targetFile := filepath.Join(targetSub, "demo.tar.gz")
+		if err := os.WriteFile(targetFile, corruptData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgFileAlias := managerConfig{
+			CacheDir:   t.TempDir(),
+			FromPath:   targetFile,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfgFileAlias.downloadPackage(context.Background(), pkg, outDir); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("downloadPackage(single-file -from alias) = %v, want -from refusal", err)
+		}
+		if got, err := os.ReadFile(targetFile); err != nil || !bytes.Equal(got, corruptData) {
+			t.Fatalf("single-file -from target was modified: err=%v data=%q", err, got)
+		}
+	})
 }
 
 func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
@@ -2699,6 +2915,23 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		t.Run("atomic_swap_replaces_readonly_tree_without_residue", func(t *testing.T) {
+			origSwap := swapDirsFn
+			swapCalled := false
+			swapSucceeded := false
+			swapUnsupported := false
+			swapDirsFn = func(compRoot *os.Root, aName, bName string) (bool, error) {
+				swapCalled = true
+				swapped, err := origSwap(compRoot, aName, bName)
+				if errors.Is(err, errAtomicSwapUnsupported) {
+					swapUnsupported = true
+				}
+				if err == nil && swapped {
+					swapSucceeded = true
+				}
+				return swapped, err
+			}
+			t.Cleanup(func() { swapDirsFn = origSwap })
+
 			root := t.TempDir()
 			seedCfg := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
 			if err := seedCfg.installPackage(context.Background(), oldPkg); err != nil {
@@ -2710,6 +2943,12 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 			if err := reinstallCfg.installPackage(context.Background(), newPkg); err != nil {
 				t.Fatalf("force reinstall over read-only tree (atomic swap) failed: %v", err)
 			}
+			if swapUnsupported {
+				t.Skip("underlying filesystem does not support atomic directory exchange")
+			}
+			if !swapCalled || !swapSucceeded {
+				t.Fatalf("expected atomic swap path to run, called=%v succeeded=%v", swapCalled, swapSucceeded)
+			}
 			if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
 				t.Fatalf("VerifyInstalled after atomic swap reinstall failed: %v", err)
 			}
@@ -2717,32 +2956,13 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 		})
 	}
 
-	t.Run("remove_all_writable_in_root_skips_symlinks_and_rejects_invalid_names", func(t *testing.T) {
+	t.Run("remove_all_writable_in_root_skips_symlinks_unlocks_unreadable_entries_and_rejects_invalid_names", func(t *testing.T) {
 		parentDir := t.TempDir()
 		parentRoot, err := os.OpenRoot(parentDir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer parentRoot.Close()
-
-		for _, bad := range []string{"", "../escape", "nested/path"} {
-			if err := removeAllWritableInRoot(parentRoot, bad); err == nil {
-				t.Fatalf("removeAllWritableInRoot(%q) = nil, want error", bad)
-			}
-		}
-		if err := removeAllWritableInRoot(parentRoot, "nonexistent"); err != nil {
-			t.Fatalf("removeAllWritableInRoot(nonexistent) = %v, want nil", err)
-		}
-
-		victimDir := filepath.Join(parentDir, "victim")
-		nestedDir := filepath.Join(victimDir, "nested")
-		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		nestedFile := filepath.Join(nestedDir, "readonly.dat")
-		if err := os.WriteFile(nestedFile, []byte("locked-bytes"), 0o444); err != nil {
-			t.Fatal(err)
-		}
 
 		outsideDir := t.TempDir()
 		outsideFile := filepath.Join(outsideDir, "protected.dat")
@@ -2757,17 +2977,64 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 			t.Cleanup(func() {
 				_ = os.Chmod(outsideSubdir, 0o755)
 				_ = os.Chmod(outsideFile, 0o644)
-				_ = os.Chmod(victimDir, 0o755)
-				_ = os.Chmod(nestedDir, 0o755)
 			})
 			if err := os.Chmod(outsideSubdir, 0o555); err != nil {
 				t.Fatal(err)
 			}
+			if err := os.Symlink(outsideSubdir, filepath.Join(parentDir, "link")); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		for _, bad := range []string{"", "foo/", "link/", "./foo", "a/../victim", "../escape", "nested/path"} {
+			if err := removeAllWritableInRoot(parentRoot, bad); err == nil {
+				t.Fatalf("removeAllWritableInRoot(%q) = nil, want error", bad)
+			}
+			if err := makeWritableInRoot(parentRoot, bad); err == nil {
+				t.Fatalf("makeWritableInRoot(%q) = nil, want error", bad)
+			}
+		}
+		if err := removeAllWritableInRoot(parentRoot, "nonexistent"); err != nil {
+			t.Fatalf("removeAllWritableInRoot(nonexistent) = %v, want nil", err)
+		}
+
+		victimDir := filepath.Join(parentDir, "victim")
+		nestedDir := filepath.Join(victimDir, "nested")
+		unreadableDir := filepath.Join(victimDir, "unreadable-dir")
+		if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(unreadableDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		nestedFile := filepath.Join(nestedDir, "readonly.dat")
+		if err := os.WriteFile(nestedFile, []byte("locked-bytes"), 0o444); err != nil {
+			t.Fatal(err)
+		}
+		unreadableFile := filepath.Join(unreadableDir, "zero-mode.dat")
+		if err := os.WriteFile(unreadableFile, []byte("zero-mode-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if runtime.GOOS != "windows" {
+			t.Cleanup(func() {
+				_ = os.Chmod(victimDir, 0o755)
+				_ = os.Chmod(nestedDir, 0o755)
+				_ = os.Chmod(unreadableDir, 0o755)
+				_ = os.Chmod(unreadableFile, 0o644)
+			})
 			if err := os.Symlink(outsideFile, filepath.Join(nestedDir, "file-link")); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink(outsideSubdir, filepath.Join(nestedDir, "dir-link")); err != nil {
 				t.Fatal(err)
+			}
+			if os.Geteuid() != 0 {
+				if err := os.Chmod(unreadableFile, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(unreadableDir, 0o000); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if err := os.Chmod(nestedDir, 0o555); err != nil {
 				t.Fatal(err)
@@ -2827,51 +3094,70 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 	})
 
 	t.Run("retries_after_permission_error_unlocks_readonly_file", func(t *testing.T) {
-		dir := t.TempDir()
-		target := filepath.Join(dir, "cache.bin")
-		if err := os.WriteFile(target, oldBytes, 0o444); err != nil {
-			t.Fatal(err)
+		cases := []struct {
+			name string
+			mode os.FileMode
+		}{
+			{name: "readable_readonly_file", mode: 0o444},
 		}
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			t.Fatal(err)
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			cases = append(cases, struct {
+				name string
+				mode os.FileMode
+			}{name: "unreadable_readonly_file", mode: 0o000})
 		}
-		defer root.Close()
-
-		origRename := renameWithinRootFn
-		t.Cleanup(func() { renameWithinRootFn = origRename })
-		attempts := 0
-		renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
-			attempts++
-			fi, serr := r.Lstat(newname)
-			if serr != nil {
-				return serr
-			}
-			if attempts == 1 {
-				if fi.Mode().Perm()&0o200 != 0 {
-					t.Errorf("first rename saw writable mode %o before fallback chmod", fi.Mode().Perm())
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				target := filepath.Join(dir, "cache.bin")
+				if err := os.WriteFile(target, oldBytes, 0o644); err != nil {
+					t.Fatal(err)
 				}
-				return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: os.ErrPermission}
-			}
-			if fi.Mode().Perm()&0o200 == 0 {
-				t.Errorf("retry rename saw non-writable mode %o after fallback chmod", fi.Mode().Perm())
-			}
-			return r.Rename(oldname, newname)
-		}
+				t.Cleanup(func() { _ = os.Chmod(target, 0o644) })
+				if err := os.Chmod(target, tc.mode); err != nil {
+					t.Fatal(err)
+				}
+				root, err := os.OpenRoot(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer root.Close()
 
-		if err := writeReaderToRootVerified(root, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err != nil {
-			t.Fatalf("writeReaderToRootVerified permission retry failed: %v", err)
-		}
-		if attempts != 2 {
-			t.Fatalf("rename attempts = %d, want 2", attempts)
-		}
-		got, err := os.ReadFile(target)
-		if err != nil || !bytes.Equal(got, newBytes) {
-			t.Fatalf("overwritten content after retry = (%q, %v), want %q", got, err, newBytes)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil || len(entries) != 1 || entries[0].Name() != "cache.bin" {
-			t.Fatalf("unexpected residue after permission retry: %v (err=%v)", entries, err)
+				origRename := renameWithinRootFn
+				t.Cleanup(func() { renameWithinRootFn = origRename })
+				attempts := 0
+				renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
+					attempts++
+					fi, serr := r.Lstat(newname)
+					if serr != nil {
+						return serr
+					}
+					if attempts == 1 {
+						if fi.Mode().Perm()&0o200 != 0 {
+							t.Errorf("first rename saw writable mode %o before fallback chmod", fi.Mode().Perm())
+						}
+						return &os.LinkError{Op: "rename", Old: oldname, New: newname, Err: os.ErrPermission}
+					}
+					if fi.Mode().Perm()&0o200 == 0 {
+						t.Errorf("retry rename saw non-writable mode %o after fallback chmod", fi.Mode().Perm())
+					}
+					return r.Rename(oldname, newname)
+				}
+				if err := writeReaderToRootVerified(root, "cache.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err != nil {
+					t.Fatalf("writeReaderToRootVerified permission retry failed: %v", err)
+				}
+				if attempts != 2 {
+					t.Fatalf("rename attempts = %d, want 2", attempts)
+				}
+				got, err := os.ReadFile(target)
+				if err != nil || !bytes.Equal(got, newBytes) {
+					t.Fatalf("overwritten content after retry = (%q, %v), want %q", got, err, newBytes)
+				}
+				entries, err := os.ReadDir(dir)
+				if err != nil || len(entries) != 1 || entries[0].Name() != "cache.bin" {
+					t.Fatalf("unexpected residue after permission retry: %v (err=%v)", entries, err)
+				}
+			})
 		}
 	})
 
@@ -2951,7 +3237,63 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 		})
 	}
 
-	t.Run("does_not_chmod_non_regular_or_non_permission_failure", func(t *testing.T) {
+	t.Run("does_not_chmod_or_retry_on_mismatched_error_or_writable_file", func(t *testing.T) {
+		dir := t.TempDir()
+		root, err := os.OpenRoot(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+
+		origRename := renameWithinRootFn
+		t.Cleanup(func() { renameWithinRootFn = origRename })
+
+		// 1. Read-only (0o444) file with non-permission error (e.g. EIO): must
+		// NOT chmod (mode stays 0o444) and must NOT retry rename.
+		roTarget := filepath.Join(dir, "readonly-eio.bin")
+		if err := os.WriteFile(roTarget, oldBytes, 0o444); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roTarget, 0o644) })
+		roAttempts := 0
+		simIOErr := errors.New("simulated EIO failure")
+		renameWithinRootFn = func(_ *os.Root, _, _ string) error {
+			roAttempts++
+			return simIOErr
+		}
+		if err := writeReaderToRootVerified(root, "readonly-eio.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); !errors.Is(err, simIOErr) {
+			t.Fatalf("readonly non-permission err = %v, want %v", err, simIOErr)
+		}
+		if roAttempts != 1 {
+			t.Fatalf("readonly non-permission rename attempts = %d, want 1", roAttempts)
+		}
+		if fi, serr := os.Stat(roTarget); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444) {
+			t.Fatalf("readonly target permissions changed on EIO: err=%v perm=%o", serr, fi.Mode().Perm())
+		}
+
+		// 2. Writable (0o644) file with os.ErrPermission: must NOT chmod (mode
+		// stays 0o644) and must NOT retry rename.
+		rwTarget := filepath.Join(dir, "writable-perm.bin")
+		if err := os.WriteFile(rwTarget, oldBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rwAttempts := 0
+		renameWithinRootFn = func(_ *os.Root, _, _ string) error {
+			rwAttempts++
+			return os.ErrPermission
+		}
+		if err := writeReaderToRootVerified(root, "writable-perm.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("writable permission err = %v, want os.ErrPermission", err)
+		}
+		if rwAttempts != 1 {
+			t.Fatalf("writable permission rename attempts = %d, want 1", rwAttempts)
+		}
+		if fi, serr := os.Stat(rwTarget); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644) {
+			t.Fatalf("writable target permissions changed on ErrPermission: err=%v perm=%o", serr, fi.Mode().Perm())
+		}
+	})
+
+	t.Run("refuses_non_regular_targets_and_invalid_entry_names", func(t *testing.T) {
 		dir := t.TempDir()
 		if err := os.Mkdir(filepath.Join(dir, "existing-dir"), 0o755); err != nil {
 			t.Fatal(err)
@@ -2962,27 +3304,41 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 		}
 		defer root.Close()
 
-		if err := writeReaderToRootVerified(root, "existing-dir", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err == nil {
-			t.Fatal("expected error when overwriting directory")
+		if err := writeReaderToRootVerified(root, "existing-dir", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("expected non-regular refusal for directory, got %v", err)
+		}
+		for _, bad := range []string{"foo/", "./foo", "a/../victim"} {
+			if err := writeReaderToRootVerified(root, bad, bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err == nil {
+				t.Fatalf("writeReaderToRootVerified(%q) = nil, want error", bad)
+			}
 		}
 
-		writableTarget := filepath.Join(dir, "writable.bin")
-		if err := os.WriteFile(writableTarget, oldBytes, 0o644); err != nil {
+		// Concurrent swap from regular file to directory before retry must also refuse cleanly.
+		raceTarget := filepath.Join(dir, "race-dir.bin")
+		if err := os.WriteFile(raceTarget, oldBytes, 0o444); err != nil {
 			t.Fatal(err)
 		}
 		origRename := renameWithinRootFn
 		t.Cleanup(func() { renameWithinRootFn = origRename })
 		attempts := 0
-		simErr := errors.New("simulated io failure")
-		renameWithinRootFn = func(_ *os.Root, _, _ string) error {
+		renameWithinRootFn = func(r *os.Root, oldname, newname string) error {
 			attempts++
-			return simErr
+			if attempts == 1 {
+				if err := os.Remove(raceTarget); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(raceTarget, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				return os.ErrPermission
+			}
+			return r.Rename(oldname, newname)
 		}
-		if err := writeReaderToRootVerified(root, "writable.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); !errors.Is(err, simErr) {
-			t.Fatalf("err = %v, want %v", err, simErr)
+		if err := writeReaderToRootVerified(root, "race-dir.bin", bytes.NewReader(newBytes), sha256Hex(newBytes), int64(len(newBytes)), 0o644); err == nil || !strings.Contains(err.Error(), "non-regular") {
+			t.Fatalf("expected non-regular refusal after retry swap to dir, got %v", err)
 		}
 		if attempts != 1 {
-			t.Fatalf("rename attempts on non-permission error = %d, want 1", attempts)
+			t.Fatalf("rename attempts after swap to dir = %d, want 1", attempts)
 		}
 	})
 }

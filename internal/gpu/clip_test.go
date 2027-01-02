@@ -199,8 +199,8 @@ func TestClipSkipPerDraw(t *testing.T) {
 			// Radii that normalize to zero leave the shader nothing to mask.
 			{"noRadii", scene.ClipMask{Rect: scene.Rect{W: 64, H: 64}, Parent: -1}, 1, -1},
 			{"nonFinite", scene.ClipMask{Rect: scene.Rect{X: nan, W: 64, H: 64}, Radii: scene.UniformRadii(4), Parent: -1}, 1, -1},
-			// Beyond float32 rounding bounds a mask is never full and never culled.
-			{"huge", scene.ClipMask{Rect: scene.Rect{X: -3e38, Y: -3e38, W: 3.2e38, H: 3.2e38}, Radii: scene.UniformRadii(4), Parent: -1}, 1, 0},
+			// Huge coordinates covering the finite scissor are classified full in float64 and skipped.
+			{"huge", scene.ClipMask{Rect: scene.Rect{X: -3e38, Y: -3e38, W: 3.2e38, H: 3.2e38}, Radii: scene.UniformRadii(4), Parent: -1}, 1, -1},
 			// Insets that leave no inner box cover nothing.
 			{"emptyInset", scene.ClipMask{Rect: scene.Rect{W: 64, H: 64}, Radii: scene.UniformRadii(4), Insets: [4]float32{0, 40, 0, 30}, Parent: -1}, 0, 0},
 		} {
@@ -482,4 +482,377 @@ func TestPrepareRewindIntoClosedEmptySegment(t *testing.T) {
 	if len(sc.Layers) != 1 || len(c.layerData) != 0 || len(c.pages) != 0 {
 		t.Fatalf("scene layers %d, composites %d, pages %d: want one hidden segment", len(sc.Layers), len(c.layerData), len(c.pages))
 	}
+}
+
+func TestLargeCoordClipClassificationAndClamping(t *testing.T) {
+	c, _ := recordingContext(t)
+	scissor64 := scissorBox(0, 0, 64, 64)
+
+	t.Run("fullCoverageBoxAndHugeArc", func(t *testing.T) {
+		cases := []struct {
+			name string
+			mask scene.ClipMask
+		}{
+			{
+				name: "hugeBoxSmallRadii",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -2e20, Y: -2e20, W: 4e20, H: 4e20}, Radii: scene.UniformRadii(20), Parent: -1},
+			},
+			{
+				// TL circle center (1.4e20, 2.0e20), radius 2.5e20: hypot(1.4e20, 2.0e20) ~= 2.441e20 < 2.5e20.
+				name: "insideHugeTLArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -1.1e20, Y: -0.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{2.5e20, 0, 0, 0}, Parent: -1},
+			},
+			{
+				// TR circle center (-1.4e20, 2.0e20), radius 2.5e20.
+				name: "insideHugeTRArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -3.9e20, Y: -0.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{0, 2.5e20, 0, 0}, Parent: -1},
+			},
+			{
+				// BR circle center (-1.4e20, -2.0e20), radius 2.5e20.
+				name: "insideHugeBRArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -3.9e20, Y: -4.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{0, 0, 2.5e20, 0}, Parent: -1},
+			},
+			{
+				// BL circle center (1.4e20, -2.0e20), radius 2.5e20.
+				name: "insideHugeBLArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -1.1e20, Y: -4.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{0, 0, 0, 2.5e20}, Parent: -1},
+			},
+			{
+				// Inset mask covering scissor deep inside a huge TL ellipse corner.
+				name: "insideHugeTLInsetEllipse",
+				mask: scene.ClipMask{
+					Rect:   scene.Rect{X: -1.1e20, Y: -0.5e20, W: 5e20, H: 5e20},
+					Radii:  [4]float32{2.5e20, 0, 0, 0},
+					Insets: [4]float32{4, 4, 4, 4},
+					Parent: -1,
+				},
+			},
+			{
+				// Inset mask covering scissor deep inside a huge BR ellipse corner.
+				name: "insideHugeBRInsetEllipse",
+				mask: scene.ClipMask{
+					Rect:   scene.Rect{X: -3.9e20, Y: -4.5e20, W: 5e20, H: 5e20},
+					Radii:  [4]float32{0, 0, 2.5e20, 0},
+					Insets: [4]float32{4, 4, 4, 4},
+					Parent: -1,
+				},
+			},
+		}
+		for _, tc := range cases {
+			sc := scene.Scene{
+				Width: 64, Height: 64, Clear: black,
+				Quads:     []scene.Quad{{Bounds: scene.Rect{X: 8, Y: 8, W: 48, H: 48}, Fill: white}},
+				Clips:     []scene.Clip{{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: 0}},
+				ClipMasks: []scene.ClipMask{tc.mask},
+				Cmds:      []scene.Cmd{{Kind: scene.CmdClip, Start: 0, End: 1}, {Kind: scene.CmdQuads, Start: 0, End: 1}},
+			}
+			got := quadClips(t, c, &sc)
+			if len(got) != 1 || got[0] != -1 || len(c.clipMasks) != 0 {
+				t.Fatalf("%s: clips=%v uploaded=%d, want [-1] and 0 uploaded", tc.name, got, len(c.clipMasks))
+			}
+		}
+	})
+
+	t.Run("emptyDisjointAndOutsideHugeArcs", func(t *testing.T) {
+		cases := []struct {
+			name string
+			mask scene.ClipMask
+		}{
+			{
+				name: "disjointFarPositive",
+				mask: scene.ClipMask{Rect: scene.Rect{X: 2e20, Y: 2e20, W: 100, H: 100}, Radii: scene.UniformRadii(20), Parent: -1},
+			},
+			{
+				name: "disjointFarNegative",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -2e20, Y: -2e20, W: 1e20, H: 1e20}, Radii: scene.UniformRadii(20), Parent: -1},
+			},
+			{
+				// Scissor lies inside [0, 4e20]^2 but outside the TL r=2e20 circle (dist ~= 2.828e20 > 2e20).
+				name: "outsideHugeTLArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: 0, Y: 0, W: 4e20, H: 4e20}, Radii: [4]float32{2e20, 0, 0, 0}, Parent: -1},
+			},
+			{
+				name: "outsideHugeTRArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -4e20, Y: 0, W: 4e20, H: 4e20}, Radii: [4]float32{0, 2e20, 0, 0}, Parent: -1},
+			},
+			{
+				name: "outsideHugeBRArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -4e20, Y: -4e20, W: 4e20, H: 4e20}, Radii: [4]float32{0, 0, 2e20, 0}, Parent: -1},
+			},
+			{
+				name: "outsideHugeBLArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: 0, Y: -4e20, W: 4e20, H: 4e20}, Radii: [4]float32{0, 0, 0, 2e20}, Parent: -1},
+			},
+			{
+				name: "outsideHugeInsetEllipse",
+				mask: scene.ClipMask{
+					Rect:   scene.Rect{X: 0, Y: 0, W: 4e20, H: 4e20},
+					Radii:  [4]float32{2e20, 0, 0, 0},
+					Insets: [4]float32{4, 4, 4, 4},
+					Parent: -1,
+				},
+			},
+			{
+				name: "emptyLargeInsetBox",
+				mask: scene.ClipMask{
+					Rect:   scene.Rect{X: -2e20, Y: -2e20, W: 4e20, H: 4e20},
+					Radii:  scene.UniformRadii(16),
+					Insets: [4]float32{0, 2.5e20, 0, 2.5e20},
+					Parent: -1,
+				},
+			},
+			{
+				// w-right > left holds, but at X=2e20 float64 bx0 and bx1 collapse to the same value.
+				name: "collapsedLargeInsetBox",
+				mask: scene.ClipMask{
+					Rect:   scene.Rect{X: 2e20, Y: 0, W: 100, H: 100},
+					Radii:  scene.UniformRadii(8),
+					Insets: [4]float32{0, 10, 0, 10},
+					Parent: -1,
+				},
+			},
+		}
+		for _, tc := range cases {
+			sc := scene.Scene{
+				Width: 64, Height: 64, Clear: black,
+				Quads:     []scene.Quad{{Bounds: scene.Rect{X: 8, Y: 8, W: 48, H: 48}, Fill: white}},
+				Clips:     []scene.Clip{{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: 0}},
+				ClipMasks: []scene.ClipMask{tc.mask},
+				Cmds:      []scene.Cmd{{Kind: scene.CmdClip, Start: 0, End: 1}, {Kind: scene.CmdQuads, Start: 0, End: 1}},
+			}
+			if got := quadClips(t, c, &sc); len(got) != 0 {
+				t.Fatalf("%s: clips=%v, want all draws culled", tc.name, got)
+			}
+		}
+	})
+
+	t.Run("straightEdgeSafeBoxAndPerDrawReduction", func(t *testing.T) {
+		sc := scene.Scene{
+			Width: 64, Height: 64, Clear: black,
+			Quads: []scene.Quad{
+				{Bounds: scene.Rect{X: 2, Y: 10, W: 10, H: 20}, Fill: white},  // strictly left of x=20 -> culled
+				{Bounds: scene.Rect{X: 15, Y: 10, W: 12, H: 20}, Fill: white}, // crosses x=20 -> masked
+				{Bounds: scene.Rect{X: 30, Y: 10, W: 20, H: 20}, Fill: white}, // strictly right of x=20 -> full (-1)
+			},
+			Clips:     []scene.Clip{{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: 0}},
+			ClipMasks: []scene.ClipMask{{Rect: scene.Rect{X: 20, Y: -2e20, W: 2e20, H: 4e20}, Radii: scene.UniformRadii(16), Parent: -1}},
+			Cmds:      []scene.Cmd{{Kind: scene.CmdClip, Start: 0, End: 1}, {Kind: scene.CmdQuads, Start: 0, End: 3}},
+		}
+		got := quadClips(t, c, &sc)
+		if len(got) != 2 || got[0] != 0 || got[1] != -1 {
+			t.Fatalf("clips = %v, want [0 -1] after culling left quad", got)
+		}
+		if len(c.clipMasks) != 1 {
+			t.Fatalf("uploaded %d masks, want 1", len(c.clipMasks))
+		}
+		m := c.clipMasks[0]
+		if m.rect[0] != 20 || m.rect[1] != -64 || m.rect[2] != 108 || m.rect[3] != 192 {
+			t.Fatalf("clamped rect = %v, want [20 -64 108 192]", m.rect)
+		}
+		if !hasPositive4(m.radii) {
+			t.Fatalf("clamped radii = %v, want non-zero sentinel radius to keep straight edge active", m.radii)
+		}
+	})
+
+	t.Run("nearCornerPreservedAndSentinelCorners", func(t *testing.T) {
+		// TL small corner inside scissor, far right/bottom edges clamped.
+		eTL := newClipElement(0, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: 20, W: 2e20, H: 2e20}, Radii: scene.UniformRadii(16), Parent: -1,
+		}, 0, 0, scissor64)
+		if !eTL.clamped || eTL.mask.rect != [4]float32{20, 20, 108, 108} || eTL.mask.radii != [4]float32{16, 0, 0, 0} {
+			t.Fatalf("TL clamped = %v rect=%v radii=%v", eTL.clamped, eTL.mask.rect, eTL.mask.radii)
+		}
+		// Cancellation-safe right/bottom edges with layer offset dx=32, dy=32 preserve BR corner.
+		eBR := newClipElement(0, scene.ClipMask{
+			Rect: scene.Rect{X: -2e20, Y: -2e20, W: 2e20, H: 2e20}, Radii: scene.UniformRadii(16), Parent: -1,
+		}, 32, 32, scissor64)
+		if !eBR.clamped || eBR.mask.rect != [4]float32{-64, -64, 96, 96} || eBR.mask.radii != [4]float32{0, 0, 16, 0} {
+			t.Fatalf("BR clamped = %v rect=%v radii=%v", eBR.clamped, eBR.mask.rect, eBR.mask.radii)
+		}
+		// Only right edge clamped (sentinel on TR).
+		eOnlyR := newClipElement(0, scene.ClipMask{
+			Rect: scene.Rect{X: 10, Y: 10, W: 2e20, H: 40}, Radii: [4]float32{0, 12, 0, 0}, Parent: -1,
+		}, 0, 0, scissor64)
+		if !eOnlyR.clamped || eOnlyR.mask.radii[1] <= 0 || eOnlyR.mask.rect[0] != 10 || eOnlyR.mask.rect[2] != 118 {
+			t.Fatalf("only-right clamped = %v rect=%v radii=%v", eOnlyR.clamped, eOnlyR.mask.rect, eOnlyR.mask.radii)
+		}
+		// Only bottom edge clamped (sentinel on BR).
+		eOnlyB := newClipElement(0, scene.ClipMask{
+			Rect: scene.Rect{X: 10, Y: 10, W: 40, H: 2e20}, Radii: [4]float32{0, 0, 12, 0}, Parent: -1,
+		}, 0, 0, scissor64)
+		if !eOnlyB.clamped || eOnlyB.mask.radii[2] <= 0 || eOnlyB.mask.rect[1] != 10 || eOnlyB.mask.rect[3] != 118 {
+			t.Fatalf("only-bottom clamped = %v rect=%v radii=%v", eOnlyB.clamped, eOnlyB.mask.rect, eOnlyB.mask.radii)
+		}
+	})
+
+	t.Run("hugeArcCrossingScissorLeavesMaskUnclamped", func(t *testing.T) {
+		// TL circle center (1.5e20, 2.0e20), radius 2.5e20: arc passes right through (0, 0).
+		m := scene.ClipMask{
+			Rect:  scene.Rect{X: -1e20, Y: -0.5e20, W: 5e20, H: 5e20},
+			Radii: [4]float32{2.5e20, 16, 16, 16},
+		}
+		e := newClipElement(0, m, 0, 0, scissor64)
+		if e.clamped || e.outer.empty() || e.full(scissor64) {
+			t.Fatalf("crossing huge arc should stay unclamped and active: clamped=%v outer=%v full=%v", e.clamped, e.outer, e.full(scissor64))
+		}
+		if e.mask.radii[0] != 2.5e20 {
+			t.Fatalf("huge arc radius altered: got %v, want 2.5e20", e.mask.radii[0])
+		}
+		// Inset huge arc crossing scissor (only partial coverage in ellipse corner).
+		mIns := scene.ClipMask{
+			Rect:   scene.Rect{X: -1e20, Y: -0.5e20, W: 5e20, H: 5e20},
+			Radii:  [4]float32{2.5e20, 0, 0, 0},
+			Insets: [4]float32{4, 4, 4, 4},
+		}
+		eIns := newClipElement(0, mIns, 0, 0, scissor64)
+		if eIns.clamped || eIns.outer.empty() || eIns.full(scissor64) {
+			t.Fatalf("crossing huge inset ellipse should stay unclamped and active: clamped=%v outer=%v full=%v", eIns.clamped, eIns.outer, eIns.full(scissor64))
+		}
+	})
+
+	t.Run("hugeInsetsPullAndSquareSentinel", func(t *testing.T) {
+		// Near TL ellipse preserved, far right/bottom edges clamped with insets cleared.
+		eNear := newClipElement(0, scene.ClipMask{
+			Rect:   scene.Rect{X: 20, Y: 20, W: 2e20, H: 2e20},
+			Radii:  scene.UniformRadii(20),
+			Insets: [4]float32{4, 4, 4, 4},
+		}, 0, 0, scissor64)
+		if !eNear.clamped || eNear.mask.rect != [4]float32{20, 20, 108, 108} ||
+			eNear.mask.radii != [4]float32{20, 0, 0, 0} || eNear.mask.insets != [4]float32{4, 0, 0, 4} {
+			t.Fatalf("inset near corner: clamped=%v rect=%v radii=%v insets=%v",
+				eNear.clamped, eNear.mask.rect, eNear.mask.radii, eNear.mask.insets)
+		}
+		// Each side with a huge inset (> clipSafeCoordLimit) canceling to an interior edge inside
+		// scissor (no clampL/R/T/B, square corners only): verify inner contour edges stay exact
+		// and a matched sentinel inset+radius keeps the mask active.
+		for _, tc := range []struct {
+			name   string
+			mask   scene.ClipMask
+			wantBx [4]float32 // bx0, by0, bx1, by1
+		}{
+			{
+				name: "hugeLeftInset",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: -1e7, Y: 10, W: 1e7 + 40, H: 40}, Radii: scene.UniformRadii(16),
+					Insets: [4]float32{0, 20, 0, 1e7 + 10},
+				},
+				wantBx: [4]float32{10, 10, 20, 50},
+			},
+			{
+				name: "hugeRightInset",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: 10, Y: 10, W: 1e7 + 40, H: 40}, Radii: scene.UniformRadii(16),
+					Insets: [4]float32{0, 1e7 + 10, 0, 20},
+				},
+				wantBx: [4]float32{30, 10, 40, 50},
+			},
+			{
+				name: "hugeTopInset",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: 10, Y: -1e7, W: 40, H: 1e7 + 50}, Radii: scene.UniformRadii(16),
+					Insets: [4]float32{1e7 + 10, 0, 20, 0},
+				},
+				wantBx: [4]float32{10, 10, 50, 30},
+			},
+			{
+				name: "hugeBottomInset",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: 10, Y: 10, W: 40, H: 1e7 + 40}, Radii: scene.UniformRadii(16),
+					Insets: [4]float32{20, 0, 1e7 + 10, 0},
+				},
+				wantBx: [4]float32{10, 30, 50, 40},
+			},
+		} {
+			e := newClipElement(0, tc.mask, 0, 0, scissor64)
+			if !e.clamped || !hasPositive4(e.mask.radii) {
+				t.Fatalf("%s: clamped=%v radii=%v", tc.name, e.clamped, e.mask.radii)
+			}
+			gotBx0 := e.mask.rect[0] + e.mask.insets[3]
+			gotBy0 := e.mask.rect[1] + e.mask.insets[0]
+			gotBx1 := e.mask.rect[0] + e.mask.rect[2] - e.mask.insets[1]
+			gotBy1 := e.mask.rect[1] + e.mask.rect[3] - e.mask.insets[2]
+			if [4]float32{gotBx0, gotBy0, gotBx1, gotBy1} != tc.wantBx {
+				t.Fatalf("%s: inner box = %v, want %v (mask %+v)", tc.name, [4]float32{gotBx0, gotBy0, gotBx1, gotBy1}, tc.wantBx, e.mask)
+			}
+		}
+	})
+
+	t.Run("sameMaskAcrossDifferentScissorsNoCachePoisoning", func(t *testing.T) {
+		// One scene ClipMask reused under two disjoint scissors on the same layer:
+		// each scissor must upload its own clamped safe box instead of reusing the first.
+		sc := scene.Scene{
+			Width: 128, Height: 512, Clear: black,
+			Quads: []scene.Quad{
+				{Bounds: scene.Rect{X: 15, Y: 10, W: 20, H: 20}, Fill: white},
+				{Bounds: scene.Rect{X: 15, Y: 410, W: 20, H: 20}, Fill: white},
+			},
+			Clips: []scene.Clip{
+				{Rect: scene.Rect{X: 0, Y: 0, W: 64, H: 64}, MaskIndex: 0},
+				{Rect: scene.Rect{X: 0, Y: 400, W: 64, H: 64}, MaskIndex: 0},
+			},
+			ClipMasks: []scene.ClipMask{
+				{Rect: scene.Rect{X: 20, Y: -2e20, W: 2e20, H: 4e20}, Radii: scene.UniformRadii(16), Parent: -1},
+			},
+			Cmds: []scene.Cmd{
+				{Kind: scene.CmdClip, Start: 0, End: 1},
+				{Kind: scene.CmdQuads, Start: 0, End: 1},
+				{Kind: scene.CmdClip, Start: 1, End: 2},
+				{Kind: scene.CmdQuads, Start: 1, End: 2},
+			},
+		}
+		got := quadClips(t, c, &sc)
+		if len(got) != 2 || got[0] == got[1] || got[0] < 0 || got[1] < 0 {
+			t.Fatalf("clips across two scissors = %v, want two distinct non-negative mask indices", got)
+		}
+		m0, m1 := c.clipMasks[int(got[0])], c.clipMasks[int(got[1])]
+		if m0.rect[1] != -64 || m1.rect[1] != 336 {
+			t.Fatalf("clamped y0 = (%v, %v), want (-64, 336)", m0.rect[1], m1.rect[1])
+		}
+	})
+
+	t.Run("emptyAndUnboundedScissorGuards", func(t *testing.T) {
+		m := scene.ClipMask{Rect: scene.Rect{X: -2e20, Y: -2e20, W: 4e20, H: 4e20}, Radii: scene.UniformRadii(16), Parent: -1}
+		eEmpty := newClipElement(0, m, 0, 0, clipBoxNone)
+		if !eEmpty.outer.empty() {
+			t.Fatalf("empty scissor outer = %v, want empty", eEmpty.outer)
+		}
+		eInf := newClipElement(0, m, 0, 0, clipBoxAll)
+		if eInf.clamped || eInf.outer.empty() || eInf.full(scissor64) {
+			t.Fatalf("unbounded scissor should stay conservative: clamped=%v outer=%v full=%v", eInf.clamped, eInf.outer, eInf.full(scissor64))
+		}
+		// Large circle (span > clipSafeCoordLimit, radius <= clipSafeCoordLimit) centered at (32, 32):
+		// all four corner quadrants meet inside scissor so no edge can be clamped, yet full coverage is detected.
+		eAllActive := newClipElement(0, scene.ClipMask{
+			Rect: scene.Rect{X: -524968, Y: -524968, W: 1050000, H: 1050000}, Radii: scene.UniformRadii(525000), Parent: -1,
+		}, 0, 0, scissor64)
+		if eAllActive.clamped || !eAllActive.full(scissor64) {
+			t.Fatalf("all-active large circle: clamped=%v full=%v, want false/true", eAllActive.clamped, eAllActive.full(scissor64))
+		}
+		// Switching back to the same unclamped clip hits Context.clipChains cache.
+		sc := scene.Scene{
+			Width: 64, Height: 64, Clear: black,
+			Quads: []scene.Quad{
+				{Bounds: scene.Rect{X: 0, Y: 0, W: 20, H: 20}, Fill: white},
+				{Bounds: scene.Rect{X: 0, Y: 0, W: 20, H: 20}, Fill: white},
+			},
+			Clips: []scene.Clip{
+				{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: 0},
+				{Rect: scene.Rect{W: 64, H: 64}, MaskIndex: -1},
+			},
+			ClipMasks: []scene.ClipMask{
+				{Rect: scene.Rect{W: 64, H: 64}, Radii: scene.UniformRadii(16), Parent: -1},
+			},
+			Cmds: []scene.Cmd{
+				{Kind: scene.CmdClip, Start: 0, End: 1},
+				{Kind: scene.CmdQuads, Start: 0, End: 1},
+				{Kind: scene.CmdClip, Start: 1, End: 2},
+				{Kind: scene.CmdClip, Start: 0, End: 1},
+				{Kind: scene.CmdQuads, Start: 1, End: 2},
+			},
+		}
+		got := quadClips(t, c, &sc)
+		if len(got) != 2 || got[0] != 0 || got[1] != 0 {
+			t.Fatalf("reselected unclamped clip indices = %v, want [0 0]", got)
+		}
+	})
 }

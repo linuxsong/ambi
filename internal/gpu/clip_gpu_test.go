@@ -727,3 +727,250 @@ func TestRenderClipSkipPixelsUnchanged(t *testing.T) {
 		t.Fatalf("reduction too weak: masks %d/%d draws %d/%d", masks, fullMasks, draws, fullDraws)
 	}
 }
+
+// TestRenderLargeCoordRoundedClips verifies both CPU float64 safe-box clamping
+// and GPU WGSL safe_length / ellipse_corner_dist overflow protection across
+// huge-coordinate rounded clips on the active GPU backend (Metal or wgpu).
+func TestRenderLargeCoordRoundedClips(t *testing.T) {
+	c := newTestContext(t)
+	W, K := rgba(white), rgba(black)
+
+	renderMaskScene := func(w, h int, mask scene.ClipMask, clipRect scene.Rect) *image.RGBA {
+		sc := scene.Scene{
+			Width: w, Height: h, Clear: black,
+			Quads:     []scene.Quad{{Bounds: scene.Rect{W: float32(w), H: float32(h)}, Fill: white}},
+			Clips:     []scene.Clip{{Rect: clipRect, MaskIndex: 0}},
+			ClipMasks: []scene.ClipMask{mask},
+			Cmds:      []scene.Cmd{{Kind: scene.CmdClip, Start: 0, End: 1}, {Kind: scene.CmdQuads, Start: 0, End: 1}},
+		}
+		return render(t, c, &sc, nil)
+	}
+
+	renderMaskSceneNoSkip := func(w, h int, mask scene.ClipMask, clipRect scene.Rect) *image.RGBA {
+		disableClipSkip = true
+		defer func() { disableClipSkip = false }()
+		return renderMaskScene(w, h, mask, clipRect)
+	}
+
+	assertAllColor := func(t *testing.T, img *image.RGBA, want color.RGBA) {
+		t.Helper()
+		for y := img.Rect.Min.Y; y < img.Rect.Max.Y; y++ {
+			for x := img.Rect.Min.X; x < img.Rect.Max.X; x++ {
+				if got := img.RGBAAt(x, y); got != want {
+					t.Fatalf("pixel (%d,%d) = %v, want %v", x, y, got, want)
+				}
+			}
+		}
+	}
+
+	t.Run("fullCoverageBoxAndHugeArc", func(t *testing.T) {
+		fullRect := scene.Rect{W: 64, H: 64}
+		// Large box with normal radii + huge TL arc whose interior contains the viewport
+		// (center (1.4e20, 2.0e20), hypot ~= 2.441e20 < 2.5e20, where raw length(q) overflows +Inf).
+		masks := []struct {
+			name string
+			mask scene.ClipMask
+		}{
+			{
+				name: "hugeBox",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -2e20, Y: -2e20, W: 4e20, H: 4e20}, Radii: scene.UniformRadii(20), Parent: -1},
+			},
+			{
+				name: "insideHugeArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: -1.1e20, Y: -0.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{2.5e20, 0, 0, 0}, Parent: -1},
+			},
+			{
+				name: "insideHugeInsetEllipse",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: -1.1e20, Y: -0.5e20, W: 5e20, H: 5e20}, Radii: [4]float32{2.5e20, 0, 0, 0},
+					Insets: [4]float32{4, 4, 4, 4}, Parent: -1,
+				},
+			},
+		}
+		for _, tc := range masks {
+			// Layer 1 CPU classification skips the mask cleanly.
+			assertAllColor(t, renderMaskScene(64, 64, tc.mask, fullRect), W)
+			// With skip disabled, the huge mask evaluates in GPU WGSL via safe_length / ellipse_corner_dist.
+			assertAllColor(t, renderMaskSceneNoSkip(64, 64, tc.mask, fullRect), W)
+		}
+	})
+
+	t.Run("emptyDisjointAndOutsideHugeArc", func(t *testing.T) {
+		fullRect := scene.Rect{W: 64, H: 64}
+		masks := []struct {
+			name string
+			mask scene.ClipMask
+		}{
+			{
+				name: "disjointFar",
+				mask: scene.ClipMask{Rect: scene.Rect{X: 2e20, Y: 2e20, W: 100, H: 100}, Radii: scene.UniformRadii(20), Parent: -1},
+			},
+			{
+				name: "outsideHugeTLArc",
+				mask: scene.ClipMask{Rect: scene.Rect{X: 0, Y: 0, W: 4e20, H: 4e20}, Radii: [4]float32{2e20, 0, 0, 0}, Parent: -1},
+			},
+			{
+				// Huge inset ellipse where raw q/er (~4e-21) squares to 0 under FTZ and would falsely pass.
+				name: "outsideHugeInsetEllipse",
+				mask: scene.ClipMask{
+					Rect: scene.Rect{X: 0, Y: 0, W: 4e20, H: 4e20}, Radii: [4]float32{2e20, 0, 0, 0},
+					Insets: [4]float32{4, 4, 4, 4}, Parent: -1,
+				},
+			},
+		}
+		for _, tc := range masks {
+			assertAllColor(t, renderMaskScene(64, 64, tc.mask, fullRect), K)
+			assertAllColor(t, renderMaskSceneNoSkip(64, 64, tc.mask, fullRect), K)
+		}
+	})
+
+	t.Run("edgesAndNearCornersMatchReference", func(t *testing.T) {
+		fullRect := scene.Rect{W: 64, H: 64}
+		// Straight left edge at x=20 from a 2e20-scale rounded container.
+		imgEdge := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: -2e20, W: 2e20, H: 4e20}, Radii: scene.UniformRadii(16), Parent: -1,
+		}, fullRect)
+		for y := range 64 {
+			for x := range 64 {
+				want := K
+				if x >= 20 {
+					want = W
+				}
+				if got := imgEdge.RGBAAt(x, y); got != want {
+					t.Fatalf("straight edge pixel (%d,%d) = %v, want %v", x, y, got, want)
+				}
+			}
+		}
+
+		// Near TL corner r=16 with far right/bottom edges at 2e20 matches local reference pixel-for-pixel.
+		gotTL := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: 20, W: 2e20, H: 2e20}, Radii: scene.UniformRadii(16), Parent: -1,
+		}, fullRect)
+		refTL := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: 20, W: 100, H: 100}, Radii: [4]float32{16, 0, 0, 0}, Parent: -1,
+		}, fullRect)
+		if p, a, b := firstDifference(gotTL, refTL); p != nil {
+			t.Fatalf("TL near-corner huge clip pixel %v = %v, ref %v", p, a, b)
+		}
+
+		// Near TL inset ellipse corner with far right/bottom edges at 2e20 matches local reference.
+		gotInset := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: 20, W: 2e20, H: 2e20}, Radii: scene.UniformRadii(24),
+			Insets: [4]float32{4, 4, 4, 4}, Parent: -1,
+		}, fullRect)
+		refInset := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: 20, Y: 20, W: 100, H: 100}, Radii: [4]float32{24, 0, 0, 0},
+			Insets: [4]float32{4, 0, 0, 4}, Parent: -1,
+		}, fullRect)
+		if p, a, b := firstDifference(gotInset, refInset); p != nil {
+			t.Fatalf("TL inset huge clip pixel %v = %v, ref %v", p, a, b)
+		}
+
+		// Negative 2e20 origin canceling back to right/bottom edge at (0, 0) + layer translation (32, 32)
+		// preserves the BR r=16 corner inside the layer instead of swallowing pixel coordinates in f32.
+		var scLayer, scRef scene.Scene
+		for i, rect := range []scene.Rect{
+			{X: -2e20, Y: -2e20, W: 2e20, H: 2e20},
+			{X: -64, Y: -64, W: 64, H: 64},
+		} {
+			dst := &scLayer
+			if i == 1 {
+				dst = &scRef
+			}
+			dst.Reset(64, 64, black)
+			dst.PushLayer(plainLayer(scene.Rect{X: -32, Y: -32, W: 64, H: 64}, 1))
+			// Manually supply ClipMask in scene coords so X=-2e20, W=2e20 survives without PushRoundedClip clamping.
+			dst.ClipMasks = append(dst.ClipMasks, scene.ClipMask{Rect: rect, Radii: scene.UniformRadii(16), Parent: -1})
+			dst.Clips = append(dst.Clips, scene.Clip{Rect: scene.Rect{X: -32, Y: -32, W: 64, H: 64}, MaskIndex: 0})
+			dst.Cmds = append(dst.Cmds, scene.Cmd{Kind: scene.CmdClip, Start: 0, End: 1})
+			dst.AddQuad(scene.Quad{Bounds: scene.Rect{X: -32, Y: -32, W: 64, H: 64}, Fill: white})
+			dst.PopLayer()
+		}
+		gotLayer := render(t, c, &scLayer, nil)
+		refLayer := render(t, c, &scRef, nil)
+		if p, a, b := firstDifference(gotLayer, refLayer); p != nil {
+			t.Fatalf("layer cancellation huge clip pixel %v = %v, ref %v", p, a, b)
+		}
+	})
+
+	t.Run("hugeRadiusArcCrossingViewportEvaluatedByWGSL", func(t *testing.T) {
+		fullRect := scene.Rect{W: 64, H: 64}
+		// Case 1: Radius > clipSafeCoordLimit (1<<20) diagonally slicing through (32, 32):
+		// CPU leaves the huge arc unclamped and WGSL safe_length renders a crisp 45-degree diagonal.
+		const center = 1_000_000.0
+		rDiag := float32(math.Hypot(center-32.0, center-32.0))
+		x0 := float32(center - float64(rDiag))
+		imgDiag := renderMaskScene(64, 64, scene.ClipMask{
+			Rect: scene.Rect{X: x0, Y: x0, W: 2e20, H: 2e20}, Radii: [4]float32{rDiag, 0, 0, 0}, Parent: -1,
+		}, fullRect)
+		if len(c.clipMasks) != 1 || c.clipMasks[0].radii[0] != rDiag {
+			t.Fatalf("diagonal huge arc should reach GPU unclamped: masks=%+v", c.clipMasks)
+		}
+		expect(t, imgDiag, 0, map[[2]int]color.RGBA{
+			{4, 4}:   K, // outside the TL arc
+			{10, 10}: K,
+			{54, 54}: W, // inside the TL arc
+			{60, 60}: W,
+		})
+
+		// Case 2: 2.5e20 radius arc right across the viewport (center (1.5e20, 2.0e20),
+		// |q_tl| > 1.84e19 so raw length(q_tl) overflows +Inf). Slightly inside renders solid white,
+		// slightly outside renders solid black, proving safe_length avoids +Inf/NaN on GPU.
+		for _, tc := range []struct {
+			name   string
+			radius float32
+			insets [4]float32
+			want   color.RGBA
+		}{
+			{"roundInside2e20", 2.50001e20, [4]float32{}, W},
+			{"roundOutside2e20", 2.49999e20, [4]float32{}, K},
+			{"insetInside2e20", 2.50001e20, [4]float32{4, 4, 4, 4}, W},
+			{"insetOutside2e20", 2.49999e20, [4]float32{4, 4, 4, 4}, K},
+		} {
+			// Place center at (1.5e20, 2.0e20): origin = center - radius.
+			ox := float32(1.5e20 - float64(tc.radius))
+			oy := float32(2.0e20 - float64(tc.radius))
+			mask := scene.ClipMask{
+				Rect:   scene.Rect{X: ox, Y: oy, W: 5e20, H: 5e20},
+				Radii:  [4]float32{tc.radius, 0, 0, 0},
+				Insets: tc.insets,
+				Parent: -1,
+			}
+			// Disable CPU skip so the 2.5e20 mask is guaranteed to execute on GPU shaders.
+			img := renderMaskSceneNoSkip(64, 64, mask, fullRect)
+			if len(c.clipMasks) != 1 {
+				t.Fatalf("%s: expected 1 GPU mask, got %d", tc.name, len(c.clipMasks))
+			}
+			assertAllColor(t, img, tc.want)
+		}
+	})
+
+	t.Run("sameLargeMaskAcrossTwoScissorsRendersBothCorrectly", func(t *testing.T) {
+		sc := scene.Scene{
+			Width: 64, Height: 128, Clear: black,
+			Quads: []scene.Quad{
+				{Bounds: scene.Rect{X: 0, Y: 0, W: 64, H: 32}, Fill: white},
+				{Bounds: scene.Rect{X: 0, Y: 80, W: 64, H: 32}, Fill: white},
+			},
+			Clips: []scene.Clip{
+				{Rect: scene.Rect{X: 0, Y: 0, W: 64, H: 32}, MaskIndex: 0},
+				{Rect: scene.Rect{X: 0, Y: 80, W: 64, H: 32}, MaskIndex: 0},
+			},
+			ClipMasks: []scene.ClipMask{
+				{Rect: scene.Rect{X: 20, Y: -2e20, W: 2e20, H: 4e20}, Radii: scene.UniformRadii(16), Parent: -1},
+			},
+			Cmds: []scene.Cmd{
+				{Kind: scene.CmdClip, Start: 0, End: 1},
+				{Kind: scene.CmdQuads, Start: 0, End: 1},
+				{Kind: scene.CmdClip, Start: 1, End: 2},
+				{Kind: scene.CmdQuads, Start: 1, End: 2},
+			},
+		}
+		img := render(t, c, &sc, nil)
+		expect(t, img, 0, map[[2]int]color.RGBA{
+			{10, 16}: K, {40, 16}: W,
+			{10, 96}: K, {40, 96}: W,
+			{40, 56}: K,
+		})
+	})
+}

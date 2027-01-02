@@ -15,30 +15,30 @@ Texture2D<float4> _18 : register(t0);
 SamplerState _19 : register(s1);
 
 static float4 gl_FragCoord;
-static float4 _492;
-static float4 _494;
-static float4 _496;
-static float4 _498;
-static float3 _500;
-static float3 _503;
-static float3 _505;
-static float4 _507;
+static float4 _539;
+static float4 _541;
+static float4 _543;
+static float4 _545;
+static float3 _547;
+static float3 _550;
+static float3 _552;
+static float4 _554;
 
 struct SPIRV_Cross_Input
 {
-    nointerpolation float4 _492 : TEXCOORD0;
-    nointerpolation float4 _494 : TEXCOORD1;
-    nointerpolation float4 _496 : TEXCOORD2;
-    nointerpolation float4 _498 : TEXCOORD3;
-    nointerpolation float3 _500 : TEXCOORD4;
-    nointerpolation float3 _503 : TEXCOORD5;
-    nointerpolation float3 _505 : TEXCOORD6;
+    nointerpolation float4 _539 : TEXCOORD0;
+    nointerpolation float4 _541 : TEXCOORD1;
+    nointerpolation float4 _543 : TEXCOORD2;
+    nointerpolation float4 _545 : TEXCOORD3;
+    nointerpolation float3 _547 : TEXCOORD4;
+    nointerpolation float3 _550 : TEXCOORD5;
+    nointerpolation float3 _552 : TEXCOORD6;
     float4 gl_FragCoord : SV_Position;
 };
 
 struct SPIRV_Cross_Output
 {
-    float4 _507 : SV_Target0;
+    float4 _554 : SV_Target0;
 };
 
 uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
@@ -48,311 +48,324 @@ uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
     return ret;
 }
 
-float2 _469(float4 _467, float2 _468)
+float2 _516(float4 _514, float2 _515)
 {
-    return float2((_467.x * _468.x) + (_467.y * _468.y), (_467.z * _468.x) + (_467.w * _468.y));
+    return float2((_514.x * _515.x) + (_514.y * _515.y), (_514.z * _515.x) + (_514.w * _515.y));
 }
 
-float _134(float2 _131, float2 _132, float _133)
+float _23(float2 _22)
 {
-    float4 _146 = float4(_132, _131);
-    bool _149 = all(bool4(_146.x > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).x, _146.y > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).y, _146.z > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).z, _146.w > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).w));
-    bool2 _152 = _149.xx;
-    float2 _150 = float2(_152.x ? _132.x : 1.0f.xx.x, _152.y ? _132.y : 1.0f.xx.y);
-    bool2 _154 = _149.xx;
-    float2 _155 = float2(_154.x ? _131.x : 1.0f.xx.x, _154.y ? _131.y : 1.0f.xx.y) / _150;
-    float _156 = length(_155);
-    float _158 = length(_155 / _150);
-    bool _160 = _149 ? (_158 > 0.0f) : false;
-    return _160 ? max(_133, ((_156 - 1.0f) * _156) / (_160 ? _158 : 1.0f)) : _133;
+    float2 _33 = abs(_22);
+    float _36 = max(_33.x, _33.y);
+    return length(_33 * ((_36 < 1.3877787807814456755295395851135e-17f) ? 79228162514264337593543950336.0f : ((_36 > 72057594037927936.0f) ? 8.4703294725430033906832250067964e-22f : 1.0f))) * ((_36 < 1.3877787807814456755295395851135e-17f) ? 1.2621774483536188886587657044525e-29f : ((_36 > 72057594037927936.0f) ? 1180591620717411303424.0f : 1.0f));
 }
 
-float _172(float2 _168, float2 _169, float4 _170, float4 _171)
+float _161(float2 _158, float2 _159, float _160)
 {
-    float _175 = 0.0f;
-    float2 _180 = _169 - _171.yz;
-    float4 _188 = clamp(_170, 0.0f.xxxx, max(min(_169.x, _169.y), 0.0f).xxxx);
-    float2 _191 = max(_171.wx - _168, _168 - _180);
-    _175 = max(_191.x, _191.y);
-    float2 _198 = _188.x.xx - _171.wx;
-    _175 = _134((_171.wx - _168) + _198, _198, _175);
-    float2 _206 = _188.y.xx - _171.yx;
-    _175 = _134(float2(_168.x - _180.x, _171.wx.y - _168.y) + _206, _206, _175);
-    float2 _220 = _188.z.xx - _171.yz;
-    _175 = _134((_168 - _180) + _220, _220, _175);
-    float2 _228 = _188.w.xx - _171.wz;
-    _175 = _134(float2(_171.wx.x - _168.x, _168.y - _180.y) + _228, _228, _175);
-    return any(bool2(_180.x <= _171.wx.x, _180.y <= _171.wx.y)) ? 1000000000.0f : _175;
+    float4 _176 = float4(_159, _158);
+    bool _179 = all(bool4(_176.x > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).x, _176.y > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).y, _176.z > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).z, _176.w > float4(9.9999997473787516355514526367188e-06f, 9.9999997473787516355514526367188e-06f, 0.0f, 0.0f).w));
+    float2 _180 = min(_159, 3.3999999521443642490773241379936e+38f.xx);
+    bool2 _183 = _179.xx;
+    float2 _181 = float2(_183.x ? _180.x : 1.0f.xx.x, _183.y ? _180.y : 1.0f.xx.y);
+    float2 _184 = min(_158, 3.3999999521443642490773241379936e+38f.xx);
+    bool2 _186 = _179.xx;
+    float _189 = min(_181.x, _181.y);
+    float2 _191 = _189.xx / _181;
+    float2 _192 = float2(_186.x ? _184.x : 1.0f.xx.x, _186.y ? _184.y : 1.0f.xx.y) * _191;
+    float _198 = (max(_192.x, _192.y) > 8.5070591730234615865843651857942e+37f) ? 0.5f : 1.0f;
+    float _200 = _23(_192 * _198);
+    float _202 = _23((_192 * _191) * _198);
+    bool _204 = _179 ? (_202 > 0.0f) : false;
+    float _207 = _200 - (_189 * _198);
+    return _204 ? max(_160, (_207 == 0.0f) ? 0.0f : ((_207 / _198) * (_200 / (_204 ? _202 : 1.0f)))) : _160;
 }
 
-float _25(float2 _22, float2 _23, float4 _24)
+float _220(float2 _216, float2 _217, float4 _218, float4 _219)
 {
-    float _31 = 0.0f;
-    float4 _40 = clamp(_24, 0.0f.xxxx, max(min(_23.x, _23.y), 0.0f).xxxx);
-    float2 _43 = max(-_22, _22 - _23);
-    _31 = length(max(_43, 0.0f.xx)) + min(max(_43.x, _43.y), 0.0f);
-    float2 _53 = _40.x.xx - _22;
-    float3 _57 = float3(_40.x, _53);
-    _31 = all(bool3(_57.x > 0.0f.xxx.x, _57.y > 0.0f.xxx.y, _57.z > 0.0f.xxx.z)) ? max(_31, length(_53) - _40.x) : _31;
-    float2 _76 = float2(_22.x - (_23.x - _40.y), _40.y - _22.y);
-    float3 _80 = float3(_40.y, _76);
-    _31 = all(bool3(_80.x > 0.0f.xxx.x, _80.y > 0.0f.xxx.y, _80.z > 0.0f.xxx.z)) ? max(_31, length(_76) - _40.y) : _31;
-    float2 _93 = _22 - (_23 - _40.z.xx);
-    float3 _97 = float3(_40.z, _93);
-    _31 = all(bool3(_97.x > 0.0f.xxx.x, _97.y > 0.0f.xxx.y, _97.z > 0.0f.xxx.z)) ? max(_31, length(_93) - _40.z) : _31;
-    float2 _115 = float2(_40.w - _22.x, _22.y - (_23.y - _40.w));
-    float3 _119 = float3(_40.w, _115);
-    _31 = all(bool3(_119.x > 0.0f.xxx.x, _119.y > 0.0f.xxx.y, _119.z > 0.0f.xxx.z)) ? max(_31, length(_115) - _40.w) : _31;
-    return _31;
+    float _223 = 0.0f;
+    float2 _228 = _217 - _219.yz;
+    float4 _236 = clamp(_218, 0.0f.xxxx, max(min(_217.x, _217.y), 0.0f).xxxx);
+    float2 _239 = max(_219.wx - _216, _216 - _228);
+    _223 = max(_239.x, _239.y);
+    float2 _246 = _236.x.xx - _219.wx;
+    _223 = _161((_219.wx - _216) + _246, _246, _223);
+    float2 _254 = _236.y.xx - _219.yx;
+    _223 = _161(float2(_216.x - _228.x, _219.wx.y - _216.y) + _254, _254, _223);
+    float2 _268 = _236.z.xx - _219.yz;
+    _223 = _161((_216 - _228) + _268, _268, _223);
+    float2 _276 = _236.w.xx - _219.wz;
+    _223 = _161(float2(_219.wx.x - _216.x, _216.y - _228.y) + _276, _276, _223);
+    return any(bool2(_228.x <= _219.wx.x, _228.y <= _219.wx.y)) ? 1000000000.0f : _223;
 }
 
-float4 _246(float2 _242, float4 _243, float4 _244, float4 _245)
+float _52(float2 _49, float2 _50, float4 _51)
 {
-    if (all(bool4(_244.x <= 0.0f.xxxx.x, _244.y <= 0.0f.xxxx.y, _244.z <= 0.0f.xxxx.z, _244.w <= 0.0f.xxxx.w)))
+    float _58 = 0.0f;
+    float4 _67 = clamp(_51, 0.0f.xxxx, max(min(_50.x, _50.y), 0.0f).xxxx);
+    float2 _70 = max(-_49, _49 - _50);
+    _58 = _23(max(_70, 0.0f.xx)) + min(max(_70.x, _70.y), 0.0f);
+    float2 _80 = _67.x.xx - _49;
+    float3 _84 = float3(_67.x, _80);
+    _58 = all(bool3(_84.x > 0.0f.xxx.x, _84.y > 0.0f.xxx.y, _84.z > 0.0f.xxx.z)) ? max(_58, _23(_80) - _67.x) : _58;
+    float2 _103 = float2(_49.x - (_50.x - _67.y), _67.y - _49.y);
+    float3 _107 = float3(_67.y, _103);
+    _58 = all(bool3(_107.x > 0.0f.xxx.x, _107.y > 0.0f.xxx.y, _107.z > 0.0f.xxx.z)) ? max(_58, _23(_103) - _67.y) : _58;
+    float2 _120 = _49 - (_50 - _67.z.xx);
+    float3 _124 = float3(_67.z, _120);
+    _58 = all(bool3(_124.x > 0.0f.xxx.x, _124.y > 0.0f.xxx.y, _124.z > 0.0f.xxx.z)) ? max(_58, _23(_120) - _67.z) : _58;
+    float2 _142 = float2(_67.w - _49.x, _49.y - (_50.y - _67.w));
+    float3 _146 = float3(_67.w, _142);
+    _58 = all(bool3(_146.x > 0.0f.xxx.x, _146.y > 0.0f.xxx.y, _146.z > 0.0f.xxx.z)) ? max(_58, _23(_142) - _67.w) : _58;
+    return _58;
+}
+
+float4 _294(float2 _290, float4 _291, float4 _292, float4 _293)
+{
+    if (all(bool4(_292.x <= 0.0f.xxxx.x, _292.y <= 0.0f.xxxx.y, _292.z <= 0.0f.xxxx.z, _292.w <= 0.0f.xxxx.w)))
     {
         return 1.0f.xxxx;
     }
-    if (any(bool4(_245.x > 0.0f.xxxx.x, _245.y > 0.0f.xxxx.y, _245.z > 0.0f.xxxx.z, _245.w > 0.0f.xxxx.w)))
+    if (any(bool4(_293.x > 0.0f.xxxx.x, _293.y > 0.0f.xxxx.y, _293.z > 0.0f.xxxx.z, _293.w > 0.0f.xxxx.w)))
     {
-        float2 _272 = _242 - _243.xy;
-        float2 _276 = _243.zw - _245.yz;
-        if (any(bool2(_276.x <= _245.wx.x, _276.y <= _245.wx.y)))
+        float2 _319 = _290 - _291.xy;
+        float2 _323 = _291.zw - _293.yz;
+        if (any(bool2(_323.x <= _293.wx.x, _323.y <= _293.wx.y)))
         {
             return 0.0f.xxxx;
         }
-        float2 _283 = max(_245.wx - _272, _272 - _276);
-        if (max(_283.x, _283.y) >= 0.550000011920928955078125f)
+        float2 _330 = max(_293.wx - _319, _319 - _323);
+        if (max(_330.x, _330.y) >= 0.550000011920928955078125f)
         {
             return 0.0f.xxxx;
         }
-        return clamp(0.5f.xxxx - (float4(_172(_272 + float2(-0.375f, -0.125f), _243.zw, _244, _245), _172(_272 + float2(0.125f, -0.375f), _243.zw, _244, _245), _172(_272 + float2(0.375f, 0.125f), _243.zw, _244, _245), _172(_272 + float2(-0.125f, 0.375f), _243.zw, _244, _245)) * 4.0f), 0.0f.xxxx, 1.0f.xxxx);
+        return clamp(0.5f.xxxx - (float4(_220(_319 + float2(-0.375f, -0.125f), _291.zw, _292, _293), _220(_319 + float2(0.125f, -0.375f), _291.zw, _292, _293), _220(_319 + float2(0.375f, 0.125f), _291.zw, _292, _293), _220(_319 + float2(-0.125f, 0.375f), _291.zw, _292, _293)) * 4.0f), 0.0f.xxxx, 1.0f.xxxx);
     }
-    float2 _307 = _242 - _243.xy;
-    float _309 = _25(_307, _243.zw, _244);
-    if (_309 <= (-0.550000011920928955078125f))
+    float2 _354 = _290 - _291.xy;
+    float _356 = _52(_354, _291.zw, _292);
+    if (_356 <= (-0.550000011920928955078125f))
     {
         return 1.0f.xxxx;
     }
-    if (_309 >= 0.550000011920928955078125f)
+    if (_356 >= 0.550000011920928955078125f)
     {
         return 0.0f.xxxx;
     }
-    return clamp(0.5f.xxxx - (float4(_25(_307 + float2(-0.375f, -0.125f), _243.zw, _244), _25(_307 + float2(0.125f, -0.375f), _243.zw, _244), _25(_307 + float2(0.375f, 0.125f), _243.zw, _244), _25(_307 + float2(-0.125f, 0.375f), _243.zw, _244)) * 4.0f), 0.0f.xxxx, 1.0f.xxxx);
+    return clamp(0.5f.xxxx - (float4(_52(_354 + float2(-0.375f, -0.125f), _291.zw, _292), _52(_354 + float2(0.125f, -0.375f), _291.zw, _292), _52(_354 + float2(0.375f, 0.125f), _291.zw, _292), _52(_354 + float2(-0.125f, 0.375f), _291.zw, _292)) * 4.0f), 0.0f.xxxx, 1.0f.xxxx);
 }
 
-float _335(float2 _333, float _334)
+float _382(float2 _380, float _381)
 {
-    float4 _348 = 1.0f.xxxx;
-    uint _350 = 0u;
-    int _353 = 0;
-    uint2 _374 = uint2(4294967295u, 4294967295u);
-    if (_334 < (-0.5f))
+    float4 _395 = 1.0f.xxxx;
+    uint _397 = 0u;
+    int _400 = 0;
+    uint2 _421 = uint2(4294967295u, 4294967295u);
+    if (_381 < (-0.5f))
     {
         return 1.0f;
     }
-    _350 = uint(clamp(_334 + 0.5f, 0.0f, 4294967040.0f));
+    _397 = uint(clamp(_381 + 0.5f, 0.0f, 4294967040.0f));
     for (;;)
     {
-        if (all(bool2(uint2(0u, 0u).x == _374.x, uint2(0u, 0u).y == _374.y)))
+        if (all(bool2(uint2(0u, 0u).x == _421.x, uint2(0u, 0u).y == _421.y)))
         {
             break;
         }
-        _374 -= uint2(uint(_374.y == 0u), 1u);
-        if (!(_353 < 32))
+        _421 -= uint2(uint(_421.y == 0u), 1u);
+        if (!(_400 < 32))
         {
             break;
         }
-        int _393 = int(_350 >> 6u);
-        int _397 = int((_350 & 63u) << 2u);
-        int2 _398 = int2(_397, _393);
-        int _400;
-        spvTextureSize(_16, 0u, _400);
-        float4 _409;
-        if (uint(0) < uint(int(_400)))
+        int _440 = int(_397 >> 6u);
+        int _444 = int((_397 & 63u) << 2u);
+        int2 _445 = int2(_444, _440);
+        int _447;
+        spvTextureSize(_16, 0u, _447);
+        float4 _456;
+        if (uint(0) < uint(int(_447)))
         {
-            uint _404_dummy_parameter;
-            int2 _404 = int2(spvTextureSize(_16, uint(0), _404_dummy_parameter));
-            if (all(bool2(uint(_398.x) < uint(_404.x), uint(_398.y) < uint(_404.y))))
+            uint _451_dummy_parameter;
+            int2 _451 = int2(spvTextureSize(_16, uint(0), _451_dummy_parameter));
+            if (all(bool2(uint(_445.x) < uint(_451.x), uint(_445.y) < uint(_451.y))))
             {
-                _409 = _16.Load(int3(_398, 0));
+                _456 = _16.Load(int3(_445, 0));
             }
             else
             {
-                _409 = 0.0f.xxxx;
+                _456 = 0.0f.xxxx;
             }
         }
         else
         {
-            _409 = 0.0f.xxxx;
+            _456 = 0.0f.xxxx;
         }
-        int2 _411 = int2(_397 + 1, _393);
-        int _412;
-        spvTextureSize(_16, 0u, _412);
-        float4 _421;
-        if (uint(0) < uint(int(_412)))
+        int2 _458 = int2(_444 + 1, _440);
+        int _459;
+        spvTextureSize(_16, 0u, _459);
+        float4 _468;
+        if (uint(0) < uint(int(_459)))
         {
-            uint _416_dummy_parameter;
-            int2 _416 = int2(spvTextureSize(_16, uint(0), _416_dummy_parameter));
-            if (all(bool2(uint(_411.x) < uint(_416.x), uint(_411.y) < uint(_416.y))))
+            uint _463_dummy_parameter;
+            int2 _463 = int2(spvTextureSize(_16, uint(0), _463_dummy_parameter));
+            if (all(bool2(uint(_458.x) < uint(_463.x), uint(_458.y) < uint(_463.y))))
             {
-                _421 = _16.Load(int3(_411, 0));
+                _468 = _16.Load(int3(_458, 0));
             }
             else
             {
-                _421 = 0.0f.xxxx;
+                _468 = 0.0f.xxxx;
             }
         }
         else
         {
-            _421 = 0.0f.xxxx;
+            _468 = 0.0f.xxxx;
         }
-        int2 _423 = int2(_397 + 2, _393);
-        int _424;
-        spvTextureSize(_16, 0u, _424);
-        float4 _433;
-        if (uint(0) < uint(int(_424)))
+        int2 _470 = int2(_444 + 2, _440);
+        int _471;
+        spvTextureSize(_16, 0u, _471);
+        float4 _480;
+        if (uint(0) < uint(int(_471)))
         {
-            uint _428_dummy_parameter;
-            int2 _428 = int2(spvTextureSize(_16, uint(0), _428_dummy_parameter));
-            if (all(bool2(uint(_423.x) < uint(_428.x), uint(_423.y) < uint(_428.y))))
+            uint _475_dummy_parameter;
+            int2 _475 = int2(spvTextureSize(_16, uint(0), _475_dummy_parameter));
+            if (all(bool2(uint(_470.x) < uint(_475.x), uint(_470.y) < uint(_475.y))))
             {
-                _433 = _16.Load(int3(_423, 0));
+                _480 = _16.Load(int3(_470, 0));
             }
             else
             {
-                _433 = 0.0f.xxxx;
+                _480 = 0.0f.xxxx;
             }
         }
         else
         {
-            _433 = 0.0f.xxxx;
+            _480 = 0.0f.xxxx;
         }
-        int2 _435 = int2(_397 + 3, _393);
-        int _436;
-        spvTextureSize(_16, 0u, _436);
-        float4 _445;
-        if (uint(0) < uint(int(_436)))
+        int2 _482 = int2(_444 + 3, _440);
+        int _483;
+        spvTextureSize(_16, 0u, _483);
+        float4 _492;
+        if (uint(0) < uint(int(_483)))
         {
-            uint _440_dummy_parameter;
-            int2 _440 = int2(spvTextureSize(_16, uint(0), _440_dummy_parameter));
-            if (all(bool2(uint(_435.x) < uint(_440.x), uint(_435.y) < uint(_440.y))))
+            uint _487_dummy_parameter;
+            int2 _487 = int2(spvTextureSize(_16, uint(0), _487_dummy_parameter));
+            if (all(bool2(uint(_482.x) < uint(_487.x), uint(_482.y) < uint(_487.y))))
             {
-                _445 = _16.Load(int3(_435, 0));
+                _492 = _16.Load(int3(_482, 0));
             }
             else
             {
-                _445 = 0.0f.xxxx;
+                _492 = 0.0f.xxxx;
             }
         }
         else
         {
-            _445 = 0.0f.xxxx;
+            _492 = 0.0f.xxxx;
         }
-        _348 = min(_348, _246(_333, _409, _421, _433));
-        if (all(bool4(_348.x <= 0.0f.xxxx.x, _348.y <= 0.0f.xxxx.y, _348.z <= 0.0f.xxxx.z, _348.w <= 0.0f.xxxx.w)))
+        _395 = min(_395, _294(_380, _456, _468, _480));
+        if (all(bool4(_395.x <= 0.0f.xxxx.x, _395.y <= 0.0f.xxxx.y, _395.z <= 0.0f.xxxx.z, _395.w <= 0.0f.xxxx.w)))
         {
             return 0.0f;
         }
-        if (_445.x < (-0.5f))
+        if (_492.x < (-0.5f))
         {
             break;
         }
-        _350 = uint(clamp(_445.x + 0.5f, 0.0f, 4294967040.0f));
-        _353++;
+        _397 = uint(clamp(_492.x + 0.5f, 0.0f, 4294967040.0f));
+        _400++;
         continue;
     }
-    return dot(_348, 0.25f.xxxx);
+    return dot(_395, 0.25f.xxxx);
 }
 
 void frag_main()
 {
-    float4 _520 = 0.0f.xxxx;
-    bool _525 = false;
-    float2 _517 = 0.0f.xx;
-    bool _522 = false;
-    _13 _488 = { gl_FragCoord, _492, _494, _496, _498, _500, _503, _505 };
-    float2 _532 = _488._m0.xy - _488._m4.xy;
-    _517 = _488._m0.xy + (_469(_488._m3, _532) - _532);
-    if (_488._m2.w != 0.0f)
+    float4 _567 = 0.0f.xxxx;
+    bool _572 = false;
+    float2 _564 = 0.0f.xx;
+    bool _569 = false;
+    _13 _535 = { gl_FragCoord, _539, _541, _543, _545, _547, _550, _552 };
+    float2 _579 = _535._m0.xy - _535._m4.xy;
+    _564 = _535._m0.xy + (_516(_535._m3, _579) - _579);
+    if (_535._m2.w != 0.0f)
     {
-        float3 _544 = float3(_532, 1.0f);
-        float _546 = dot(_488._m7, _544);
-        if (!(_546 > 0.0f))
+        float3 _591 = float3(_579, 1.0f);
+        float _593 = dot(_535._m7, _591);
+        if (!(_593 > 0.0f))
         {
-            _507 = 0.0f.xxxx;
+            _554 = 0.0f.xxxx;
             return;
         }
-        _517 = _488._m4.xy + (float2(dot(_488._m5, _544), dot(_488._m6, _544)) / _546.xx);
+        _564 = _535._m4.xy + (float2(dot(_535._m5, _591), dot(_535._m6, _591)) / _593.xx);
     }
-    float2 _577 = clamp((_517 - _488._m1.xy) + _488._m2.xy, _488._m2.xy - 0.5f.xx, (_488._m2.xy + _488._m1.zw) + 0.5f.xx);
-    if (_488._m2.w == 0.0f)
+    float2 _624 = clamp((_564 - _535._m1.xy) + _535._m2.xy, _535._m2.xy - 0.5f.xx, (_535._m2.xy + _535._m1.zw) + 0.5f.xx);
+    if (_535._m2.w == 0.0f)
     {
-        _522 = all(bool4(_488._m3.x == float4(1.0f, 0.0f, 0.0f, 1.0f).x, _488._m3.y == float4(1.0f, 0.0f, 0.0f, 1.0f).y, _488._m3.z == float4(1.0f, 0.0f, 0.0f, 1.0f).z, _488._m3.w == float4(1.0f, 0.0f, 0.0f, 1.0f).w));
+        _569 = all(bool4(_535._m3.x == float4(1.0f, 0.0f, 0.0f, 1.0f).x, _535._m3.y == float4(1.0f, 0.0f, 0.0f, 1.0f).y, _535._m3.z == float4(1.0f, 0.0f, 0.0f, 1.0f).z, _535._m3.w == float4(1.0f, 0.0f, 0.0f, 1.0f).w));
     }
     else
     {
-        _522 = false;
+        _569 = false;
     }
-    if (_522)
+    if (_569)
     {
-        if (!any(bool2(_517.x < _488._m1.xy.x, _517.y < _488._m1.xy.y)))
+        if (!any(bool2(_564.x < _535._m1.xy.x, _564.y < _535._m1.xy.y)))
         {
-            float2 _605 = _488._m1.xy + _488._m1.zw;
-            _525 = any(bool2(_517.x >= _605.x, _517.y >= _605.y));
+            float2 _652 = _535._m1.xy + _535._m1.zw;
+            _572 = any(bool2(_564.x >= _652.x, _564.y >= _652.y));
         }
         else
         {
-            _525 = true;
+            _572 = true;
         }
-        if (_525)
+        if (_572)
         {
-            _507 = 0.0f.xxxx;
+            _554 = 0.0f.xxxx;
             return;
         }
-        int2 _617 = int2(clamp(floor(_577), (-2147483648.0f).xx, 2147483520.0f.xx));
-        int _618;
-        spvTextureSize(_18, 0u, _618);
-        float4 _627;
-        if (uint(0) < uint(int(_618)))
+        int2 _664 = int2(clamp(floor(_624), (-2147483648.0f).xx, 2147483520.0f.xx));
+        int _665;
+        spvTextureSize(_18, 0u, _665);
+        float4 _674;
+        if (uint(0) < uint(int(_665)))
         {
-            uint _622_dummy_parameter;
-            int2 _622 = int2(spvTextureSize(_18, uint(0), _622_dummy_parameter));
-            if (all(bool2(uint(_617.x) < uint(_622.x), uint(_617.y) < uint(_622.y))))
+            uint _669_dummy_parameter;
+            int2 _669 = int2(spvTextureSize(_18, uint(0), _669_dummy_parameter));
+            if (all(bool2(uint(_664.x) < uint(_669.x), uint(_664.y) < uint(_669.y))))
             {
-                _627 = _18.Load(int3(_617, 0));
+                _674 = _18.Load(int3(_664, 0));
             }
             else
             {
-                _627 = 0.0f.xxxx;
+                _674 = 0.0f.xxxx;
             }
         }
         else
         {
-            _627 = 0.0f.xxxx;
+            _674 = 0.0f.xxxx;
         }
-        _520 = _627;
+        _567 = _674;
     }
     else
     {
-        uint _628_dummy_parameter;
-        _520 = _18.SampleLevel(_19, _577 / float2(spvTextureSize(_18, 0u, _628_dummy_parameter)), 0.0f);
+        uint _675_dummy_parameter;
+        _567 = _18.SampleLevel(_19, _624 / float2(spvTextureSize(_18, 0u, _675_dummy_parameter)), 0.0f);
     }
-    _507 = _520 * (_488._m4.z * _335(_488._m0.xy, _488._m4.w));
+    _554 = _567 * (_535._m4.z * _382(_535._m0.xy, _535._m4.w));
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
 {
     gl_FragCoord = stage_input.gl_FragCoord;
     gl_FragCoord.w = 1.0 / gl_FragCoord.w;
-    _492 = stage_input._492;
-    _494 = stage_input._494;
-    _496 = stage_input._496;
-    _498 = stage_input._498;
-    _500 = stage_input._500;
-    _503 = stage_input._503;
-    _505 = stage_input._505;
+    _539 = stage_input._539;
+    _541 = stage_input._541;
+    _543 = stage_input._543;
+    _545 = stage_input._545;
+    _547 = stage_input._547;
+    _550 = stage_input._550;
+    _552 = stage_input._552;
     frag_main();
     SPIRV_Cross_Output stage_output;
-    stage_output._507 = _507;
+    stage_output._554 = _554;
     return stage_output;
 }

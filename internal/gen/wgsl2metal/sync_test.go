@@ -7,8 +7,8 @@ import (
 )
 
 const (
-	expectedCurrentWGSLSHA256 = "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562"
-	expectedCurrentMSLSHA256  = "6b40398fada5003568ab6c40022755bc4fb723b481e688e3d0b4f1606be021f5"
+	expectedCurrentWGSLSHA256 = "99ba5bc2fd9f96e67a9111d5b4632ca29b1e2b9d1229e03b073a0ddca0b1b18f"
+	expectedCurrentMSLSHA256  = "6d04916e2321a80e3a4e88365326bdd135063d3e1ccd804f5f4167be00ae6957"
 )
 
 // TestGeneratedMetalAssetsInSyncPureGo verifies digests, MSL 2.3 header,

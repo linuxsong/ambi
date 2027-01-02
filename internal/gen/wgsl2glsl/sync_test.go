@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const expectedCurrentWGSLSHA256 = "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562"
+const expectedCurrentWGSLSHA256 = "99ba5bc2fd9f96e67a9111d5b4632ca29b1e2b9d1229e03b073a0ddca0b1b18f"
 
 var staticImportRE = regexp.MustCompile(`(?m)^\s*import\b`)
 

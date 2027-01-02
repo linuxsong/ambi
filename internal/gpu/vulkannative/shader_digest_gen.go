@@ -5,11 +5,11 @@ package vulkannative
 const (
 	// ExpectedWGSLSHA256 is the exact SHA-256 digest of internal/gpu's WGSL
 	// shaderSource used to generate the precompiled SPIR-V modules.
-	ExpectedWGSLSHA256 = "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562"
+	ExpectedWGSLSHA256 = "99ba5bc2fd9f96e67a9111d5b4632ca29b1e2b9d1229e03b073a0ddca0b1b18f"
 
 	// ExpectedSPIRVSHA256 is the canonical SHA-256 digest across all 13
 	// single-entry SPIR-V modules (shared byte-for-byte with ADR-133).
-	ExpectedSPIRVSHA256 = "e8c2d20a92dd36bdf1cca3d5c7b253971b6c45f77cd0635ea65cf62d1214cc8d"
+	ExpectedSPIRVSHA256 = "9c6951b4822c21640b9b4e75f6a5e5ef3c9979c757b603ae2c117cacd4487b40"
 
 	// ExpectedSPVSHA256 aliases ExpectedSPIRVSHA256 for ADR-134 compatibility.
 	ExpectedSPVSHA256 = ExpectedSPIRVSHA256

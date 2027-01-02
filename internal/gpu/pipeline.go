@@ -273,6 +273,18 @@ fn to_clip(p: vec2<f32>) -> vec4<f32> {
 	return vec4<f32>(p.x / viewport.size.x * 2.0 - 1.0, 1.0 - p.y / viewport.size.y * 2.0, 0.0, 1.0);
 }
 
+// safe_length computes length(v) without intermediate x*x + y*y overflow
+// (|v| > ~1.3e19) or underflow (|v| < ~1.4e-17) while preserving exact IEEE-754
+// mantissa bits via power-of-two scaling and returning +Inf (never NaN) for
+// infinite inputs.
+fn safe_length(v: vec2<f32>) -> f32 {
+	let a = abs(v);
+	let m = max(a.x, a.y);
+	let down = select(select(1.0, 0x1p-70, m > 0x1p56), 0x1p96, m < 0x1p-56);
+	let up = select(select(1.0, 0x1p70, m > 0x1p56), 0x1p-96, m < 0x1p-56);
+	return length(a * down) * up;
+}
+
 // Signed distance to a rounded rectangle [0, size.x] x [0, size.y] with four
 // CSS-normalized corner radii (TL, TR, BR, BL). Evaluating each corner box and
 // taking max with the four straight edges stays exact and continuous even for
@@ -280,35 +292,46 @@ fn to_clip(p: vec2<f32>) -> vec4<f32> {
 fn sd_round_rect4(pt: vec2<f32>, size: vec2<f32>, radii_in: vec4<f32>) -> f32 {
 	let r = clamp(radii_in, vec4<f32>(0.0), vec4<f32>(max(min(size.x, size.y), 0.0)));
 	let s = max(-pt, pt - size);
-	var d = length(max(s, vec2<f32>(0.0))) + min(max(s.x, s.y), 0.0);
+	var d = safe_length(max(s, vec2<f32>(0.0))) + min(max(s.x, s.y), 0.0);
 	let q_tl = vec2<f32>(r.x) - pt;
 	let hit_tl = all(vec3<f32>(r.x, q_tl.x, q_tl.y) > vec3<f32>(0.0));
-	d = select(d, max(d, length(q_tl) - r.x), hit_tl);
+	d = select(d, max(d, safe_length(q_tl) - r.x), hit_tl);
 	let q_tr = vec2<f32>(pt.x - (size.x - r.y), r.y - pt.y);
 	let hit_tr = all(vec3<f32>(r.y, q_tr.x, q_tr.y) > vec3<f32>(0.0));
-	d = select(d, max(d, length(q_tr) - r.y), hit_tr);
+	d = select(d, max(d, safe_length(q_tr) - r.y), hit_tr);
 	let q_br = pt - (size - vec2<f32>(r.z));
 	let hit_br = all(vec3<f32>(r.z, q_br.x, q_br.y) > vec3<f32>(0.0));
-	d = select(d, max(d, length(q_br) - r.z), hit_br);
+	d = select(d, max(d, safe_length(q_br) - r.z), hit_br);
 	let q_bl = vec2<f32>(r.w - pt.x, pt.y - (size.y - r.w));
 	let hit_bl = all(vec3<f32>(r.w, q_bl.x, q_bl.y) > vec3<f32>(0.0));
-	d = select(d, max(d, length(q_bl) - r.w), hit_bl);
+	d = select(d, max(d, safe_length(q_bl) - r.w), hit_bl);
 	return d;
 }
 
+// First-order signed distance to an inner-border ellipse corner with semi-axes
+// er and offset toward > 0 from the ellipse center. Scaling by k = min(er)/er
+// in (0, 1]^2 keeps all intermediates bounded without toward/er overflow,
+// (d-1)*d squaring overflow, or q/er gradient underflow at huge radii.
 fn ellipse_corner_dist(toward: vec2<f32>, er: vec2<f32>, dist: f32) -> f32 {
 	let valid = all(
 		vec4<f32>(er.x, er.y, toward.x, toward.y) >
 		vec4<f32>(1e-5, 1e-5, 0.0, 0.0)
 	);
-	let safe_er = select(vec2<f32>(1.0), er, valid);
-	let safe_toward = select(vec2<f32>(1.0), toward, valid);
-	let q = safe_toward / safe_er;
-	let d = length(q);
-	let grad = length(q / safe_er);
-	let take = select(false, grad > 0.0, valid);
-	let safe_grad = select(1.0, grad, take);
-	let candidate = max(dist, (d - 1.0) * d / safe_grad);
+	let cap = vec2<f32>(3.4e38);
+	let safe_er = select(vec2<f32>(1.0), min(er, cap), valid);
+	let safe_toward = select(vec2<f32>(1.0), min(toward, cap), valid);
+	let r_min = min(safe_er.x, safe_er.y);
+	let k = vec2<f32>(r_min) / safe_er;
+	let v1 = safe_toward * k;
+	let v2 = v1 * k;
+	let scale = select(1.0, 0.5, max(v1.x, v1.y) > 0x1p126);
+	let len1 = safe_length(v1 * scale);
+	let len2 = safe_length(v2 * scale);
+	let take = select(false, len2 > 0.0, valid);
+	let safe_len2 = select(1.0, len2, take);
+	let diff = len1 - r_min * scale;
+	let delta = select((diff / scale) * (len1 / safe_len2), 0.0, diff == 0.0);
+	let candidate = max(dist, delta);
 	return select(dist, candidate, take);
 }
 

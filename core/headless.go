@@ -967,33 +967,10 @@ type windowDestroyHooks struct {
 	afterFinalize       func(unwinding bool)
 }
 
-func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
-	if hc == nil || hc.closed {
-		return
-	}
+func (hc *headlessCore) commitCloseDestroy(closeOwnedApp bool) {
+	hc.closed = true
 	win := hc.win
 	app := hc.app
-	if win != nil && win.meta.modalFlags&winModalClosingTree != 0 {
-		return
-	}
-	if win != nil && !win.closed {
-		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
-		win.meta.modalFlags |= winModalClosingTree
-		defer func() {
-			win.meta.modalFlags &^= winModalClosingTree
-		}()
-		win.closeChildrenPostOrder()
-		if !win.closed {
-			win.meta.modalFlags |= winModalUnblockingForClose
-			if app != nil {
-				app.syncModalState()
-			}
-		}
-	}
-	if hc.closed {
-		return
-	}
-	hc.closed = true
 	if win == nil || win.closed {
 		if closeOwnedApp && app != nil {
 			app.closeApp()
@@ -1017,6 +994,79 @@ func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
 			hc.closingOverlayErrors = nil
 		},
 	})
+}
+
+func (hc *headlessCore) closeInternal(closeOwnedApp bool) {
+	if hc == nil || hc.closed {
+		return
+	}
+	win := hc.win
+	app := hc.app
+	if win != nil && win.meta.modalFlags&winModalClosingTree != 0 {
+		return
+	}
+	committed := false
+	if win != nil && !win.closed {
+		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
+		win.meta.modalFlags |= winModalClosingTree
+		defer func() {
+			win.meta.modalFlags &^= winModalClosingTree
+			if !committed && !win.closed && win.meta.modalFlags&winModalUnblockingForClose != 0 {
+				win.meta.modalFlags &^= winModalUnblockingForClose
+				if app != nil {
+					app.modalSyncDirty = true
+					app.scheduleModalSyncSafepoint()
+				}
+			}
+		}()
+		win.closeChildrenPostOrder()
+		if !win.closed {
+			win.meta.modalFlags |= winModalUnblockingForClose
+			if app != nil {
+				app.syncModalState()
+			}
+		}
+	}
+	if hc.closed {
+		return
+	}
+	committed = true
+	hc.commitCloseDestroy(closeOwnedApp)
+}
+
+func (hc *headlessCore) closeForCloseRequest() {
+	if hc == nil || hc.closed {
+		return
+	}
+	win := hc.win
+	app := hc.app
+	if win == nil || win.closed || win.meta.modalFlags&winModalClosingTree != 0 {
+		return
+	}
+	committed := false
+	win.meta.modalFlags |= winModalClosingTree
+	defer func() {
+		win.meta.modalFlags &^= winModalClosingTree
+		if !committed && !win.closed && win.meta.modalFlags&winModalUnblockingForClose != 0 {
+			win.meta.modalFlags &^= winModalUnblockingForClose
+			if app != nil {
+				app.modalSyncDirty = true
+				app.scheduleModalSyncSafepoint()
+			}
+		}
+	}()
+	if !win.closeChildrenForHeadlessCloseRequest(hc) {
+		return
+	}
+	win.meta.modalFlags |= winModalUnblockingForClose
+	if app != nil {
+		app.syncModalState()
+	}
+	if hc.closed || win.closed {
+		return
+	}
+	committed = true
+	hc.commitCloseDestroy(hc.ownsApp)
 }
 
 func (w *Window) destroyCore(hooks windowDestroyHooks) {

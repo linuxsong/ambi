@@ -97,10 +97,7 @@ const (
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
 
-const (
-	maxModalTreeDepth = 1024
-	maxModalSyncSteps = 16
-)
+const maxModalSyncSteps = 16
 
 // Parent returns the owning parent window of w, or nil if w is nil, closed,
 // top-level, or its parent is closed. Parent is UI-thread-only.
@@ -226,13 +223,39 @@ func (w *Window) isExcludedFromModalGraph() bool {
 		(w.host != nil && w.host.state >= realWinClosing)
 }
 
+func advanceModalParentFast(fast *Window) *Window {
+	if fast == nil || fast.meta.parent == nil {
+		return nil
+	}
+	return fast.meta.parent.meta.parent
+}
+
+func (w *Window) isSelfOrAncestorClosingForModal() bool {
+	slow, fast := w, w
+	for slow != nil {
+		if slow.isClosingForModal() {
+			return true
+		}
+		slow = slow.meta.parent
+		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
+			break
+		}
+	}
+	return false
+}
+
 func (w *Window) isDescendantOf(ancestor *Window) bool {
 	if w == nil || ancestor == nil || w == ancestor {
 		return false
 	}
-	for cur, steps := w.meta.parent, 0; cur != nil && steps < maxModalTreeDepth; cur, steps = cur.meta.parent, steps+1 {
-		if cur == ancestor {
+	slow, fast := w.meta.parent, w.meta.parent
+	for slow != nil {
+		if slow == ancestor {
 			return true
+		}
+		slow = slow.meta.parent
+		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
+			return false
 		}
 	}
 	return false
@@ -249,11 +272,16 @@ func (w *Window) hasHiddenModalAncestor() bool {
 	if w == nil {
 		return false
 	}
-	for p, steps := w.meta.parent, 0; p != nil && steps < maxModalTreeDepth; p, steps = p.meta.parent, steps+1 {
-		if p.effectiveHidden() {
+	slow, fast := w.meta.parent, w.meta.parent
+	for slow != nil {
+		if slow.effectiveHidden() {
 			return true
 		}
-		if p.meta.modality != WindowModalityWindow {
+		if slow.meta.modality != WindowModalityWindow {
+			return false
+		}
+		slow = slow.meta.parent
+		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
 			return false
 		}
 	}
@@ -295,16 +323,29 @@ func (a *App) directWindowModalChild(w *Window) *Window {
 	return nil
 }
 
-func (a *App) topmostModalTarget(root *Window) *Window {
-	cur := root
-	for range maxModalTreeDepth {
-		next := a.directWindowModalChild(cur)
-		if next == nil || next == cur {
-			return cur
-		}
-		cur = next
+func (a *App) advanceModalChildFast(fast *Window) *Window {
+	if fast == nil {
+		return nil
 	}
-	return cur
+	next := a.directWindowModalChild(fast)
+	if next == nil {
+		return nil
+	}
+	return a.directWindowModalChild(next)
+}
+
+func (a *App) topmostModalTarget(root *Window) *Window {
+	slow, fast := root, root
+	for {
+		next := a.directWindowModalChild(slow)
+		if next == nil || next == slow {
+			return slow
+		}
+		slow = next
+		if fast = a.advanceModalChildFast(fast); fast != nil && fast == slow {
+			return slow
+		}
+	}
 }
 
 type modalBlockState struct {
@@ -339,12 +380,17 @@ func (src *Window) isAnchoredInDirectNativeSheetOf(w *Window) bool {
 	if src == nil || w == nil || src == w {
 		return false
 	}
-	for cur, steps := src, 0; cur != nil && steps < maxModalTreeDepth; cur, steps = cur.meta.parent, steps+1 {
-		if cur.meta.modality != WindowModalityWindow || cur.meta.kind == WindowKindUtility {
+	slow, fast := src, src
+	for slow != nil {
+		if slow.meta.modality != WindowModalityWindow || slow.meta.kind == WindowKindUtility {
 			return false
 		}
-		if cur.meta.parent == w {
+		if slow.meta.parent == w {
 			return true
+		}
+		slow = slow.meta.parent
+		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
+			return false
 		}
 	}
 	return false
@@ -504,7 +550,7 @@ func (w *Window) applyLocalModalUnblock() {
 	done = true
 }
 
-func (w *Window) applyLocalModalBlock(st modalBlockState) {
+func (w *Window) applyLocalModalBlock() {
 	w.meta.modalFlags |= winModalBlocked
 	done := false
 	defer func() {
@@ -512,7 +558,7 @@ func (w *Window) applyLocalModalBlock(st modalBlockState) {
 			w.meta.modalFlags &^= winModalBlocked
 		}
 	}()
-	w.interruptForModalBlock(st)
+	w.interruptForModalBlock()
 	done = true
 }
 
@@ -549,44 +595,54 @@ func (a *App) runModalUnblockPhase(snap []*Window) bool {
 	return false
 }
 
+func (a *App) blockWindowInModalPhase(w *Window) bool {
+	st := w.modalBlock()
+	wantScope := st.platformBlockScope()
+	if wantScope == platform.ModalBlockNone {
+		return false
+	}
+	if wantScope != w.platModalBlockScope() {
+		w.applyPlatModalBlockScope(wantScope)
+		if a.modalSyncDirty {
+			return true
+		}
+	}
+	if w.closed {
+		return false
+	}
+	if w.meta.modalFlags&winModalBlocked == 0 {
+		st = w.modalBlock()
+		if !st.blocked() {
+			return false
+		}
+		epoch := w.input.deactivateActionEpoch()
+		prevEpoch := w.input.pushActionEpoch(epoch)
+		defer w.input.popActionEpoch(prevEpoch)
+		w.applyLocalModalBlock()
+		if a.modalSyncDirty {
+			return true
+		}
+	}
+	if w.closed || !w.active {
+		return false
+	}
+	st = w.modalBlock()
+	if shouldDeactivateHeadlessOnModalBlock(w, st) {
+		w.setActive(false)
+		if a.modalSyncDirty {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *App) runModalBlockPhase(snap []*Window) bool {
 	for _, w := range snap {
 		if w == nil || w.closed {
 			continue
 		}
-		st := w.modalBlock()
-		wantScope := st.platformBlockScope()
-		if wantScope == platform.ModalBlockNone {
-			continue
-		}
-		if wantScope != w.platModalBlockScope() {
-			w.applyPlatModalBlockScope(wantScope)
-			if a.modalSyncDirty {
-				return true
-			}
-		}
-		if w.closed {
-			continue
-		}
-		if w.meta.modalFlags&winModalBlocked == 0 {
-			st = w.modalBlock()
-			if !st.blocked() {
-				continue
-			}
-			w.applyLocalModalBlock(st)
-			if a.modalSyncDirty {
-				return true
-			}
-		}
-		if w.closed || !w.active {
-			continue
-		}
-		st = w.modalBlock()
-		if shouldDeactivateHeadlessOnModalBlock(w, st) {
-			w.setActive(false)
-			if a.modalSyncDirty {
-				return true
-			}
+		if a.blockWindowInModalPhase(w) {
+			return true
 		}
 	}
 	return false
@@ -627,13 +683,7 @@ func (a *App) syncModalState() {
 	completed = true
 }
 
-func (w *Window) deactivateHeadlessIfModalBlocked(st modalBlockState) {
-	if !w.closed && w.active && shouldDeactivateHeadlessOnModalBlock(w, st) {
-		w.setActive(false)
-	}
-}
-
-func (w *Window) interruptForModalBlock(st modalBlockState) {
+func (w *Window) interruptForModalBlock() {
 	if w == nil || w.closed {
 		return
 	}
@@ -649,7 +699,6 @@ func (w *Window) interruptForModalBlock(st modalBlockState) {
 		w.input.retireForFlushAbort()
 		w.enqueueDeactivateDismissOverlays(epoch)
 		w.wakeIfPendingDeferredWork()
-		w.deactivateHeadlessIfModalBlocked(st)
 		return
 	}
 	extNeedWake := w.input.retireExternalDragNoWake(deliveryNotify, true)
@@ -659,7 +708,6 @@ func (w *Window) interruptForModalBlock(st modalBlockState) {
 	if extNeedWake && !w.hidden && !w.closed {
 		w.input.wakeIfNeeded(true)
 	}
-	w.deactivateHeadlessIfModalBlocked(st)
 }
 
 func (w *Window) restoreAfterModalUnblock() {
@@ -866,6 +914,10 @@ func (w *Window) requestCloseTree() bool {
 	return true
 }
 
+func isLiveSubtreeDescendant(root, cand *Window) bool {
+	return cand != nil && cand != root && !cand.closed
+}
+
 func (w *Window) closeChildrenPostOrder() {
 	if !w.hasLiveModalApp() {
 		return
@@ -874,7 +926,7 @@ func (w *Window) closeChildrenPostOrder() {
 		snap := w.postOrderSubtree()
 		closedAny := false
 		for _, c := range snap {
-			if c == w || c == nil || c.closed {
+			if !isLiveSubtreeDescendant(w, c) {
 				continue
 			}
 			c.Close()
@@ -898,7 +950,7 @@ func (w *Window) closeChildrenForCloseRequest(wh *realWindowHost) bool {
 		snap := w.postOrderSubtree()
 		closedAny := false
 		for _, c := range snap {
-			if c == w || c == nil || c.closed {
+			if !isLiveSubtreeDescendant(w, c) {
 				continue
 			}
 			if !w.canContinueCloseRequest(wh) {
@@ -917,6 +969,37 @@ func (w *Window) closeChildrenForCloseRequest(wh *realWindowHost) bool {
 	return w.canContinueCloseRequest(wh)
 }
 
+func (w *Window) canContinueHeadlessCloseRequest(hc *headlessCore) bool {
+	return w != nil && !w.closed && hc != nil && !hc.closed && !w.isModalBlocked()
+}
+
+func (w *Window) closeChildrenForHeadlessCloseRequest(hc *headlessCore) bool {
+	for len(w.directChildren()) > 0 {
+		if !w.canContinueHeadlessCloseRequest(hc) {
+			return false
+		}
+		snap := w.postOrderSubtree()
+		closedAny := false
+		for _, c := range snap {
+			if !isLiveSubtreeDescendant(w, c) {
+				continue
+			}
+			if !w.canContinueHeadlessCloseRequest(hc) {
+				return false
+			}
+			c.Close()
+			closedAny = true
+			if !w.canContinueHeadlessCloseRequest(hc) {
+				return false
+			}
+		}
+		if !closedAny {
+			break
+		}
+	}
+	return w.canContinueHeadlessCloseRequest(hc)
+}
+
 func (w *Window) isLiveRealWindowForClose() bool {
 	return w != nil && !w.closed && w.host != nil && w.host.state < realWinClosing
 }
@@ -928,9 +1011,17 @@ func (w *Window) closeRealWindowTree() {
 	if w.meta.modalFlags&winModalClosingTree != 0 {
 		return
 	}
+	committed := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		w.meta.modalFlags &^= winModalClosingTree
+		if !committed && w.isLiveRealWindowForClose() && w.meta.modalFlags&winModalUnblockingForClose != 0 {
+			w.meta.modalFlags &^= winModalUnblockingForClose
+			if w.app != nil {
+				w.app.modalSyncDirty = true
+				w.app.scheduleModalSyncSafepoint()
+			}
+		}
 	}()
 	w.closeChildrenPostOrder()
 	if !w.isLiveRealWindowForClose() {
@@ -943,6 +1034,7 @@ func (w *Window) closeRealWindowTree() {
 	if !w.isLiveRealWindowForClose() {
 		return
 	}
+	committed = true
 	w.host.requestForceClose()
 }
 
@@ -962,7 +1054,7 @@ func (w *Window) captureModalPostClose(isRollback bool) modalPostCloseState {
 		return res
 	}
 	if w.meta.modality != WindowModalityNone && !w.effectiveHidden() && !w.hasHiddenModalAncestor() {
-		if p := w.meta.parent; p != nil && !p.isClosingForModal() && !p.effectiveHidden() {
+		if p := w.meta.parent; p != nil && !p.isSelfOrAncestorClosingForModal() && !p.effectiveHidden() {
 			res.restoreParent = p
 		}
 	}
@@ -1005,14 +1097,21 @@ func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
 	defer func() {
 		a.closingUtilities = false
 	}()
-	for _, u := range a.postOrderWindows(a.windows) {
-		if u == nil || u.closed || u.meta.kind != WindowKindUtility {
-			continue
+	for !a.hasPrimaryWindow() && a.quitOnLast && a.canAcceptWindow() {
+		closedAny := false
+		for _, u := range a.postOrderWindows(a.windows) {
+			if u == nil || u.closed || u.meta.kind != WindowKindUtility {
+				continue
+			}
+			if a.hasPrimaryWindow() || !a.quitOnLast || !a.canAcceptWindow() {
+				return
+			}
+			u.Close()
+			closedAny = true
 		}
-		if a.hasPrimaryWindow() || !a.quitOnLast || !a.canAcceptWindow() {
+		if !closedAny {
 			return
 		}
-		u.Close()
 	}
 }
 
@@ -1102,16 +1201,35 @@ func (w *Window) hideSubtreeByParent() {
 	}
 }
 
-func (w *Window) hasDirectChildHiddenByParent() bool {
-	if !w.hasLiveModalApp() {
+func (w *Window) hasReachableChildHiddenByParent() bool {
+	if !w.isLiveVisibleModalWindow() || w.app == nil {
 		return false
 	}
-	for _, c := range w.app.windows {
-		if c != nil && !c.closed && c.meta.parent == w && c.effectiveHidden() && c.meta.modalFlags&winModalHiddenByParent != 0 {
-			return true
+	visited := make(map[*Window]struct{}, len(w.app.windows))
+	visited[w] = struct{}{}
+	var walk func(parent *Window) bool
+	walk = func(parent *Window) bool {
+		for _, c := range parent.directChildren() {
+			if c == nil || c.closed {
+				continue
+			}
+			if _, seen := visited[c]; seen {
+				continue
+			}
+			visited[c] = struct{}{}
+			if c.effectiveHidden() {
+				if c.meta.modalFlags&winModalHiddenByParent != 0 {
+					return true
+				}
+				continue
+			}
+			if walk(c) {
+				return true
+			}
 		}
+		return false
 	}
-	return false
+	return walk(w)
 }
 
 func (w *Window) showSubtreeHiddenByParent(restored *[]*Window, seen map[*Window]struct{}) {
@@ -1161,7 +1279,7 @@ func (w *Window) convergeHiddenByParentSubtree() []*Window {
 		if w.app != nil {
 			w.app.syncModalState()
 		}
-		if w.closed || w.effectiveHidden() || !w.hasDirectChildHiddenByParent() {
+		if w.closed || w.effectiveHidden() || !w.hasReachableChildHiddenByParent() {
 			break
 		}
 		if len(restored) == before {

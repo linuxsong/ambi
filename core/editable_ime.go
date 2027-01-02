@@ -1869,7 +1869,7 @@ func (w *Window) flushPendingNativeWindowOp() {
 		return
 	}
 	var restored []*Window
-	if !w.effectiveHidden() && w.hasDirectChildHiddenByParent() {
+	if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
 		restored = w.convergePendingRestoredSubtree(&op)
 		if w.closed || w.effectiveHidden() {
 			return

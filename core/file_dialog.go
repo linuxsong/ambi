@@ -597,7 +597,7 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		a.postFileDialogImmediateResult(entry, err)
 		return
 	}
-	if a.hasConflictingFilePanel(parentWin) {
+	if a.hasConflictingFilePanel(parentWin) || (parentWin != nil && parentWin.isModalBlocked()) {
 		a.postFileDialogImmediateResult(entry, ErrUnavailable)
 		return
 	}
@@ -673,7 +673,7 @@ func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCanc
 }
 
 func (w *Window) interruptForModalFilePanel() {
-	w.interruptForModalBlock(modalBlockState{fpBlocked: true})
+	w.interruptForModalBlock()
 }
 
 func (a *App) launchFileDialogBackend(entry *activeFilePanel, reqDTO corebridge.FileDialogRequestDTO) {
@@ -1209,5 +1209,5 @@ func (hc *headlessCore) RequestClose() {
 	if !hc.win.requestCloseTree() {
 		return
 	}
-	hc.Close()
+	hc.closeForCloseRequest()
 }

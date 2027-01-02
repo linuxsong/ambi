@@ -462,7 +462,8 @@ func TestWebShapeLineBox(t *testing.T) {
 
 // The bitmap of a fixed-bitmap web glyph stays inside the ink of its line at
 // every fractional origin after SnapGlyphWholeX (±0.5 px) alignment, and color
-// web glyphs stay within line ink bounds too.
+// web glyphs stay within line ink bounds across quantized size scaling and
+// non-zero bearings too.
 func TestWebShapeInkCoversBitmap(t *testing.T) {
 	fs, _ := newWebFS(t)
 	// Mono web glyph alone must have symmetric ±0.5 px ink padding (no -1 px bias).
@@ -499,6 +500,83 @@ func TestWebShapeInkCoversBitmap(t *testing.T) {
 			}
 		}
 	}
+
+	t.Run("color_scaled_sizes_and_nonzero_bearing", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			text     string
+			size     float32
+			bearingX float32
+			width    int
+		}{
+			{name: "size_128_9_upscale", text: "😀", size: 128.9, bearingX: 0, width: 128},
+			{name: "size_129_1_downscale", text: "😀", size: 129.1, bearingX: 0, width: 130},
+			{name: "nonzero_pos_bearing_upscale", text: "🚀", size: 10.1, bearingX: 100, width: 10},
+			{name: "nonzero_neg_bearing_upscale", text: "🚀", size: 10.1, bearingX: -100, width: 10},
+			{name: "nonzero_pos_bearing_large_upscale", text: "🚀", size: 128.9, bearingX: 80, width: 128},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cfs := newGoFS(t)
+				defer cfs.Close()
+				cfs.SetWebGlyphProvider(&fakeWebGlyphProvider{
+					fn: func(req webglyph.Request) webglyph.Result {
+						em := req.Style.SizePx
+						res := makeColorResult(tc.width, max(int(em), 1), [4]byte{1, 2, 3, 255}, tc.bearingX, em*0.875, em*1.25, len(req.ClusterStarts))
+						res.Ascent, res.Descent = em*0.875, em*0.25
+						return res
+					},
+				})
+				cp := cfs.Layout(tc.text, Style{Size: tc.size}, LayoutOptions{})
+				if len(cp.Lines) != 1 || len(cp.Lines[0].Glyphs) != 1 {
+					t.Fatalf("layout %q at %v produced unexpected lines: %+v", tc.text, tc.size, cp.Lines)
+				}
+				cl := &cp.Lines[0]
+				g := cl.Glyphs[0]
+				cg, ok := cfs.ColorGlyph(g.Face, g.ID, g.Size)
+				if !ok {
+					t.Fatalf("ColorGlyph failed for %+v", g)
+				}
+				if !Fits(cl, cp.Width) {
+					t.Fatalf("Fits(line, para.Width=%v) = false (line width=%v ink=[%v, %v))", cp.Width, cl.Width, cl.InkLeft, cl.InkRight)
+				}
+				for origin := float32(0); origin < 1; origin += 0.0625 {
+					left, right := origin+g.X+cg.X, origin+g.X+cg.X+cg.W
+					if left < origin+cl.InkLeft || right > origin+cl.InkRight {
+						t.Errorf("origin %v: color glyph [%v, %v) outside line ink [%v, %v)", origin, left, right, origin+cl.InkLeft, origin+cl.InkRight)
+					}
+				}
+				// Verify upscaled cases actually expand past unscaled bitmap bounds.
+				unscaledRight := g.X + float32(int(tc.bearingX)+tc.width) + 0.5
+				if cg.X+cg.W > float32(int(tc.bearingX)+tc.width)+0.5 && cl.InkRight <= unscaledRight {
+					t.Errorf("upscaled InkRight=%v did not expand past unscaled bound %v (cg=[%v, %v))", cl.InkRight, unscaledRight, cg.X, cg.X+cg.W)
+				}
+			})
+		}
+	})
+
+	t.Run("color_invalid_scale_keeps_no_ink", func(t *testing.T) {
+		w := &webPlan{
+			styles: []styleInfo{{size: 16}},
+			reqs: []webglyph.Request{{
+				Style:     webglyph.Style{SizePx: 0},
+				ColorMode: webglyph.ColorModeColor,
+			}},
+			out: []webOutcome{{
+				status: webglyph.StatusReady,
+				face:   1,
+				gid:    1,
+				adv:    16,
+				asc:    12,
+				dsc:    4,
+				x0:     0,
+				width:  16,
+			}},
+		}
+		g := w.glyph(run{web: 1, style: 0}, 0, false)
+		if g.inkR != noInk {
+			t.Fatalf("invalid scaledColorRect left inkR=%d, want noInk (%d)", g.inkR, noInk)
+		}
+	})
 }
 
 func TestWebShapeNoInk(t *testing.T) {

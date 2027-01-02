@@ -71,8 +71,11 @@ const (
 	// shared style, and epoch metadata retained across all live web glyph
 	// epochs. Exceeding it triggers cold-epoch LRU eviction down to a 75% low
 	// watermark (24 MiB) before failing closed when no cold bytes can be freed.
+	// Retired epochs retain only ~20 B per monotonic faceID slot across
+	// FontSystem's append-only index tables (fs.faces, rasterSpecs, colorTable)
+	// for the FontSystem's lifetime, accounted separately from this budget.
 	maxWebGlyphArchiveBytes = 32 << 20
-	webGlyphDescOverhead    = 128
+	webGlyphDescOverhead    = 256
 	webGlyphStyleOverhead   = 96
 	webGlyphEpochOverhead   = 256
 	webGlyphInkPageBytes    = int(unsafe.Sizeof([256]inkEntry{}))
@@ -317,9 +320,11 @@ type webGlyphResolved struct {
 }
 
 // webGlyphEpoch owns the descriptor archive for one monotonic faceID in one
-// (channel, sizeBand) bucket. Once evicted by cold-epoch LRU, evicted is set
-// and its payload is released, while faceID and rasterSpecTable entries are
-// never reused or mutated.
+// (channel, sizeBand) bucket. Once evicted by cold-epoch LRU, evicted is set,
+// its payload is released, and its rasterSpecTable slot is atomically swapped
+// to the shared read-only evictedWebSpec sentinel so the epoch becomes
+// GC-eligible while faceID is never reused and retired ColorFormat semantics
+// remain intact.
 type webGlyphEpoch struct {
 	faceID uint32
 	color  ColorFormat
@@ -1092,7 +1097,10 @@ func (fs *FontSystem) newWebEpochLocked(s *webGlyphStore, provider webglyph.Prov
 	}
 	id, _ := fs.allocFaceIDLocked()
 	// Keep fs.faces strictly indexed by faceID - 1; nil marks an epoch backed
-	// by rasterSpecs rather than an SFNT faceRec.
+	// by rasterSpecs rather than an SFNT faceRec. Each epoch permanently
+	// occupies ~20 B across the monotonic faceID tables (fs.faces, rasterSpecs,
+	// colorTable) for FontSystem's lifetime, independent of the 32 MiB active
+	// descriptor archive budget.
 	fs.faces = append(fs.faces, nil)
 	ep := &webGlyphEpoch{
 		faceID:   id,

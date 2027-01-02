@@ -6,6 +6,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/go-text/typesetting/font"
 	"github.com/go-text/typesetting/language"
 	"github.com/linuxsong/ambi/internal/webglyph"
 )
@@ -512,10 +513,21 @@ func (w *webPlan) glyph(r run, pen int64, tab bool) sglyph {
 	}
 	g := sglyph{face: w.face(r.web), id: o.gid, cluster: int32(r.start), adv: adv, run: r.style, pen: pen, inkR: noInk}
 	if o.width > 0 {
-		// Fixed-bitmap web glyphs snap to whole pixels via scene.SnapGlyphWholeX,
-		// which shifts the bitmap at most 0.5 px left or right of the pen.
-		g.inkL = pen + int64(o.x0)*64 - 32
-		g.inkR = pen + int64(o.x0+o.width)*64 + 32
+		if req := &w.reqs[r.web-1]; req.ColorMode == webglyph.ColorModeColor {
+			if x, _, bw, _, _, _, _, _, ok := scaledColorRect(
+				font.GlyphExtents{XBearing: float32(o.x0), Width: float32(o.width), Height: -1},
+				req.Style.SizePx,
+				float32(w.styles[r.style].size),
+			); ok {
+				g.inkL = pen + int64(math.Floor(float64(x)*64)) - 32
+				g.inkR = pen + int64(math.Ceil(max(float64(x)+float64(bw), float64(x+bw))*64)) + 32
+			}
+		} else {
+			// Fixed-bitmap web glyphs snap to whole pixels via scene.SnapGlyphWholeX,
+			// which shifts the bitmap at most 0.5 px left or right of the pen.
+			g.inkL = pen + int64(o.x0)*64 - 32
+			g.inkR = pen + int64(o.x0+o.width)*64 + 32
+		}
 	}
 	return g
 }

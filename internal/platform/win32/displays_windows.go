@@ -16,21 +16,10 @@ import (
 var _ platform.DisplayManager = (*plat)(nil)
 var _ platform.WindowDisplay = (*window)(nil)
 
-const (
-	qdcOnlyActivePaths                = 0x00000002
-	displayConfigPathInfoSize         = 72
-	displayConfigModeInfoSize         = 64
-	displayConfigSourceDeviceNameSize = 84
-	displayConfigTargetDeviceNameSize = 420
-	displayConfigAdvancedColorSize    = 32
-
-	displayConfigDeviceInfoGetSourceName    = 1
-	displayConfigDeviceInfoGetTargetName    = 2
-	displayConfigDeviceInfoGetAdvancedColor = 9
-)
-
 // Displays implements platform.DisplayManager with logical projection separated
-// from physical placement clamping.
+// from physical placement clamping. WM_DISPLAYCHANGE covers topology and HDR
+// toggles. Win32 does not notify us during live SDR brightness slider drags,
+// so each Displays call reads current white levels and headroom.
 func (p *plat) Displays() []platform.DisplayInfo {
 	if p == nil {
 		return nil
@@ -165,6 +154,7 @@ func queryWin32DisplayMeta(displays []win32Display) map[string]win32DisplayMeta 
 		meta[d.device] = m
 	}
 	mergeDisplayConfigMeta(meta)
+	mergeWin32HDRHeadroom(displays, meta, queryDXGIHDRMaxLuminanceByMonitor)
 	return meta
 }
 
@@ -198,93 +188,39 @@ func mergeDisplayConfigMeta(meta map[string]win32DisplayMeta) {
 		procDisplayConfigGetDeviceInfo.Find() != nil {
 		return
 	}
-	var pathCount, modeCount uint32
-	if r, _, _ := syscall.SyscallN(procGetDisplayConfigBufferSizes.Addr(),
-		qdcOnlyActivePaths, uintptr(unsafe.Pointer(&pathCount)), uintptr(unsafe.Pointer(&modeCount))); r != 0 || pathCount == 0 {
-		return
+	for _, path := range queryActiveDisplayPaths() {
+		mergeDisplayConfigPath(meta, path, queryDisplayConfigDeviceInfo)
 	}
-	paths := make([]byte, int(pathCount)*displayConfigPathInfoSize)
-	modes := make([]byte, int(modeCount)*displayConfigModeInfoSize)
-	r, _, _ := syscall.SyscallN(procQueryDisplayConfig.Addr(),
-		qdcOnlyActivePaths,
-		uintptr(unsafe.Pointer(&pathCount)), uintptr(unsafe.Pointer(&paths[0])),
-		uintptr(unsafe.Pointer(&modeCount)), uintptr(unsafe.Pointer(&modes[0])),
-		0)
-	if r != 0 {
-		return
-	}
-	for i := uint32(0); i < pathCount; i++ {
-		off := int(i) * displayConfigPathInfoSize
-		srcLUID := paths[off : off+8]
-		srcID := paths[off+8 : off+12]
-		dstLUID := paths[off+20 : off+28]
-		dstID := paths[off+28 : off+32]
-		gdi := queryDisplayConfigSourceName(srcLUID, srcID)
-		if gdi == "" {
+}
+
+func queryActiveDisplayPaths() []displayConfigPath {
+	const qdcOnlyActivePaths = 0x00000002
+	const displayConfigModeInfoSize = 64
+
+	// A hotplug between sizing and enumeration invalidates both counts.
+	for range 4 {
+		var pathCount, modeCount uint32
+		r := call(procGetDisplayConfigBufferSizes, qdcOnlyActivePaths,
+			uintptr(unsafe.Pointer(&pathCount)), uintptr(unsafe.Pointer(&modeCount)))
+		if r != 0 || pathCount == 0 || modeCount == 0 {
+			return nil
+		}
+		paths := make([]displayConfigPath, pathCount)
+		modes := make([][displayConfigModeInfoSize]byte, modeCount)
+		r = call(procQueryDisplayConfig, qdcOnlyActivePaths,
+			uintptr(unsafe.Pointer(&pathCount)), uintptr(unsafe.Pointer(&paths[0])),
+			uintptr(unsafe.Pointer(&modeCount)), uintptr(unsafe.Pointer(&modes[0])), 0)
+		if r == uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
 			continue
 		}
-		entry, exists := meta[gdi]
-		if !exists {
-			continue
+		if r != 0 {
+			return nil
 		}
-		if entry.friendlyName == "" {
-			entry.friendlyName = queryDisplayConfigTargetName(dstLUID, dstID)
-		}
-		// Report HDR only when advanced color is both supported and enabled.
-		if queryDisplayConfigHDREnabled(dstLUID, dstID) {
-			entry.hdr = true
-		}
-		meta[gdi] = entry
+		return paths[:pathCount]
 	}
+	return nil
 }
 
-func initDisplayConfigHeader(buf []byte, infoType uint32, luid, id []byte) {
-	binary.LittleEndian.PutUint32(buf[0:4], infoType)
-	binary.LittleEndian.PutUint32(buf[4:8], uint32(len(buf)))
-	copy(buf[8:16], luid)
-	copy(buf[16:20], id)
-}
-
-func queryDisplayConfigSourceName(luid, id []byte) string {
-	var buf [displayConfigSourceDeviceNameSize]byte
-	initDisplayConfigHeader(buf[:], displayConfigDeviceInfoGetSourceName, luid, id)
-	if r, _, _ := syscall.SyscallN(procDisplayConfigGetDeviceInfo.Addr(), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return ""
-	}
-	return utf16SliceToString(buf[20:84])
-}
-
-func queryDisplayConfigTargetName(luid, id []byte) string {
-	var buf [displayConfigTargetDeviceNameSize]byte
-	initDisplayConfigHeader(buf[:], displayConfigDeviceInfoGetTargetName, luid, id)
-	if r, _, _ := syscall.SyscallN(procDisplayConfigGetDeviceInfo.Addr(), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return ""
-	}
-	return utf16SliceToString(buf[36:164])
-}
-
-func queryDisplayConfigHDREnabled(luid, id []byte) bool {
-	var buf [displayConfigAdvancedColorSize]byte
-	initDisplayConfigHeader(buf[:], displayConfigDeviceInfoGetAdvancedColor, luid, id)
-	if r, _, _ := syscall.SyscallN(procDisplayConfigGetDeviceInfo.Addr(), uintptr(unsafe.Pointer(&buf[0]))); r != 0 {
-		return false
-	}
-	flags := binary.LittleEndian.Uint32(buf[20:24])
-	return flags&0x3 == 0x3
-}
-
-func utf16SliceToString(raw []byte) string {
-	n := len(raw) / 2
-	if n <= 0 {
-		return ""
-	}
-	u := make([]uint16, 0, n)
-	for i := range n {
-		v := binary.LittleEndian.Uint16(raw[i*2 : i*2+2])
-		if v == 0 {
-			break
-		}
-		u = append(u, v)
-	}
-	return windows.UTF16ToString(u)
+func queryDisplayConfigDeviceInfo(buf []byte) bool {
+	return call(procDisplayConfigGetDeviceInfo, uintptr(unsafe.Pointer(&buf[0]))) == 0
 }

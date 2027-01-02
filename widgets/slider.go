@@ -210,7 +210,10 @@ func newSliderComp(ic *core.InitContext, props core.ReadSource[sliderProps]) *sl
 	}
 	core.Effect(ic, func(cx *core.Cx) func() {
 		p := c.props.Get(cx)
-		if (p.disabled || p.readOnly) && c.drag.active {
+		// Read the inherited state before testing the drag so the first run
+		// always subscribes to the Field environment.
+		readOnly := fieldReadOnly(cx, p.readOnly)
+		if (p.disabled || readOnly) && c.drag.active {
 			c.finishDrag(cx, &p, c.dragValue)
 		}
 		return nil
@@ -240,8 +243,17 @@ func (c *sliderComp) commitValue(cx *core.Cx, p *sliderProps, cur, next float32)
 	}
 }
 
-func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
+// peekProps returns the current props with read-only resolved against the Field
+// environment of cx. Every event and effect path reads through it so an
+// inherited read-only state takes effect without rebuilding the component.
+func (c *sliderComp) peekProps(cx *core.Cx) sliderProps {
 	p := c.props.Peek()
+	p.readOnly = fieldReadOnly(cx, p.readOnly)
+	return p
+}
+
+func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return
 	}
@@ -250,7 +262,7 @@ func (c *sliderComp) commitDiscrete(cx *core.Cx, raw float32) {
 }
 
 func (c *sliderComp) commitStep(cx *core.Cx, dir int, page bool) {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return
 	}
@@ -274,7 +286,7 @@ func (c *sliderComp) handleLost(cx *core.Cx, tok uint64) {
 }
 
 func (c *sliderComp) handlePointer(cx *core.Cx, ev core.PointerEvent, knob float32) bool {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		if c.drag.matchesPointer(ev) {
 			c.finishDrag(cx, &p, c.dragValue)
@@ -366,7 +378,7 @@ func (c *sliderComp) handlePointerCancel(cx *core.Cx, ev core.PointerEvent, p *s
 }
 
 func (c *sliderComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
-	p := c.props.Peek()
+	p := c.peekProps(cx)
 	if p.disabled || p.readOnly {
 		return false
 	}
@@ -381,6 +393,9 @@ func (c *sliderComp) handleKeyDown(cx *core.Cx, ev core.KeyEvent) bool {
 
 func (c *sliderComp) Build(cx *core.Cx) core.Element {
 	p := c.props.Get(cx)
+	fc := ReadFieldContext(cx)
+	p.readOnly = fieldReadOnly(cx, p.readOnly)
+	p.invalid = p.invalid || fc.Invalid
 	value, lo, hi, _ := resolveSliderState(&p)
 	knobSize, crossSize := sliderMetrics(cx.ControlSize())
 	frac := sliderFraction(value, lo, hi)
@@ -429,6 +444,7 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 	if p.hasLabel {
 		sem.Label(p.label)
 	}
+	fc.ApplyTo(sem, p.hasLabel)
 	if !p.disabled && !p.readOnly {
 		sem.OnIncrement(func(ecx *core.Cx) {
 			c.commitStep(ecx, 1, false)
@@ -438,7 +454,7 @@ func (c *sliderComp) Build(cx *core.Cx) core.Element {
 		})
 		sem.OnSetValue(func(ecx *core.Cx, raw string) bool {
 			v, ok := parseSemanticFloat32(raw)
-			p := c.props.Peek()
+			p := c.peekProps(ecx)
 			if !ok || p.disabled || p.readOnly {
 				return false
 			}

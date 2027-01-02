@@ -358,7 +358,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			onErr = p.enqueueBoundaryError
 		}
 		presentSt.phase1Started = true
-		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
+		st := p.tree.runRootPhase1Internal(p, rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
 		if !p.verifyOnly {
@@ -541,6 +541,7 @@ func (p *framePipeline) clearEmptyFrame(th *Theme, width, height, scale float32)
 	}
 	p.tree.nodeErrors = p.tree.nodeErrors[:0]
 	p.tree.clearOverlays()
+	p.handleIndex.layers = p.handleIndex.layers[:0]
 	if p.stageEmptyFrameClear(th, width, height, scale) {
 		p.publishEmptyFrameClear(th, width, height, scale)
 	}
@@ -1655,7 +1656,7 @@ func (p *framePipeline) runFallbackInPaintTx(
 		p.stageSubtreeUnmount(n.children)
 		n.children = nil
 		p.tree.pruneDeadRefs()
-		p.tree.pruneDeadTextFieldHosts()
+		p.tree.pruneDeadNodeTextFieldHosts()
 		p.tree.pruneDeadScrollControllers()
 		p.tree.pruneOrphanObservers()
 		if vp := visualParent(n); vp != nil {
@@ -2059,11 +2060,15 @@ func (p *framePipeline) paintTextNodeWithSelection(sc *scene.Scene, n *RenderNod
 			sc.AddGlyphs(buf)
 		}
 		effFontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
-		if tc.underline != UnderlineNone && lineW > 0 {
+		var ulRect Rect
+		if tc.underline == UnderlineWavy && lineW > 0 {
+			ulRect = p.paintWavyUnderline(sc, originX, originX, originX+lineW, baseY, tc.fontSize, tc.lastEnv.effectiveTextScale, scale, col)
+		} else if tc.underline != UnderlineNone && lineW > 0 {
 			paintTextUnderline(sc, originX, baseY, lineW, effFontSize, tc.underline, col)
 		}
 		if isPrivate {
 			textInk = accumulatePrivateLineInk(p.fonts, line, originX, contentY, baseY, lineW, invScale, effFontSize, tc.underline, textInk)
+			textInk = textInk.Union(ulRect)
 		}
 	}
 	if isPrivate && !textInk.Empty() {

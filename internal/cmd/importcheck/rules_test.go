@@ -495,7 +495,7 @@ func TestRulesMatrixTable(t *testing.T) {
 		{
 			name: "examples_test_allows_testexcl",
 			spec: loadSpec{target: linux, cgoEnabled: "0"},
-			pkg:  pkgInfo{ImportPath: modPrefix + "/examples/hello", TestImports: []string{modPrefix + "/internal/testexcl"}},
+			pkg:  pkgInfo{ImportPath: modPrefix + "/examples/sample", TestImports: []string{modPrefix + "/internal/testexcl"}},
 		},
 		{
 			name:     "examples_test_rejects_other_internal",
@@ -1320,11 +1320,19 @@ func TestRulesMatrixTable(t *testing.T) {
 			},
 		},
 		{
+			name: "browser_js_allows_imagepolicy",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: gpuPkg + "/browser",
+				Imports:    []string{modPrefix + "/internal/imagepolicy"},
+			},
+		},
+		{
 			name:     "browser_rejects_gpu_root",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: gpuPkg + "/browser", Imports: []string{gpuPkg}},
 			wantFail: true,
-			wantSub:  "browser backend uses stdlib, webgpu, platform and browser packages only",
+			wantSub:  "browser backend uses stdlib, webgpu, platform, imagepolicy and browser packages only",
 		},
 		{
 			name:     "browser_non_js_rejects_syscall_js_import",
@@ -1349,6 +1357,18 @@ func TestRulesMatrixTable(t *testing.T) {
 			},
 		},
 		{
+			name: "web_image_smoke_allows_imagepolicy_without_syscall_js",
+			spec: loadSpec{target: js, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/web-image-smoke",
+				Imports: []string{
+					"fmt", gpuPkg, gpuPkg + "/webgpu", gpuPkg + "/browser",
+					modPrefix + "/internal/platform", modPrefix + "/internal/scene",
+					modPrefix + "/internal/swrender", modPrefix + "/internal/imagepolicy",
+				},
+			},
+		},
+		{
 			name:     "web_gpu_smoke_rejects_syscall_js_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{"syscall/js"}},
@@ -1363,6 +1383,27 @@ func TestRulesMatrixTable(t *testing.T) {
 			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
 		},
 		{
+			name:     "web_gpu_smoke_rejects_imagepolicy_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Imports: []string{modPrefix + "/internal/imagepolicy"}},
+			wantFail: true,
+			wantSub:  "web-gpu-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_image_smoke_rejects_syscall_js_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Imports: []string{"syscall/js"}},
+			wantFail: true,
+			wantSub:  "web-image-smoke uses stdlib (without syscall/js)",
+		},
+		{
+			name:     "web_image_smoke_rejects_sha256_import",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Imports: []string{modPrefix + "/internal/sha256"}},
+			wantFail: true,
+			wantSub:  "only internal/text and internal/cmd/web-gpu-smoke may import internal/sha256",
+		},
+		{
 			name:     "web_gpu_smoke_rejects_syscall_js_test_import",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", TestImports: []string{"syscall/js"}},
@@ -1374,14 +1415,14 @@ func TestRulesMatrixTable(t *testing.T) {
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke may import gpu/browser",
 		},
 		{
 			name:     "non_allowlisted_rejects_browser_test_import",
 			spec:     loadSpec{target: linux, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/gpu", TestImports: []string{gpuPkg + "/browser"}},
 			wantFail: true,
-			wantSub:  "only gpu/browser, web-gpu-smoke, ambi-web and web-platform-smoke tests may import gpu/browser",
+			wantSub:  "only gpu/browser, web-gpu-smoke, web-image-smoke, ambi-web and web-platform-smoke tests may import gpu/browser",
 		},
 		{
 			name:     "non_browser_rejects_syscall_js_on_js",
@@ -1636,6 +1677,151 @@ func TestRulesMatrixTable(t *testing.T) {
 					t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
 				}
 				return
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}
+
+func TestImportHelloAndCoreRootRules(t *testing.T) {
+	linux := target{goos: "linux", goarch: "amd64"}
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	defaultSpec := loadSpec{target: linux, cgoEnabled: "0"}
+	devSpec := loadSpec{target: darwin, tags: "ambi_dev", cgoEnabled: "0"}
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "hello_allows_exact_prod_and_test_allowlists",
+			spec: defaultSpec,
+			pkg: pkgInfo{
+				ImportPath:   modPrefix + "/examples/hello",
+				Imports:      []string{"fmt", "os", modPrefix + "/core"},
+				TestImports:  []string{"testing", modPrefix + "/dev"},
+				XTestImports: []string{"testing", modPrefix + "/dev"},
+			},
+		},
+		{
+			name:     "hello_rejects_encoding_json",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{"encoding/json"}},
+			wantFail: true,
+			wantSub:  "examples/hello must not directly import encoding/json or core/webview",
+		},
+		{
+			name:     "hello_rejects_encoding_json_v2",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{"encoding/json/v2"}},
+			wantFail: true,
+			wantSub:  "examples/hello must not directly import encoding/json or core/webview",
+		},
+		{
+			name:     "hello_rejects_core_webview",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{modPrefix + "/core/webview"}},
+			wantFail: true,
+			wantSub:  "examples/hello must not directly import encoding/json or core/webview",
+		},
+		{
+			name:     "hello_rejects_net_http",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{"net/http"}},
+			wantFail: true,
+			wantSub:  "examples/hello production code may only import fmt, os and core",
+		},
+		{
+			name:     "hello_rejects_agent",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{modPrefix + "/agent"}},
+			wantFail: true,
+			wantSub:  "examples/hello production code may only import fmt, os and core",
+		},
+		{
+			name:     "hello_rejects_ui",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", Imports: []string{modPrefix + "/ui"}},
+			wantFail: true,
+			wantSub:  "examples/hello production code may only import fmt, os and core",
+		},
+		{
+			name:     "hello_test_rejects_testexcl",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", TestImports: []string{modPrefix + "/internal/testexcl"}},
+			wantFail: true,
+			wantSub:  "examples/hello tests may only import testing and dev",
+		},
+		{
+			name:     "hello_xtest_rejects_testexcl",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", XTestImports: []string{modPrefix + "/internal/testexcl"}},
+			wantFail: true,
+			wantSub:  "examples/hello tests may only import testing and dev",
+		},
+		{
+			name:     "hello_test_rejects_extra_stdlib",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/examples/hello", TestImports: []string{"testing", "fmt"}},
+			wantFail: true,
+			wantSub:  "examples/hello tests may only import testing and dev",
+		},
+		{
+			name:     "core_root_rejects_encoding_json_v2_default",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{"encoding/json/v2"}},
+			wantFail: true,
+			wantSub:  "core default build must not directly import",
+		},
+		{
+			name:     "core_root_rejects_encoding_json_v2_ambi_dev",
+			spec:     devSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{"encoding/json/v2"}},
+			wantFail: true,
+			wantSub:  "core (-tags ambi_dev) must not directly import",
+		},
+		{
+			name:     "core_root_rejects_core_webview_default",
+			spec:     defaultSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/core/webview"}},
+			wantFail: true,
+			wantSub:  "core/webview",
+		},
+		{
+			name:     "core_root_rejects_core_webview_subpkg_ambi_dev",
+			spec:     devSpec,
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{modPrefix + "/core/webview/internal"}},
+			wantFail: true,
+			wantSub:  "core/webview",
+		},
+		{
+			name: "core_webview_subpkg_not_blocked_by_core_root_rules",
+			spec: defaultSpec,
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/core/webview",
+				Imports:    []string{"encoding/json", "encoding/json/v2", modPrefix + "/core", modPrefix + "/core/webview/internal"},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				if len(got) == 0 {
+					t.Fatalf("expected violation containing %q, got none", tc.wantSub)
+				}
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
 			}
 			if len(got) > 0 {
 				t.Fatalf("expected no violations, got %+v", got)
@@ -2068,6 +2254,20 @@ func TestInternalSHA256AndWebCryptoRules(t *testing.T) {
 			name:     "js_web_gpu_smoke_rejects_fips140",
 			spec:     loadSpec{target: js, cgoEnabled: "0"},
 			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-gpu-smoke", Deps: []string{"crypto/internal/fips140/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_image_smoke_rejects_crypto_sha256",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Deps: []string{"crypto/sha256"}},
+			wantFail: true,
+			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
+		},
+		{
+			name:     "js_web_image_smoke_rejects_fips140",
+			spec:     loadSpec{target: js, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/cmd/web-image-smoke", Deps: []string{"crypto/internal/fips140/sha256"}},
 			wantFail: true,
 			wantSub:  "js browser/web packages must not depend on crypto/sha256 or crypto/fips140",
 		},

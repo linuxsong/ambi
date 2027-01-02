@@ -1223,6 +1223,7 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
     page.goto(url, wait_until="domcontentloaded")
     ready_line = wait_for_marker(page, logs, "SMOKE_SESSION_E_READY")
     assert "scale=1.00 blink=-1ns dbl=500ms drag=4.0 fka=true hasFka=false" in ready_line, ready_line
+    assert 'dispID="web-screen" winDispID="web-screen" dispCount=1 dispScale=1.00 dispHeadroom=1.0 dispNits=0.0' in ready_line, ready_line
     page.wait_for_function("() => window.__ambiHostController.getState().canvasVisible === true", timeout=5000)
     page.mouse.click(120, 120)
     wait_for_marker(page, logs, "SMOKE_FOCUS focused=true")
@@ -1241,6 +1242,21 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
         hc_line = wait_for_marker(page, logs, "hc=true fc=true", since=prefs_mark)
         assert hc_line, logs[prefs_mark:]
         assert sum(1 for ln in logs if "SMOKE_E_APPEAR " in ln) == appear_before, f"({label}) HC/FC fired WatchAppearance: {logs[prefs_mark:]}"
+
+        # DisplayManager WatchDisplays via DPR change (scale 1 -> 2 -> 1).
+        disp_mark = len(logs)
+        cdp.send("Emulation.setDeviceMetricsOverride", {
+            "width": 649,
+            "height": 480,
+            "deviceScaleFactor": 2,
+            "mobile": False,
+        })
+        disp_line = wait_for_marker(page, logs, 'SMOKE_E_DISPLAY id="web-screen"', since=disp_mark)
+        assert 'name="Browser Display" primary=true hasBounds=false hasWork=false' in disp_line and "scale=2.00" in disp_line and "headroom=1.0 nits=0.0" in disp_line, disp_line
+        disp_back_mark = len(logs)
+        cdp.send("Emulation.clearDeviceMetricsOverride")
+        wait_for_marker(page, logs, 'SMOKE_E_DISPLAY id="web-screen"', since=disp_back_mark)
+        wait_for_marker(page, logs, "scale=1.00", since=disp_back_mark)
     else:
         dark_mark = len(logs)
         page.emulate_media(color_scheme="dark", reduced_motion="reduce")
@@ -1368,7 +1384,8 @@ def run_session_e_2a2a(browser, label: str, url: str, granted_clipboard: bool, b
     assert any(d["code"] == "KeyV" and d["prevented"] is True for d in msv_defs), f"({label}) Mod+Shift+V not prevented at source: {msv_defs}"
 
     page.set_viewport_size({"width": 650, "height": 480})
-    wait_for_marker(page, logs, "SMOKE_E_CLOSED live_js_funcs=")
+    closed_line = wait_for_marker(page, logs, "SMOKE_E_CLOSED live_js_funcs=")
+    assert 'winDispAfterClose=""' in closed_line, closed_line
     wait_for_marker(page, logs, "SMOKE_C_OK platform_live_js_funcs=0")
     term_events, term_calls = wait_for_terminated(page)
     assert len(term_events) == 1 and term_events[0]["code"] == 0 and term_calls >= 1
@@ -3030,6 +3047,81 @@ def run_session_j_3c1_hostwebview(browser, label: str, url: str) -> None:
     )
     page.keyboard.press("F7")
     wait_for_marker(page, logs, "SMOKE_J_MODAL_CLOSED", since=reclaim_mod_mark)
+    wait_for_js_value(
+        page,
+        """() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      return f ? { vis: f.style.visibility, pe: f.style.pointerEvents, inert: Boolean(f.inert) } : null;
+    }""",
+        {"vis": "visible", "pe": "auto", "inert": False},
+        label,
+        "restored shown state before BFCache cycle",
+    )
+
+    # W11-4: Back-to-back pagehide(persisted=true) -> pageshow(persisted=true) must advance recoveryEpoch
+    # across Main/Worker without stale syncHosts(windowVisible:false) re-hiding the live iframe.
+    page.evaluate("""() => {
+      const f = document.querySelector('iframe.ambi-host-webview');
+      window.__w114HiddenFlips = 0;
+      window.__w114Watch = false;
+      if (window.__w114Observer) window.__w114Observer.disconnect();
+      window.__w114Observer = new MutationObserver(() => {
+        if (window.__w114Watch && f && f.style.visibility !== 'visible') {
+          window.__w114HiddenFlips += 1;
+        }
+      });
+      window.__w114Observer.observe(f, { attributes: true, attributeFilter: ['style', 'inert', 'aria-hidden'] });
+    }""")
+    for expected_epoch in (1, 2):
+        _dispatch_page_transition(page, "pagehide", True)
+        if expected_epoch == 2:
+            wait_for_js_value(
+                page,
+                "() => document.querySelector('iframe.ambi-host-webview')?.style.visibility || ''",
+                "hidden",
+                label,
+                f"bfcache suspend hidden before epoch {expected_epoch}",
+            )
+        _dispatch_page_transition(page, "pageshow", True)
+        page.evaluate("() => { window.__w114HiddenFlips = 0; window.__w114Watch = true; }")
+        wait_for_js_value(
+            page,
+            """() => {
+          const f = document.querySelector('iframe.ambi-host-webview');
+          const st = window.__ambiHostController?.getState?.();
+          return f && st ? {
+            epoch: st.recoveryEpoch,
+            vis: f.style.visibility,
+            pe: f.style.pointerEvents,
+            inert: Boolean(f.inert),
+          } : null;
+        }""",
+            {"epoch": expected_epoch, "vis": "visible", "pe": "auto", "inert": False},
+            label,
+            f"bfcache resume epoch={expected_epoch}",
+        )
+        page.wait_for_timeout(250)
+        bf_post = page.evaluate("""() => {
+          window.__w114Watch = false;
+          const f = document.querySelector('iframe.ambi-host-webview');
+          return {
+            flips: window.__w114HiddenFlips,
+            vis: f?.style.visibility || '',
+            pe: f?.style.pointerEvents || '',
+            inert: Boolean(f?.inert),
+          };
+        }""")
+        assert bf_post == {"flips": 0, "vis": "visible", "pe": "auto", "inert": False}, (
+            f"[{label}] bfcache epoch={expected_epoch} unexpected re-hide/flicker: {bf_post}"
+        )
+    page.evaluate("() => { window.__w114Observer?.disconnect(); delete window.__w114Observer; }")
+
+    bf_foc_mark = len(logs)
+    page.frame_locator("iframe.ambi-host-webview").locator("#child-input").click()
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusin id=wv1", since=bf_foc_mark)
+    bf_out_mark = len(logs)
+    page.mouse.click(520, 360)
+    wait_for_marker(page, logs, "SMOKE_J_EVENT kind=focusout id=wv1", since=bf_out_mark)
 
     page.keyboard.press("F8")
     wait_for_marker(page, logs, "SMOKE_J_UNSUPPORTED_OK")

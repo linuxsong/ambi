@@ -284,11 +284,12 @@ func queryValidationInstanceExtensions(api vkProbeAPI, s *vkABIScratch) (hasDebu
 }
 
 type instanceExtSupport struct {
-	hasDebugUtils        bool
-	hasValFeatures       bool
-	hasKHRSurface        bool
-	hasKHRXlibSurface    bool
-	hasKHRWaylandSurface bool
+	hasDebugUtils             bool
+	hasValFeatures            bool
+	hasKHRSurface             bool
+	hasKHRXlibSurface         bool
+	hasKHRWaylandSurface      bool
+	hasExtSwapchainColorspace bool
 }
 
 func queryInstanceExtensions(api vkProbeAPI, s *vkABIScratch, scanValidationLayer bool) (instanceExtSupport, error) {
@@ -317,6 +318,10 @@ func queryInstanceExtensions(api vkProbeAPI, s *vkABIScratch, scanValidationLaye
 			case vkKhrWaylandSurfaceName:
 				if includeWSI {
 					out.hasKHRWaylandSurface = true
+				}
+			case vkExtSwapchainColorspaceName:
+				if includeWSI {
+					out.hasExtSwapchainColorspace = true
 				}
 			}
 		}
@@ -375,7 +380,7 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 		pApplicationInfo: appAddr,
 	}
 
-	extNames := make([]string, 0, 5)
+	extNames := make([]string, 0, 6)
 	if enableValidation {
 		extNames = append(extNames, vkExtDebugUtilsName, vkExtValidationFeaturesName)
 	}
@@ -387,6 +392,9 @@ func createVulkanInstance(api vkProbeAPI, s *vkABIScratch, appName string, enabl
 	}
 	if wsi.wayland {
 		extNames = append(extNames, vkKhrWaylandSurfaceName)
+	}
+	if wsi.any() && wsi.swapchainColorspace {
+		extNames = append(extNames, vkExtSwapchainColorspaceName)
 	}
 	if len(extNames) > 0 {
 		extPtrs, extPtrsAddr, err := allocSlice[uintptr](s, len(extNames))

@@ -18,6 +18,7 @@ var _ platform.WindowDisplay = (*window)(nil)
 const (
 	collectionFullScreenPrimary = uint64(1 << 7) // NSWindowCollectionBehaviorFullScreenPrimary
 	collectionFullScreenNone    = uint64(1 << 9) // NSWindowCollectionBehaviorFullScreenNone
+	nsDisplayGamutP3            = uint64(2)
 )
 
 func (w *window) canMaximize() bool {
@@ -457,8 +458,15 @@ func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bo
 			hz = float32(fps)
 		}
 	}
-	// AppKit exposes headroom rather than a stable HDR-enabled mode toggle,
-	// so HDR stays conservatively false.
+	canP3 := sendBool(s, "canRepresentDisplayGamut:", nsDisplayGamutP3)
+	var potentialHeadroom, currentHeadroom float64
+	if sendBool(s, "respondsToSelector:", sel("maximumPotentialExtendedDynamicRangeColorComponentValue")) {
+		potentialHeadroom = msgF64(s, sel("maximumPotentialExtendedDynamicRangeColorComponentValue"))
+	}
+	if sendBool(s, "respondsToSelector:", sel("maximumExtendedDynamicRangeColorComponentValue")) {
+		currentHeadroom = msgF64(s, sel("maximumExtendedDynamicRangeColorComponentValue"))
+	}
+	gamut, hdr, headroom := resolveMacDisplayColorCapabilities(canP3, potentialHeadroom, currentHeadroom)
 	return platform.DisplayInfo{
 		ID:            id,
 		Name:          goString(send(s, "localizedName")),
@@ -469,7 +477,10 @@ func macDisplayInfoFromScreen(s objc.ID, id string, primaryH float64, primary bo
 		HasWorkArea:   !work.Empty(),
 		Scale:         scale,
 		RefreshRateHz: hz,
-		HDR:           false,
+		HDR:           hdr,
+		ColorGamut:    gamut,
+		HDRHeadroom:   headroom,
+		SDRWhiteNits:  0,
 	}
 }
 
@@ -551,15 +562,39 @@ func queryMacDisplays(matchScreen objc.ID) (displays []platform.DisplayInfo, pri
 }
 
 func (a *app) observeDisplayChanges() {
+	if a.delegate == 0 {
+		return
+	}
 	if a.screenObserverActive {
 		return
 	}
-	a.screenObserverActive = true
 	withPool(func() {
 		nc := send(class("NSNotificationCenter"), "defaultCenter")
 		if nc != 0 {
 			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
 				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
+			send(nc, "addObserver:selector:name:object:", a.delegate, sel("screenParametersDidChange:"),
+				nsString("NSScreenColorSpaceDidChangeNotification"), objc.ID(0))
+			a.screenObserverActive = true
+		}
+	})
+}
+
+func (a *app) unobserveDisplayChanges() {
+	if a.delegate == 0 {
+		return
+	}
+	if !a.screenObserverActive {
+		return
+	}
+	a.screenObserverActive = false
+	withPool(func() {
+		nc := send(class("NSNotificationCenter"), "defaultCenter")
+		if nc != 0 {
+			send(nc, "removeObserver:name:object:", a.delegate,
+				nsString("NSApplicationDidChangeScreenParametersNotification"), objc.ID(0))
+			send(nc, "removeObserver:name:object:", a.delegate,
+				nsString("NSScreenColorSpaceDidChangeNotification"), objc.ID(0))
 		}
 	})
 }

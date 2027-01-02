@@ -122,6 +122,7 @@ const (
 	semActionNotFound
 	semActionDisabled
 	semActionBlockedByOverlay
+	semActionBlockedByComposition
 	semActionNotSupported
 	semActionInvalidValue
 	semActionFilterReject
@@ -156,6 +157,12 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	}
 	var targetOvBuf [maxActiveOverlays]NodeID
 	targetOvs := walkOverlayAncestors(t, target, &targetOvBuf)
+	var skipModalID NodeID
+	if enclosingActiveTopOverlay(target) != nil {
+		if topModal := activeModalNode(t); topModal != nil {
+			skipModalID = topModal.id
+		}
+	}
 	var lifoBuf [maxActiveOverlays]NodeID
 	lifo := collectActiveOverlaysLIFO(t, &lifoBuf)
 
@@ -166,6 +173,9 @@ func (w *Window) resolveSemanticOverlayGate(t *treeStore, target *RenderNode, op
 	anyConsume := false
 
 	for _, ovID := range lifo {
+		if ovID == skipModalID {
+			continue
+		}
 		if slices.Contains(targetOvs, ovID) {
 			continue
 		}
@@ -288,6 +298,9 @@ func (w *Window) dispatchSemanticActionResult(targetID NodeID, op semActionMask,
 	if isSemanticExpandIdempotent(target, op) || isSemanticSelectIdempotent(target, op) {
 		return semActionOK, nil
 	}
+	if w.isSemanticActionBlockedByComposition(t, target, op) {
+		return semActionBlockedByComposition, nil
+	}
 	switch w.resolveSemanticOverlayGate(t, target, op, epoch) {
 	case semGateBlock:
 		if r.dispatchRevoked() {
@@ -311,7 +324,24 @@ func (w *Window) dispatchSemanticActionResult(targetID NodeID, op semActionMask,
 	return w.executeSemanticActionOpResult(t, target, op, value)
 }
 
+// isSemanticActionBlockedByComposition reports whether op would rewrite a value
+// whose text is still being composed in target or in a field nested inside it.
+func (w *Window) isSemanticActionBlockedByComposition(t *treeStore, target *RenderNode, op semActionMask) bool {
+	if op&(semActSetValue|semActIncrement|semActDecrement) == 0 || t == nil || target == nil || !w.ime.comp.active {
+		return false
+	}
+	compNode := t.arena.resolve(w.ime.comp.nodeID)
+	if w.activeIMEForNode(t, compNode) == nil {
+		return false
+	}
+	return compNode == target || isStrictSameLayerDescendant(compNode, target)
+}
+
 func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode, op semActionMask, value string) (semanticActionStatus, error) {
+	// An overlay OnDismiss callback may have started a composition.
+	if w.isSemanticActionBlockedByComposition(t, target, op) {
+		return semActionBlockedByComposition, nil
+	}
 	var spec *semanticsSpec
 	if target.cold != nil && target.cold.semantics != nil {
 		spec = &target.cold.semantics.spec
@@ -320,7 +350,7 @@ func (w *Window) executeSemanticActionOpResult(t *treeStore, target *RenderNode,
 	case semActActivate, semActToggle:
 		return semActionOK, w.invokeSemanticActivate(t, target)
 	case semActFocus:
-		if !canReceiveFocus(t, target) {
+		if resolveFocusTarget(t, target, nil) == nil {
 			return semActionDisabled, nil
 		}
 		w.requestFocusNode(target.id)

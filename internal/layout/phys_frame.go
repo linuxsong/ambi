@@ -53,6 +53,10 @@ func (f *axisFrame) content() line[float64] {
 	return line[float64]{start: f[frameContentStart], end: f[frameContentEnd]}
 }
 
+func (f axisFrame) contentSpan() float64 {
+	return f[frameContentEnd] - f[frameContentStart]
+}
+
 // flowArea returns the content box as the area lines, items and tracks flow
 // in. A scrollbar wider than the box gives it a negative size. If the caller
 // clamped innerSize to zero, the area is empty at the edge the flow starts
@@ -95,6 +99,31 @@ func newBoxFrame(size Size[float64], border, gutter, padding Rect[float64]) boxF
 		x: newAxisFrame(size.Width, horizontalEdges(border), horizontalEdges(gutter), horizontalEdges(padding)),
 		y: newAxisFrame(size.Height, verticalEdges(border), verticalEdges(gutter), verticalEdges(padding)),
 	}
+}
+
+// addScrollContainerEndPadding includes end padding without reintroducing
+// rounding drift when the overflow already reaches the canonical content end.
+func addScrollContainerEndPadding(overflow *Rect[float64], frame *boxFrame, rtl bool, endPaddingX, endPaddingY float64) {
+	contentX := frame.x[frameContentEnd] - frame.x[framePaddingStart]
+	scrollportX := frame.x[frameScrollportEnd] - frame.x[framePaddingStart]
+	if rtl {
+		contentX = frame.x[framePaddingEnd] - frame.x[frameContentStart]
+		scrollportX = frame.x[framePaddingEnd] - frame.x[frameScrollportStart]
+	}
+	overflow.Right = addCanonicalEndPadding(overflow.Right, contentX, scrollportX, endPaddingX)
+	overflow.Bottom = addCanonicalEndPadding(
+		overflow.Bottom,
+		frame.y[frameContentEnd]-frame.y[framePaddingStart],
+		frame.y[frameScrollportEnd]-frame.y[framePaddingStart],
+		endPaddingY,
+	)
+}
+
+func addCanonicalEndPadding(end, contentExtent, scrollportExtent, padding float64) float64 {
+	if end == contentExtent && !(scrollportExtent == 0 && math.Signbit(end+padding)) {
+		return scrollportExtent
+	}
+	return end + padding
 }
 
 func (f *boxFrame) main(dir FlexDirection) *axisFrame {
@@ -311,7 +340,12 @@ func (f *physicalAxisFrame) snap(x float64) float64 {
 
 // childFrame returns the frame of a child with the given stored and snapped
 // border-box edges. Borders are whole pixels here, and a zero gutter or
-// padding keeps the pixel of the edge around it.
+// padding keeps the pixel of the edge around it. A non-zero inset that is
+// below the float64 resolution of the coordinates must not move an inner edge
+// across the edge around it, so each inner edge is clamped to its outer one.
+// The scrollport is the exception on its far side: a scrollbar wider than the
+// box reverses it on purpose, so only its near edges are bounded by the
+// padding box.
 func (f *physicalAxisFrame) childFrame(edges, snapped line[float64], size float64, border, gutter, padding line[float64]) physicalAxisFrame {
 	c := physicalAxisFrame{
 		origin: f.origin + edges.start,
@@ -323,17 +357,165 @@ func (f *physicalAxisFrame) childFrame(edges, snapped line[float64], size float6
 	c.snapped[framePaddingEnd] = snapped.end - border.end
 	c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd] = c.snapped[framePaddingStart], c.snapped[framePaddingEnd]
 	if gutter.start != 0 {
-		c.snapped[frameScrollportStart] = snapPhys(c.origin + c.local[frameScrollportStart])
+		c.snapped[frameScrollportStart] = max(snapPhys(c.origin+c.local[frameScrollportStart]), c.snapped[framePaddingStart])
 	}
 	if gutter.end != 0 {
-		c.snapped[frameScrollportEnd] = snapPhys(c.end - border.end - gutter.end)
+		c.snapped[frameScrollportEnd] = min(snapPhys(c.end-border.end-gutter.end), c.snapped[framePaddingEnd])
 	}
 	c.snapped[frameContentStart], c.snapped[frameContentEnd] = c.snapped[frameScrollportStart], c.snapped[frameScrollportEnd]
 	if padding.start != 0 {
-		c.snapped[frameContentStart] = snapPhys(c.origin + c.local[frameContentStart])
+		c.snapped[frameContentStart] = max(snapPhys(c.origin+c.local[frameContentStart]), c.snapped[frameScrollportStart])
 	}
 	if padding.end != 0 {
-		c.snapped[frameContentEnd] = snapPhys(c.end - border.end - gutter.end - padding.end)
+		c.snapped[frameContentEnd] = min(snapPhys(c.end-border.end-gutter.end-padding.end), c.snapped[frameScrollportEnd])
 	}
 	return c
+}
+
+// finiteOverflowEdge maps NaN to zero and an infinity to the largest finite
+// magnitude, so the tolerance and the snapping below stay finite.
+func finiteOverflowEdge(v float64) float64 {
+	switch {
+	case math.IsNaN(v):
+		return 0
+	case v > math.MaxFloat64:
+		return math.MaxFloat64
+	case v < -math.MaxFloat64:
+		return -math.MaxFloat64
+	}
+	return v
+}
+
+// axisOverflowResult holds one committed overflow axis in both the unclamped
+// float64 physical domain (for Layout projections) and the saturated int32
+// physical domain (for PhysicalGeometry).
+type axisOverflowResult struct {
+	startPhys      float64
+	contentEndPhys float64
+	scrollMaxPhys  float64
+	qStart         int32
+	qContentEnd    int32
+}
+
+// snappedScrollportBounds returns the direction-aware snapped scroll origin,
+// far scrollport edge, and non-negative scrollport span in float64 physical
+// pixels.
+func (f *physicalAxisFrame) snappedScrollportBounds(rtl bool) (snappedOrigin, snappedFar, span float64) {
+	if rtl {
+		snappedOrigin = f.snapped[framePaddingEnd]
+		farEdge := max(f.snapped[frameScrollportStart], f.snapped[framePaddingStart])
+		snappedFar = min(farEdge, snappedOrigin)
+		span = snappedOrigin - snappedFar
+	} else {
+		snappedOrigin = f.snapped[framePaddingStart]
+		farEdge := min(f.snapped[frameScrollportEnd], f.snapped[framePaddingEnd])
+		snappedFar = max(farEdge, snappedOrigin)
+		span = snappedFar - snappedOrigin
+	}
+	if !(span >= 0) {
+		span = 0
+	}
+	return snappedOrigin, snappedFar, span
+}
+
+// commitAxisOverflow commits one overflow axis in both unclamped float64
+// physical pixels and saturated int32 physical pixels. ovStart and ovEnd are
+// relative to the direction-aware scroll origin.
+func commitAxisOverflow(f *physicalAxisFrame, qScrollportSpan int32, ovStart, ovEnd float64, rtl bool) axisOverflowResult {
+	ovStart, ovEnd = finiteOverflowEdge(ovStart), finiteOverflowEdge(ovEnd)
+	if ovStart == 0 && ovEnd == 0 {
+		return axisOverflowResult{}
+	}
+	originIndex, farIndex := framePaddingStart, frameScrollportEnd
+	if rtl {
+		originIndex, farIndex = framePaddingEnd, frameScrollportStart
+	}
+	origin := f.local[originIndex]
+	snappedOrigin, snappedFar, snappedScrollportSpan := f.snappedScrollportBounds(rtl)
+	scrollportSpan := f.local[farIndex] - origin
+	if rtl {
+		scrollportSpan = -scrollportSpan
+	}
+	effScrollportSpan := max(scrollportSpan, 0)
+	magnitude := math.Abs(f.local[frameBorderEnd])
+	tol := edgeTolerance(0, max(magnitude, math.Abs(ovEnd)))
+	tolStart := edgeTolerance(0, max(magnitude, math.Abs(ovStart)))
+
+	rawPos := ovEnd - effScrollportSpan
+	localEnd := origin + ovEnd
+	localStart := origin + ovStart
+	if rtl {
+		localEnd = origin - ovEnd
+		localStart = origin - ovStart
+	}
+
+	var res axisOverflowResult
+	switch {
+	case rawPos > tol:
+		snappedOver := signedPhysicalDelta64(f.snap(localEnd), snappedFar, rtl)
+		physOver := ovEnd - snappedScrollportSpan
+		ceilOver := math.Ceil(max(physOver-tol, 0))
+		over := f64Max(1, f64Max(ceilOver, snappedOver))
+		res.scrollMaxPhys = over
+		res.contentEndPhys = snappedScrollportSpan + over
+		qOver := clampPhysicalFloat64(over)
+		res.qContentEnd = clampPhysicalInt64(int64(qScrollportSpan) + int64(qOver))
+	case math.Abs(rawPos) <= tol && scrollportSpan >= 0:
+		res.contentEndPhys = snappedScrollportSpan
+		res.qContentEnd = qScrollportSpan
+	default:
+		endPhys := min(snappedScrollportSpan, signedPhysicalDelta64(f.snap(localEnd), snappedOrigin, rtl))
+		if ovEnd >= -tol {
+			endPhys = max(endPhys, 0)
+		}
+		res.contentEndPhys = endPhys
+		res.qContentEnd = min(qScrollportSpan, clampPhysicalFloat64(endPhys))
+	}
+
+	switch {
+	case ovStart < -tolStart:
+		snappedNeg := signedPhysicalDelta64(snappedOrigin, f.snap(localStart), rtl)
+		ceilNeg := math.Ceil(max(-ovStart-tolStart, 0))
+		neg := f64Max(1, f64Max(ceilNeg, snappedNeg))
+		res.startPhys = -neg
+		res.qStart = -clampPhysicalFloat64(neg)
+	case ovStart > tolStart:
+		startPhys := max(0.0, signedPhysicalDelta64(f.snap(localStart), snappedOrigin, rtl))
+		res.startPhys = startPhys
+		res.qStart = clampPhysicalFloat64(startPhys)
+	}
+	if ovStart <= ovEnd {
+		res.startPhys = min(res.startPhys, res.contentEndPhys)
+		res.qStart = min(res.qStart, res.qContentEnd)
+	}
+	return res
+}
+
+func physicalAxisSpan(start, end int32) int32 {
+	span := int64(end) - int64(start)
+	if span <= 0 {
+		return 0
+	}
+	return clampPhysicalInt64(span)
+}
+
+func signedPhysicalDelta64(value, origin float64, rtl bool) float64 {
+	delta := value - origin
+	if rtl {
+		delta = -delta
+	}
+	return snapPhys(delta)
+}
+
+func clampPhysicalFloat64(v float64) int32 {
+	if math.IsNaN(v) {
+		return 0
+	}
+	if v < math.MinInt32 {
+		return math.MinInt32
+	}
+	if v > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(v)
 }

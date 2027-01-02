@@ -184,6 +184,7 @@ var (
 				dpi = 96
 			}
 			*enumDisplaysTarget = append(*enumDisplaysTarget, win32Display{
+				hmon:    hmon,
 				device:  windows.UTF16ToString(mi.device[:]),
 				primary: mi.flags&monitorInfoFPrimary != 0,
 				bounds:  mi.monitor,

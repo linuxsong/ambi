@@ -165,8 +165,11 @@ const MSG_LOCALE = 12;
 const MSG_AX_ACTIVATE = 13;
 const MSG_AX_ACTION = 14;
 const MSG_AX_SET_VALUE = 15;
+const MSG_DISPLAY = 16;
 const LIFECYCLE_SUSPEND = 1;
+const LIFECYCLE_RESUME = 2;
 const LIFECYCLE_UNLOAD = 3;
+const LIFECYCLE_PAYLOAD_SIZE = 8;
 
 const KEY_HEADER_SIZE = 24;
 const TEXT_PREEDIT_HEADER_SIZE = 24;
@@ -177,6 +180,9 @@ const LOCALE_HEADER_SIZE = 16;
 const AX_ACTIVATE_PAYLOAD_SIZE = 2;
 const AX_ACTION_PAYLOAD_SIZE = 16;
 const AX_SET_VALUE_HEADER_SIZE = 16;
+const DISPLAY_PAYLOAD_SIZE = 12;
+const DISPLAY_FLAGS_VALID_MASK = 0x01;
+const MAX_COLOR_GAMUT = 2;
 const MAX_AX_VALUE_BYTES = MAX_TEXT_PAYLOAD_BYTES;
 const AX_ACTION_CLICK = 1;
 const AX_ACTION_DECREMENT = 6;
@@ -356,6 +362,19 @@ function isValidSystemPrefsPacket(u8) {
   const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
   const scale = dv.getFloat32(2, true);
   return isFiniteRange(scale, MIN_TEXT_SCALE, MAX_TEXT_SCALE);
+}
+
+function isValidDisplayPacket(u8) {
+  if (u8.byteLength !== DISPLAY_PAYLOAD_SIZE || u8[0] !== MSG_DISPLAY) {
+    return false;
+  }
+  if ((u8[1] & ~DISPLAY_FLAGS_VALID_MASK) !== 0 || u8[2] > MAX_COLOR_GAMUT || u8[3] !== 0) {
+    return false;
+  }
+  const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+  const screenW = dv.getFloat32(4, true);
+  const screenH = dv.getFloat32(8, true);
+  return isFiniteRange(screenW, 0, MAX_LOGICAL) && isFiniteRange(screenH, 0, MAX_LOGICAL);
 }
 
 function isValidBCP47Basic(s) {
@@ -554,9 +573,15 @@ function isValidTextCommitPacket(u8, pos) {
 }
 
 function isValidLifecyclePacket(u8, pos) {
-  if (u8.byteLength - pos < 3) return false;
+  if (u8.byteLength - pos < LIFECYCLE_PAYLOAD_SIZE) return false;
   const phase = u8[pos + 1];
-  return phase >= LIFECYCLE_SUSPEND && phase <= LIFECYCLE_UNLOAD && isValidBoolByte(u8[pos + 2]);
+  if (phase < LIFECYCLE_SUSPEND || phase > LIFECYCLE_UNLOAD) return false;
+  if (!isValidBoolByte(u8[pos + 2]) || u8[pos + 3] !== 0) return false;
+  if (phase === LIFECYCLE_RESUME) {
+    const dv = new DataView(u8.buffer, u8.byteOffset + pos, LIFECYCLE_PAYLOAD_SIZE);
+    if (dv.getUint32(4, true) < 1) return false;
+  }
+  return true;
 }
 
 function isValidAXActivatePacket(u8, pos) {
@@ -617,7 +642,7 @@ function validateOneMessageSize(u8, pos) {
     case MSG_APPEARANCE:
       return u8.byteLength - pos >= 3 && isValidAppearancePacket(u8.subarray(pos, pos + 3)) ? 3 : 0;
     case MSG_PAGE_LIFECYCLE:
-      return isValidLifecyclePacket(u8, pos) ? 3 : 0;
+      return isValidLifecyclePacket(u8, pos) ? LIFECYCLE_PAYLOAD_SIZE : 0;
     case MSG_TEXT_PREEDIT:
       return isValidTextPreeditPacket(u8, pos);
     case MSG_TEXT_COMMIT:
@@ -635,6 +660,11 @@ function validateOneMessageSize(u8, pos) {
       return isValidAXActionPacket(u8, pos);
     case MSG_AX_SET_VALUE:
       return isValidAXSetValuePacket(u8, pos);
+    case MSG_DISPLAY:
+      return u8.byteLength - pos >= DISPLAY_PAYLOAD_SIZE &&
+        isValidDisplayPacket(u8.subarray(pos, pos + DISPLAY_PAYLOAD_SIZE))
+        ? DISPLAY_PAYLOAD_SIZE
+        : 0;
     default:
       return 0;
   }
@@ -685,6 +715,10 @@ function isPositiveSafeInt(v) {
 
 function isNonNegSafeInt(v) {
   return typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+}
+
+function isValidRecoveryEpoch(v) {
+  return isNonNegSafeInt(v) && v <= 0xffffffff;
 }
 
 function estimateStringBytes(s) {
@@ -1099,6 +1133,7 @@ export function createWorkerRuntime(deps = {}) {
   let pendingPrefs = null;
   let pendingAppearance = null;
   let pendingLocale = null;
+  let pendingDisplay = null;
   let stickyUnload = null;
   const clipResultQueue = [];
   let normalClipResultCount = 0;
@@ -1131,6 +1166,7 @@ export function createWorkerRuntime(deps = {}) {
     pendingPrefs = null;
     pendingAppearance = null;
     pendingLocale = null;
+    pendingDisplay = null;
     stickyUnload = null;
     clipResultQueue.length = 0;
     normalClipResultCount = 0;
@@ -1211,6 +1247,7 @@ export function createWorkerRuntime(deps = {}) {
       pendingPrefs !== null ||
       pendingAppearance !== null ||
       pendingLocale !== null ||
+      pendingDisplay !== null ||
       (agentQueue.length > 0 && agentHandler !== null) ||
       (edgeQueue.length > 0 && (
         edgeQueue[0].kind === "ctrl" ||
@@ -1273,6 +1310,13 @@ export function createWorkerRuntime(deps = {}) {
         if (pendingLocale !== null) {
           const next = pendingLocale;
           pendingLocale = null;
+          clipResultBurst = 0;
+          if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
+          continue;
+        }
+        if (pendingDisplay !== null) {
+          const next = pendingDisplay;
+          pendingDisplay = null;
           clipResultBurst = 0;
           if (typeof callbacks.onMessage === "function") callbacks.onMessage(next);
           continue;
@@ -1437,8 +1481,8 @@ export function createWorkerRuntime(deps = {}) {
     if (!u8 || u8.byteLength < 1 || u8.byteLength > MAX_MSG_BYTES) return;
 
     const op = u8[0];
-    if (u8.byteLength === 3 && op === MSG_PAGE_LIFECYCLE && u8[1] === LIFECYCLE_UNLOAD) {
-      if (isValidBoolByte(u8[2])) stickyUnload = u8;
+    if (u8.byteLength === LIFECYCLE_PAYLOAD_SIZE && op === MSG_PAGE_LIFECYCLE && u8[1] === LIFECYCLE_UNLOAD) {
+      if (isValidLifecyclePacket(u8, 0)) stickyUnload = u8;
       scheduleDrain();
       return;
     }
@@ -1463,6 +1507,13 @@ export function createWorkerRuntime(deps = {}) {
     }
     if (op === MSG_LOCALE && u8.byteLength <= MAX_LOCALE_PAYLOAD_BYTES && isValidLocalePacket(u8, 0) === u8.byteLength) {
       pendingLocale = u8;
+      scheduleDrain();
+      return;
+    }
+    if (u8.byteLength === DISPLAY_PAYLOAD_SIZE && op === MSG_DISPLAY) {
+      if (isValidDisplayPacket(u8)) {
+        pendingDisplay = u8.slice();
+      }
       scheduleDrain();
       return;
     }
@@ -2057,11 +2108,13 @@ export function createWorkerRuntime(deps = {}) {
     syncHosts(patch) {
       if (hostDisposed || terminalSent || !patch || typeof patch !== "object") return;
       if (!isPositiveSafeInt(patch.syncSeq)) return;
+      if (patch.recoveryEpoch !== undefined && !isValidRecoveryEpoch(patch.recoveryEpoch)) return;
       post({
         type: "syncHosts",
         syncSeq: patch.syncSeq,
         clearAll: Boolean(patch.clearAll),
         ...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),
+        ...(patch.recoveryEpoch !== undefined ? { recoveryEpoch: patch.recoveryEpoch } : {}),
         upserts: Array.isArray(patch.upserts) ? patch.upserts : [],
         removes: Array.isArray(patch.removes) ? patch.removes : [],
       });
@@ -2210,6 +2263,7 @@ export function createWorkerRuntime(deps = {}) {
         hasPendingPrefs: pendingPrefs !== null,
         hasPendingAppearance: pendingAppearance !== null,
         hasPendingLocale: pendingLocale !== null,
+        hasPendingDisplay: pendingDisplay !== null,
         hasStickyUnload: stickyUnload !== null,
         activeGPUExecutorsSize: activeGPUExecutors.size,
         workerFilesCount: workerFiles.size,

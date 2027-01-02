@@ -12,6 +12,14 @@ import (
 )
 
 func TestDisplayCacheLifecycleAndSelfHeal(t *testing.T) {
+	var nilApp *app
+	nilApp.invalidateDisplayCache()
+	noDelegate := &app{}
+	noDelegate.observeDisplayChanges()
+	noDelegate.unobserveDisplayChanges()
+	if noDelegate.screenObserverActive {
+		t.Fatal("zero delegate activated display observer")
+	}
 	if err := loadRuntime(); err != nil {
 		t.Fatal(err)
 	}
@@ -132,11 +140,19 @@ func TestDisplayCacheLifecycleAndSelfHeal(t *testing.T) {
 		curPrimaryH = 900
 		curByCGID = map[uint32]int{11: 0}
 		_, _, _ = a.cachedDisplaysForCGID(11)
+		a.delegate = objc.ID(1)
+		a.screenObserverActive = true
 		a.minimalTeardownOnFatal()
 		if a.displayCache.valid || a.displayCache.displays != nil || a.displayCache.byCGID != nil || a.displayCache.primaryH != 0 {
 			err = fmt.Errorf("minimalTeardownOnFatal left dirty cache: %+v", a.displayCache)
 			return
 		}
+		if !a.screenObserverActive {
+			err = fmt.Errorf("minimalTeardownOnFatal mutated display observer state")
+			return
+		}
+		a.delegate = 0
+		a.screenObserverActive = false
 
 		// Build index strictly after NormalizeDisplays removes duplicates.
 		raw := []platform.DisplayInfo{d1, d1, d2}
@@ -189,6 +205,14 @@ func TestDisplayCacheShutdownClearsAfterWindowClose(t *testing.T) {
 					return []platform.DisplayInfo{d}, 800, map[uint32]int{1: 0}
 				},
 			}
+			a.delegate = send(objc.ID(clsAppDelegate), "new")
+			a.observeDisplayChanges()
+			a.observeDisplayChanges()
+			if !a.screenObserverActive {
+				err = fmt.Errorf("observeDisplayChanges did not register observers")
+				return
+			}
+			defer a.unobserveDisplayChanges()
 			rect := nsRect{Size: nsSize{W: 320, H: 240}}
 			nsWin := send(send(class("NSWindow"), "alloc"), "initWithContentRect:styleMask:backing:defer:",
 				rect, uint64(styleTitled|styleClosable), uint64(backingBuffered), false)
@@ -228,8 +252,58 @@ func TestDisplayCacheShutdownClearsAfterWindowClose(t *testing.T) {
 				err = fmt.Errorf("shutdown left populated displayCache: %+v", a.displayCache)
 				return
 			}
+			if a.screenObserverActive {
+				err = fmt.Errorf("shutdown left display observers registered")
+				return
+			}
+			a.unobserveDisplayChanges()
 			if w.Placement() == "" {
 				err = fmt.Errorf("Placement() returned empty for valid macSavedPlacement")
+				return
+			}
+
+			// Mirror the supported second Run preamble and prove both notification
+			// names reach WatchDisplays after re-registration.
+			a.shuttingDown = false
+			a.prepareOutboundForRun()
+			a.observeDisplayChanges()
+			a.running = true
+			if !a.screenObserverActive {
+				err = fmt.Errorf("second run did not re-register display observers")
+				return
+			}
+			watched := 0
+			a.WatchDisplays(func() { watched++ })
+			previousApp := theApp
+			// A process singleton left by an earlier test keeps its delegate on the
+			// global NSNotificationCenter; both delegates forward to the global
+			// theApp, so pause the previous observers to count exactly one delivery.
+			restorePrevious := previousApp != nil && previousApp != a && previousApp.screenObserverActive
+			if restorePrevious {
+				previousApp.unobserveDisplayChanges()
+			}
+			theApp = a
+			defer func() {
+				a.WatchDisplays(nil)
+				a.running = false
+				a.unobserveDisplayChanges()
+				theApp = previousApp
+				if restorePrevious {
+					previousApp.observeDisplayChanges()
+				}
+			}()
+			for i, name := range []string{
+				"NSApplicationDidChangeScreenParametersNotification",
+				"NSScreenColorSpaceDidChangeNotification",
+			} {
+				a.displayCache = displaySnapshot{valid: true}
+				nc := send(class("NSNotificationCenter"), "defaultCenter")
+				send(nc, "postNotificationName:object:", nsString(name), objc.ID(0))
+				a.drainPostedBatch(func() {})
+				if a.displayCache.valid || watched != i+1 {
+					err = fmt.Errorf("second run %s: cacheValid=%v watched=%d, want false/%d", name, a.displayCache.valid, watched, i+1)
+					return
+				}
 			}
 		})
 	})

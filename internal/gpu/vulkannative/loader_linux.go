@@ -20,8 +20,9 @@ type vkGlobalProcs struct {
 }
 
 type wsiInstanceExts struct {
-	xlib    bool
-	wayland bool
+	xlib                bool
+	wayland             bool
+	swapchainColorspace bool
 }
 
 func (w wsiInstanceExts) any() bool {

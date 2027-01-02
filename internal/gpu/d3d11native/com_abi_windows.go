@@ -29,6 +29,7 @@ var (
 	iidIDXGIAdapter1        = windows.GUID{Data1: 0x29038f61, Data2: 0x3839, Data3: 0x4626, Data4: [8]byte{0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05}}
 	iidIDXGIDevice          = windows.GUID{Data1: 0x54ec77fa, Data2: 0x1377, Data3: 0x44e6, Data4: [8]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}
 	iidIDXGISwapChain2      = windows.GUID{Data1: 0xa8be2ac4, Data2: 0x199f, Data3: 0x4946, Data4: [8]byte{0xb3, 0x31, 0x79, 0x59, 0x9f, 0xb9, 0x8d, 0xe7}}
+	iidIDXGISwapChain3      = windows.GUID{Data1: 0x94d99bdb, Data2: 0xf1f8, Data3: 0x4ab0, Data4: [8]byte{0xb2, 0x36, 0x7d, 0xa0, 0x17, 0x0e, 0xda, 0xb1}}
 	iidID3D11Device4        = windows.GUID{Data1: 0x8992ab71, Data2: 0x02e6, Data3: 0x4b8d, Data4: [8]byte{0xba, 0x48, 0xb0, 0x56, 0xdc, 0xda, 0x42, 0xc4}}
 	iidID3D11Device5        = windows.GUID{Data1: 0x8ffde202, Data2: 0xa0e7, Data3: 0x45df, Data4: [8]byte{0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0}}
 	iidID3D11DeviceContext4 = windows.GUID{Data1: 0x917600da, Data2: 0xf58c, Data3: 0x4c33, Data4: [8]byte{0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24}}
@@ -36,7 +37,7 @@ var (
 	iidID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [8]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
 )
 
-// Exact 60 active COM vtable slots used by Stage 3B (verified against
+// Active COM vtable slots (checked against
 // testdata/abi_oracle_snapshot.json in TestWindowsActiveCOMSlotsMatchOracle).
 const (
 	slotIUnknownQueryInterface uintptr = 0
@@ -57,6 +58,9 @@ const (
 	slotIDXGISwapChain1Present1             uintptr = 22
 	slotIDXGISwapChain2SetMaxFrameLatency   uintptr = 31
 	slotIDXGISwapChain2GetWaitableObject    uintptr = 33
+
+	slotIDXGISwapChain3CheckColorSpaceSupport uintptr = 37
+	slotIDXGISwapChain3SetColorSpace1         uintptr = 38
 
 	slotID3D11DeviceCreateBuffer                uintptr = 3
 	slotID3D11DeviceCreateTexture2D             uintptr = 5
@@ -113,6 +117,7 @@ var (
 		"IDXGIAdapter1":        iidIDXGIAdapter1,
 		"IDXGIDevice":          iidIDXGIDevice,
 		"IDXGISwapChain2":      iidIDXGISwapChain2,
+		"IDXGISwapChain3":      iidIDXGISwapChain3,
 		"ID3D11Device4":        iidID3D11Device4,
 		"ID3D11Device5":        iidID3D11Device5,
 		"ID3D11DeviceContext4": iidID3D11DeviceContext4,
@@ -138,6 +143,8 @@ var (
 		"IDXGISwapChain1.Present1":                      int(slotIDXGISwapChain1Present1),
 		"IDXGISwapChain2.SetMaximumFrameLatency":        int(slotIDXGISwapChain2SetMaxFrameLatency),
 		"IDXGISwapChain2.GetFrameLatencyWaitableObject": int(slotIDXGISwapChain2GetWaitableObject),
+		"IDXGISwapChain3.CheckColorSpaceSupport":        int(slotIDXGISwapChain3CheckColorSpaceSupport),
+		"IDXGISwapChain3.SetColorSpace1":                int(slotIDXGISwapChain3SetColorSpace1),
 		"ID3D11Device.CreateBuffer":                     int(slotID3D11DeviceCreateBuffer),
 		"ID3D11Device.CreateTexture2D":                  int(slotID3D11DeviceCreateTexture2D),
 		"ID3D11Device.CreateShaderResourceView":         int(slotID3D11DeviceCreateSRV),
@@ -616,6 +623,16 @@ func swapChain2SetMaximumFrameLatency(sc2 uintptr, maxLatency uint32) uint32 {
 func swapChain2GetFrameLatencyWaitableObject(sc2 uintptr) uintptr {
 	r, _, _ := syscall.SyscallN(comVtableFn(sc2, slotIDXGISwapChain2GetWaitableObject), sc2)
 	return r
+}
+
+func swapChain3CheckColorSpaceSupport(sc3 uintptr, cs uint32, flags *uint32) uint32 {
+	r, _, _ := syscall.SyscallN(comVtableFn(sc3, slotIDXGISwapChain3CheckColorSpaceSupport), sc3, uintptr(cs), uintptr(unsafe.Pointer(flags)))
+	return uint32(r)
+}
+
+func swapChain3SetColorSpace1(sc3 uintptr, cs uint32) uint32 {
+	r, _, _ := syscall.SyscallN(comVtableFn(sc3, slotIDXGISwapChain3SetColorSpace1), sc3, uintptr(cs))
+	return uint32(r)
 }
 
 func devCreateBuffer(dev uintptr, desc *d3d11BufferDesc, initData *d3d11SubresourceData, out *uintptr) uint32 {

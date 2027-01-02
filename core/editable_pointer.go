@@ -25,6 +25,7 @@ type editableClickLayoutIdentity struct {
 	multiLine  bool
 	rtl        bool
 	textAlign  Align
+	obscured   bool
 	fontSize   float32
 	lineHeight float32
 	weight     Weight
@@ -109,6 +110,7 @@ func (r *inputRouter) editableClickGeom(t *treeStore, target *RenderNode, state 
 		multiLine:  multi,
 		rtl:        target.effectiveLayoutDir() == LayoutDirectionRightToLeft,
 		textAlign:  ec.textAlign,
+		obscured:   ec.obscured,
 		fontSize:   ec.fontSize,
 		lineHeight: ec.lineHeight,
 		weight:     ec.weight,
@@ -227,7 +229,7 @@ func (r *inputRouter) beginEditablePointerGestureWithOldSel(target *RenderNode, 
 			anchorStart, anchorEnd = idx, idx
 			nextSel = CollapsedSelection(idx)
 		} else {
-			anchorStart, anchorEnd = editableUnitRange(state.text, idx, multi, mode)
+			anchorStart, anchorEnd = editableUnitRange(state.text, idx, multi, ec.obscured, mode)
 			nextSel = TextSelection{Anchor: anchorStart, Focus: anchorEnd}
 			nextAff = text.AffinityStrong
 		}
@@ -310,10 +312,11 @@ func (r *inputRouter) updateEditableDragOnMove(ev PointerEvent) {
 
 	gen, targetID, state, textRev := d.gen, d.targetID, d.state, d.textRev
 	mode, anchorStart, anchorEnd := d.mode, d.anchorStart, d.anchorEnd
-	multi := n.editableCold().effectiveMultiLine()
+	ec := n.editableCold()
+	multi, obscured := ec.effectiveMultiLine(), ec.obscured
 
 	if idx, aff, ok := r.editableDragHitOffset(t, n, ev.Position); ok {
-		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
+		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, obscured, mode)
 		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
 		if nextSel != state.sel {
 			r.clearEditableClickRecord()
@@ -360,6 +363,18 @@ func (r *inputRouter) clearEditableClickRecord() {
 func (r *inputRouter) resetEditableInteraction() {
 	r.stopEditableDrag()
 	r.clearEditableClickRecord()
+}
+
+func (r *inputRouter) invalidateEditablePointerForNode(nodeID NodeID) {
+	if r == nil || !nodeID.Valid() {
+		return
+	}
+	if r.editable.lastClick.targetID == nodeID {
+		r.clearEditableClickRecord()
+	}
+	if r.editable.drag.active && r.editable.drag.targetID == nodeID {
+		r.stopEditableDrag()
+	}
 }
 
 func (r *inputRouter) retireEditableOnCommit(t *treeStore) {
@@ -556,9 +571,12 @@ func editableWordRangeAt(s string, idx int) (start, end int) {
 	return a, b
 }
 
-func editableUnitRange(s string, idx int, multi bool, mode editableSelectMode) (start, end int) {
+func editableUnitRange(s string, idx int, multi, obscured bool, mode editableSelectMode) (start, end int) {
 	switch mode {
 	case editableSelectWord:
+		if obscured {
+			return 0, len(s)
+		}
 		return editableWordRangeAt(s, idx)
 	case editableSelectParagraph:
 		if !multi {
@@ -821,7 +839,8 @@ func (w *Window) onEditableEdgeScrollTick() {
 	gen, targetID, state, textRev := d.gen, d.targetID, d.state, d.textRev
 	mode, anchorStart, anchorEnd := d.mode, d.anchorStart, d.anchorEnd
 	lastPos := d.lastPos
-	multi := n.editableCold().effectiveMultiLine()
+	ec := n.editableCold()
+	multi, obscured := ec.effectiveMultiLine(), ec.obscured
 
 	tok := pushActiveUIApp(w.app)
 	defer popActiveUIApp(tok)
@@ -837,7 +856,7 @@ func (w *Window) onEditableEdgeScrollTick() {
 	}()
 
 	if idx, aff, hitOK := r.editableDragHitOffset(t, n, lastPos); hitOK {
-		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, mode)
+		unitStart, unitEnd := editableUnitRange(state.text, idx, multi, obscured, mode)
 		nextSel := computeEditableDragSelection(mode, anchorStart, anchorEnd, idx, unitStart, unitEnd)
 		nextAff := aff
 		if mode != editableSelectChar {

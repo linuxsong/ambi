@@ -1640,8 +1640,10 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 			devF.Close()
 		}
 
-		// R2 P1-1: retireActiveBundleLocked triggering DEVICE_LOST must abort callers via unusableLocked()
-		// without recreating a swapchain or overwriting s.state to surfaceLost.
+		// retireActiveBundleLocked triggering DEVICE_LOST must abort callers via unusableLocked()
+		// without recreating a swapchain; after destroying activeBundle, surface enters
+		// surfaceNeedRecreate, never overwrites to surfaceLost, and never leaves the
+		// contradictory (surfaceReady, activeBundle == nil) state.
 		for _, path := range []string{"configure_normal", "configure_same_shape_degraded", "recover_normal", "recover_degraded"} {
 			t.Run("retire_unusable_guard_"+path, func(t *testing.T) {
 				fakeU := newFakeWSIVulkan()
@@ -1666,16 +1668,20 @@ func TestWSIOrphanedAndSoftVsHardDeviceLost(t *testing.T) {
 				switch path {
 				case "configure_normal":
 					devU.ConfigureSurface(surfU, cfgU)
-					if !devU.nativeDeviceLost.Load() || len(fakeU.observedSwapchainInfos) != scCountBefore || sU.configGen != oldGen || sU.state != surfaceReady {
-						t.Fatalf("%s mismatch: native=%v scs=%d/%d gen=%d/%d state=%d",
-							path, devU.nativeDeviceLost.Load(), len(fakeU.observedSwapchainInfos), scCountBefore, sU.configGen, oldGen, sU.state)
+					// Destroying activeBundle must transition into surfaceNeedRecreate, never
+					// overwrite to surfaceLost, and never leave (surfaceReady, activeBundle == nil).
+					if !devU.nativeDeviceLost.Load() || len(fakeU.observedSwapchainInfos) != scCountBefore || sU.configGen != oldGen || sU.state != surfaceNeedRecreate || sU.activeBundle != nil {
+						t.Fatalf("%s mismatch: native=%v scs=%d/%d gen=%d/%d state=%d activeBundle=%v (want surfaceNeedRecreate with nil activeBundle, never surfaceLost or surfaceReady)",
+							path, devU.nativeDeviceLost.Load(), len(fakeU.observedSwapchainInfos), scCountBefore, sU.configGen, oldGen, sU.state, sU.activeBundle != nil)
 					}
 				case "configure_same_shape_degraded":
 					fakeU.surfaceCaps.supportedUsageFlags = vkImageUsageColorAttachmentBit
 					devU.ConfigureSurface(surfU, cfgU)
-					if !devU.nativeDeviceLost.Load() || sU.state != surfaceReady {
-						t.Fatalf("%s mismatch: native=%v state=%d (must not overwrite to surfaceLost)",
-							path, devU.nativeDeviceLost.Load(), sU.state)
+					// Destroying activeBundle must transition into surfaceNeedRecreate, never
+					// overwrite to surfaceLost, and never leave (surfaceReady, activeBundle == nil).
+					if !devU.nativeDeviceLost.Load() || sU.state != surfaceNeedRecreate || sU.activeBundle != nil {
+						t.Fatalf("%s mismatch: native=%v state=%d activeBundle=%v (want surfaceNeedRecreate with nil activeBundle, never surfaceLost or surfaceReady)",
+							path, devU.nativeDeviceLost.Load(), sU.state, sU.activeBundle != nil)
 					}
 				case "recover_normal":
 					sU.state = surfaceNeedRecreate

@@ -164,31 +164,155 @@ func TestRGBA16FloatLayerPoolMixedFormatTrim(t *testing.T) {
 	}
 }
 
-func TestRGBA16FloatSurfaceRejectedWithoutSideEffects(t *testing.T) {
+func TestRGBA16FloatSurfaceConfigureDeferredAndImmediate(t *testing.T) {
 	c, device := recordingContext(t)
+	device.Strict = true
+	device.SurfaceFormats = []webgpu.TextureFormat{
+		webgpu.TextureFormatUndefined,
+		webgpu.TextureFormatBGRA8Unorm,
+		webgpu.TextureFormatRGBA16Float,
+	}
 	device.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{
 		webgpu.SurfaceColorSpaceSRGB,
+		webgpu.SurfaceColorSpaceDisplayP3,
 		webgpu.SurfaceColorSpaceExtendedLinearSRGB,
 	}
 	surface, err := c.NewSurface(platform.SurfaceTarget{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, colorSpace := range []webgpu.SurfaceColorSpace{webgpu.SurfaceColorSpaceSRGB, webgpu.SurfaceColorSpaceExtendedLinearSRGB} {
+	if err := surface.ConfigureColor(webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB); err != nil {
+		t.Fatalf("deferred RGBA16Float ConfigureColor failed: %v", err)
+	}
+	if got := configureCallCount(device.Calls); got != 0 {
+		t.Fatalf("deferred RGBA16Float issued %d configure calls", got)
+	}
+	if surface.Format() != webgpu.TextureFormatRGBA16Float || surface.ColorSpace() != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+		t.Fatalf("deferred state = %v/%v", surface.Format(), surface.ColorSpace())
+	}
+	if err := surface.Configure(64, 48); err != nil {
+		t.Fatalf("deferred RGBA16Float Configure failed: %v", err)
+	}
+	if err := surface.ConfigureColor(webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
+		t.Fatalf("restore BGRA8 ConfigureColor failed: %v", err)
+	}
+	if err := surface.ConfigureColor(webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB); err != nil {
+		t.Fatalf("immediate RGBA16Float ConfigureColor failed: %v", err)
+	}
+	hdrConfigureCalls := 0
+	for _, call := range device.Calls {
+		if call.Method != "ConfigureSurface" {
+			continue
+		}
+		cfg := call.Descriptor.(webgpu.SurfaceConfiguration)
+		if cfg.Format != webgpu.TextureFormatRGBA16Float || cfg.ColorSpace != webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+			continue
+		}
+		if cfg.Width == 64 && cfg.Height == 48 {
+			hdrConfigureCalls++
+		}
+	}
+	if hdrConfigureCalls != 2 {
+		t.Fatalf("RGBA16Float backend configure calls = %d, want deferred + immediate", hdrConfigureCalls)
+	}
+	if err := surface.Render(surfaceFrame(), nil); err != nil {
+		t.Fatalf("Render on RGBA16Float surface failed: %v", err)
+	}
+}
+
+func TestRGBA16FloatSurfaceRejectedWithoutSideEffects(t *testing.T) {
+	c, device := recordingContext(t)
+	device.SurfaceFormats = []webgpu.TextureFormat{
+		webgpu.TextureFormatUndefined,
+		webgpu.TextureFormatBGRA8Unorm,
+		webgpu.TextureFormatRGBA16Float,
+	}
+	device.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{
+		webgpu.SurfaceColorSpaceSRGB,
+		webgpu.SurfaceColorSpaceDisplayP3,
+		webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+	}
+	surface, err := c.NewSurface(platform.SurfaceTarget{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		format     webgpu.TextureFormat
+		colorSpace webgpu.SurfaceColorSpace
+	}{
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceSRGB},
+		{webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceDisplayP3},
+		{webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
+	} {
 		beforeCalls := len(device.Calls)
 		beforeAbandoned := c.AbandonedSurfaces()
-		err = surface.ConfigureColor(webgpu.TextureFormatRGBA16Float, colorSpace)
+		err = surface.ConfigureColor(tc.format, tc.colorSpace)
 		if !errors.Is(err, ErrUnsupportedSurfaceColor) {
-			t.Fatalf("ConfigureColor(%v) err=%v", colorSpace, err)
+			t.Fatalf("ConfigureColor(%v, %v) err=%v", tc.format, tc.colorSpace, err)
 		}
 		if got := configureCallCount(device.Calls[beforeCalls:]); got != 0 {
-			t.Fatalf("ConfigureColor(%v) issued %d configure calls", colorSpace, got)
+			t.Fatalf("ConfigureColor(%v, %v) issued %d configure calls", tc.format, tc.colorSpace, got)
 		}
 		if device.Fault() != nil || c.DeviceError() != nil || c.AbandonedSurfaces() != beforeAbandoned {
-			t.Fatalf("ConfigureColor(%v) mutated device or abandonment state", colorSpace)
+			t.Fatalf("ConfigureColor(%v, %v) mutated device or abandonment state", tc.format, tc.colorSpace)
+		}
+		if surface.Format() != webgpu.TextureFormatBGRA8Unorm || surface.ColorSpace() != webgpu.SurfaceColorSpaceSRGB || surface.configured {
+			t.Fatalf("ConfigureColor(%v, %v) mutated surface state", tc.format, tc.colorSpace)
 		}
 		if surface.recovery != (surfaceRecovery{}) {
-			t.Fatalf("ConfigureColor(%v) mutated recovery: %+v", colorSpace, surface.recovery)
+			t.Fatalf("ConfigureColor(%v, %v) mutated recovery: %+v", tc.format, tc.colorSpace, surface.recovery)
 		}
+	}
+}
+
+func TestRGBA16FloatSurfaceConfigureRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		configure   error
+		wantPending bool
+	}{
+		{"backend_rejected", webgpu.ErrSurfaceConfigRejected, false},
+		{"recovery_failed", webgpu.ErrSurfaceConfigRecoveryFailed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, device := recordingContext(t)
+			device.Strict = true
+			device.SurfaceFormats = []webgpu.TextureFormat{
+				webgpu.TextureFormatUndefined,
+				webgpu.TextureFormatBGRA8Unorm,
+				webgpu.TextureFormatRGBA16Float,
+			}
+			device.SurfaceColorSpaces = []webgpu.SurfaceColorSpace{
+				webgpu.SurfaceColorSpaceSRGB,
+				webgpu.SurfaceColorSpaceExtendedLinearSRGB,
+			}
+			surface := recordingSurface(t, c, 64, 48)
+			device.ConfigureSurfaceColorHook = func(_ webgpu.Surface, cfg webgpu.SurfaceConfiguration) error {
+				if cfg.Format == webgpu.TextureFormatRGBA16Float {
+					return tc.configure
+				}
+				return nil
+			}
+			err := surface.ConfigureColor(webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+			if !errors.Is(err, tc.configure) {
+				t.Fatalf("ConfigureColor err=%v, want %v", err, tc.configure)
+			}
+			if device.Fault() != nil || c.DeviceError() != nil || device.DeviceLost() {
+				t.Fatalf("rollback poisoned device: fault=%v lost=%v", device.Fault(), device.DeviceLost())
+			}
+			if surface.Format() != webgpu.TextureFormatBGRA8Unorm || surface.ColorSpace() != webgpu.SurfaceColorSpaceSRGB || !surface.configured {
+				t.Fatalf("rollback state=%v/%v configured=%v", surface.Format(), surface.ColorSpace(), surface.configured)
+			}
+			if surface.recovery.reconfigurePending != tc.wantPending {
+				t.Fatalf("reconfigurePending=%v, want %v", surface.recovery.reconfigurePending, tc.wantPending)
+			}
+			device.ConfigureSurfaceColorHook = nil
+			if err := surface.Render(surfaceFrame(), nil); err != nil {
+				t.Fatalf("Render after rollback failed: %v", err)
+			}
+			if surface.recovery.reconfigurePending {
+				t.Fatal("reconfigurePending survived successful recovery")
+			}
+		})
 	}
 }

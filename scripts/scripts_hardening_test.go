@@ -120,8 +120,43 @@ exit 0
 		t.Fatal(err)
 	}
 
+	const helloPass = "    --- PASS: TestHelloInWindow/agent (0.01s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n--- PASS: TestHelloInWindow (0.02s)\n"
+	const idlePass = "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n--- PASS: TestIdleWindowZeroFrameAndZeroAlloc (0.03s)\n"
+	const onfPass = "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n--- PASS: TestOnNextFrameInWindow (0.02s)\n"
+
+	scriptFiles := map[string][]byte{}
+	for _, rel := range []string{"mac-gui-check.sh", "lib/native-deps.sh", "check-no-gpu-skip.sh"} {
+		data, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scriptFiles[rel] = data
+	}
+
+	makeFixtureRepo := func(t *testing.T, e2eFiles ...string) string {
+		t.Helper()
+		repo := t.TempDir()
+		for _, sub := range []string{"scripts/lib", "internal/platform/darwin", "e2e"} {
+			if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(sub)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for rel, data := range scriptFiles {
+			if err := os.WriteFile(filepath.Join(repo, "scripts", filepath.FromSlash(rel)), data, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range e2eFiles {
+			if err := os.WriteFile(filepath.Join(repo, "e2e", f), []byte("package e2e\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return repo
+	}
+
 	cases := []struct {
 		name      string
+		e2eFiles  []string
 		gpuLog    string
 		darwinLog string
 		e2eLog    string
@@ -129,53 +164,120 @@ exit 0
 		wantSub   string
 	}{
 		{
-			name:    "unknown_e2e_skip_not_downgraded_by_idle_attention",
-			e2eLog:  "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			name:     "unknown_e2e_skip_not_downgraded_by_idle_attention",
+			e2eFiles: []string{"idle_window_test.go", "on_next_frame_test.go"},
+			e2eLog:   helloPass + "--- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/idle\n--- SKIP: TestUnknownThing (0.01s)\n" + onfPass,
+			wantRC:   1,
+			wantSub:  "unexpected skip in ./e2e/",
+		},
+		{
+			name:     "allowed_e2e_skips_without_padding_or_duration",
+			e2eFiles: []string{"on_next_frame_test.go"},
+			e2eLog:   helloPass + "--- SKIP: TestLoadSmoke\n--- SKIP: TestInjectPointer/scroll\n" + onfPass,
+			wantRC:   0,
+		},
+		{
+			name:   "hello_only_without_idle_or_onf_files_passes",
+			e2eLog: helloPass,
+			wantRC: 0,
+		},
+		{
+			name:    "hello_missing_subtest_fails",
+			e2eLog:  "    --- PASS: TestHelloInWindow/agent (0.01s)\n",
+			wantRC:  1,
+			wantSub: "missing TestHelloInWindow/default-cold-start PASS result",
+		},
+		{
+			name:     "hello_skip_fails_and_not_downgraded",
+			e2eFiles: []string{"idle_window_test.go"},
+			e2eLog:   "    --- SKIP: TestHelloInWindow/agent (0.00s)\n    --- PASS: TestHelloInWindow/default-cold-start (0.01s)\n    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
+			wantRC:   1,
+			wantSub:  "unexpected skip in ./e2e/",
+		},
+		{
+			name:    "idle_skip_without_idle_file_fails",
+			e2eLog:  helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n",
 			wantRC:  1,
 			wantSub: "unexpected skip in ./e2e/",
 		},
 		{
-			name:   "allowed_e2e_skips_without_padding_or_duration",
-			e2eLog: "--- SKIP: TestLoadSmoke\n--- SKIP: TestInjectPointer/scroll\n    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
-			wantRC: 0,
+			name:    "onf_skip_without_onf_file_fails",
+			e2eLog:  helloPass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n",
+			wantRC:  1,
+			wantSub: "unexpected skip in ./e2e/",
+		},
+		{
+			name:     "idle_file_present_all_pass",
+			e2eFiles: []string{"idle_window_test.go"},
+			e2eLog:   helloPass + idlePass,
+			wantRC:   0,
+		},
+		{
+			name:     "idle_file_present_missing_subtest_fails",
+			e2eFiles: []string{"idle_window_test.go"},
+			e2eLog:   helloPass + "    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n",
+			wantRC:   1,
+			wantSub:  "missing TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control subtest result",
+		},
+		{
+			name:     "idle_file_present_skip_exits_2",
+			e2eFiles: []string{"idle_window_test.go"},
+			e2eLog:   helloPass + "    --- SKIP: TestIdleWindowZeroFrameAndZeroAlloc/inline (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-redraw-control (0.01s)\n    --- PASS: TestIdleWindowZeroFrameAndZeroAlloc/inline-alloc-control (0.01s)\n",
+			wantRC:   2,
+			wantSub:  "needs attention",
+		},
+		{
+			name:     "onf_file_present_missing_subtest_fails",
+			e2eFiles: []string{"on_next_frame_test.go"},
+			e2eLog:   helloPass + "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n",
+			wantRC:   1,
+			wantSub:  "missing TestOnNextFrameInWindow/threaded subtest result",
+		},
+		{
+			name:     "onf_file_present_skip_exits_2",
+			e2eFiles: []string{"on_next_frame_test.go"},
+			e2eLog:   helloPass + "    --- SKIP: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			wantRC:   2,
+			wantSub:  "needs attention",
 		},
 		{
 			name:    "unexpected_gpu_skip_fails",
 			gpuLog:  "--- SKIP: TestUnexpectedGPU (0.01s)\n",
-			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			e2eLog:  helloPass,
 			wantRC:  1,
 			wantSub: "unexpected skip in ./internal/gpu/...",
 		},
 		{
 			name:    "gpu_unavailable_in_gpu_log_fails",
 			gpuLog:  "    render_test.go:45: gpu unavailable: no GPU adapter\n",
-			e2eLog:  "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			e2eLog:  helloPass,
 			wantRC:  1,
 			wantSub: "check-no-gpu-skip:",
 		},
 		{
 			name:      "gpu_unavailable_in_darwin_log_fails",
 			darwinLog: "    gpu_smoke_darwin_test.go:28: gpu unavailable: wgpu-native unavailable\n",
-			e2eLog:    "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			e2eLog:    helloPass,
 			wantRC:    1,
 			wantSub:   "check-no-gpu-skip:",
 		},
 		{
 			name:      "darwin_opt_in_skip_is_allowed",
 			darwinLog: "--- SKIP: TestSomeOptIn (0.01s)\n",
-			e2eLog:    "    --- PASS: TestOnNextFrameInWindow/inline (0.01s)\n    --- PASS: TestOnNextFrameInWindow/threaded (0.01s)\n",
+			e2eLog:    helloPass,
 			wantRC:    0,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cmd := exec.Command("bash", "mac-gui-check.sh")
+			repo := makeFixtureRepo(t, tc.e2eFiles...)
+			cmd := exec.Command("bash", filepath.Join(repo, "scripts", "mac-gui-check.sh"))
+			cmd.Dir = repo
 			cmd.Env = append(os.Environ(),
 				"PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"),
 				"AMBI_WGPU_LIB="+nativeBin,
 				"AMBI_ACCESSKIT_LIB="+nativeBin,
-				"AMBI_MAC_GUI_FORCE_E2E=1",
 				"NATIVE="+nativeBin,
 				"GPU_LOG="+tc.gpuLog,
 				"DARWIN_LOG="+tc.darwinLog,
@@ -219,12 +321,15 @@ func TestProfileSelfcheck(t *testing.T) {
 		t.Fatalf("profile-selfcheck.sh assignment does not pin DefaultBenchstat %q", wantBenchstat)
 	}
 
-	// Build a temporary repo fixture so the script runs past the examples/hello early exit.
+	// Build a temporary repo fixture so the script runs past the examples/hello and core/profile_on.go early exit.
 	repo := t.TempDir()
-	for _, d := range []string{"scripts", "examples/hello", "ui"} {
+	for _, d := range []string{"scripts", "examples/hello", "core", "ui"} {
 		if err := os.MkdirAll(filepath.Join(repo, filepath.FromSlash(d)), 0o755); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "core", "profile_on.go"), []byte("//go:build ambi_metrics\n\npackage core\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(repo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
 		t.Fatal(err)
@@ -444,6 +549,32 @@ esac
 			}
 		})
 	}
+
+	t.Run("skip_early_when_core_profile_on_missing", func(t *testing.T) {
+		noProfileRepo := t.TempDir()
+		for _, d := range []string{"scripts", "examples/hello"} {
+			if err := os.MkdirAll(filepath.Join(noProfileRepo, filepath.FromSlash(d)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(noProfileRepo, "scripts", "profile-selfcheck.sh"), scriptData, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		failGoDir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(failGoDir, "go"), []byte("#!/usr/bin/env bash\necho unexpected go invocation >&2\nexit 99\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("bash", "scripts/profile-selfcheck.sh", "1")
+		cmd.Dir = noProfileRepo
+		cmd.Env = append(os.Environ(), "PATH="+failGoDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected early exit 0 without core/profile_on.go, got err=%v\n%s", err, out)
+		}
+		if !strings.Contains(string(out), "core/profile_on.go") {
+			t.Fatalf("expected skip message mentioning core/profile_on.go, got:\n%s", out)
+		}
+	})
 }
 
 func TestTestShRunnerHashCoversInternalDeps(t *testing.T) {

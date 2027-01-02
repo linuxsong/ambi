@@ -533,6 +533,7 @@ type fakeVulkanState struct {
 	failCreateWaylandSurface int32
 	createWaylandSurfCalls   int
 	failSurfaceCaps          int32
+	surfaceCapsHook          func() int32
 	failSurfaceFormats       int32
 	failSurfaceModes         int32
 	failCreateSwapchain      int32
@@ -1507,6 +1508,11 @@ func (f *fakeVulkanState) getPhysicalDeviceSurfaceSupportKHR(phys uintptr, queue
 
 func (f *fakeVulkanState) getPhysicalDeviceSurfaceCapabilitiesKHR(_ uintptr, _ uint64, outCapsAddr uintptr) int32 {
 	f.surfaceCapsCalls++
+	if f.surfaceCapsHook != nil {
+		if res := f.surfaceCapsHook(); res != vkSuccess {
+			return res
+		}
+	}
 	if f.failSurfaceCaps != 0 {
 		return f.failSurfaceCaps
 	}

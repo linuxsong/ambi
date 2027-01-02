@@ -4,6 +4,10 @@ import (
 	"reflect"
 	"testing"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
+	"github.com/linuxsong/ambi/internal/paint"
+	"github.com/linuxsong/ambi/internal/scene"
 )
 
 func typeContainsPointer(t reflect.Type) bool {
@@ -81,6 +85,34 @@ func TestRenderNodeSizeAndPtrData(t *testing.T) {
 	ptrData := typePtrData(reflect.TypeFor[RenderNode]())
 	if ptrData != 32 {
 		t.Fatalf("ptrdata(RenderNode) = %d, want 32 (ADR-127 cap 48)", ptrData)
+	}
+}
+
+func TestOverlayCorePre2BSizeLocks(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	cases := []struct {
+		name    string
+		typ     reflect.Type
+		size    uintptr
+		ptrData uintptr
+	}{
+		{name: "OverlaySpec", typ: reflect.TypeFor[OverlaySpec](), size: 120, ptrData: 96},
+		{name: "overlaySnapshot", typ: reflect.TypeFor[overlaySnapshot](), size: 128, ptrData: 104},
+		{name: "overlayCold", typ: reflect.TypeFor[overlayCold](), size: 528, ptrData: 432},
+		{name: "overlayPriorityKey", typ: reflect.TypeFor[overlayPriorityKey](), size: 24, ptrData: 0},
+		{name: "overlayFocusEntry", typ: reflect.TypeFor[overlayFocusEntry](), size: 48, ptrData: 32},
+		{name: "pendingReadOnlyLink", typ: reflect.TypeFor[pendingReadOnlyLink](), size: 48, ptrData: 0},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d", tc.name, got, tc.size)
+		}
+		if got := typePtrData(tc.typ); got != tc.ptrData {
+			t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+		}
 	}
 }
 
@@ -286,6 +318,13 @@ func TestInputEventAndDivElementSizes(t *testing.T) {
 	if got := unsafe.Sizeof(overlayFocusEntry{}); got != 48 {
 		t.Fatalf("sizeof(overlayFocusEntry) = %d, want 48", got)
 	}
+	// FocusDelegate adds exactly one *Ref slot to each cold interaction struct.
+	if got := unsafe.Sizeof(divInteract{}); got != 168 {
+		t.Fatalf("sizeof(divInteract) = %d, want 168", got)
+	}
+	if got := unsafe.Sizeof(interactCold{}); got != 272 {
+		t.Fatalf("sizeof(interactCold) = %d, want 272", got)
+	}
 	if got := unsafe.Sizeof(ScrollInfo{}); got != 40 {
 		t.Fatalf("sizeof(ScrollInfo) = %d, want 40", got)
 	}
@@ -481,6 +520,137 @@ func TestControlledTextSizeAndAllocs(t *testing.T) {
 			}
 		}); got != 0 {
 			t.Fatalf("mode %d allocated %v times on the unchanged path", mode, got)
+		}
+	}
+}
+
+func TestEditableTextHotStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	if got := unsafe.Sizeof(EditableTextSpec{}); got != 160 {
+		t.Fatalf("sizeof(EditableTextSpec) = %d, want 160", got)
+	}
+	if got := unsafe.Sizeof(editableLayoutKey{}); got != 48 {
+		t.Fatalf("sizeof(editableLayoutKey) = %d, want 48", got)
+	}
+	if got := unsafe.Sizeof(editableClickLayoutIdentity{}); got != 88 {
+		t.Fatalf("sizeof(editableClickLayoutIdentity) = %d, want 88", got)
+	}
+}
+
+func TestGeometryStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	cases := []struct {
+		name    string
+		typ     reflect.Type
+		size    uintptr
+		ptrData uintptr
+	}{
+		{name: "windowGeometryState", typ: reflect.TypeFor[windowGeometryState](), size: 56, ptrData: 24},
+		{name: "windowMeta", typ: reflect.TypeFor[windowMeta](), size: 128, ptrData: 96},
+		{name: "WindowGeometryDTO", typ: reflect.TypeFor[corebridge.WindowGeometryDTO](), size: 32, ptrData: 8},
+		{name: "WindowOptions", typ: reflect.TypeFor[WindowOptions](), size: 112, ptrData: 112},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d", tc.name, got, tc.size)
+		}
+		if got := typePtrData(tc.typ); got != tc.ptrData {
+			t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+		}
+	}
+	t.Logf("sizeof(Window) = %d, ptrdata(Window) = %d",
+		unsafe.Sizeof(Window{}), typePtrData(reflect.TypeFor[Window]()))
+}
+
+func TestGeometrySteadyFrameAllocs(t *testing.T) {
+	if unsafe.Sizeof(threadGuard{}) != 0 {
+		t.Skip("steady-state 0-alloc guard runs under !ambi_dev && !race builds")
+	}
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+		Root:                 Div().Style(NewStyle().Width(100).Height(80).Build()),
+	})
+	defer hc.Close()
+	w := hc.win
+	w.SetSizeLimits(Size{Width: 200, Height: 150}, Size{Width: 800, Height: 600})
+	hc.SettleSync()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if w.State() != WindowStateNormal {
+			panic("unexpected state")
+		}
+		dto := w.geometryDTO()
+		if dto.NormalWidth != 400 || dto.NormalHeight != 300 {
+			panic("unexpected dto")
+		}
+		next := stepHeadlessState(w.meta.geometry.tuple, headlessReqUnmaximize)
+		if w.commitWindowStateTuple(next) {
+			panic("unexpected tuple change")
+		}
+		hc.Frame()
+	})
+	if allocs != 0 {
+		t.Fatalf("steady geometry read + unchanged frame allocated %v times/run, want 0", allocs)
+	}
+}
+
+// T30: Lock +0 B invariant across existing hot structs and lock baseline sizes for textCold and resolvedSpanVisual.
+func TestWavyUnderlineHotStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	type sizeLock struct {
+		name     string
+		typ      reflect.Type
+		size     uintptr
+		checkPtr bool
+		ptrData  uintptr
+	}
+	locks := []sizeLock{
+		{name: "UnderlineStyle", typ: reflect.TypeFor[UnderlineStyle](), size: 1, checkPtr: true, ptrData: 0},
+		{name: "textSpanFlags", typ: reflect.TypeFor[textSpanFlags](), size: 1, checkPtr: true, ptrData: 0},
+		{name: "textCold", typ: reflect.TypeFor[textCold](), size: 128, checkPtr: true, ptrData: 128},
+		{name: "resolvedSpanVisual", typ: reflect.TypeFor[resolvedSpanVisual](), size: 52, checkPtr: true, ptrData: 0},
+		{name: "RenderNode", typ: reflect.TypeFor[RenderNode](), size: 168, checkPtr: true, ptrData: 32},
+		{name: "resolvedStyle", typ: reflect.TypeFor[resolvedStyle](), size: 312, checkPtr: true, ptrData: 312},
+		{name: "Style", typ: reflect.TypeFor[Style](), size: 8},
+		{name: "StyleBuilder", typ: reflect.TypeFor[StyleBuilder](), size: 24},
+		{name: "styleChain", typ: reflect.TypeFor[styleChain](), size: 24},
+		{name: "PartStyle", typ: reflect.TypeFor[PartStyle](), size: 32},
+		{name: "paintRareStyle", typ: reflect.TypeFor[paintRareStyle](), size: 56},
+		{name: "TextSpan", typ: reflect.TypeFor[TextSpan](), size: 56, checkPtr: true, ptrData: 24},
+		{name: "TextElement", typ: reflect.TypeFor[TextElement](), size: 144, checkPtr: true, ptrData: 120},
+		{name: "EditableTextSpec", typ: reflect.TypeFor[EditableTextSpec](), size: 160},
+		{name: "editableLayoutKey", typ: reflect.TypeFor[editableLayoutKey](), size: 48},
+		{name: "scrollCold", typ: reflect.TypeFor[scrollCold](), size: 512},
+		{name: "scene.Scene", typ: reflect.TypeFor[scene.Scene](), size: 576},
+		{name: "scene.Mark", typ: reflect.TypeFor[scene.Mark](), size: 192},
+		{name: "scene.Cmd", typ: reflect.TypeFor[scene.Cmd](), size: 24},
+		{name: "scene.Pos", typ: reflect.TypeFor[scene.Pos](), size: 80},
+		{name: "scene.Layer", typ: reflect.TypeFor[scene.Layer](), size: 44},
+		{name: "scene.Image", typ: reflect.TypeFor[scene.Image](), size: 104},
+		{name: "scene.GradMask", typ: reflect.TypeFor[scene.GradMask](), size: 72},
+		{name: "scene.GlyphKey", typ: reflect.TypeFor[scene.GlyphKey](), size: 16},
+		{name: "paint.Path", typ: reflect.TypeFor[paint.Path](), size: 48},
+	}
+	for _, tc := range locks {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d (+0 B)", tc.name, got, tc.size)
+		}
+		if tc.checkPtr {
+			if got := typePtrData(tc.typ); got != tc.ptrData {
+				t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+			}
 		}
 	}
 }

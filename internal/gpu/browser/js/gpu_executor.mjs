@@ -55,6 +55,8 @@ const FORMAT_RGBA8UNORM = 2;
 const FORMAT_BGRA8UNORM = 3;
 const FORMAT_RGBA32FLOAT = 4;
 const FORMAT_RGBA16FLOAT = 5;
+const TEXTURE_USAGE_COPY_DST = 0x02;
+const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
 
 const TEXTURE_FORMAT = {
   [FORMAT_R8UNORM]: "r8unorm",
@@ -68,13 +70,30 @@ const ALPHA_MODE_OPAQUE = 1;
 
 const COLOR_SPACE_SRGB = 0;
 const COLOR_SPACE_DISPLAY_P3 = 1;
+const COLOR_SPACE_EXTENDED_LINEAR_SRGB = 2;
 const SYNC_CONFIG_REJECTED = 1;
 const SYNC_CONFIG_RECOVERY_FAILED = 2;
 
-const COLOR_SPACE = {
+const SURFACE_COLOR_SPACE = {
+  [COLOR_SPACE_SRGB]: "srgb",
+  [COLOR_SPACE_DISPLAY_P3]: "display-p3",
+  [COLOR_SPACE_EXTENDED_LINEAR_SRGB]: "srgb-linear",
+};
+
+const EXTERNAL_BITMAP_COLOR_SPACE = {
   [COLOR_SPACE_SRGB]: "srgb",
   [COLOR_SPACE_DISPLAY_P3]: "display-p3",
 };
+
+function isValidSurfaceColorPair(format, colorSpace) {
+  if (format === FORMAT_BGRA8UNORM || format === FORMAT_RGBA8UNORM) {
+    return colorSpace === COLOR_SPACE_SRGB || colorSpace === COLOR_SPACE_DISPLAY_P3;
+  }
+  if (format === FORMAT_RGBA16FLOAT) {
+    return colorSpace === COLOR_SPACE_EXTENDED_LINEAR_SRGB;
+  }
+  return false;
+}
 
 const BLEND_FACTOR = {
   0: "one",
@@ -223,7 +242,7 @@ class CmdReader {
   }
 }
 
-function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
+function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3, supportsExtendedLinearSRGB }) {
   let cachedBuf = null;
   let viewU8 = null;
   let viewDV = null;
@@ -235,6 +254,7 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
   let onUncaptured = null;
   let preferredFormat = "bgra8unorm";
   let supportedColorSpaces = [COLOR_SPACE_SRGB];
+  let extendedLinearSRGBSupported = false;
 
   let jsSubmittedSeq = 0;
   let completedSeq = 0;
@@ -267,6 +287,25 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       throw new Error("gpu executor is closed or not open");
     }
     return device;
+  }
+
+  // validateExternalCopy returns a non-empty message when an external bitmap
+  // copy would be rejected by WebGPU validation.
+  function validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+    if (!EXTERNAL_BITMAP_COLOR_SPACE[colorSpace]) return `unsupported texture color space code: ${colorSpace}`;
+    if (!premultiply) return "external bitmap upload requires premultiplied alpha";
+    // Read the native texture so canvas-owned and created textures are judged
+    // by exactly what WebGPU validation will see.
+    const native = tex.obj;
+    const needUsage = TEXTURE_USAGE_COPY_DST | TEXTURE_USAGE_RENDER_ATTACHMENT;
+    if ((native.usage & needUsage) !== needUsage) return "external bitmap destination lacks CopyDestination|RenderAttachment usage";
+    if (native.format !== TEXTURE_FORMAT[FORMAT_RGBA8UNORM]) return "external bitmap destination must be rgba8unorm";
+    if (depth !== 1) return `external bitmap copy depth must be 1, got ${depth}`;
+    const isCount = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (![srcX, srcY, dstX, dstY, dstZ, w, h].every(isCount)) return "external bitmap copy coordinates must be non-negative integers";
+    if (srcX + w > bm.width || srcY + h > bm.height) return "external bitmap source rectangle out of bounds";
+    if (dstX + w > native.width || dstY + h > native.height || dstZ + depth > native.depthOrArrayLayers) return "external bitmap destination rectangle out of bounds";
+    return "";
   }
 
   function requireEntry(handle, expectedKind) {
@@ -477,19 +516,9 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     return 4 + n;
   }
 
-  async function probeSupportedColorSpaces(dev, fmt, gen) {
-    if (typeof supportsDisplayP3 === "boolean") {
-      return supportsDisplayP3 ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
-    }
-    if (typeof supportsDisplayP3 === "function") {
-      try {
-        return (await supportsDisplayP3(dev, fmt)) ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
-      } catch {
-        return [COLOR_SPACE_SRGB];
-      }
-    }
+  async function probeCanvasConfigure(dev, cfg, checkApplied, gen) {
     if (typeof OffscreenCanvas !== "function") {
-      return [COLOR_SPACE_SRGB];
+      return false;
     }
     const useScope = typeof dev.pushErrorScope === "function" && typeof dev.popErrorScope === "function";
     let scopePushed = false;
@@ -503,14 +532,8 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
           dev.pushErrorScope("validation");
           scopePushed = true;
         }
-        probeCtx.configure({
-          device: dev,
-          format: fmt,
-          alphaMode: "opaque",
-          colorSpace: "display-p3",
-        });
-        const applied = probeCtx.getConfiguration();
-        syncOK = Boolean(applied && applied.colorSpace === "display-p3");
+        probeCtx.configure(cfg);
+        syncOK = Boolean(checkApplied(probeCtx.getConfiguration()));
       }
     } catch {
       syncOK = false;
@@ -528,9 +551,64 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       }
     }
     if (!isLive(gen)) {
+      return false;
+    }
+    return syncOK && scopeErr == null;
+  }
+
+  async function probeSupportedColorSpaces(dev, fmt, gen) {
+    let p3OK = false;
+    if (typeof supportsDisplayP3 === "boolean") {
+      p3OK = supportsDisplayP3;
+    } else if (typeof supportsDisplayP3 === "function") {
+      try {
+        p3OK = Boolean(await supportsDisplayP3(dev, fmt));
+      } catch {
+        p3OK = false;
+      }
+    } else {
+      p3OK = await probeCanvasConfigure(
+        dev,
+        { device: dev, format: fmt, alphaMode: "opaque", colorSpace: "display-p3" },
+        (applied) => applied && applied.colorSpace === "display-p3",
+        gen,
+      );
+    }
+    if (!isLive(gen)) {
       return [COLOR_SPACE_SRGB];
     }
-    return syncOK && scopeErr == null ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+    return p3OK ? [COLOR_SPACE_SRGB, COLOR_SPACE_DISPLAY_P3] : [COLOR_SPACE_SRGB];
+  }
+
+  async function probeExtendedLinearSRGB(dev, gen) {
+    if (typeof supportsExtendedLinearSRGB === "boolean") {
+      return supportsExtendedLinearSRGB;
+    }
+    if (typeof supportsExtendedLinearSRGB === "function") {
+      try {
+        return Boolean(await supportsExtendedLinearSRGB(dev));
+      } catch {
+        return false;
+      }
+    }
+    return probeCanvasConfigure(
+      dev,
+      {
+        device: dev,
+        format: "rgba16float",
+        colorSpace: "srgb-linear",
+        alphaMode: "opaque",
+        toneMapping: { mode: "extended" },
+      },
+      (applied) => (
+        applied &&
+        applied.format === "rgba16float" &&
+        applied.colorSpace === "srgb-linear" &&
+        applied.toneMapping &&
+        applied.toneMapping.mode === "extended"
+      ),
+      gen,
+    );
   }
 
   function lookupCanvas(canvasID) {
@@ -583,8 +661,13 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     } else {
       fmts = [FORMAT_BGRA8UNORM, FORMAT_RGBA8UNORM];
     }
+    if (extendedLinearSRGBSupported) {
+      fmts.push(FORMAT_RGBA16FLOAT);
+    }
     const alphas = [ALPHA_MODE_OPAQUE];
-    const colorSpaces = supportedColorSpaces;
+    const colorSpaces = extendedLinearSRGBSupported
+      ? [...supportedColorSpaces, COLOR_SPACE_EXTENDED_LINEAR_SRGB]
+      : supportedColorSpaces;
     const totalBytes = 4 + fmts.length * 4 + 4 + alphas.length * 4 + 4 + colorSpaces.length * 4;
     if (totalBytes > outCap) {
       throw new RangeError("SurfaceCapabilities output buffer too small");
@@ -611,22 +694,44 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     return totalBytes;
   }
 
-  function verifyConfiguredColorSpace(ctx, wantCS) {
+  function rejectSurfaceConfig(surf, outPtr, outCap, msg) {
+    const status = surf.lastValidConfig !== null && !surf.configured
+      ? SYNC_CONFIG_RECOVERY_FAILED
+      : SYNC_CONFIG_REJECTED;
+    return writeSyncConfigRejection(outPtr, outCap, status, msg);
+  }
+
+  function verifyConfiguredSurface(ctx, wantFmt, wantCS, wantToneMode) {
     if (typeof ctx.getConfiguration !== "function") {
-      return wantCS === "srgb" ? "" : "WebGPU getConfiguration unavailable to verify colorSpace";
+      return wantCS === "srgb" && wantToneMode === "standard"
+        ? ""
+        : "WebGPU getConfiguration unavailable to verify surface configuration";
     }
     const applied = ctx.getConfiguration();
     if (!applied) {
       return "getConfiguration returned null after configure";
     }
+    if (wantFmt === "rgba16float") {
+      if (applied.format !== wantFmt) {
+        return `applied format ${String(applied.format)} != ${wantFmt}`;
+      }
+    } else if (applied.format !== undefined && applied.format !== wantFmt) {
+      return `applied format ${String(applied.format)} != ${wantFmt}`;
+    }
     if (wantCS !== "srgb") {
       if (applied.colorSpace !== wantCS) {
         return `applied colorSpace ${String(applied.colorSpace)} != ${wantCS}`;
       }
-      return "";
-    }
-    if (applied.colorSpace !== undefined && applied.colorSpace !== "srgb") {
+    } else if (applied.colorSpace !== undefined && applied.colorSpace !== "srgb") {
       return `applied colorSpace ${String(applied.colorSpace)} != srgb`;
+    }
+    const appliedToneMode = applied.toneMapping ? applied.toneMapping.mode : undefined;
+    if (wantToneMode !== "standard") {
+      if (appliedToneMode !== wantToneMode) {
+        return `applied toneMapping.mode ${String(appliedToneMode)} != ${wantToneMode}`;
+      }
+    } else if (appliedToneMode !== undefined && appliedToneMode !== "standard") {
+      return `applied toneMapping.mode ${String(appliedToneMode)} != standard`;
     }
     return "";
   }
@@ -645,22 +750,28 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     if (!surf) {
       throw new Error(`unknown surface handle: ${surfH}`);
     }
-    const wantCS = COLOR_SPACE[colorSpace];
-    if (!wantCS) {
-      const msg = `unsupported surface color space code: ${colorSpace}`;
-      if (surf.lastValidConfig !== null && !surf.configured) {
-        return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_RECOVERY_FAILED, msg);
-      }
-      return writeSyncConfigRejection(outPtr, outCap, SYNC_CONFIG_REJECTED, msg);
+    const alphaStr = mapAlphaMode(alphaMode);
+    const wantCS = SURFACE_COLOR_SPACE[colorSpace];
+    if (!wantCS || !isValidSurfaceColorPair(format, colorSpace)) {
+      const msg = `unsupported surface format/colorSpace pair: format=${format} colorSpace=${colorSpace}`;
+      return rejectSurfaceConfig(surf, outPtr, outCap, msg);
+    }
+    const capSupported = colorSpace === COLOR_SPACE_EXTENDED_LINEAR_SRGB
+      ? extendedLinearSRGBSupported
+      : supportedColorSpaces.includes(colorSpace);
+    if (!capSupported) {
+      const msg = `surface color space ${wantCS} is unsupported on this browser`;
+      return rejectSurfaceConfig(surf, outPtr, outCap, msg);
     }
     const fmtStr = mapTextureFormat(format);
-    const alphaStr = mapAlphaMode(alphaMode);
+    const wantToneMode = colorSpace === COLOR_SPACE_EXTENDED_LINEAR_SRGB ? "extended" : "standard";
     const newCfg = {
       device: dev,
       format: fmtStr,
       usage,
       alphaMode: alphaStr,
       colorSpace: wantCS,
+      toneMapping: { mode: wantToneMode },
     };
 
     const prevW = surf.canvas.width;
@@ -674,12 +785,12 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     let applyErr = "";
     try {
       surf.ctx.configure(newCfg);
-      applyErr = verifyConfiguredColorSpace(surf.ctx, wantCS);
+      applyErr = verifyConfiguredSurface(surf.ctx, fmtStr, wantCS, wantToneMode);
     } catch (err) {
       applyErr = errMessage(err);
     }
     if (applyErr === "") {
-      surf.lastValidConfig = { ...newCfg };
+      surf.lastValidConfig = { ...newCfg, toneMapping: { ...newCfg.toneMapping } };
       surf.configured = true;
       return 0;
     }
@@ -696,7 +807,12 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
     }
     try {
       surf.ctx.configure(surf.lastValidConfig);
-      const restoreErr = verifyConfiguredColorSpace(surf.ctx, surf.lastValidConfig.colorSpace);
+      const restoreErr = verifyConfiguredSurface(
+        surf.ctx,
+        surf.lastValidConfig.format,
+        surf.lastValidConfig.colorSpace,
+        surf.lastValidConfig.toneMapping.mode,
+      );
       if (restoreErr !== "") {
         throw new Error(restoreErr);
       }
@@ -1341,7 +1457,10 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       }
       const probedColorSpaces = await probeSupportedColorSpaces(dev, preferredFormat, gen);
       if (!isLive(gen)) return;
+      const probedExtended = await probeExtendedLinearSRGB(dev, gen);
+      if (!isLive(gen)) return;
       supportedColorSpaces = probedColorSpaces;
+      extendedLinearSRGBSupported = probedExtended;
       let info = adapter.info || null;
       if (!info && typeof adapter.requestAdapterInfo === "function") {
         try {
@@ -1618,6 +1737,35 @@ function createWebGPUExecutor({ canvases, getWasmMemory, supportsDisplayP3 }) {
       }
     },
 
+    uploadExternalBitmap(bm, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+      try {
+        const dev = requireDevice();
+        const tex = requireEntry(texH, "texture");
+        // Validate every copy precondition locally: an invalid
+        // copyExternalImageToTexture call would instead raise an asynchronous
+        // uncaptured GPU error and poison the shared device.
+        const invalid = validateExternalCopy(tex, bm, srcX, srcY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth);
+        if (invalid !== "") return invalid;
+        if (w === 0 || h === 0) return "";
+        dev.queue.copyExternalImageToTexture(
+          { source: bm, origin: [srcX, srcY], flipY: Boolean(flipY) },
+          {
+            texture: tex.obj,
+            origin: [dstX, dstY, dstZ],
+            // createImageBitmap's non-converting decode produces an sRGB-tagged
+            // bitmap. Preserve its texels here; fs_image owns source-P3 mapping.
+            colorSpace: "srgb",
+            premultipliedAlpha: true,
+          },
+          [w, h, depth],
+        );
+        markRootWritten(texH);
+        return "";
+      } catch (err) {
+        return errMessage(err);
+      }
+    },
+
     dispose() {
       closeFence();
     },
@@ -1645,6 +1793,7 @@ export function createGPUExecutor(opts = {}) {
     getWasmMemory,
     preserveDrawingBuffer = false,
     supportsDisplayP3,
+    supportsExtendedLinearSRGB,
     forceWebGL2 = queryForcesWebGL2(),
     loadWebGL2Executor = () => defaultDynamicImport("./webgl2_executor.mjs"),
     loadWebGL2Shaders = () => defaultDynamicImport("./webgl2_shaders_gen.mjs"),
@@ -1654,6 +1803,10 @@ export function createGPUExecutor(opts = {}) {
   let phase = "idle";
   let facadeGen = 0;
   let delegate = null;
+  let callbacks = null;
+  let nextExternalBitmapID = 1;
+  const externalBitmaps = new Map();
+  const pendingDecodes = new Map();
 
   function isFacadeLive(gen) {
     return phase !== "closed" && gen === facadeGen;
@@ -1663,14 +1816,123 @@ export function createGPUExecutor(opts = {}) {
     return phase === "open" ? delegate : null;
   }
 
+  function closeExternalBitmaps() {
+    for (const entry of pendingDecodes.values()) entry.canceled = true;
+    pendingDecodes.clear();
+    for (const bm of externalBitmaps.values()) safeCall(() => bm.close());
+    externalBitmaps.clear();
+  }
+
   function closeFacade() {
     phase = "closed";
     facadeGen += 1;
+    callbacks = null;
+    closeExternalBitmaps();
     const old = delegate;
     delegate = null;
     if (old) {
       safeCall(() => old.cancelOpen());
       safeCall(() => old.dispose());
+    }
+  }
+
+  function decodeResult(reqID, entry, ok, payload, bm) {
+    if (pendingDecodes.get(reqID) === entry) pendingDecodes.delete(reqID);
+    if (!isFacadeLive(entry.gen) || entry.canceled || callbacks === null) {
+      if (bm) safeCall(() => bm.close());
+      return;
+    }
+    if (!ok) {
+      safeCall(() => callbacks.onAsyncResult(reqID, false, payload));
+      return;
+    }
+    const bitmapID = nextExternalBitmapID++;
+    externalBitmaps.set(bitmapID, bm);
+    safeCall(() => callbacks.onAsyncResult(reqID, true, {
+      bitmap: bitmapID,
+      width: bm.width,
+      height: bm.height,
+    }));
+  }
+
+  function decodeParts(bytes, dataPtr, dataLen, ops) {
+    if (!Number.isSafeInteger(dataPtr) || !Number.isSafeInteger(dataLen) || dataPtr < 0 || dataLen < 0 || dataPtr + dataLen > bytes.length) {
+      throw new RangeError("external image byte range out of bounds");
+    }
+    const source = bytes.subarray(dataPtr, dataPtr + dataLen);
+    if (ops.length === 0) return [source];
+    const parts = [];
+    let cursor = 0;
+    for (const op of ops) {
+      const start = Number(op.start);
+      const end = Number(op.end);
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < cursor || end <= start || end > dataLen) {
+        throw new RangeError("invalid external image patch operation");
+      }
+      if (start > cursor) parts.push(source.subarray(cursor, start));
+      const replacementLen = op.replacementLen === undefined ? 0 : Number(op.replacementLen);
+      if (!Number.isSafeInteger(replacementLen) || replacementLen < 0) {
+        throw new RangeError("invalid external image replacement length");
+      }
+      if (replacementLen > 0) {
+        if (replacementLen !== end - start) throw new RangeError("external image replacement length mismatch");
+        if (!Number.isSafeInteger(op.replacementPtr) || op.replacementPtr < 0 || op.replacementPtr + replacementLen > bytes.length) {
+          throw new RangeError("external image replacement range out of bounds");
+        }
+        parts.push(bytes.subarray(op.replacementPtr, op.replacementPtr + replacementLen));
+      }
+      cursor = end;
+    }
+    if (cursor < dataLen) parts.push(source.subarray(cursor));
+    return parts;
+  }
+
+  async function createDecodedBitmap(blob, preserveOrientation) {
+    const options = {
+      imageOrientation: "from-image",
+      premultiplyAlpha: "premultiply",
+      colorSpaceConversion: "none",
+    };
+    try {
+      return await self.createImageBitmap(blob, options);
+    } catch (err) {
+      if (!err || err.name !== "TypeError") throw err;
+      // Dropping imageOrientation would upload an unrotated bitmap for an
+      // image that needs rotation; let the caller decode on the CPU instead.
+      if (preserveOrientation) throw new OrientationUnsupportedError();
+      const retryOptions = { ...options };
+      delete retryOptions.imageOrientation;
+      return await self.createImageBitmap(blob, retryOptions);
+    }
+  }
+
+  class OrientationUnsupportedError extends Error {
+    constructor() {
+      super("browser does not support imageOrientation: from-image");
+      this.name = "OrientationUnsupportedError";
+    }
+  }
+
+  async function runDecode(reqID, entry, blob, preserveOrientation) {
+    let bm = null;
+    try {
+      try {
+        bm = await createDecodedBitmap(blob, preserveOrientation);
+      } catch (firstErr) {
+        if (!isFacadeLive(entry.gen) || entry.canceled || firstErr instanceof OrientationUnsupportedError) throw firstErr;
+        // Firefox can reject a multi-part Blob backed by Wasm memory even when
+        // its bytes are valid. Retry from native-owned Blob storage; this copy
+        // never round-trips encoded pixels through the Go heap.
+        const nativeBytes = await blob.arrayBuffer();
+        if (!isFacadeLive(entry.gen) || entry.canceled) throw firstErr;
+        const nativeBlob = new Blob([nativeBytes], { type: blob.type });
+        bm = await createDecodedBitmap(nativeBlob, preserveOrientation);
+      }
+      decodeResult(reqID, entry, true, null, bm);
+    } catch (err) {
+      if (bm) safeCall(() => bm.close());
+      const fallback = err instanceof OrientationUnsupportedError;
+      decodeResult(reqID, entry, false, { fallback, message: errMessage(err) }, null);
     }
   }
 
@@ -1718,6 +1980,7 @@ export function createGPUExecutor(opts = {}) {
         },
         onDeviceEvent(kind, msg) {
           if (!isFacadeLive(gen)) return;
+          if (kind === 1 || kind === 2) closeExternalBitmaps();
           safeCall(() => cb.onDeviceEvent(kind, msg));
           if (kind === 2 && phase === "opening") {
             closeFacade();
@@ -1756,6 +2019,7 @@ export function createGPUExecutor(opts = {}) {
         return;
       }
       phase = "opening";
+      callbacks = cb;
       const gen = facadeGen;
       if (forceWebGL2) {
         openWebGL2(gen, reqID, cb, null, true);
@@ -1763,7 +2027,7 @@ export function createGPUExecutor(opts = {}) {
       }
       let gpuExec;
       try {
-        gpuExec = createWebGPU({ canvases, getWasmMemory, supportsDisplayP3 });
+        gpuExec = createWebGPU({ canvases, getWasmMemory, supportsDisplayP3, supportsExtendedLinearSRGB });
         delegate = gpuExec;
         gpuExec.open(reqID, {
           onSubmitDone(seq) {
@@ -1776,6 +2040,7 @@ export function createGPUExecutor(opts = {}) {
           },
           onDeviceEvent(kind, msg) {
             if (!isFacadeLive(gen)) return;
+            if (kind === 1 || kind === 2) closeExternalBitmaps();
             safeCall(() => cb.onDeviceEvent(kind, msg));
             if (kind === 2 && phase === "opening") {
               closeFacade();
@@ -1852,6 +2117,69 @@ export function createGPUExecutor(opts = {}) {
       const target = activeDelegate();
       if (!target) return;
       target.popErrorScope(reqID);
+    },
+
+    decodeExternalBitmap(reqID, dataPtr, dataLen, ops, mime, options) {
+      const target = activeDelegate();
+      if (!target || callbacks === null) return;
+      const entry = { gen: facadeGen, canceled: false };
+      pendingDecodes.set(reqID, entry);
+      if (typeof self.createImageBitmap !== "function") {
+        pendingDecodes.delete(reqID);
+        safeCall(() => callbacks.onAsyncResult(reqID, false, {
+          fallback: true,
+          message: "createImageBitmap unavailable",
+        }));
+        return;
+      }
+      let blob;
+      try {
+        const mem = typeof getWasmMemory === "function" ? getWasmMemory() : null;
+        const buf = mem ? mem.buffer : null;
+        if (!buf) throw new Error("wasm memory unavailable");
+        const viewU8 = new Uint8Array(buf);
+        const parts = decodeParts(viewU8, dataPtr, dataLen, ops || []);
+        blob = new Blob(parts, { type: mime });
+      } catch (err) {
+        pendingDecodes.delete(reqID);
+        safeCall(() => callbacks.onAsyncResult(reqID, false, { fallback: false, message: errMessage(err) }));
+        return;
+      }
+      runDecode(reqID, entry, blob, Boolean(options && options.preserveOrientation));
+    },
+
+    cancelDecodeBitmap(reqID) {
+      const entry = pendingDecodes.get(reqID);
+      if (!entry) return;
+      entry.canceled = true;
+      pendingDecodes.delete(reqID);
+    },
+
+    uploadExternalBitmap(bitmapID, texH, srcX, srcY, flipY, colorSpace, premultiply, dstX, dstY, dstZ, w, h, depth) {
+      const target = activeDelegate();
+      if (!target) return NOT_OPEN_ERR;
+      const bm = externalBitmaps.get(bitmapID);
+      if (!bm) return `unknown external bitmap: ${bitmapID}`;
+      return target.uploadExternalBitmap(
+        bm, texH, srcX, srcY, flipY, colorSpace, premultiply,
+        dstX, dstY, dstZ, w, h, depth,
+      );
+    },
+
+    releaseExternalBitmap(bitmapID) {
+      if (!bitmapID) return;
+      const bm = externalBitmaps.get(bitmapID);
+      if (!bm) return;
+      externalBitmaps.delete(bitmapID);
+      safeCall(() => bm.close());
+    },
+
+    closeExternalBitmaps() {
+      closeExternalBitmaps();
+    },
+
+    liveExternalBitmaps() {
+      return externalBitmaps.size;
     },
 
     dispose() {

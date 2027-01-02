@@ -316,13 +316,26 @@ func (d *deferredIMECommitSel) matchesTarget(target *RenderNode) bool {
 	return ec != nil && d.nodeID == target.id && d.state == ec.state
 }
 
-// editableIsSecure is the single source of truth for whether an editable node
-// carries secure/password semantics (D4669 Q7).
-func editableIsSecure(n *RenderNode) bool {
-	if n == nil || n.cold == nil || n.cold.semantics == nil {
+// editableDeclaredSecure reports whether the current frame declaration marks n
+// as secure via either EditableTextSpec.Secure or Semantics.Secure(true).
+func editableDeclaredSecure(n *RenderNode) bool {
+	if n == nil || n.cold == nil {
 		return false
 	}
-	return n.cold.semantics.spec.secure
+	if n.cold.editable != nil && n.cold.editable.spec.Secure {
+		return true
+	}
+	return n.cold.semantics != nil && n.cold.semantics.spec.secure
+}
+
+// editableIsSecure reports the fail-closed protection identity of n (D4669 Q7).
+// Strengthening takes effect immediately upon reconcile; weakening remains
+// protected until the replacement frame commits.
+func editableIsSecure(n *RenderNode) bool {
+	if editableDeclaredSecure(n) {
+		return true
+	}
+	return n != nil && n.cold != nil && n.cold.editable != nil && n.cold.editable.publishedSecure
 }
 
 func editablePrivacyBlocked(n *RenderNode) bool {
@@ -409,6 +422,10 @@ func composeIMEText(base string, sel TextSelection, preedit string) string {
 	return base[:rng.Start] + preedit + base[rng.End:]
 }
 
+// hasPendingFocusLeaving reports whether the pending focus intent will move
+// focus away from id. Intents that resolve through a focusDelegate chain back
+// to id do not leave it. A node that carries its own delegate never takes the
+// same-ID shortcut because it may have just stopped being focusable.
 func (w *Window) hasPendingFocusLeaving(id NodeID) bool {
 	if w == nil || !id.Valid() {
 		return true
@@ -423,12 +440,37 @@ func (w *Window) hasPendingFocusLeaving(id NodeID) bool {
 	case focusIntentBlur:
 		return true
 	case focusIntentNode:
-		return p.nodeID != id
+		if w.pipeline == nil || w.pipeline.tree == nil {
+			return p.nodeID != id
+		}
+		t := w.pipeline.tree
+		if p.nodeID == id && nodeFocusDelegate(t.arena.resolve(id)) == nil {
+			return false
+		}
+		var resolveRef func(*Ref) NodeID
+		if w.pipeline.handleIndex.open {
+			resolveRef = w.pipeline.frameRefID
+		}
+		target := resolveFocusTarget(t, t.arena.resolve(p.nodeID), resolveRef)
+		return target == nil || target.id != id
 	case focusIntentRef:
 		if w.pipeline == nil || w.pipeline.tree == nil || p.ref == nil {
 			return true
 		}
-		return w.pipeline.tree.refs[p.ref] != id
+		t := w.pipeline.tree
+		var resolveRef func(*Ref) NodeID
+		if w.pipeline.handleIndex.open {
+			resolveRef = w.pipeline.frameRefID
+		}
+		rawID := lookupTreeRef(t, p.ref, resolveRef)
+		if rawID == id && nodeFocusDelegate(t.arena.resolve(id)) == nil {
+			return false
+		}
+		if !rawID.Valid() {
+			return true
+		}
+		target := resolveFocusTarget(t, t.arena.resolve(rawID), resolveRef)
+		return target == nil || target.id != id
 	default:
 		return false
 	}
@@ -2365,7 +2407,7 @@ func (w *Window) populateIMEQueryCache(
 	}
 	st := ec.buildTextStyle(scale, rtl, env)
 	if !multi {
-		proj, bm := projectSingleLine(queryDoc)
+		proj, bm := projectSingleLine(queryDoc, ec.obscured)
 		opt := text.LayoutOptions{
 			MaxWidth:            0,
 			Wrap:                false,

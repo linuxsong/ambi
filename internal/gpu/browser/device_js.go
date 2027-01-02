@@ -73,6 +73,7 @@ type Device struct {
 	submittedSeq uint64
 	completedSeq atomic.Uint64
 	flushCount   atomic.Uint64
+	decodeCalls  atomic.Uint64
 	liveFuncCnt  atomic.Int32
 	wakeup       chan struct{}
 
@@ -213,10 +214,13 @@ func (d *Device) abortOpen(reqID uint64) {
 }
 
 func (d *Device) callSafe(method string, args ...any) {
+	if d == nil {
+		return
+	}
 	defer func() {
 		_ = recover()
 	}()
-	if d.exec.Type() == js.TypeObject && !d.exec.IsNull() {
+	if d.exec.Type() == js.TypeObject && !d.exec.IsNull() && d.exec.Get(method).Type() == js.TypeFunction {
 		d.exec.Call(method, args...)
 	}
 }
@@ -369,17 +373,22 @@ func (d *Device) handleJSAsyncResult(args []js.Value) {
 	reqID := uint64(args[0].Float())
 	ok := args[1].Bool()
 	payload := args[2]
+	var reclaim bool
 	d.mu.Lock()
 	ch, exists := d.pendingAsync[reqID]
 	if exists {
 		delete(d.pendingAsync, reqID)
-	}
-	d.mu.Unlock()
-	if exists {
 		select {
 		case ch <- asyncResult{ok: ok, payload: payload}:
 		default:
+			// A buffered result already owns this request; do not close it.
 		}
+	} else if ok {
+		reclaim = true
+	}
+	d.mu.Unlock()
+	if reclaim {
+		d.releaseDecodedResult(payload)
 	}
 }
 
@@ -394,6 +403,9 @@ func (d *Device) registerOpenAsync() (uint64, chan asyncResult) {
 }
 
 func (d *Device) registerAsyncIfOpen() (uint64, chan asyncResult, error) {
+	if d == nil {
+		return 0, nil, ErrDeviceClosed
+	}
 	ch := make(chan asyncResult, 1)
 	d.mu.Lock()
 	if !d.openAndOK() {
@@ -485,6 +497,7 @@ func (d *Device) recordFault(stage webgpu.Stage, lost bool, err error) {
 		}
 	}
 	d.mu.Unlock()
+	d.callSafe("closeExternalBitmaps")
 	for _, ch := range waiters {
 		select {
 		case ch <- asyncResult{ok: false, err: faultErr}:
@@ -1220,6 +1233,9 @@ func (d *Device) ConfigureSurfaceColor(s webgpu.Surface, cfg webgpu.SurfaceConfi
 	}
 	if s == 0 {
 		return errors.New("gpu/browser: zero surface handle")
+	}
+	if !webgpu.IsValidSurfaceColorPair(cfg.Format, cfg.ColorSpace) {
+		return fmt.Errorf("%w: invalid format=%v colorSpace=%v", webgpu.ErrSurfaceConfigRejected, cfg.Format, cfg.ColorSpace)
 	}
 	n := encodeSyncConfigureSurface((*[syncSurfaceConfigSize]byte)(d.syncArgBuf[:syncSurfaceConfigSize]), s, cfg)
 	outLen, err := d.syncCall(syncOpConfigureSurface, d.syncArgBuf[:n], d.syncOutBuf[:])

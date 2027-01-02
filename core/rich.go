@@ -60,7 +60,7 @@ const (
 	spanFlagItalic     textSpanFlags = 1 << 1 // bit 1: italic
 	spanFlagUnderline  textSpanFlags = 1 << 2 // bit 2: explicit Underline(style) set (0 = inherit host tc.underline)
 	spanFlagStrike     textSpanFlags = 1 << 3 // bit 3: reserved exclusively for Strikethrough
-	spanUnderlineShift               = 4      // bits 4..6: 3-bit UnderlineStyle (0..7, reserves UnderlineWavy=4)
+	spanUnderlineShift               = 4      // bits 4..6: 3-bit UnderlineStyle (0..4 valid: UnderlineNone..UnderlineWavy)
 	spanUnderlineMask  textSpanFlags = 0x7 << spanUnderlineShift
 )
 
@@ -339,7 +339,7 @@ func (s TextSpan) TextColor(c Color) TextSpan {
 
 // Underline explicitly sets the span underline style, overriding the host underline.
 func (s TextSpan) Underline(style UnderlineStyle) TextSpan {
-	if style > UnderlineDashed {
+	if style > UnderlineWavy {
 		style = UnderlineNone
 	}
 	s.flags = (s.flags &^ spanUnderlineMask) | spanFlagUnderline | (textSpanFlags(style) << spanUnderlineShift)
@@ -661,8 +661,14 @@ func syncRichVisualsFromStyle(tc *textCold, th *Theme) (paintDirty, summaryDirty
 			maxPadY = max(maxPadY, padY)
 			maxBorderW = max(maxBorderW, borderW)
 		}
-		if i < prevLen && rc.resolved[i] != next {
-			paintDirty = true
+		if i < prevLen {
+			prev := rc.resolved[i]
+			if prev != next {
+				paintDirty = true
+				if (prev.underline == UnderlineWavy) != (next.underline == UnderlineWavy) {
+					summaryDirty = true
+				}
+			}
 		}
 		rc.resolved[i] = next
 	}
@@ -1084,6 +1090,7 @@ func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
 	if tc.rich.hasVisibleBox {
 		boxExpand = tc.rich.maxBoxPadY + tc.rich.maxBoxBorderW + 1
 	}
+	wavyOffsets, hasWavy := richWavyUnderlineOffsets(tc)
 	ink := baseInk
 	for li := range tc.para.Lines {
 		line := &tc.para.Lines[li]
@@ -1100,6 +1107,9 @@ func richTextSelfInkBounds(n *RenderNode, tc *textCold, baseInk Rect) Rect {
 		}
 		if x1 > x0 && y1 > y0 {
 			ink = ink.Union(Rect{X: x0, Y: y0, Width: x1 - x0, Height: y1 - y0})
+		}
+		if hasWavy {
+			ink = ink.Union(wavyUnderlineLineInk(line, originX, baseY, invScale, wavyOffsets))
 		}
 	}
 	return ink
@@ -1243,9 +1253,10 @@ func (p *framePipeline) paintRichTextNodeWithSelection(
 	if sc.PrivateDepth() > 0 {
 		privateFonts = p.fonts
 	}
+	wavyOffsets, hasWavy := richWavyUnderlineOffsets(tc)
 	for li := range tc.para.Lines {
 		line := &tc.para.Lines[li]
-		lineExt := paintRichLine(sc, n, tc, line, contentX, contentY, availW, invScale, xfScale, visClip, focusVis, privateFonts)
+		lineExt := p.paintRichLine(sc, n, tc, line, contentX, contentY, availW, scale, invScale, xfScale, visClip, focusVis, privateFonts, wavyOffsets, hasWavy)
 		extent = extent.Union(lineExt)
 	}
 	return extent
@@ -1429,11 +1440,11 @@ func stripEllipsisGlyphs(slice []text.Glyph, lineEnd int) []text.Glyph {
 	return slice
 }
 
-func paintRichGlyphSlice(
+func (p *framePipeline) paintRichGlyphSlice(
 	sc *scene.Scene,
 	line *text.Line,
 	slice []text.Glyph,
-	originX, lineTop, lineH, baseY, invScale, hostFontSize float32,
+	originX, lineTop, lineH, baseY, scale, invScale, hostFontSize float32,
 	visClip Rect,
 	col scene.Color,
 	ul UnderlineStyle,
@@ -1489,7 +1500,10 @@ func paintRichGlyphSlice(
 		return extent
 	}
 	decSize := glyphLogicalSize(dec[0].Size, invScale, hostFontSize)
-	if ul != UnderlineNone {
+	if ul == UnderlineWavy {
+		ulRect := p.paintWavyUnderline(sc, originX+line.GlyphLeft*invScale, decMinX, decMaxX, baseY, decSize, 1, scale, col)
+		extent = extent.Union(ulRect)
+	} else if ul != UnderlineNone {
 		ulRect := paintTextUnderlineClipped(sc, originX, line.GlyphLeft*invScale, decMinX, decMaxX, baseY, decSize, ul, col, visClip)
 		extent = extent.Union(ulRect)
 	}
@@ -1557,15 +1571,17 @@ func sameRichGlyphGroup(g text.Glyph, run0 int, sz0 float32, greek0 bool, invSca
 	return greek == greek0 && (!greek0 || sz == sz0)
 }
 
-func paintRichLine(
+func (p *framePipeline) paintRichLine(
 	sc *scene.Scene,
 	n *RenderNode,
 	tc *textCold,
 	line *text.Line,
-	contentX, contentY, availW, invScale, xfScale float32,
+	contentX, contentY, availW, scale, invScale, xfScale float32,
 	visClip Rect,
 	focusVis bool,
 	privateFonts *text.FontSystem,
+	wavyOffsets wavyUnderlineInkOffsets,
+	hasWavy bool,
 ) Rect {
 	if len(line.Glyphs) == 0 {
 		return Rect{}
@@ -1573,7 +1589,13 @@ func paintRichLine(
 	originX, lineTop, lineH, baseY := richLineMetrics(tc, line, contentX, contentY, availW, invScale)
 	effFontSize := effectiveNodeFontSize(tc.fontSize, tc.lastEnv)
 	margin := 2 * max(effFontSize, (line.Ascent+line.Descent)*invScale)
-	if lineTop+lineH+margin < visClip.Y || lineTop-margin > visClip.Y+visClip.Height {
+	upper := lineTop - margin
+	lower := lineTop + lineH + margin
+	if hasWavy {
+		upper = min(upper, baseY+wavyOffsets.top)
+		lower = max(lower, baseY+wavyOffsets.bottom)
+	}
+	if lower < visClip.Y || upper > visClip.Y+visClip.Height {
 		return Rect{}
 	}
 
@@ -1598,7 +1620,7 @@ func paintRichLine(
 		if greek0 {
 			extent = extent.Union(paintRichGreekSlice(sc, slice, originX, baseY, invScale, sz0, col))
 		} else {
-			extent = extent.Union(paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, invScale, effFontSize, visClip, col, ul, strike, privateFonts))
+			extent = extent.Union(p.paintRichGlyphSlice(sc, line, slice, originX, lineTop, lineH, baseY, scale, invScale, effFontSize, visClip, col, ul, strike, privateFonts))
 		}
 	}
 	return extent

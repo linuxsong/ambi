@@ -32,6 +32,8 @@ INDEX_HTML = """<!doctype html>
 <body>
 <canvas id="c" width="256" height="256"></canvas>
 <script type="module">
+const params = new URLSearchParams(location.search);
+const hdrMode = params.get("hdr") === "1";
 const canvas = document.getElementById("c");
 const offscreen = canvas.transferControlToOffscreen();
 const worker = new Worker("/worker.mjs", { type: "module" });
@@ -48,7 +50,7 @@ worker.onmessage = (ev) => {
 worker.onerror = (ev) => {
   console.error("WORKER_ONERROR " + (ev.message || String(ev)));
 };
-worker.postMessage({ canvas: offscreen }, [offscreen]);
+worker.postMessage({ canvas: offscreen, hdrMode }, [offscreen]);
 </script>
 </body>
 </html>
@@ -56,14 +58,101 @@ worker.postMessage({ canvas: offscreen }, [offscreen]);
 
 WORKER_MJS = """import { createGPUExecutor } from "/gpu_executor.mjs";
 
+let activeCanvas = null;
 const origLog = console.log.bind(console);
+function emitLog(text) {
+  postMessage({ type: "log", text });
+  origLog(text);
+}
+
+function nearRGB(got, want, tol) {
+  return (
+    Math.abs(got[0] - want[0]) <= tol &&
+    Math.abs(got[1] - want[1]) <= tol &&
+    Math.abs(got[2] - want[2]) <= tol
+  );
+}
+
+function sampleCanvas2D(srcCanvas, colorSpace) {
+  const out = new OffscreenCanvas(256, 256);
+  const ctx2d = out.getContext("2d", { colorSpace, willReadFrequently: true });
+  ctx2d.drawImage(srcCanvas, 0, 0);
+  const readPx = (x, y) => Array.from(ctx2d.getImageData(x, y, 1, 1, { colorSpace }).data.slice(0, 4));
+  return {
+    gray: readPx(64, 64),
+    srgbRed: readPx(192, 64),
+    p3Red: readPx(64, 192),
+    hdrVal: readPx(192, 192),
+  };
+}
+
+function verifyHDRFrame(canvas) {
+  const ctx = canvas.getContext("webgpu");
+  const cfg = ctx && typeof ctx.getConfiguration === "function" ? ctx.getConfiguration() : null;
+  if (!cfg || cfg.format !== "rgba16float" || cfg.colorSpace !== "srgb-linear" || cfg.toneMapping?.mode !== "extended") {
+    postMessage({ type: "err", text: "HDR getConfiguration mismatch: " + JSON.stringify(cfg) });
+    return;
+  }
+  emitLog("SMOKE_STEP hdr_config_ok format=rgba16float colorSpace=srgb-linear toneMapping=extended PASS");
+
+  const srgb = sampleCanvas2D(canvas, "srgb");
+  if (!nearRGB(srgb.gray, [128, 128, 128], 2) || !nearRGB(srgb.srgbRed, [255, 0, 0], 2) || !nearRGB(srgb.hdrVal, [255, 188, 137], 2)) {
+    postMessage({ type: "err", text: "HDR sRGB pixel mismatch: " + JSON.stringify(srgb) });
+    return;
+  }
+  emitLog(`SMOKE_STEP hdr_pixels_srgb gray=${srgb.gray.slice(0,3)} red=${srgb.srgbRed.slice(0,3)} hdr=${srgb.hdrVal.slice(0,3)} PASS`);
+
+  const p3 = sampleCanvas2D(canvas, "display-p3");
+  if (!nearRGB(p3.srgbRed, [234, 51, 35], 3) || !nearRGB(p3.p3Red, [255, 0, 0], 3)) {
+    postMessage({ type: "err", text: "HDR Display-P3 pixel mismatch: " + JSON.stringify(p3) });
+    return;
+  }
+  emitLog(`SMOKE_STEP hdr_pixels_p3 srgbRed=${p3.srgbRed.slice(0,3)} p3Red=${p3.p3Red.slice(0,3)} PASS`);
+
+  // Verify unclamped >1.0 HDR & negative-lobe P3 linear values in float16 storage when 2D float16 ImageData is exposed.
+  const f16Canvas = new OffscreenCanvas(256, 256);
+  const f16Ctx = f16Canvas.getContext("2d", { colorSpace: "srgb-linear", colorType: "float16", willReadFrequently: true });
+  if (f16Ctx) {
+    f16Ctx.drawImage(canvas, 0, 0);
+    const hdrData = f16Ctx.getImageData(192, 192, 1, 1, { colorSpace: "srgb-linear", pixelFormat: "rgba-float16" }).data;
+    const p3Data = f16Ctx.getImageData(64, 192, 1, 1, { colorSpace: "srgb-linear", pixelFormat: "rgba-float16" }).data;
+    const grayData = f16Ctx.getImageData(64, 64, 1, 1, { colorSpace: "srgb-linear", pixelFormat: "rgba-float16" }).data;
+    const hdrOK = Math.abs(hdrData[0] - 2.0) < 0.05 && Math.abs(hdrData[1] - 0.5) < 0.03 && Math.abs(hdrData[2] - 0.25) < 0.03;
+    const p3OK = Math.abs(p3Data[0] - 1.225) < 0.05 && p3Data[1] < -0.02 && p3Data[2] < -0.01;
+    const grayOK = Math.abs(grayData[0] - 0.214) < 0.02;
+    if (!hdrOK || !p3OK || !grayOK) {
+      postMessage({
+        type: "err",
+        text: `HDR float16 pixel mismatch: gray=[${grayData[0]},${grayData[1]},${grayData[2]}] p3=[${p3Data[0]},${p3Data[1]},${p3Data[2]}] hdr=[${hdrData[0]},${hdrData[1]},${hdrData[2]}]`,
+      });
+      return;
+    }
+    emitLog(`SMOKE_STEP hdr_pixels_float16 grayR=${grayData[0].toFixed(4)} p3RGB=${p3Data[0].toFixed(3)},${p3Data[1].toFixed(3)},${p3Data[2].toFixed(3)} hdrRGB=${hdrData[0].toFixed(3)},${hdrData[1].toFixed(3)},${hdrData[2].toFixed(3)} PASS`);
+  }
+}
+
+function verifySDRFallback(canvas) {
+  const ctx = canvas.getContext("webgpu");
+  const cfg = ctx && typeof ctx.getConfiguration === "function" ? ctx.getConfiguration() : null;
+  if (!cfg || cfg.format === "rgba16float" || cfg.colorSpace !== "srgb" || cfg.toneMapping?.mode !== "standard") {
+    postMessage({ type: "err", text: "HDR->SDR fallback getConfiguration mismatch: " + JSON.stringify(cfg) });
+    return;
+  }
+  emitLog(`SMOKE_STEP hdr_fallback_srgb_ok format=${cfg.format} colorSpace=${cfg.colorSpace} toneMapping=${cfg.toneMapping.mode} PASS`);
+}
+
 console.log = (...args) => {
   const text = args.map((x) => (typeof x === "string" ? x : String(x))).join(" ");
-  postMessage({ type: "log", text });
-  origLog(...args);
+  emitLog(text);
+  if (activeCanvas && text === "SMOKE_STEP hdr_frame_ready") {
+    verifyHDRFrame(activeCanvas);
+  } else if (activeCanvas && text === "SMOKE_STEP hdr_fallback_srgb_ready") {
+    verifySDRFallback(activeCanvas);
+  }
 };
 
-async function start(canvas) {
+async function start(canvas, hdrMode) {
+  activeCanvas = canvas;
   const wasmExecResp = await fetch("/wasm_exec.js");
   if (!wasmExecResp.ok) throw new Error("failed to fetch wasm_exec.js");
   const wasmExecCode = await wasmExecResp.text();
@@ -78,6 +167,9 @@ async function start(canvas) {
     });
 
   const go = new globalThis.Go();
+  if (hdrMode) {
+    go.env = { ...go.env, AMBI_SMOKE_HDR_MODE: "1" };
+  }
   let doneSent = false;
   const finish = (code) => {
     if (doneSent) return;
@@ -98,7 +190,7 @@ async function start(canvas) {
 onmessage = (ev) => {
   const canvas = ev.data && ev.data.canvas;
   if (!canvas) return;
-  start(canvas).catch((err) => {
+  start(canvas, Boolean(ev.data && ev.data.hdrMode)).catch((err) => {
     postMessage({ type: "err", text: err && err.stack ? err.stack : String(err) });
     postMessage({ type: "done", code: 1 });
   });
@@ -154,6 +246,99 @@ class CountingHandler(http.server.BaseHTTPRequestHandler):
         return
 
 
+def run_browser_phase(port: int, hdr_mode: bool, counts: dict[str, int], counts_lock: threading.Lock) -> int:
+    logs: list[str] = []
+    errors: list[str] = []
+    done_event = threading.Event()
+    exit_code = [-1]
+    tag = "hdr" if hdr_mode else "default"
+
+    def handle_console(msg):
+        text = msg.text
+        print(f"[browser:{tag}:{msg.type}] {text}", flush=True)
+        logs.append(text)
+        if msg.type == "error":
+            errors.append(text)
+        if text.startswith("WORKER_DONE code="):
+            try:
+                exit_code[0] = int(text.split("=", 1)[1].strip())
+            except ValueError:
+                exit_code[0] = 1
+            done_event.set()
+
+    with sync_playwright() as p:
+        launch_args = ["--enable-unsafe-webgpu"]
+        if sys.platform == "darwin":
+            launch_args.append("--use-angle=metal")
+        if hdr_mode:
+            launch_args.append("--enable-experimental-web-platform-features")
+        browser = p.chromium.launch(headless=True, args=launch_args)
+        try:
+            page = browser.new_page()
+            page.on("console", handle_console)
+            page.on("pageerror", lambda err: errors.append(str(err)))
+            url = f"http://127.0.0.1:{port}/?hdr=1" if hdr_mode else f"http://127.0.0.1:{port}/"
+            page.goto(url, wait_until="domcontentloaded")
+            finished = False
+            for _ in range(450):
+                if done_event.is_set():
+                    finished = True
+                    break
+                page.wait_for_timeout(100)
+        finally:
+            browser.close()
+
+    required = [
+        "SMOKE_STEP readback_6_pipelines PASS",
+        "SMOKE_STEP readback_quad_clip PASS",
+        "SMOKE_STEP atlas_copy evictions=",
+        "SMOKE_STEP steady_surface frames=6 flushes=6 PASS",
+        "SMOKE_STEP default_surface_quad_clip PASS",
+        "SMOKE_STEP validation_scope errors=0 PASS",
+        "SMOKE_OK live_js_funcs=0",
+    ]
+    if hdr_mode:
+        required.extend([
+            "SMOKE_STEP hdr_config_ok format=rgba16float colorSpace=srgb-linear toneMapping=extended PASS",
+            "SMOKE_STEP hdr_pixels_srgb ",
+            "SMOKE_STEP hdr_pixels_p3 ",
+            "SMOKE_STEP hdr_pixels_float16 ",
+            "SMOKE_STEP hdr_fallback_srgb_ok ",
+        ])
+    else:
+        required.append("SMOKE_STEP hdr_default_rejected PASS")
+
+    joined = "\n".join(logs)
+    if not finished:
+        print(f"FAIL [{tag}]: timed out waiting for worker completion", file=sys.stderr)
+        return 1
+    if exit_code[0] != 0:
+        print(f"FAIL [{tag}]: worker exited with code {exit_code[0]}", file=sys.stderr)
+        return 1
+    if "SMOKE_FAIL" in joined:
+        print(f"FAIL [{tag}]: SMOKE_FAIL reported", file=sys.stderr)
+        return 1
+    if errors:
+        print(f"FAIL [{tag}]: browser console/page errors: {errors}", file=sys.stderr)
+        return 1
+    missing = [tok for tok in required if tok not in joined]
+    if missing:
+        print(f"FAIL [{tag}]: missing required smoke markers: {missing}", file=sys.stderr)
+        return 1
+    with counts_lock:
+        snap = dict(counts)
+    print(f"HTTP_COUNTS [{tag}] {snap}", flush=True)
+    for pos in ("/gpu_executor.mjs", "/worker.mjs", "/smoke.wasm"):
+        if snap.get(pos, 0) < 1:
+            print(f"FAIL [{tag}]: positive control {pos} count={snap.get(pos, 0)}, want >= 1", file=sys.stderr)
+            return 1
+    for neg in ("/webgl2_executor.mjs", "/webgl2_shaders_gen.mjs"):
+        if snap.get(neg, 0) != 0:
+            print(f"FAIL [{tag}]: lazy WebGL2 asset {neg} requested on WebGPU path: count={snap.get(neg, 0)}", file=sys.stderr)
+            return 1
+    return 0
+
+
 def main() -> int:
     wasm_exec_path = find_wasm_exec()
     with tempfile.TemporaryDirectory(prefix="ambi-web-gpu-smoke-") as tmp:
@@ -176,83 +361,14 @@ def main() -> int:
             port = httpd.server_address[1]
             thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             thread.start()
-            logs: list[str] = []
-            errors: list[str] = []
-            done_event = threading.Event()
-            exit_code = [-1]
-
-            def handle_console(msg):
-                text = msg.text
-                print(f"[browser:{msg.type}] {text}", flush=True)
-                logs.append(text)
-                if msg.type == "error":
-                    errors.append(text)
-                if text.startswith("WORKER_DONE code="):
-                    try:
-                        exit_code[0] = int(text.split("=", 1)[1].strip())
-                    except ValueError:
-                        exit_code[0] = 1
-                    done_event.set()
-
-            with sync_playwright() as p:
-                launch_args = ["--enable-unsafe-webgpu"]
-                if sys.platform == "darwin":
-                    launch_args.append("--use-angle=metal")
-                browser = p.chromium.launch(headless=True, args=launch_args)
-                try:
-                    page = browser.new_page()
-                    page.on("console", handle_console)
-                    page.on("pageerror", lambda err: errors.append(str(err)))
-                    page.goto(f"http://127.0.0.1:{port}/", wait_until="domcontentloaded")
-                    finished = False
-                    for _ in range(450):
-                        if done_event.is_set():
-                            finished = True
-                            break
-                        page.wait_for_timeout(100)
-                finally:
-                    browser.close()
-            httpd.shutdown()
-
-            required = [
-                "SMOKE_STEP readback_6_pipelines PASS",
-                "SMOKE_STEP readback_quad_clip PASS",
-                "SMOKE_STEP atlas_copy evictions=",
-                "SMOKE_STEP steady_surface frames=6 flushes=6 PASS",
-                "SMOKE_STEP default_surface_quad_clip PASS",
-                "SMOKE_STEP validation_scope errors=0 PASS",
-                "SMOKE_OK live_js_funcs=0",
-            ]
-            joined = "\n".join(logs)
-            if not finished:
-                print("FAIL: timed out waiting for worker completion", file=sys.stderr)
-                return 1
-            if exit_code[0] != 0:
-                print(f"FAIL: worker exited with code {exit_code[0]}", file=sys.stderr)
-                return 1
-            if "SMOKE_FAIL" in joined:
-                print("FAIL: SMOKE_FAIL reported", file=sys.stderr)
-                return 1
-            if errors:
-                print(f"FAIL: browser console/page errors: {errors}", file=sys.stderr)
-                return 1
-            missing = [tok for tok in required if tok not in joined]
-            if missing:
-                print(f"FAIL: missing required smoke markers: {missing}", file=sys.stderr)
-                return 1
-
-            with counts_lock:
-                snap = dict(counts)
-            print(f"HTTP_COUNTS {snap}", flush=True)
-            for pos in ("/gpu_executor.mjs", "/worker.mjs", "/smoke.wasm"):
-                if snap.get(pos, 0) < 1:
-                    print(f"FAIL: positive control {pos} count={snap.get(pos, 0)}, want >= 1", file=sys.stderr)
+            try:
+                if run_browser_phase(port, hdr_mode=False, counts=counts, counts_lock=counts_lock) != 0:
                     return 1
-            for neg in ("/webgl2_executor.mjs", "/webgl2_shaders_gen.mjs"):
-                if snap.get(neg, 0) != 0:
-                    print(f"FAIL: lazy WebGL2 asset {neg} requested on WebGPU path: count={snap.get(neg, 0)}", file=sys.stderr)
+                if run_browser_phase(port, hdr_mode=True, counts=counts, counts_lock=counts_lock) != 0:
                     return 1
-            print("ALL PLAYWRIGHT 7-PIPELINE WEBGPU SMOKE ASSERTIONS PASSED (0 SKIP, 0 WEBGL2 REQUESTS)", flush=True)
+            finally:
+                httpd.shutdown()
+            print("ALL PLAYWRIGHT 7-PIPELINE + HDR WEBGPU SMOKE ASSERTIONS PASSED (0 SKIP, 0 WEBGL2 REQUESTS)", flush=True)
             return 0
 
 

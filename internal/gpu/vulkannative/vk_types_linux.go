@@ -210,20 +210,22 @@ const (
 	vkDebugUtilsMessageTypeValidationBitEXT  uint32 = 0x00000002
 	vkDebugUtilsMessageTypePerformanceBitEXT uint32 = 0x00000004
 
-	vkColorSpaceSRGBNonlinearKHR     uint32 = 0
-	vkPresentModeImmediateKHR        uint32 = 0
-	vkPresentModeMailboxKHR          uint32 = 1
-	vkPresentModeFIFOKHR             uint32 = 2
-	vkPresentModeFIFORelaxedKHR      uint32 = 3
-	vkSurfaceTransformIdentityBitKHR uint32 = 0x00000001
-	vkCompositeAlphaOpaqueBitKHR     uint32 = 0x00000001
-	vkCompositeAlphaInheritBitKHR    uint32 = 0x00000008
+	vkColorSpaceSRGBNonlinearKHR      uint32 = 0
+	vkColorSpaceDisplayP3NonlinearEXT uint32 = 1000104001
+	vkPresentModeImmediateKHR         uint32 = 0
+	vkPresentModeMailboxKHR           uint32 = 1
+	vkPresentModeFIFOKHR              uint32 = 2
+	vkPresentModeFIFORelaxedKHR       uint32 = 3
+	vkSurfaceTransformIdentityBitKHR  uint32 = 0x00000001
+	vkCompositeAlphaOpaqueBitKHR      uint32 = 0x00000001
+	vkCompositeAlphaInheritBitKHR     uint32 = 0x00000008
 
 	vkValidationLayerName           = "VK_LAYER_KHRONOS_validation"
 	vkKhrSurfaceName                = "VK_KHR_surface"
 	vkKhrXlibSurfaceName            = "VK_KHR_xlib_surface"
 	vkKhrWaylandSurfaceName         = "VK_KHR_wayland_surface"
 	vkKhrSwapchainName              = "VK_KHR_swapchain"
+	vkExtSwapchainColorspaceName    = "VK_EXT_swapchain_colorspace"
 	vkExtDebugUtilsName             = "VK_EXT_debug_utils"
 	vkExtValidationFeaturesName     = "VK_EXT_validation_features"
 	vkExtLayerSettingsName          = "VK_EXT_layer_settings"

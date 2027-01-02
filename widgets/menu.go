@@ -703,14 +703,15 @@ func renderSubmenuOverlay(
 	}
 	subOpts.menuLabel = ""
 	return core.Overlay(core.OverlaySpec{
-		AnchorRef:       subRowRef,
-		TriggerRef:      parentListRef,
-		Placement:       core.OverlayBeside,
-		Gap:             2,
-		DismissOnEscape: true,
-		DismissOnHidden: true,
-		FocusOnOpen:     mc.focusDepth == childDepth,
-		RestoreFocus:    true,
+		AnchorRef:         subRowRef,
+		TriggerRef:        parentListRef,
+		Placement:         core.OverlayBeside,
+		Gap:               2,
+		DismissOnEscape:   true,
+		DismissOnHidden:   true,
+		DismissOnDisabled: true,
+		FocusOnOpen:       mc.focusDepth == childDepth,
+		RestoreFocus:      true,
 		OnPlaced: func(_ *core.Cx, placed core.PlacedOverlay) {
 			mc.recordPlaced(childDepth, childGen, placed)
 		},
@@ -750,6 +751,7 @@ func renderRootMenuOverlay(
 		DismissOnOutsideClick: true,
 		DismissOnEscape:       true,
 		DismissOnHidden:       true,
+		DismissOnDisabled:     true,
 		FocusOnOpen:           true,
 		RestoreFocus:          true,
 		OnPlaced: func(_ *core.Cx, placed core.PlacedOverlay) {

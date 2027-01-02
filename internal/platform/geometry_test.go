@@ -606,3 +606,81 @@ func TestNormalizeDisplays(t *testing.T) {
 		t.Fatal("NormalizeDisplays with only empty ID should return nil")
 	}
 }
+
+func TestNormalizeDisplayColorCapabilities(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		gamut ColorGamut
+		want  ColorGamut
+	}{
+		{"srgb", ColorGamutSRGB, ColorGamutSRGB},
+		{"display_p3", ColorGamutDisplayP3, ColorGamutDisplayP3},
+		{"rec2020", ColorGamutRec2020, ColorGamutRec2020},
+		{"out_of_range", ColorGamut(255), ColorGamutSRGB},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := NormalizeDisplayInfo(DisplayInfo{ID: "display", ColorGamut: tc.gamut})
+			if !ok || got.ColorGamut != tc.want {
+				t.Fatalf("NormalizeDisplayInfo gamut=(%v, %v), want %v", got.ColorGamut, ok, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		headroom float32
+		want     float32
+	}{
+		{"zero", 0, 1},
+		{"negative", -1, 1},
+		{"below_one", 0.5, 1},
+		{"nan", float32(math.NaN()), 1},
+		{"positive_inf", float32(math.Inf(1)), 1},
+		{"negative_inf", float32(math.Inf(-1)), 1},
+		{"one", 1, 1},
+		{"four", 4, 4},
+	} {
+		t.Run("headroom/"+tc.name, func(t *testing.T) {
+			got, ok := NormalizeDisplayInfo(DisplayInfo{ID: "display", HDRHeadroom: tc.headroom})
+			if !ok || got.HDRHeadroom != tc.want {
+				t.Fatalf("NormalizeDisplayInfo headroom=(%v, %v), want %v", got.HDRHeadroom, ok, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		nits float32
+		want float32
+	}{
+		{"negative", -1, 0},
+		{"nan", float32(math.NaN()), 0},
+		{"positive_inf", float32(math.Inf(1)), 0},
+		{"negative_inf", float32(math.Inf(-1)), 0},
+		{"unknown", 0, 0},
+		{"reported", 240, 240},
+	} {
+		t.Run("sdr_white/"+tc.name, func(t *testing.T) {
+			got, ok := NormalizeDisplayInfo(DisplayInfo{ID: "display", SDRWhiteNits: tc.nits})
+			if !ok || got.SDRWhiteNits != tc.want {
+				t.Fatalf("NormalizeDisplayInfo SDRWhiteNits=(%v, %v), want %v", got.SDRWhiteNits, ok, tc.want)
+			}
+		})
+	}
+}
+
+func TestColorGamutString(t *testing.T) {
+	for _, tc := range []struct {
+		gamut ColorGamut
+		want  string
+	}{
+		{ColorGamutSRGB, "srgb"},
+		{ColorGamutDisplayP3, "display-p3"},
+		{ColorGamutRec2020, "rec2020"},
+		{ColorGamut(99), "unknown"},
+	} {
+		if got := tc.gamut.String(); got != tc.want {
+			t.Errorf("ColorGamut(%d).String() = %q, want %q", tc.gamut, got, tc.want)
+		}
+	}
+}

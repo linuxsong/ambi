@@ -804,7 +804,7 @@ Put data-driven styles in `Render` or use bindings (such as `BackgroundFrom`). S
 Text styles inherit down the tree (color, font size, weight, monospace, alignment, line height).
 
 State styles on `ui.Text` require an ID and are ignored without one. Changes on `Text` take effect immediately without `Transition`.
-Text underlines use `.Underline(ui.UnderlineSolid)` (plus `UnderlineDotted` and `UnderlineDashed`), drawn beneath actual glyphs per line excluding ellipsis, and do not inherit.
+Text underlines use `.Underline(ui.UnderlineSolid)` (plus `UnderlineDotted`, `UnderlineDashed`, and `UnderlineWavy`), drawn beneath actual glyphs per line excluding ellipsis, and do not inherit.
 Inside `HoverStyle` they repaint without relayout, e.g. for clickable values:
 `ui.Text(v).ID("value").Selectable().HoverStyle(func(s *ui.Style) { s.Underline(ui.UnderlineDashed) })`.
 Per-span underlines and link underlines in `Rich` take precedence.

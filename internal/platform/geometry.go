@@ -54,6 +54,29 @@ type FrameInsets struct {
 	Left, Top, Right, Bottom float32
 }
 
+// ColorGamut identifies the widest color gamut a display can represent.
+type ColorGamut uint8
+
+const (
+	ColorGamutSRGB ColorGamut = iota
+	ColorGamutDisplayP3
+	ColorGamutRec2020
+)
+
+// String returns the stable display color-gamut name.
+func (g ColorGamut) String() string {
+	switch g {
+	case ColorGamutSRGB:
+		return "srgb"
+	case ColorGamutDisplayP3:
+		return "display-p3"
+	case ColorGamutRec2020:
+		return "rec2020"
+	default:
+		return "unknown"
+	}
+}
+
 // DisplayInfo describes one connected physical or virtual display, shared by
 // placement restoration (ADR-066) and display topology reporting (ADR-086).
 type DisplayInfo struct {
@@ -87,6 +110,13 @@ type DisplayInfo struct {
 	// HDR reports whether the display currently supports extended dynamic range
 	// output.
 	HDR bool
+	// ColorGamut is the widest color gamut reported by the display.
+	ColorGamut ColorGamut
+	// HDRHeadroom is the current maximum EDR color component relative to SDR
+	// white. It is finite and at least 1 after normalization.
+	HDRHeadroom float32
+	// SDRWhiteNits is the reported SDR white luminance, or 0 when unknown.
+	SDRWhiteNits float32
 }
 
 // DisplayManager is optionally implemented by Platform backends that enumerate
@@ -146,6 +176,15 @@ func NormalizeDisplayInfo(d DisplayInfo) (DisplayInfo, bool) {
 	}
 	if !isFinite32(d.RefreshRateHz) || d.RefreshRateHz < 0 {
 		d.RefreshRateHz = 0
+	}
+	if d.ColorGamut > ColorGamutRec2020 {
+		d.ColorGamut = ColorGamutSRGB
+	}
+	if !isFinite32(d.HDRHeadroom) || d.HDRHeadroom < 1 {
+		d.HDRHeadroom = 1
+	}
+	if !isFinite32(d.SDRWhiteNits) || d.SDRWhiteNits < 0 {
+		d.SDRWhiteNits = 0
 	}
 	return d, true
 }

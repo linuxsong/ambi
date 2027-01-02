@@ -64,11 +64,11 @@ type inboundItem struct {
 }
 
 // Platform implements platform.Platform, platform.FatalMessageBox,
-// platform.SystemPreferencesSource, platform.LocaleSource,
-// platform.LocaleWatcher, platform.LocaleDatePreferences,
-// platform.LocaleNumberPreferences, platform.Clipboard, and
-// platform.StreamFileDialogs on top of the Worker-side frozen
-// globalThis.__ambiPlatformHost bridge.
+// platform.DisplayManager, platform.SystemPreferencesSource,
+// platform.LocaleSource, platform.LocaleWatcher,
+// platform.LocaleDatePreferences, platform.LocaleNumberPreferences,
+// platform.Clipboard, and platform.StreamFileDialogs on top of the Worker-side
+// frozen globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
 	state         atomic.Uint32
@@ -94,13 +94,15 @@ type Platform struct {
 	wakeup         chan struct{}
 
 	// Single-window state and latest host geometry (UI thread only).
-	win        *Window
-	winCreated bool
-	latestGeom geomState
+	win           *Window
+	winCreated    bool
+	latestGeom    geomState
+	recoveryEpoch uint32
 
-	// Preferences, locale, clipboard, file dialogs, agent sessions, and application handler.
+	// Preferences, locale, display, clipboard, file dialogs, agent sessions, and application handler.
 	prefs             webPrefsState
 	locale            webLocaleState
+	display           webDisplayState
 	clip              webClipboardState
 	files             webFileState
 	agent             webAgentState
@@ -111,6 +113,7 @@ type Platform struct {
 var (
 	_ platform.Platform                = (*Platform)(nil)
 	_ platform.FatalMessageBox         = (*Platform)(nil)
+	_ platform.DisplayManager          = (*Platform)(nil)
 	_ platform.SystemPreferencesSource = (*Platform)(nil)
 	_ platform.LocaleSource            = (*Platform)(nil)
 	_ platform.LocaleWatcher           = (*Platform)(nil)
@@ -258,6 +261,7 @@ func (p *Platform) teardown() {
 	}
 	p.prefs.clearWatchers()
 	p.locale.clearWatchers()
+	p.display.clearWatcher()
 	canceledReads := p.clip.beginTeardown()
 	for _, done := range canceledReads {
 		done(platform.ClipboardData{}, platform.ErrCanceled)
@@ -284,6 +288,7 @@ func (p *Platform) minimalTeardownOnFatal() {
 	p.files.abortAllIO(platform.ErrCanceled)
 	p.prefs.clearWatchers()
 	p.locale.clearWatchers()
+	p.display.clearWatcher()
 	p.clip.abortOnFatal()
 	_, remoteResults, openHandles := p.files.drainForTeardown()
 	p.files.releaseTeardownRemoteDialogs(remoteResults)
@@ -393,6 +398,9 @@ func (p *Platform) applyInitialState() {
 	)
 	if localePacket, ok := p.parseJSBytesOpt(st.Get("localePacket"), MaxLocalePayloadBytes); ok {
 		p.locale.applyInitial(localePacket)
+	}
+	if displayPacket, ok := p.parseJSBytesOpt(st.Get("displayPacket"), DisplayPayloadSize); ok {
+		p.display.applyInitial(displayPacket)
 	}
 }
 
@@ -714,6 +722,9 @@ func (p *Platform) applyControlMessage(msg ControlMessage) {
 		if w := p.win; w != nil && !w.closed {
 			w.handleAXSetValue(msg)
 		}
+	case MsgDisplay:
+		changed := p.display.applyDisplay(msg)
+		p.display.notify(changed, p.quitRequested.Load)
 	default:
 	}
 }
@@ -725,9 +736,10 @@ func (p *Platform) applyResize(msg ControlMessage) {
 	p.latestGeom.scale = msg.Scale
 	p.latestGeom.physW = msg.PhysWidth
 	p.latestGeom.physH = msg.PhysHeight
+	scaleChanged := prev.scale != msg.Scale
 	changed := prev.width != msg.Width ||
 		prev.height != msg.Height ||
-		prev.scale != msg.Scale ||
+		scaleChanged ||
 		prev.physW != msg.PhysWidth ||
 		prev.physH != msg.PhysHeight
 	if !changed {
@@ -736,17 +748,26 @@ func (p *Platform) applyResize(msg ControlMessage) {
 	if w := p.win; w != nil && !w.closed {
 		w.handler.Resized(msg.Width, msg.Height, msg.Scale)
 	}
+	if scaleChanged {
+		p.display.notify(true, p.quitRequested.Load)
+	}
 }
 
 func (p *Platform) applyPageLifecycle(msg ControlMessage) {
+	if msg.RecoveryEpoch > p.recoveryEpoch {
+		p.recoveryEpoch = msg.RecoveryEpoch
+	}
 	switch msg.Phase {
 	case LifecycleSuspend:
 		p.setDocVisible(false)
 	case LifecycleResume:
 		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
-		if msg.DocVisible && prevVisible {
-			if w := p.win; w != nil && !w.closed {
+		if w := p.win; w != nil && !w.closed {
+			// Always sync host window visibility with the new recoveryEpoch so
+			// prev==visible and hidden windows emit a lightweight epoch update.
+			w.syncHostsWindowVisibility()
+			if msg.DocVisible && prevVisible {
 				if w.ax.active {
 					w.ax.stageReset()
 					w.flushAXResetIfPresentable()
@@ -1023,6 +1044,25 @@ func (p *Platform) NumberPreferences() platform.NumberPreferences {
 		return platform.NumberPreferences{}
 	}
 	return p.locale.numberPreferences()
+}
+
+// Displays implements platform.DisplayManager, reporting the single synthetic
+// browser display with current media-query gamut/HDR state and DPR scale.
+func (p *Platform) Displays() []platform.DisplayInfo {
+	if p == nil {
+		var base webDisplayState
+		return base.displays(1)
+	}
+	return p.display.displays(p.latestGeom.scale)
+}
+
+// WatchDisplays implements platform.DisplayManager. Passing nil stops
+// notifying and is idempotent.
+func (p *Platform) WatchDisplays(changed func()) {
+	if p == nil {
+		return
+	}
+	p.display.displayWatch = changed
 }
 
 // SetAppHandler installs the receiver of application lifecycle events.

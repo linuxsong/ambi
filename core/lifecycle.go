@@ -208,6 +208,7 @@ func (p *framePipeline) recoverBoundaryTx(
 	if runErr := p.runFallbackReconcile(st, bn, err, baseCx, nodePath); runErr != nil {
 		return runErr
 	}
+	st.flushPendingBoundaryErrors()
 	if trackPhase {
 		for _, n := range st.pendingMount {
 			if n != nil && n.flags&flagDead == 0 && n.id != 0 {
@@ -632,7 +633,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 		presentSt.phase1Started = true
-		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
+		st := p.tree.runRootPhase1Internal(p, p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
 		p.appendLifecycleFromPhase1(st)

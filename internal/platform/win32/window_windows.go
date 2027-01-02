@@ -824,8 +824,12 @@ func (w *window) flushDPIChangeNotifications(pending win32DPIChangeState) {
 	})
 }
 
+func (w *window) atUISafePointOutsideFrame() bool {
+	return w != nil && !w.closed && !w.inFrame && w.p.atUISafePoint()
+}
+
 func (w *window) canDeliverSyncFrame() bool {
-	return w.canFlushAccessibility() && w.frameRequested && !(w.panel != nil && w.hidden)
+	return w.atUISafePointOutsideFrame() && w.frameRequested && !(w.panel != nil && w.hidden)
 }
 
 func (w *window) canDeliverSyncResize() bool {
@@ -1478,13 +1482,14 @@ func (w *window) Activate() {
 	}
 	wasHidden := w.hidden
 	firstShow := wasHidden && w.savedPlacement == ""
+	wasFullScreen := w.geomPhase.isFullScreen()
 	var initTok uint64
-	if firstShow && !w.geomPhase.isFullScreen() {
+	if firstShow {
 		initTok = w.geomInit.begin()
 		defer w.geomInit.end(initTok)
 	}
 	aborted := func() bool {
-		return w.closed || w.hidden || (firstShow && initTok != 0 && !w.geomInit.matches(initTok))
+		return w.closed || w.hidden || (firstShow && !w.geomInit.matches(initTok))
 	}
 	if wasHidden {
 		w.hidden = false
@@ -1522,6 +1527,18 @@ func (w *window) Activate() {
 		if w.closed || w.hidden {
 			return
 		}
+		w.reportStateIfChanged()
+		if w.closed || w.hidden {
+			return
+		}
+		if w.geomPhase.isFullScreen() != wasFullScreen {
+			w.reportOverlayFullScreenTitleBar()
+		} else {
+			w.reportTitleBarMaximized()
+		}
+		if w.closed || w.hidden {
+			return
+		}
 		w.p.enterUI()
 		w.h.VisibilityChanged(true)
 		w.p.leaveUI()
@@ -1540,10 +1557,13 @@ func (w *window) Hide() {
 		w.panel.HidePanel()
 		return
 	}
-	if w.closed || w.hidden {
+	if w.closed {
 		return
 	}
 	w.pendingGeom = win32PendingNone
+	if w.hidden {
+		return
+	}
 	w.cancelAllPointers(false)
 	if w.closed || w.hidden {
 		return

@@ -230,7 +230,7 @@ func (p *plat) canScheduleAccessibilityFlush() bool {
 // flushes inside plat.flushAccessibility and activateOnWMGetObject Step 6
 // can share it.
 func (w *window) canFlushAccessibility() bool {
-	return w != nil && !w.closed && !w.inFrame && w.p.atUISafePoint()
+	return w.atUISafePointOutsideFrame()
 }
 
 func (w *window) canQueryHandlerInUIA() bool {

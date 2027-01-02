@@ -38,8 +38,11 @@ func TestWindowCanDeliverSyncFrameAndResizeGuards(t *testing.T) {
 	if !visiblePanel.canDeliverSyncFrame() {
 		t.Fatal("expected visible tray panel with requested frame to allow sync frame")
 	}
-	if (*window)(nil).canDeliverSyncFrame() || (*window)(nil).canDeliverSyncResize() {
-		t.Fatal("nil window must not allow sync frame or sync resize")
+	if (*window)(nil).atUISafePointOutsideFrame() || (*window)(nil).canDeliverSyncFrame() || (*window)(nil).canDeliverSyncResize() {
+		t.Fatal("nil window must not satisfy safe-point or sync frame guards")
+	}
+	if !baseFrame().atUISafePointOutsideFrame() {
+		t.Fatal("expected ready window to satisfy atUISafePointOutsideFrame")
 	}
 
 	frameCases := []struct {
@@ -155,6 +158,57 @@ func TestWindowGeometryGatePredicates(t *testing.T) {
 		}
 		if open.geomPhase != win32PhaseIdle || open.pendingGeom != win32PendingNone || open.savedRestore != (win32SavedRestore{}) {
 			t.Fatalf("closed window state not converged: phase=%v pending=%v saved=%+v", open.geomPhase, open.pendingGeom, open.savedRestore)
+		}
+	})
+
+	t.Run("hide_while_hidden_clears_pending_geometry_action", func(t *testing.T) {
+		for _, pending := range []win32PendingGeometryAction{win32PendingMaximized, win32PendingFullScreen, win32PendingReenterFullScreen} {
+			w := &window{hidden: true, pendingGeom: pending}
+			w.Hide()
+			if w.pendingGeom != win32PendingNone || !w.hidden {
+				t.Fatalf("Hide() on hidden window with pending=%v left pending=%v hidden=%v", pending, w.pendingGeom, w.hidden)
+			}
+		}
+		closed := &window{closed: true, hidden: true, pendingGeom: win32PendingMaximized}
+		closed.Hide()
+		if closed.pendingGeom != win32PendingMaximized {
+			t.Fatalf("Hide() on closed window mutated pendingGeom to %v", closed.pendingGeom)
+		}
+	})
+
+	t.Run("callback_suppression_blocks_geometry_reports", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*window)
+		}{
+			{"initializing_scope", func(w *window) { w.geomInit.begin() }},
+			{"entering_fullscreen", func(w *window) { w.geomPhase = win32PhaseEnteringFullScreen }},
+			{"exiting_fullscreen", func(w *window) { w.geomPhase = win32PhaseExitingFullScreen }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := &recorder{}
+				w := &window{
+					p:              &plat{},
+					h:              rec,
+					ready:          true,
+					dpi:            96,
+					width:          640,
+					height:         480,
+					titleBarHeight: 32,
+				}
+				tc.mutate(w)
+				w.reportSize()
+				w.reportStateIfChanged()
+				if w.reportTitleBarMaximized() {
+					t.Fatalf("reportTitleBarMaximized() = true while suppressed (%s)", tc.name)
+				}
+				w.reportOverlayFullScreenTitleBar()
+				if len(rec.resized) != 0 || rec.stateChanges != 0 || rec.titleBarChanges != 0 {
+					t.Fatalf("suppressed callbacks emitted under %s: resized=%d state=%d titleBar=%d",
+						tc.name, len(rec.resized), rec.stateChanges, rec.titleBarChanges)
+				}
+			})
 		}
 	})
 }

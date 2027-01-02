@@ -1614,6 +1614,34 @@ func TestTimeFieldBackspaceContinuation(t *testing.T) {
 		h.Settle()
 		assertSegRawValueText(t, h, "tf/dayPeriod", "Empty")
 	})
+
+	t.Run("unresolved_period_active_and_raw_backspace", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(4, 10, 0))
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return calendar.TimeField(val.Get(cx)).
+					ID("tf").
+					Locale(core.Locale{RegionalFormat: "ak", Languages: []string{"ak"}}).
+					HourCycle(core.HourCycle12).
+					OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+					Element()
+			}),
+			dev.WithSize(320, 120),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("an")
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "an")
+		h.Press(core.KeyBackspace)
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/dayPeriod", "a")
+	})
 }
 
 func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
@@ -1767,6 +1795,111 @@ func TestTimeFieldHourCycleConversionMatrix(t *testing.T) {
 		if root, _ := h.Find("tf"); root.Invalid() {
 			t.Fatal("24h->12h with empty hour must not auto-expose Incomplete")
 		}
+	})
+
+	t.Run("active_buffers_cleared_across_hour_cycle_and_incomplete_cleared_on_12_to_24", func(t *testing.T) {
+		t.Parallel()
+
+		val := core.NewState(calendar.TimeOf(14, 30, 0))
+		cycle := core.NewState(core.HourCycle12)
+		showSec := core.NewState(true)
+		h := dev.NewHeadless(
+			core.Func(func(cx *core.Cx) core.Element {
+				return core.Div(
+					calendar.TimeField(val.Get(cx)).
+						ID("tf").
+						Locale(core.Locale{RegionalFormat: "ja-JP", Languages: []string{"ja-JP"}}).
+						HourCycle(cycle.Get(cx)).
+						ShowSeconds(showSec.Get(cx)).
+						OnChange(func(_ *core.Cx, next calendar.TimeOfDay) { val.Set(next) }).
+						Element(),
+					core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(20).Height(20).Build()),
+				).Style(core.NewStyle().Column().Gap(8).Build())
+			}),
+			dev.WithSize(360, 140),
+			dev.WithManualClock(),
+		)
+		defer h.Close()
+
+		h.Settle()
+		// 1. 12h with ShowSeconds(true): Hour activeBuf "1" + Period set -> 24h clears activeBuf and keeps PM hour 13.
+		focusByID(t, h, "tf/hour")
+		h.Type("1")
+		h.Settle()
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		assertSegValueText(t, h, "tf/hour", "13")
+
+		// 2. 24h with Hour activeBuf "1" -> 12h clears activeBuf and derives 1 AM.
+		focusByID(t, h, "tf/hour")
+		h.Type("1")
+		h.Settle()
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		assertSegValueText(t, h, "tf/hour", "1")
+		assertSegValueText(t, h, "tf/dayPeriod", "午前")
+
+		// 3. 12h dirty Hour (5 != committed 14) + unset Period -> blur exposes Incomplete -> 12h->24h
+		// produces complete-but-still-pending 17:30, hitting Stage 6 !isStructurallyIncomplete branch.
+		val.Set(calendar.TimeOf(14, 30, 0))
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Press(core.KeyDelete)
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Type("5")
+		h.Settle()
+		focusByID(t, h, "outside")
+		if root, _ := h.Find("tf"); !root.Invalid() || !strings.Contains(root.ValueText(), "Incomplete time") {
+			t.Fatalf("expected invalidIncomplete before 12h->24h: invalid=%v vt=%q", root.Invalid(), root.ValueText())
+		}
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		assertSegValueText(t, h, "tf/hour", "17")
+		if root, _ := h.Find("tf"); root.Invalid() {
+			t.Fatalf("12h->24h completing dirty draft must clear stale invalidIncomplete: vt=%q", root.ValueText())
+		}
+
+		// 4. 12h unset Period + Hour activeBuf "1" + committed != "" -> 24h normalizes Hour and clears activeBuf.
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Press(core.KeyDelete)
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Type("1")
+		h.Settle()
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		assertSegValueText(t, h, "tf/hour", "13")
+
+		// 5. 12h activeBuf on Period ("午") directly switching to 24h clears Period activeBuf.
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		focusByID(t, h, "tf/dayPeriod")
+		h.Type("午")
+		h.Settle()
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+
+		// 6. Active buffer on Second ("1") cleared on ShowSeconds(false).
+		focusByID(t, h, "tf/second")
+		h.Type("1")
+		h.Settle()
+		showSec.Set(false)
+		h.Settle()
+
+		// 7. Empty committed + 12h unset Period + Hour activeBuf "1" -> 24h clears Hour & activeBuf.
+		val.Set(calendar.TimeOfDay{})
+		cycle.Set(core.HourCycle12)
+		h.Settle()
+		focusByID(t, h, "tf/hour")
+		h.Type("1")
+		h.Settle()
+		cycle.Set(core.HourCycle24)
+		h.Settle()
+		assertSegRawValueText(t, h, "tf/hour", "Empty")
 	})
 }
 

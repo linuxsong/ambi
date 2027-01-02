@@ -378,4 +378,50 @@ func TestSegmentEngineReentrantSaveAndEnterRepeat(t *testing.T) {
 	if len(drafts) != 1 || !drafts[0] || !eng.lastNotifiedPending {
 		t.Fatalf("same-stack reentrant dirty edit emitted stale false: drafts=%v cursor=%v", drafts, eng.lastNotifiedPending)
 	}
+
+	// Cover remaining engine helper branches: exact PM match, raw period flush/erase,
+	// non-period raw erase, focusless erase clearing activeBuf, and empty-draft root ValueText.
+	if pick, ok := exactPeriodMatch(en, "pm"); !ok || pick != 2 {
+		t.Fatalf("exactPeriodMatch(pm) = (%d, %v), want (2, true)", pick, ok)
+	}
+	if am, pm := matchPeriodPrefix(en, ""); am || pm {
+		t.Fatalf("matchPeriodPrefix empty = (%v,%v), want (false,false)", am, pm)
+	}
+	if am, pm := matchPeriodPrefix(en, "..."); am || pm {
+		t.Fatalf("matchPeriodPrefix punct-only = (%v,%v), want (false,false)", am, pm)
+	}
+	if pick, ok := exactPeriodMatch(en, ""); ok || pick != 0 {
+		t.Fatalf("exactPeriodMatch empty = (%d,%v)", pick, ok)
+	}
+	rawPeriodState := segmentFieldState{draft: segmentDraft{cldr.Period: {raw: "pm"}}}
+	if got := eraseSourceText(rawPeriodState, cldr.Period, rawPeriodState.draft[cldr.Period], false); got != "pm" {
+		t.Fatalf("eraseSourceText(raw Period) = %q, want pm", got)
+	}
+	flushed := eng.flushActiveBuffer(rawPeriodState, segmentConfig{dates: en}, true)
+	if !flushed.draft[cldr.Period].set || flushed.draft[cldr.Period].number != 2 {
+		t.Fatalf("flushActiveBuffer(raw Period pm) = %+v, want PM set", flushed.draft[cldr.Period])
+	}
+	rawNumState := segmentFieldState{draft: segmentDraft{cldr.Hour: {raw: "0"}}}
+	if got := eraseSourceText(rawNumState, cldr.Hour, rawNumState.draft[cldr.Hour], false); got != "0" {
+		t.Fatalf("eraseSourceText(raw Hour) = %q, want 0", got)
+	}
+	if got := eraseSourceText(segmentFieldState{}, cldr.Hour, segmentValue{}, false); got != "" {
+		t.Fatalf("eraseSourceText(empty Hour) = %q, want empty", got)
+	}
+	if got := formatFieldRootValueText(&eng, cfg, segmentFieldState{invalidReason: invalidIncomplete}, "Incomplete time"); got != "Incomplete time" {
+		t.Fatalf("empty-draft invalid root ValueText = %q, want Incomplete time", got)
+	}
+	// Focusless erase (cx==nil) commits shorter digit and clears activeBuf since focus cannot be verified.
+	focusless := newSegmentEngine(segmentAdapter{
+		fromISO:    timeFromISO,
+		partBounds: timePartBounds,
+		evaluate: func(_ segmentConfig, s segmentFieldState, _ bool) evaluation {
+			clock := draftTimeOfDay(s.draft, false, false)
+			return evaluation{outcome: outcomeValid, canonicalWire: clock.String()}
+		},
+	}, segmentConfig{dates: en, tokens: cfg.tokens, external: "15:30:00"})
+	focusless.erase(nil, cfg, cldr.Hour, false)
+	if got := focusless.state.Peek(); got.committed != "01:30:00" || got.activeBuf.text != "" {
+		t.Fatalf("focusless erase got committed=%q activeBuf=%+v, want 01:30:00 and empty activeBuf", got.committed, got.activeBuf)
+	}
 }

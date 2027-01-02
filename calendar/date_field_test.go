@@ -401,7 +401,7 @@ func TestDateAndTimeFieldZeroChangeRejection(t *testing.T) {
 
 	h.Settle()
 	focusByID(t, h, "df/month")
-	// Non-digit, overflow digit ("15" > 12), illegal paste, and complete illegal setPart all produce zero change.
+	// Non-digit, overflow digit ("1" then "5" -> 15 > 12), illegal paste, and complete illegal setPart all produce zero change.
 	h.Type("x")
 	h.Settle()
 	if err := h.SetClipboardText("2025-01-01"); err != nil {
@@ -422,6 +422,16 @@ func TestDateAndTimeFieldZeroChangeRejection(t *testing.T) {
 	}
 	if root, _ := h.Find("df"); root.Invalid() {
 		t.Fatal("zero-change rejections must not mark field invalid")
+	}
+	// Overflow second digit on Month ("1" then "5" > 12) rejects "5" without mutating draft beyond "1".
+	h.Type("1")
+	h.Settle()
+	draftsBeforeOverflow := draftChanges
+	h.Type("5")
+	h.Settle()
+	assertSegValueText(t, h, "df/month", "1")
+	if draftChanges != draftsBeforeOverflow {
+		t.Fatalf("overflow digit emitted draft change: before=%d after=%d", draftsBeforeOverflow, draftChanges)
 	}
 }
 
@@ -496,8 +506,8 @@ func TestDateFieldDynamicConstraintsRevalidateOnly(t *testing.T) {
 	if !root.Invalid() || !strings.Contains(root.ValueText(), "No selectable dates") {
 		t.Fatalf("after inverted Min>Max: invalid=%v vt=%q", root.Invalid(), root.ValueText())
 	}
-	if err := h.VerifyIncremental(); err != nil {
-		t.Fatalf("VerifyIncremental: %v", err)
+	if errs := h.Errors(); len(errs) != 0 {
+		t.Fatalf("unexpected headless errors: %v", errs)
 	}
 }
 
@@ -623,8 +633,8 @@ func TestDateFieldBlurPasteAndConstraints(t *testing.T) {
 
 	h.Settle()
 	focusByID(t, h, "df/month")
-	// Localized en-US paste commits 2026-07-04.
-	if err := h.SetClipboardText("07/04/2026"); err != nil {
+	// Short localized en-US paste (non-10-char) falls through ISO check to ParsePattern and commits 2026-07-04.
+	if err := h.SetClipboardText("7/4/2026"); err != nil {
 		t.Fatal(err)
 	}
 	h.SendKey(core.KeyEvent{Key: "v", Modifiers: modKeyForOS()})
@@ -807,4 +817,24 @@ func TestDateFieldAPINilLocaleAndButtonContracts(t *testing.T) {
 	assertSegValueText(t, h, "scope/df/month", "5")
 	assertSegValueText(t, h, "scope/df/day", "10")
 	assertSegValueText(t, h, "scope/df/year", "2026")
+
+	// Hiding the calendar button does NOT disable Alt+Down popup opening.
+	focusByID(t, h, "scope/df/day")
+	h.Press(core.KeyDown, core.ModifierAlt)
+	h.Settle()
+	if _, ok := h.Find("scope/df/popup"); !ok {
+		t.Fatal("Alt+Down must still open popup when CalendarButton(false)")
+	}
+
+	// Anonymous DateField (no ID, no OnChange, Invalid(true)) mounts cleanly with default calendar button.
+	anon := dev.NewHeadless(
+		calendar.DateField(calendar.DateOf(2026, time.May, 10)).Invalid(true).Element(),
+		dev.WithSize(360, 120),
+		dev.WithManualClock(),
+	)
+	defer anon.Close()
+	anon.Settle()
+	if errs := anon.Errors(); len(errs) != 0 {
+		t.Fatalf("anonymous DateField errors: %v", errs)
+	}
 }

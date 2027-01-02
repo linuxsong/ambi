@@ -281,7 +281,12 @@ func (f *DateFieldElement) Element() core.Element {
 	return applyShellIdentity(core.Func(func(cx *core.Cx) core.Element {
 		initialCfg := resolveDateConfig(props, cx.Locale(), widgets.InheritedReadOnly(cx))
 		return core.MountWith(props, func(ic *core.InitContext, src core.ReadSource[dateFieldProps]) *dateFieldComp {
-			c := &dateFieldComp{props: src}
+			c := &dateFieldComp{
+				props:             src,
+				open:              core.NewState(false),
+				fieldAnchorRef:    core.NewRef(),
+				calendarButtonRef: core.NewRef(),
+			}
 			c.engine = newSegmentEngine(c.adapter(), initialCfg)
 			core.Effect(ic, c.reconcileEffect)
 			return c
@@ -290,8 +295,12 @@ func (f *DateFieldElement) Element() core.Element {
 }
 
 type dateFieldComp struct {
-	props  core.ReadSource[dateFieldProps]
-	engine segmentEngine
+	props               core.ReadSource[dateFieldProps]
+	engine              segmentEngine
+	open                *core.State[bool]
+	fieldAnchorRef      *core.Ref
+	calendarButtonRef   *core.Ref
+	actualOpenSourceRef *core.Ref
 }
 
 func resolveDateConfig(p dateFieldProps, locale core.Locale, inheritedRO bool) segmentConfig {
@@ -314,13 +323,14 @@ func (c *dateFieldComp) resolveConfig(cx *core.Cx) segmentConfig {
 
 func (c *dateFieldComp) adapter() segmentAdapter {
 	return segmentAdapter{
-		fromISO:       dateFromISO,
-		parsePaste:    parsePasteDate,
-		partBounds:    datePartBounds,
-		evaluate:      c.evaluateDate,
-		onCommit:      c.commitDate,
-		onDraftChange: c.notifyDraftChange,
-		resolveConfig: c.resolveConfig,
+		fromISO:            dateFromISO,
+		parsePaste:         parsePasteDate,
+		partBounds:         datePartBounds,
+		evaluate:           c.evaluateDate,
+		onCommit:           c.commitDate,
+		onDraftChange:      c.notifyDraftChange,
+		onBeforeAcceptEdit: c.closePopup,
+		resolveConfig:      c.resolveConfig,
 	}
 }
 
@@ -330,6 +340,9 @@ func (c *dateFieldComp) reconcileEffect(cx *core.Cx) func() {
 	inheritedRO := widgets.InheritedReadOnly(cx)
 	cfg := resolveDateConfig(p, locale, inheritedRO)
 	c.engine.reconcileEffect(cx, cfg)
+	if !c.engine.editable(cfg) && c.open.Peek() {
+		c.open.Set(false)
+	}
 	return nil
 }
 
@@ -414,19 +427,6 @@ func (c *dateFieldComp) notifyDraftChange(cx *core.Cx, pending bool) {
 	}
 }
 
-func (c *dateFieldComp) handleBlur(ecx *core.Cx) {
-	c.engine.invalidateEnterRepeat()
-	cfg := c.resolveConfig(ecx)
-	if !c.engine.editable(cfg) {
-		return
-	}
-	if c.engine.containsNode(cfg, ecx.FocusedNode()) {
-		c.engine.blurToSegment(ecx, cfg)
-		return
-	}
-	c.engine.settleBlur(ecx, cfg)
-}
-
 func (c *dateFieldComp) setWireValue(cx *core.Cx, value string) bool {
 	cfg := c.resolveConfig(cx)
 	if !c.engine.editable(cfg) {
@@ -493,6 +493,7 @@ func (c *dateFieldComp) Build(cx *core.Cx) core.Element {
 	inheritedRO := widgets.InheritedReadOnly(cx)
 	effectiveRO := inheritedRO || p.readOnly
 	editable := !p.disabled && !effectiveRO
+	expanded := c.open.Get(cx) && editable
 	cfg := resolveDateConfig(p, locale, inheritedRO)
 	rawState := c.engine.state.Get(cx)
 	state := c.engine.reconcileConfig(rawState, cfg)
@@ -514,15 +515,24 @@ func (c *dateFieldComp) Build(cx *core.Cx) core.Element {
 		ident:       p.common.ident,
 		effectiveRO: effectiveRO,
 		disabled:    p.disabled,
-		onKeyDown: func(ecx *core.Cx, part cldr.DateField, ev core.KeyEvent) bool {
-			return c.engine.keyDown(ecx, c.resolveConfig(ecx), part, ev)
+		onKeyDown:   c.handleSegmentKeyDown,
+		onBlur: func(ecx *core.Cx) {
+			c.handleFieldBlur(ecx, false)
 		},
-		onBlur:        c.handleBlur,
 		resolveConfig: c.resolveConfig,
 	})
+	if p.calendarButton {
+		children = append(children, c.buildCalendarButton(p, m, textScale, th, str, effectiveRO, editable, expanded))
+	}
 
-	root := core.Div(children...).Disabled(p.disabled)
-	applyRootVisual(root, rootStyle, p.common)
+	anchorRef := c.anchorRefFor(p)
+	rootCommon := p.common
+	rootCommon.ident.ref = nil
+	root := core.Div(children...).Disabled(p.disabled).Ref(anchorRef)
+	applyRootVisual(root, rootStyle, rootCommon)
+	if pop := c.buildCalendarPopover(p, state, anchorRef, str, expanded); pop != nil {
+		root.Child(pop)
+	}
 
 	rootSem := core.NewSemantics().
 		Role(core.RoleDateField).

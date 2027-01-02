@@ -632,19 +632,16 @@ func (w *Window) screenshotForAgent(redactPrivate bool, done func(img *image.RGB
 	if done == nil {
 		return
 	}
+	if w != nil && w.host != nil && w.offscreenRaster == nil && (w.app == nil || w.app.offscreenRasterFactory == nil) {
+		w.screenshotRealWindowForAgent(redactPrivate, done)
+		return
+	}
 	img, err := w.screenshot(redactPrivate)
 	if err == nil {
 		done(img, nil)
 		return
 	}
-	code := corebridge.AgentErrFailed
-	if errors.Is(err, errHeadlessClosed) || errors.Is(err, errNoPresentedFrame) {
-		code = corebridge.AgentErrNotFound
-	}
-	done(nil, &corebridge.AgentError{
-		Code:    code,
-		Message: err.Error(),
-	})
+	done(nil, agentErrFromScreenshot(err))
 }
 
 func (h agentWindowHandle) Info() corebridge.AgentWindowInfo {
@@ -827,6 +824,9 @@ func (w *Window) runPumpFrameStep(app *App, pipe *framePipeline, needFrame bool)
 		if completed {
 			app.flushOverflowStateWakes()
 			w.wakeIfNeedsNextFrame()
+			if h := app.host.Load(); h != nil {
+				h.maybeEnqueueUIPumpAtSafepoint()
+			}
 			return
 		}
 		wakeOnUnwindSafe(w, app, false)

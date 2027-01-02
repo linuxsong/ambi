@@ -3785,7 +3785,7 @@ func TestAgentRealWindowFlushPresentsAndHostBusyGuard(t *testing.T) {
 			}
 
 			// Verify handleFatalGPUError wraps ShowFatalMessage with enterAgentBusy/leaveAgentBusy(false)
-			// and fails closed via fatalShown.
+			// and fails closed via terminalQuitFatal.
 			var sawBusyInFatal bool
 			plat.onShowFatal = func(_, _ string) {
 				sawBusyInFatal = a.isEngineOrPhaseBusyForAgent() && w2.isBusyForAgent()

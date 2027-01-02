@@ -1135,12 +1135,21 @@ func (a *App) withVerifyReadOnly(vrc *verifyReadContext, fn func()) {
 	prevVRC := a.verifyCtx
 	a.phase = phaseVerifyReadOnly
 	a.verifyCtx = targetVRC
+	completed := false
 	defer func() {
 		a.phase = prevPhase
 		a.verifyCtx = prevVRC
 		a.flushPendingImageUpdatesIfWritable()
+		if h := a.host.Load(); h != nil {
+			if completed {
+				h.maybeEnqueueUIPumpAtSafepoint()
+			} else {
+				h.maybeEnqueueUIPumpAtSafepointSafe()
+			}
+		}
 	}()
 	fn()
+	completed = true
 }
 
 func (a *App) beginBatch() activeUIAppToken {
@@ -1244,6 +1253,11 @@ func (a *App) schedulePost(unwinding bool) {
 		defer func() {
 			r := recover()
 			a.panicUnwindDepth--
+			if a.panicUnwindDepth == 0 {
+				if h := a.host.Load(); h != nil {
+					h.maybeEnqueueUIPumpAtSafepointSafe()
+				}
+			}
 			if r != nil {
 				if isUncatchablePanic(r) {
 					panic(r)

@@ -150,35 +150,13 @@ func (p *framePipeline) rollbackLayoutBuilderBuild(localSt *phase1State, lbNode 
 }
 
 func (p *framePipeline) routeLBFailureMain(lbNode *RenderNode, err error, tx *presentRestartState, extraPurged *purgedFaultMeta) {
-	curNode := lbNode.parentPtr
-	curErr := err
 	baseTheme := p.tree.app.Theme()
 	baseDir := p.tree.effectiveLayoutDir()
 	if tx != nil && tx.baseTheme != nil {
 		baseTheme = tx.baseTheme
 		baseDir = tx.baseDir
 	}
-	for {
-		bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
-		if bn == nil {
-			panic(routedErr)
-		}
-		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
-		}
-		p.frameRecoveryRounds++
-		fbErr := p.recoverBoundaryTx(bn, routedErr, baseTheme, baseDir, tx, extraPurged)
-		extraPurged = nil
-		if fbErr != nil {
-			curNode = bn.parentPtr
-			curErr = fbErr
-			continue
-		}
-		if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, baseTheme, baseDir, false, tx); styleErr != nil {
-			panic(styleErr)
-		}
-		return
-	}
+	p.recoverMainBoundary(lbNode.parentPtr, err, baseTheme, baseDir, tx, extraPurged)
 }
 
 func (p *framePipeline) routeLBFailure(lbNode *RenderNode, err error, scope lbScopeSpec, tx *presentRestartState, extraPurged *purgedFaultMeta) (recoveredRetry, needMainRestart bool, fatalErr error) {

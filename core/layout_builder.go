@@ -1397,77 +1397,6 @@ func (p *framePipeline) computeFallbackLayoutWithBuilders(
 	return res.fbLID, res.didReset || res.hasUnsettledLayoutMutation, nil
 }
 
-func (p *framePipeline) recoverFallbackLayoutPanic(bn *RenderNode, pep *phaseErrorPanic, tx *presentRestartState) error {
-	curNode := p.tree.arena.resolve(pep.nodeID)
-	curErr := pep.err
-	for {
-		innerBN, routedErr := p.findEnclosingBoundary(curNode, bn, curErr)
-		if innerBN == nil {
-			return routedErr
-		}
-		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			return p.collectFailedAncestors(innerBN.parentPtr, bn, routedErr)
-		}
-		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(innerBN, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
-			curNode = innerBN.parentPtr
-			curErr = fbErr
-			continue
-		}
-		if ov := enclosingOverlay(bn); ov != nil {
-			if styleErr := p.runOverlayStylePhaseScoped(ov, bn, overlayInheritedCtx(ov.overlayCold(), p.tree), tx, false); styleErr != nil {
-				return styleErr
-			}
-		} else if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), bn, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
-			return styleErr
-		}
-		return nil
-	}
-}
-
-func (p *framePipeline) recoverMainLayoutPanic(pep *phaseErrorPanic, tx *presentRestartState) {
-	curNode := p.tree.arena.resolve(pep.nodeID)
-	curErr := pep.err
-	p.resetLayoutTreeForRecovery()
-	for {
-		bn, routedErr := p.findEnclosingBoundary(curNode, nil, curErr)
-		if bn == nil {
-			panic(routedErr)
-		}
-		if p.frameRecoveryRounds >= maxErrorRecoveryRounds {
-			panic(p.collectFailedAncestors(bn.parentPtr, nil, routedErr))
-		}
-		p.frameRecoveryRounds++
-		if fbErr := p.recoverBoundaryTx(bn, routedErr, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), tx, nil); fbErr != nil {
-			curNode = bn.parentPtr
-			curErr = fbErr
-			continue
-		}
-		if styleErr := p.runStylePhaseScoped(p.tree.rootNode(), nil, p.tree.app.Theme(), p.tree.effectiveLayoutDir(), false, tx); styleErr != nil {
-			panic(styleErr)
-		}
-		return
-	}
-}
-
-func (p *framePipeline) computeOverlayMatchMinWidth(ov *overlayCold, visRoot *RenderNode, viewWidth float32, trigger Rect) (float32, layout.Style) {
-	rs, _ := visRoot.effectiveResolvedStyle()
-	rawStyle := toLayoutStyle(rs, visRoot.effectiveLayoutDir(), visRoot.flags&flagStyleHidden != 0)
-	if !ov.spec.matchWidth {
-		return -1, rawStyle
-	}
-	rawMinW := float32(0)
-	switch rawStyle.MinSize.Width.Kind {
-	case layout.DimLength:
-		rawMinW = rawStyle.MinSize.Width.Value
-	case layout.DimPercent:
-		v64 := (float64(rawStyle.MinSize.Width.Value) * float64(viewWidth)) / 100
-		rawMinW = float32(min(v64, math.MaxFloat32))
-	default:
-	}
-	return max(clampNonNegFloat32(trigger.Width), rawMinW), rawStyle
-}
-
 func overlaySubtreeHasLB(ovNode *RenderNode) bool {
 	if ovNode == nil {
 		return false
@@ -1516,8 +1445,13 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 		p.layoutScale = prevScale
 	}()
 	ov.anchorHostOverlay = anchor.hostOverlay
-	trigger, inheritBesideFlip := p.overlayTriggerAndFlip(ov, anchor)
-	safeBox := overlaySafeBoxForCtx(&ctx, ov.spec.viewportInset)
+	in := overlayPlacementInput{
+		anchor:  anchor,
+		safeBox: overlaySafeBoxForCtx(&ctx, ov.spec.viewportInset),
+		scale:   ctx.scale,
+		settled: ovDirtyLayoutGroup,
+	}
+	in.trigger, in.inheritBesideFlip = p.overlayTriggerAndFlip(ov, anchor)
 	scope := lbScopeSpec{
 		kind:    lbScopeOverlay,
 		scopeID: ovNode.id,
@@ -1525,16 +1459,15 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 		ovCtx:   ctx,
 	}
 	var lastVisRoot *RenderNode
-	var lastRawStyle layout.Style
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
 		visRoot := firstLayoutVisualChildNode(ovNode)
 		lastVisRoot = visRoot
 		if visRoot == nil {
 			return lbComputeOutcome{fbLID: invalidLayoutID, noLayout: true}
 		}
-		matchMinW, rawStyle := p.computeOverlayMatchMinWidth(ov, visRoot, safeBox.x.layoutAvail, trigger)
-		lastRawStyle = rawStyle
-		rootLID, pep, compErr := p.computeOverlayLayoutSafe(visRoot, matchMinW, safeBox.x.layoutAvail, safeBox.y.layoutAvail, ctx.scale)
+		var matchMinW float32
+		matchMinW, in.rawMinWidth = overlayMatchMinWidth(ov, visRoot, in.safeBox.x.layoutAvail, in.trigger)
+		rootLID, pep, compErr := p.computeOverlayLayoutSafe(visRoot, matchMinW, in.safeBox.x.layoutAvail, in.safeBox.y.layoutAvail, ctx.scale)
 		if pep != nil {
 			p.resetLayoutTreeForRecovery()
 			p.recoverBoundaryCascadeTx(p.tree.arena.resolve(pep.nodeID), pep.err, ctx.baseTheme, ctx.baseDir, tx, nil)
@@ -1553,147 +1486,11 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 	if res.anyComputed {
 		p.counters.Layouts++
 	}
+	if res.hasUnsettledLayoutMutation {
+		in.settled = 0
+	}
 	if lastVisRoot == nil {
-		return p.finishEmptyOverlayPlacement(ovNode, ov, res.hasUnsettledLayoutMutation)
+		return p.finishEmptyOverlayPlacement(ovNode, ov, in.settled)
 	}
-	return p.finishComputedOverlayPlacement(ovNode, ov, anchor, lastVisRoot, res.fbLID, trigger, inheritBesideFlip, lastRawStyle, res.compErr, ctx, safeBox, res.hasUnsettledLayoutMutation)
-}
-
-func (p *framePipeline) finishEmptyOverlayPlacement(ovNode *RenderNode, ov *overlayCold, keepLayoutDirty bool) overlayLayoutResult {
-	var res overlayLayoutResult
-	prevPlaced := ov.placed
-	prevBounds := ovNode.bounds
-	for _, ch := range overlayContentChildren(ovNode) {
-		clearOverlaySubtreeLayoutDirty(ch)
-		p.clearOverlaySubtreeBounds(ch)
-		p.setSubtreeCollapsed(ch, false)
-	}
-	ov.layoutErr = nil
-	ov.lastMatchSig = overlayMatchSig{}
-	ov.placed = PlacedOverlay{}
-	ov.flippedHorizontal = false
-	ov.flippedVertical = false
-	ov.lastAnchorDir = 0
-	ov.lastInheritBesideFlip = false
-	if !keepLayoutDirty {
-		ov.ovDirty &^= ovDirtyLayoutGroup
-	}
-	ovNode.bounds = Rect{}
-	hadBusinessBounds := prevBounds != (Rect{}) && !ov.faultCloseID.Valid()
-	if prevPlaced != (PlacedOverlay{}) || hadBusinessBounds {
-		ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
-		res.layoutsChanged = true
-	}
-	return res
-}
-
-func (p *framePipeline) finishComputedOverlayPlacement(
-	ovNode *RenderNode,
-	ov *overlayCold,
-	anchor anchorGeometry,
-	visRoot *RenderNode,
-	rootLID layout.NodeID,
-	trigger Rect,
-	inheritBesideFlip bool,
-	rawStyle layout.Style,
-	compErr error,
-	ctx overlayRunCtx,
-	safeBox overlaySafeBox,
-	keepLayoutDirty bool,
-) overlayLayoutResult {
-	var res overlayLayoutResult
-	ov.layoutErr = compErr
-	ov.lastMatchSig = overlayMatchSig{
-		enabled:      ov.spec.matchWidth,
-		triggerWidth: trigger.Width,
-		safeWidth:    safeBox.x.layoutAvail,
-		visualRootID: visRoot.id,
-		rawMinWidth:  rawStyle.MinSize.Width,
-	}
-	if rootLID == invalidLayoutID || compErr != nil {
-		prevPlaced := ov.placed
-		prevBounds := ovNode.bounds
-		for _, ch := range overlayContentChildren(ovNode) {
-			clearOverlaySubtreeLayoutDirty(ch)
-			p.clearOverlaySubtreeBounds(ch)
-			p.setSubtreeCollapsed(ch, false)
-			if compErr != nil {
-				clearOverlaySubtreeTextCache(p.tree, ch)
-			}
-		}
-		ov.placed = PlacedOverlay{TriggerRect: trigger}
-		ov.flippedHorizontal = false
-		ov.flippedVertical = false
-		ov.lastAnchorDir = 0
-		ov.lastInheritBesideFlip = false
-		if !keepLayoutDirty {
-			ov.ovDirty &^= ovDirtyLayoutGroup
-		}
-		ovNode.bounds = Rect{}
-		hadBusinessBounds := prevBounds != (Rect{}) && !ov.faultCloseID.Valid()
-		if ov.placed != prevPlaced || hadBusinessBounds {
-			ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
-			res.layoutsChanged = true
-		}
-		return res
-	}
-
-	l := p.tree.layout.Layout(rootLID)
-	panelSize := Size{Width: l.Size.Width, Height: l.Size.Height}
-	var panelRect Rect
-	var flipH, flipV bool
-	switch anchor.kind {
-	case anchorViewportAlign:
-		panelRect = computeViewportAlignedPlacement(ov.spec.viewportAlign, panelSize, safeBox, anchor.dir, ctx.scale)
-	case anchorModalViewportCenter:
-		panelRect = computeViewportAlignedPlacement(OverlayViewportCenter, panelSize, safeBox, anchor.dir, ctx.scale)
-	default:
-		panelRect, flipH, flipV = computeOverlayPlacement(
-			ov.spec.placement,
-			trigger,
-			panelSize,
-			ov.spec.gap,
-			anchor.dir,
-			safeBox,
-			inheritBesideFlip,
-			ctx.scale,
-		)
-	}
-
-	prevPlaced := ov.placed
-	if p.needsLayoutPreFrameSnapshots() {
-		p.win.input.ensurePreFrameSnapshots(p.tree, p.now, true)
-		p.win.ensurePreFrameFocusSnapshot(p.tree)
-	}
-	p.placeNode(visRoot, panelRect.X-l.Location.X, panelRect.Y-l.Location.Y, ctx.scale, false)
-	ovNode.bounds = panelRect
-	for cur := visRoot.parentPtr; cur != nil && cur != ovNode; cur = cur.parentPtr {
-		p.syncNodeCollapsed(cur, false)
-		if cur.bounds != panelRect {
-			cur.bounds = panelRect
-			p.tree.markSemanticsDirtyOnly(cur)
-		}
-	}
-	if !keepLayoutDirty {
-		for _, ch := range overlayContentChildren(ovNode) {
-			clearOverlaySubtreeLayoutDirty(ch)
-		}
-	}
-	ov.placed = PlacedOverlay{
-		PanelRect:   panelRect,
-		TriggerRect: trigger,
-		Flipped:     flipH || flipV,
-	}
-	ov.flippedHorizontal = flipH
-	ov.flippedVertical = flipV
-	ov.lastAnchorDir = anchor.dir
-	ov.lastInheritBesideFlip = inheritBesideFlip
-	if !keepLayoutDirty {
-		ov.ovDirty &^= ovDirtyLayoutGroup
-	}
-	if ov.placed != prevPlaced {
-		ov.ovDirty |= ovDirtySummary | ovDirtyPaint | ovDirtySemantics
-	}
-	res.layoutsChanged = true
-	return res
+	return p.finishComputedOverlayPlacement(ovNode, ov, lastVisRoot, res.fbLID, res.compErr, in)
 }

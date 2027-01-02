@@ -217,6 +217,71 @@ func TestSnapGlyphX(t *testing.T) {
 	}
 }
 
+func TestSnapGlyphWholeX(t *testing.T) {
+	negZero := float32(math.Copysign(0, -1))
+	cases := []struct {
+		name string
+		x    float32
+		want float32
+	}{
+		{"zero", 0, 0},
+		{"neg_zero", negZero, 0},
+		{"pos_int", 10, 10},
+		{"neg_int", -3, -3},
+		{"large_int", 4096, 4096},
+		{"at_2_24", 1 << 24, 1 << 24},
+		{"pos_quarter", 10.25, 10},
+		{"pos_below_half", math.Nextafter32(10.5, 10), 10},
+		{"pos_exact_half", 10.5, 11},
+		{"pos_three_quarters", 10.75, 11},
+		{"pos_seven_eighths", 10.87, 11},
+		{"neg_quarter", -0.25, 0},
+		{"neg_exact_half", -0.5, 0},
+		{"neg_below_half", math.Nextafter32(-0.5, -1), -1},
+		{"neg_one_half", -1.5, -1},
+		{"neg_two_three_quarters", -2.75, -3},
+	}
+	for _, tc := range cases {
+		got := SnapGlyphWholeX(tc.x)
+		if math.Float32bits(got) != math.Float32bits(tc.want) {
+			t.Errorf("%s: SnapGlyphWholeX(%v) = %v (bits %#08x), want %v (bits %#08x)",
+				tc.name, tc.x, got, math.Float32bits(got), tc.want, math.Float32bits(tc.want))
+		}
+	}
+
+	// Translation invariance f(x+1) == f(x)+1 and unbiased error x - snapped in [-0.5, +0.5).
+	var errSum float64
+	const samples = 4000
+	for i := -samples / 2; i < samples/2; i++ {
+		x := float32(i) * 0.03125
+		s := SnapGlyphWholeX(x)
+		if sNext := SnapGlyphWholeX(x + 1); sNext != s+1 {
+			t.Fatalf("translation invariance failed at x=%v: f(x)=%v f(x+1)=%v", x, s, sNext)
+		}
+		d := float64(x) - float64(s)
+		if d < -0.5 || d >= 0.5 {
+			t.Fatalf("SnapGlyphWholeX(%v) = %v: error %v outside [-0.5, +0.5)", x, s, d)
+		}
+		errSum += d
+	}
+	// Uniform grid over exact 1/32 steps has mean error -1/64 (exact discrete midpoint);
+	// verify zero leftward -0.375 px bias.
+	if mean := errSum / samples; math.Abs(mean) > 0.02 {
+		t.Errorf("mean snapping error = %v, want near 0", mean)
+	}
+
+	// Non-finite inputs pass through unchanged for downstream renderer guards.
+	if got := SnapGlyphWholeX(float32(math.NaN())); !math.IsNaN(float64(got)) {
+		t.Errorf("SnapGlyphWholeX(NaN) = %v, want NaN", got)
+	}
+	if got := SnapGlyphWholeX(float32(math.Inf(1))); !math.IsInf(float64(got), 1) {
+		t.Errorf("SnapGlyphWholeX(+Inf) = %v, want +Inf", got)
+	}
+	if got := SnapGlyphWholeX(float32(math.Inf(-1))); !math.IsInf(float64(got), -1) {
+		t.Errorf("SnapGlyphWholeX(-Inf) = %v, want -Inf", got)
+	}
+}
+
 func TestSnapGlyphSize(t *testing.T) {
 	t.Run("boundary_values", func(t *testing.T) {
 		negZero := float32(math.Copysign(0, -1))

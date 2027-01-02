@@ -371,8 +371,10 @@ type GlyphKey struct {
 	Size float32
 	// SubX is the horizontal subpixel phase, 0..SubpixelPhases-1: the glyph
 	// is rasterized with its pen SubX/SubpixelPhases px right of a whole
-	// pixel. The renderer derives it from Glyph.X with SnapGlyphX and
-	// ignores the value in Glyph.Key, so producers leave it 0.
+	// pixel. The renderer derives it from Glyph.X with SnapGlyphX (or fixes
+	// it to 0 with SnapGlyphWholeX when the rasterizer implements
+	// GlyphSubpixelPhaser and reports false for Face) and ignores the value
+	// in Glyph.Key, so producers leave it 0.
 	SubX uint8
 	// Tone is the foreground luminance bucket (0..3) derived from Glyph.Color
 	// when the rasterizer implements GlyphToneBucketizer and reports true;
@@ -403,6 +405,18 @@ func SnapGlyphX(x float32) (whole float32, sub uint8) {
 	return float32(w), uint8(s)
 }
 
+// SnapGlyphWholeX snaps a horizontal pen position to the nearest whole pixel
+// using floor(x + 0.5), which is translation-invariant over all finite reals
+// with zero leftward bias (error x - snapped in [-0.5, +0.5)). Non-finite
+// inputs (NaN, ±Inf) are returned unchanged for downstream renderer guards.
+func SnapGlyphWholeX(x float32) float32 {
+	f := float64(x)
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return x
+	}
+	return float32(math.Floor(f + 0.5))
+}
+
 // SnapGlyphSize quantizes a physical glyph size in pixels per em to the
 // nearest 1/64 px, matching the text shaper's 26.6 precision so 1-ULP
 // round-trip drift collapses to a single glyph cache key. Non-positive, NaN,
@@ -428,11 +442,21 @@ type Glyph struct {
 // GlyphRasterizer produces coverage masks for glyph keys. The mask is
 // rendered with the pen at (key.SubX/SubpixelPhases, 0) relative to a
 // whole-pixel origin; for a glyph whose X snaps to (whole, key.SubX) with
-// SnapGlyphX, mask pixel (0, 0) is drawn at (whole+offsetX,
+// SnapGlyphX (or (SnapGlyphWholeX(X), 0) when GlyphSubpixelPhaser reports
+// false), mask pixel (0, 0) is drawn at (whole+offsetX,
 // round(glyph.Y)+offsetY). ok is false for glyphs without ink (spaces); such
 // glyphs are skipped.
 type GlyphRasterizer interface {
 	RasterizeGlyph(key GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool)
+}
+
+// GlyphSubpixelPhaser is optionally implemented by GlyphRasterizer values
+// that report whether a face varies its rasterized coverage mask with
+// GlyphKey.SubX. Rasterizers that do not implement it default to true for all
+// faces. When GlyphSubpixelPhases returns false for a face, renderers snap
+// Glyph.X with SnapGlyphWholeX and index caches with SubX = 0.
+type GlyphSubpixelPhaser interface {
+	GlyphSubpixelPhases(face uint32) bool
 }
 
 // GlyphToneBucketizer is optionally implemented by GlyphRasterizer values

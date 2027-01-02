@@ -275,10 +275,11 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 		return sceneContentErr(fmt.Errorf("gpu: scene layers need %d pages, more than %d", len(c.pages), maxLayerPages))
 	}
 	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
+	phaser, _ := raster.(scene.GlyphSubpixelPhaser)
 	buildFrame := func() (bool, error) {
-		f, bErr := c.buildCommands(sc, raster, bucketizer, width, height, workingSpace)
+		f, bErr := c.buildCommands(sc, raster, bucketizer, phaser, width, height, workingSpace)
 		if errors.Is(bErr, errMaskPagesFull) && c.trimMaskCache(true) {
-			f, bErr = c.buildCommands(sc, raster, bucketizer, width, height, workingSpace)
+			f, bErr = c.buildCommands(sc, raster, bucketizer, phaser, width, height, workingSpace)
 		}
 		return f, bErr
 	}
@@ -286,7 +287,7 @@ func (c *Context) prepare(sc *scene.Scene, raster scene.GlyphRasterizer, width, 
 	if err == nil && full {
 		// The atlas is full at its maximum size: evict the least recently
 		// used glyphs this frame does not draw and build again.
-		if err = c.evictGlyphsMode(sc, bucketizer, workingSpace); err == nil {
+		if err = c.evictGlyphsMode(sc, bucketizer, phaser, workingSpace); err == nil {
 			full, err = buildFrame()
 		}
 		if err == nil && full {
@@ -418,15 +419,21 @@ func glyphTone(c scene.Color) uint8 {
 }
 
 // glyphKey returns the atlas key of g with Size quantized by SnapGlyphSize,
-// the subpixel phase of g.X in SubX (any SubX set by the scene producer is
+// the subpixel phase of g.X in SubX (or 0 with SnapGlyphWholeX when phaser
+// reports false for g.Key.Face; any SubX set by the scene producer is
 // replaced), Tone set only for non-linear working spaces when bucketizer
 // reports true for g.Key.Face (otherwise forced to 0), and the whole-pixel x
 // that the mask offset is relative to.
-func glyphKey(g *scene.Glyph, bucketizer scene.GlyphToneBucketizer, workingSpace webgpu.SurfaceColorSpace) (scene.GlyphKey, float32) {
-	x, sub := scene.SnapGlyphX(g.X)
+func glyphKey(g *scene.Glyph, bucketizer scene.GlyphToneBucketizer, phaser scene.GlyphSubpixelPhaser, workingSpace webgpu.SurfaceColorSpace) (scene.GlyphKey, float32) {
 	k := g.Key
 	k.Size = scene.SnapGlyphSize(g.Key.Size)
-	k.SubX = sub
+	var x float32
+	if phaser != nil && !phaser.GlyphSubpixelPhases(k.Face) {
+		x = scene.SnapGlyphWholeX(g.X)
+		k.SubX = 0
+	} else {
+		x, k.SubX = scene.SnapGlyphX(g.X)
+	}
 	if workingSpace != webgpu.SurfaceColorSpaceExtendedLinearSRGB && bucketizer != nil && bucketizer.GlyphToneBuckets(k.Face) {
 		k.Tone = glyphTone(g.Color)
 	} else {
@@ -460,7 +467,7 @@ func glyphLinearContrast(linearCol scene.Color, sizePx float32) float32 {
 // a layer go to its page pass, moved into the page; the layer is
 // composited where it ends (see layer.go). It reports full when the glyph
 // atlas ran out of space at its maximum size.
-func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, width, height int, workingSpace webgpu.SurfaceColorSpace) (full bool, err error) {
+func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, phaser scene.GlyphSubpixelPhaser, width, height int, workingSpace webgpu.SurfaceColorSpace) (full bool, err error) {
 	c.quadData = c.quadData[:0]
 	c.glyphData = c.glyphData[:0]
 	c.shadowData = c.shadowData[:0]
@@ -695,7 +702,7 @@ func (c *Context) buildCommands(sc *scene.Scene, raster scene.GlyphRasterizer, b
 			segBarrier := false
 			for i := cmd.Start; i < cmd.End; i++ {
 				g := &sc.Glyphs[i]
-				k, x := glyphKey(g, bucketizer, workingSpace)
+				k, x := glyphKey(g, bucketizer, phaser, workingSpace)
 				e, err := c.glyph(k, raster)
 				if errors.Is(err, errAtlasFull) {
 					return true, nil

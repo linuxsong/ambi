@@ -435,7 +435,8 @@ type FontSystem struct {
 	system           bool
 	serifDiscovered  bool
 	closed           bool          // guarded by mu; prevents use after Close
-	gen              atomic.Uint64 // incremented when application fonts or preferred languages change
+	gen              atomic.Uint64 // incremented on registration/language/provider changes and web cold-epoch eviction
+	configGen        atomic.Uint64 // incremented only on registration/language/provider changes (not web cold-epoch eviction)
 	nextAppID        uint64
 	shapeCalls       uint64 // number of HarfBuzz shaping passes run by this FontSystem
 	appFamilies      map[string][]*faceRec
@@ -495,6 +496,7 @@ func NewFontSystem(opts Options) (*FontSystem, error) {
 		colors:          map[colorKey]*ColorGlyph{},
 	}
 	fs.gen.Store(1)
+	fs.configGen.Store(1)
 	if err := fs.registerGoFonts(); err != nil {
 		return nil, err
 	}
@@ -802,29 +804,39 @@ func (fs *FontSystem) Layout(s string, st Style, opt LayoutOptions) *Paragraph {
 }
 
 // A lazy file read can reenter registration while shaping the text or
-// the ellipsis. Only cache layouts from one registration generation. Text
-// or an ellipsis that cannot be shaped now (see webPlan.resolveLocked) gives
-// an empty paragraph, neither cached nor retried here: a web glyph provider
-// may change the generation on every call.
+// the ellipsis. Only cache layouts from one configuration generation, and
+// guard against cold web-epoch eviction during ellipsis shaping (at most one
+// retry so layout cannot livelock). Text or an ellipsis that cannot be shaped
+// now (see webPlan.resolveLocked) gives an empty paragraph, neither cached nor
+// retried here: a web glyph provider may change configuration on every call.
 func (fs *FontSystem) layoutMiss(key layoutKey, runs []Run) *Paragraph {
+	evictRetries := 0
 	for {
 		if fs.closed {
 			return &Paragraph{}
 		}
-		gen := fs.gen.Load()
+		cgen := fs.configGen.Load()
 		sh := fs.shapeRunsCached(key.s, runs, key.runs, key.st)
 		if fs.closed || sh == nil {
 			return &Paragraph{}
 		}
+		genBeforeLayout := fs.gen.Load()
 		p := fs.layoutShaped(sh, key.st, key.opt)
 		if fs.closed || len(p.Lines) == 0 {
 			return &Paragraph{}
 		}
-		if gen == fs.gen.Load() {
+		if cgen != fs.configGen.Load() {
+			continue
+		}
+		if genBeforeLayout == fs.gen.Load() {
 			key.s = sh.src
 			fs.layouts.putSized(key, p, p.approxBytes()+len(key.runs))
 			return p
 		}
+		if evictRetries >= 1 {
+			return p
+		}
+		evictRetries++
 	}
 }
 

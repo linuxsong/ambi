@@ -20,6 +20,8 @@ const maxMask = 4096
 var (
 	_ scene.GlyphRasterizer     = (*FontSystem)(nil)
 	_ scene.GlyphRasterizer     = (*GlyphRasterizer)(nil)
+	_ scene.GlyphSubpixelPhaser = (*FontSystem)(nil)
+	_ scene.GlyphSubpixelPhaser = (*GlyphRasterizer)(nil)
 	_ scene.GlyphToneBucketizer = (*FontSystem)(nil)
 	_ scene.GlyphToneBucketizer = (*GlyphRasterizer)(nil)
 )
@@ -73,7 +75,8 @@ type rasterSpecPage struct {
 // rasterSpecTable is an append-only, lock-free table indexed by Face ID - 1.
 // Writes occur only under FontSystem.mu; lock-free readers read pages atomically.
 type rasterSpecTable struct {
-	pages atomic.Pointer[[]*rasterSpecPage]
+	pages  atomic.Pointer[[]*rasterSpecPage]
+	hasWeb atomic.Bool
 }
 
 func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
@@ -100,6 +103,9 @@ func (t *rasterSpecTable) publish(id uint32, spec *rasterFaceSpec) {
 		}
 		t.pages.Store(&next)
 		psPtr = &next
+	}
+	if spec.web != nil {
+		t.hasWeb.Store(true)
 	}
 	(*psPtr)[pageIdx].specs[slot].Store(spec)
 }
@@ -152,6 +158,33 @@ type GlyphRasterizer struct {
 // by fs's published read-only face descriptors.
 func (fs *FontSystem) NewGlyphRasterizer() *GlyphRasterizer {
 	return &GlyphRasterizer{specs: &fs.rasterSpecs, toneBuckets: fs.directWrite || fs.freeType}
+}
+
+// GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser. Built-in fixed-
+// bitmap caption icons and web glyph epochs ignore SubX and snap to whole
+// pixels; SFNT faces and vector icons use horizontal subpixel phases.
+func (fs *FontSystem) GlyphSubpixelPhases(face uint32) bool {
+	if face == CaptionIconFace || face == gnomeCaptionIconFace {
+		return false
+	}
+	if fs == nil || !fs.rasterSpecs.hasWeb.Load() {
+		return true
+	}
+	spec := fs.rasterSpecs.get(face)
+	return spec == nil || spec.web == nil
+}
+
+// GlyphSubpixelPhases implements scene.GlyphSubpixelPhaser without acquiring
+// FontSystem.mu.
+func (r *GlyphRasterizer) GlyphSubpixelPhases(face uint32) bool {
+	if face == CaptionIconFace || face == gnomeCaptionIconFace {
+		return false
+	}
+	if r == nil || r.specs == nil || !r.specs.hasWeb.Load() {
+		return true
+	}
+	spec := r.specs.get(face)
+	return spec == nil || spec.web == nil
 }
 
 // GlyphToneBuckets implements scene.GlyphToneBucketizer. It returns true only

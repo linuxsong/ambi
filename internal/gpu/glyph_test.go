@@ -245,7 +245,7 @@ func TestAtlasToneBucketsMixedFaces(t *testing.T) {
 	c.atlas.entries[stale] = atlasEntry{w: 16, h: 16, ink: true, used: c.cache.frame - 1}
 	c.atlas.size = 32
 	c.cache.frame++
-	if err := c.evictGlyphsMode(&sc, r, webgpu.SurfaceColorSpaceSRGB); err != nil {
+	if err := c.evictGlyphsMode(&sc, r, nil, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatalf("evictGlyphsMode: %v", err)
 	}
 	if _, ok := c.atlas.entries[kF1T3]; !ok {
@@ -295,23 +295,23 @@ func TestGlyphKeyToneBuckets(t *testing.T) {
 	}
 	for _, tc := range cases {
 		gOff := &scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
-		off, _ := glyphKey(gOff, bucketizer, webgpu.SurfaceColorSpaceSRGB)
+		off, _ := glyphKey(gOff, bucketizer, nil, webgpu.SurfaceColorSpaceSRGB)
 		if off.Tone != 0 {
 			t.Errorf("%s: disallowed face produced Tone=%d, want 0", tc.name, off.Tone)
 		}
-		gNil, _ := glyphKey(gOff, nil, webgpu.SurfaceColorSpaceSRGB)
+		gNil, _ := glyphKey(gOff, nil, nil, webgpu.SurfaceColorSpaceSRGB)
 		if gNil.Tone != 0 {
 			t.Errorf("%s: nil bucketizer produced Tone=%d, want 0", tc.name, gNil.Tone)
 		}
 		gOn := &scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, Tone: 2}, X: 3.25, Color: tc.color}
-		on, _ := glyphKey(gOn, bucketizer, webgpu.SurfaceColorSpaceSRGB)
+		on, _ := glyphKey(gOn, bucketizer, nil, webgpu.SurfaceColorSpaceSRGB)
 		if on.Tone != tc.want {
 			t.Errorf("%s: allowed face produced Tone=%d, want %d", tc.name, on.Tone, tc.want)
 		}
 		if on.SubX != 1 {
 			t.Errorf("%s: SubX=%d, want 1", tc.name, on.SubX)
 		}
-		lin, _ := glyphKey(gOn, bucketizer, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
+		lin, _ := glyphKey(gOn, bucketizer, nil, webgpu.SurfaceColorSpaceExtendedLinearSRGB)
 		if lin.Tone != 0 {
 			t.Errorf("%s: linear working space produced Tone=%d, want 0", tc.name, lin.Tone)
 		}
@@ -319,4 +319,153 @@ func TestGlyphKeyToneBuckets(t *testing.T) {
 			t.Errorf("%s: linear working space SubX=%d, want 1", tc.name, lin.SubX)
 		}
 	}
+}
+
+type phaserRaster struct {
+	*fakeRaster
+	subpixel map[uint32]bool
+	tone     map[uint32]bool
+}
+
+func (r *phaserRaster) GlyphSubpixelPhases(face uint32) bool {
+	if allow, ok := r.subpixel[face]; ok {
+		return allow
+	}
+	return true
+}
+
+func (r *phaserRaster) GlyphToneBuckets(face uint32) bool {
+	return r.tone[face]
+}
+
+// TestGlyphSubpixelPhaserReuseAndEviction verifies D2937 fixed-bitmap SubX
+// normalization (single SubX=0 cache entry and upload, whole-pixel floor(x+0.5)
+// placement, and eviction parity for mixed SFNT + fixed-bitmap faces across
+// encoded and linear-light working spaces).
+func TestGlyphSubpixelPhaserReuseAndEviction(t *testing.T) {
+	t.Run("fixed_bitmap_single_entry_and_unbiased_snap", func(t *testing.T) {
+		c, _ := recordingContext(t)
+		base := newFakeRaster()
+		base.solid(7, 6, 8, 255)
+		r := &phaserRaster{
+			fakeRaster: base,
+			subpixel:   map[uint32]bool{1: false},
+		}
+
+		xs := []float32{10.0, 10.25, 10.5, 10.75, 10.87}
+		wantX := []float32{10, 10, 11, 11, 11}
+		var sc scene.Scene
+		sc.Reset(64, 64, black)
+		for _, x := range xs {
+			sc.AddGlyph(scene.Glyph{
+				Key:   scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, SubX: 3},
+				X:     x,
+				Y:     20,
+				Color: white,
+			})
+		}
+
+		before := c.Stats()
+		if err := c.prepare(&sc, r, 64, 64, webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB); err != nil {
+			t.Fatalf("prepare: %v", err)
+		}
+		after := c.Stats()
+
+		wantKey := scene.GlyphKey{Face: 1, Glyph: 7, Size: 16, SubX: 0}
+		if len(c.atlas.entries) != 1 {
+			t.Fatalf("atlas entries = %d, want 1 (%+v)", len(c.atlas.entries), c.atlas.entries)
+		}
+		if _, ok := c.atlas.entries[wantKey]; !ok {
+			t.Fatalf("missing SubX=0 entry %+v in %+v", wantKey, c.atlas.entries)
+		}
+		if got := after.GlyphUploads - before.GlyphUploads; got != 1 {
+			t.Fatalf("GlyphUploads = %d, want 1", got)
+		}
+		if len(base.calls) != 1 || base.calls[wantKey] != 1 {
+			t.Fatalf("rasterizer calls = %+v, want single SubX=0 call", base.calls)
+		}
+		if len(c.glyphData) != len(xs) {
+			t.Fatalf("glyphData len = %d, want %d", len(c.glyphData), len(xs))
+		}
+		for i, want := range wantX {
+			if got := c.glyphData[i].rect[0]; got != want {
+				t.Errorf("x=%v placed at rect.x=%v, want %v", xs[i], got, want)
+			}
+		}
+	})
+
+	t.Run("mixed_faces_eviction_preserves_both_srgb_and_linear", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			format webgpu.TextureFormat
+			space  webgpu.SurfaceColorSpace
+		}{
+			{"srgb", webgpu.TextureFormatBGRA8Unorm, webgpu.SurfaceColorSpaceSRGB},
+			{"extended_linear_srgb", webgpu.TextureFormatRGBA16Float, webgpu.SurfaceColorSpaceExtendedLinearSRGB},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c, _ := recordingContext(t)
+				c.atlas.initial, c.atlas.max = 32, 32
+				base := newFakeRaster()
+				for id := uint32(1); id <= 6; id++ {
+					base.solid(id, 14, 14, 255)
+				}
+				r := &phaserRaster{
+					fakeRaster: base,
+					subpixel:   map[uint32]bool{1: true, 2: false},
+					tone:       map[uint32]bool{1: true, 2: false},
+				}
+
+				// Fill the 32x32 atlas with two active glyphs (face 1 SFNT at x=10.75 -> SubX=3,
+				// face 2 fixed-bitmap at x=10.75 -> SubX=0) plus two stale glyphs so the next
+				// frame overflows the atlas and runs evictGlyphsMode via prepare.
+				var warm scene.Scene
+				warm.Reset(64, 64, black)
+				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 14}, X: 10.75, Y: 20, Color: white})
+				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 2, Size: 14}, X: 10.75, Y: 20, Color: white})
+				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 3, Size: 14}, X: 2, Y: 20, Color: black})
+				warm.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 4, Size: 14}, X: 18, Y: 20, Color: black})
+				if err := c.prepare(&warm, r, 64, 64, tc.format, tc.space); err != nil {
+					t.Fatalf("warm prepare: %v", err)
+				}
+
+				wantSFNTTone := uint8(3)
+				if tc.space == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+					wantSFNTTone = 0
+				}
+				kSFNT := scene.GlyphKey{Face: 1, Glyph: 1, Size: 14, SubX: 3, Tone: wantSFNTTone}
+				kFixed := scene.GlyphKey{Face: 2, Glyph: 2, Size: 14, SubX: 0, Tone: 0}
+				sfntCallsBefore := base.calls[kSFNT]
+				fixedCallsBefore := base.calls[kFixed]
+
+				var next scene.Scene
+				next.Reset(64, 64, black)
+				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 1, Glyph: 1, Size: 14}, X: 10.75, Y: 20, Color: white})
+				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 2, Size: 14}, X: 10.75, Y: 20, Color: white})
+				next.AddGlyph(scene.Glyph{Key: scene.GlyphKey{Face: 2, Glyph: 5, Size: 14}, X: 20.5, Y: 20, Color: black})
+				if err := c.prepare(&next, r, 64, 64, tc.format, tc.space); err != nil {
+					t.Fatalf("evicting prepare: %v", err)
+				}
+				if c.Stats().AtlasEvictions == 0 {
+					t.Fatal("expected atlas eviction to trigger")
+				}
+				if _, ok := c.atlas.entries[kSFNT]; !ok {
+					t.Fatalf("eviction dropped active SFNT glyph %+v", kSFNT)
+				}
+				if _, ok := c.atlas.entries[kFixed]; !ok {
+					t.Fatalf("eviction dropped active fixed-bitmap glyph %+v", kFixed)
+				}
+				if base.calls[kSFNT] != sfntCallsBefore || base.calls[kFixed] != fixedCallsBefore {
+					t.Fatalf("active glyphs were re-rasterized across eviction: sfnt %d->%d fixed %d->%d",
+						sfntCallsBefore, base.calls[kSFNT], fixedCallsBefore, base.calls[kFixed])
+				}
+				if tc.space == webgpu.SurfaceColorSpaceExtendedLinearSRGB {
+					// Linear-light contrast (D4684) must remain intact on black 14px glyph.
+					if got := c.glyphData[2].uv[3]; got != 1 {
+						t.Fatalf("linear black glyph contrast uv[3] = %v, want 1", got)
+					}
+				}
+			})
+		}
+	})
 }

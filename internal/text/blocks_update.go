@@ -258,16 +258,17 @@ func (b *Blocks) Clone() *Blocks {
 		b.paras[i].sharedP = true
 	}
 	return &Blocks{
-		fs:     b.fs,
-		s:      b.s,
-		runs:   slices.Clone(b.runs),
-		st:     b.st,
-		opt:    b.opt,
-		gen:    b.gen,
-		paras:  slices.Clone(b.paras),
-		width:  b.width,
-		height: b.height,
-		lines:  b.lines,
+		fs:        b.fs,
+		s:         b.s,
+		runs:      slices.Clone(b.runs),
+		st:        b.st,
+		opt:       b.opt,
+		gen:       b.gen,
+		configGen: b.configGen,
+		paras:     slices.Clone(b.paras),
+		width:     b.width,
+		height:    b.height,
+		lines:     b.lines,
 
 		unshaped: b.unshaped,
 	}
@@ -330,13 +331,14 @@ func (b *Blocks) sliceSpanLocked(i0, i1, rs, re int) *Blocks {
 		}
 	}
 	span := &Blocks{
-		fs:    b.fs,
-		s:     spanText,
-		runs:  spanRuns,
-		st:    b.st,
-		opt:   b.opt,
-		gen:   b.gen,
-		paras: paras,
+		fs:        b.fs,
+		s:         spanText,
+		runs:      spanRuns,
+		st:        b.st,
+		opt:       b.opt,
+		gen:       b.gen,
+		configGen: b.configGen,
+		paras:     paras,
 
 		unshaped: unshaped,
 	}

@@ -399,6 +399,7 @@ func (r *Renderer) emitTargetRef(fp *framePlan, target *layerContext, buckets []
 
 func (r *Renderer) prepareScene(fp *framePlan, sc *scene.Scene, raster scene.GlyphRasterizer, w, h, bandCount int) error {
 	bucketizer, _ := raster.(scene.GlyphToneBucketizer)
+	phaser, _ := raster.(scene.GlyphSubpixelPhaser)
 	main := &layerContext{
 		isMain:   true,
 		layerIdx: -1,
@@ -436,14 +437,14 @@ func (r *Renderer) prepareScene(fp *framePlan, sc *scene.Scene, raster scene.Gly
 			continue
 		}
 		top := fp.openStack[len(fp.openStack)-1]
-		if err := r.prepareTargetCmd(fp, top, buckets, sc, cmd, raster, bucketizer); err != nil {
+		if err := r.prepareTargetCmd(fp, top, buckets, sc, cmd, raster, bucketizer, phaser); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (r *Renderer) prepareTargetCmd(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer) error {
+func (r *Renderer) prepareTargetCmd(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, phaser scene.GlyphSubpixelPhaser) error {
 	switch cmd.Kind {
 	case scene.CmdClip:
 		cl := sc.Clips[cmd.Start]
@@ -463,7 +464,7 @@ func (r *Renderer) prepareTargetCmd(fp *framePlan, top *layerContext, buckets []
 	case scene.CmdQuads:
 		return r.enqueueQuads(fp, top, buckets, sc, cmd)
 	case scene.CmdGlyphs:
-		return r.enqueueGlyphs(fp, top, buckets, sc, cmd, raster, bucketizer)
+		return r.enqueueGlyphs(fp, top, buckets, sc, cmd, raster, bucketizer, phaser)
 	case scene.CmdMasks:
 		return r.enqueueMasks(fp, top, buckets, sc, cmd)
 	case scene.CmdGradMasks:
@@ -672,9 +673,9 @@ func (r *Renderer) enqueueQuads(fp *framePlan, top *layerContext, buckets [][]ba
 	return nil
 }
 
-func (r *Renderer) enqueueGlyphs(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer) error {
+func (r *Renderer) enqueueGlyphs(fp *framePlan, top *layerContext, buckets [][]bandRef, sc *scene.Scene, cmd scene.Cmd, raster scene.GlyphRasterizer, bucketizer scene.GlyphToneBucketizer, phaser scene.GlyphSubpixelPhaser) error {
 	for i := cmd.Start; i < cmd.End; i++ {
-		cg, rect, ok, err := compileGlyph(r, fp, &sc.Glyphs[i], raster, bucketizer, top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
+		cg, rect, ok, err := compileGlyph(r, fp, &sc.Glyphs[i], raster, bucketizer, phaser, top.dx, top.dy, top.scissor, top.maskHead, fp.clips)
 		if err != nil {
 			return err
 		}

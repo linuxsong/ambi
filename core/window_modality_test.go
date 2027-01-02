@@ -3483,3 +3483,581 @@ func TestActivateNestedDuringModalSyncMarksDirty(t *testing.T) {
 		}
 	})
 }
+
+func TestModalCloseDeferralRollbackAndHeadlessActivation(t *testing.T) {
+	t.Run("parent_close_defers_while_child_is_closing_real_and_headless", func(t *testing.T) {
+		// (a) Real 3-level GP -> P -> C: calling GP.Close() while C is closing must not
+		// spin; it chains winModalDeferredClose through C -> P -> GP in strict child-first order.
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		var closeOrder []string
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			gp, err := a.OpenWindow(WindowOptions{
+				Title:    "GP",
+				OnClosed: func() { closeOrder = append(closeOrder, "GP") },
+			}, Div())
+			if err != nil {
+				t.Fatalf("open GP: %v", err)
+			}
+			p, err := a.OpenWindow(WindowOptions{
+				Title:    "P",
+				Parent:   gp,
+				OnClosed: func() { closeOrder = append(closeOrder, "P") },
+			}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{
+				Title:    "C",
+				Parent:   p,
+				Kind:     WindowKindDialog,
+				Modal:    WindowModalityWindow,
+				OnClosed: func() { closeOrder = append(closeOrder, "C") },
+			}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+
+			triggered := false
+			var pReqAllowedDuringChildClose bool
+			fws["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
+				if !triggered && scope == platform.ModalBlockNone {
+					triggered = true
+					// While C holds winModalClosingTree, P's close request must veto cleanly,
+					// and GP.Close() must defer through C -> P -> GP without spinning.
+					pReqAllowedDuringChildClose = fws["P"].h.CloseRequested()
+					gp.Close()
+				}
+			}
+			c.Close()
+
+			if !triggered {
+				t.Fatal("expected GP.Close() trigger during C's modal unblock sync")
+			}
+			if pReqAllowedDuringChildClose {
+				t.Fatal("P.CloseRequested must veto while direct child C is already closing")
+			}
+			if !c.closed || !p.closed || !gp.closed || len(a.windows) != 0 {
+				t.Fatalf("deferred parent chain did not finish closing: c=%v p=%v gp=%v wins=%d",
+					c.closed, p.closed, gp.closed, len(a.windows))
+			}
+			if want := []string{"C", "P", "GP"}; !slices.Equal(closeOrder, want) {
+				t.Fatalf("real deferred close order = %v, want %v", closeOrder, want)
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (real deferred chain): %v", err)
+		}
+
+		// (b) Real close-request veto on C after P.Close() deferred onto C must still
+		// resume P.Close() once C exits winModalClosingTree.
+		plat2 := newFakeRealPlatform()
+		fws2 := map[string]*fakeModalScopeWindow{}
+		plat2.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat2, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws2[opts.Title] = fw
+			return fw, nil
+		}
+		app2 := NewApp()
+		err = app2.runWithPlatform(plat2, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			c, err := a.OpenWindow(WindowOptions{Title: "C", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C: %v", err)
+			}
+			var vetoBlocker *Window
+			_, err = a.OpenWindow(WindowOptions{
+				Title:  "GC",
+				Parent: c,
+				OnClosed: func() {
+					// During C.CloseRequested -> closeChildrenForCloseRequest, C holds
+					// winModalClosingTree; call P.Close() (defers onto C) and open an
+					// AppModal so C.CloseRequested vetoes cleanly and resumes P.Close().
+					p.Close()
+					var oerr error
+					vetoBlocker, oerr = a.OpenWindow(WindowOptions{
+						Title: "Q", Kind: WindowKindDialog, Modal: WindowModalityApplication,
+					}, Div())
+					if oerr != nil {
+						t.Errorf("open Q: %v", oerr)
+					}
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open GC: %v", err)
+			}
+			if allowed := fws2["C"].h.CloseRequested(); allowed {
+				t.Fatal("expected C.CloseRequested to veto after Q opened")
+			}
+			if !c.closed || !p.closed {
+				t.Fatalf("aborted C.CloseRequested must resume deferred P.Close(): cClosed=%v pClosed=%v", c.closed, p.closed)
+			}
+			if vetoBlocker == nil || vetoBlocker.closed {
+				t.Fatal("unrelated AppModal Q should remain open")
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (close request abort resume): %v", err)
+		}
+
+		// (c) Headless 3-level GP -> P -> C -> GC: during GC unmount (while C holds
+		// winModalClosingTree), P.CloseRequest() vetoes and GP.Close() defers through
+		// C -> P -> GP in strict child-first order.
+		appH := NewApp()
+		defer appH.closeApp()
+		var hOrder []string
+		gpH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "GP",
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() { hOrder = append(hOrder, "GP") }}
+			}),
+		})
+		pH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "P", Parent: gpH.win,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() { hOrder = append(hOrder, "P") }}
+			}),
+		})
+		cH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "C", Parent: pH.win,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() { hOrder = append(hOrder, "C") }}
+			}),
+		})
+		var pReqClosedDuringChildClose bool
+		gcH := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH, Title: "GC", Parent: cH.win,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() {
+					hOrder = append(hOrder, "GC")
+					pH.RequestClose()
+					pReqClosedDuringChildClose = pH.closed
+					gpH.win.Close()
+				}}
+			}),
+		})
+		cH.Close()
+		if pReqClosedDuringChildClose {
+			t.Fatal("headless P.CloseRequest must veto while child C is closing")
+		}
+		if !gcH.closed || !cH.closed || !pH.closed || !gpH.closed || len(appH.windows) != 0 {
+			t.Fatalf("headless deferred chain incomplete: gc=%v c=%v p=%v gp=%v wins=%d",
+				gcH.closed, cH.closed, pH.closed, gpH.closed, len(appH.windows))
+		}
+		if want := []string{"GC", "C", "P", "GP"}; !slices.Equal(hOrder, want) {
+			t.Fatalf("headless deferred close order = %v, want %v", hOrder, want)
+		}
+
+		// (d) Real closeChildrenForCloseRequest vetoes cleanly when sibling C2 enters
+		// closing state (approved CloseRequested awaiting native close) during C1.OnClosed.
+		plat3 := newFakeRealPlatform()
+		fws3 := map[string]*fakeModalScopeWindow{}
+		plat3.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat3, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws3[opts.Title] = fw
+			return fw, nil
+		}
+		app3 := NewApp()
+		err = app3.runWithPlatform(plat3, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+			var c2Approved bool
+			_, err = a.OpenWindow(WindowOptions{
+				Title:  "C1",
+				Parent: p,
+				OnClosed: func() {
+					// Simulate C2's CloseRequested returning true while native close is still pending,
+					// placing C2 in winModalUnblockingForClose before P iterates to C2.
+					c2Approved = fws3["C2"].h.CloseRequested()
+				},
+			}, Div())
+			if err != nil {
+				t.Fatalf("open C1: %v", err)
+			}
+			c2, err := a.OpenWindow(WindowOptions{Title: "C2", Parent: p}, Div())
+			if err != nil {
+				t.Fatalf("open C2: %v", err)
+			}
+			if allowed := fws3["P"].h.CloseRequested(); allowed {
+				t.Fatal("P.CloseRequested must veto when C2 is already closing inside closeChildrenForCloseRequest")
+			}
+			if !c2Approved || p.closed || c2.closed {
+				t.Fatalf("unexpected state after veto: c2Approved=%v pClosed=%v c2Closed=%v",
+					c2Approved, p.closed, c2.closed)
+			}
+			fws3["C2"].Close()
+			if !c2.closed {
+				t.Fatal("C2 should close cleanly when native close arrives")
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform (closeChildrenForCloseRequest closing sibling): %v", err)
+		}
+
+		// (e) Headless closeForCloseRequest -> closeChildrenForHeadlessCloseRequest vetoes
+		// when a child unmount opens/activates a modal blocker, and resumes deferred P.Close().
+		appH2 := NewApp()
+		defer appH2.closeApp()
+		pH2 := newHeadlessCore(corebridge.HeadlessConfig{App: appH2, Title: "PH2", Root: Div()})
+		cH2 := newHeadlessCore(corebridge.HeadlessConfig{App: appH2, Title: "CH2", Parent: pH2.win, Root: Div()})
+		qH2 := newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH2, Title: "QH2",
+			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityApplication),
+			Root: Div(),
+		})
+		defer qH2.Close()
+		qH2.win.Hide()
+		_ = newHeadlessCore(corebridge.HeadlessConfig{
+			App: appH2, Title: "GCH2", Parent: cH2.win,
+			Root: Mount(func(*InitContext) *orderUnmountComp {
+				return &orderUnmountComp{onUnmount: func() {
+					pH2.win.Close()
+					qH2.win.Activate()
+				}}
+			}),
+		})
+		cH2.RequestClose()
+		if !cH2.closed || !pH2.closed || qH2.closed {
+			t.Fatalf("headless closeForCloseRequest abort must resume deferred P.Close(): cClosed=%v pClosed=%v qClosed=%v",
+				cH2.closed, pH2.closed, qH2.closed)
+		}
+	})
+
+	t.Run("real_failed_open_rollback_cascades_subtree_unblocks_and_isolates_sync_panic", func(t *testing.T) {
+		plat := newFakeRealPlatform()
+		gpuBE := &fakeGPUBackend{}
+		fws := map[string]*fakeModalScopeWindow{}
+		plat.onNewWindow = func(opts platform.WindowOptions, h platform.Handler) (platform.Window, error) {
+			fw := &fakeModalScopeWindow{
+				fakeRealWindow: &fakeRealWindow{plat: plat, opts: opts, h: h, width: opts.Width, height: opts.Height, scale: 1},
+				name:           opts.Title,
+			}
+			fws[opts.Title] = fw
+			return fw, nil
+		}
+
+		app := NewApp()
+		var childWin, grandChildWin *Window
+		childClosedCalled := 0
+		var armRollbackUnblockPanic func()
+		if _, err := corebridge.AppBridge(app).AttachAgentHook(&realTestAgentHook{
+			onAdded: func(w any) {
+				aw, ok := w.(agentWindowHandle)
+				if !ok || aw.win == nil || aw.win.meta.title != "FailModal" || childWin != nil {
+					return
+				}
+				var oerr error
+				childWin, oerr = app.OpenWindow(WindowOptions{
+					Title:    "ChildOfFail",
+					Parent:   aw.win,
+					OnClosed: func() { childClosedCalled++ },
+				}, Div())
+				if oerr != nil {
+					t.Errorf("open ChildOfFail: %v", oerr)
+					return
+				}
+				grandChildWin, oerr = app.OpenWindow(WindowOptions{
+					Title:    "GrandChildOfFail",
+					Parent:   childWin,
+					OnClosed: func() { childClosedCalled++ },
+				}, Div())
+				if oerr != nil {
+					t.Errorf("open GrandChildOfFail: %v", oerr)
+					return
+				}
+				// ChildOfFail's OpenWindow already ran syncModalState() and blocked P;
+				// arm P's unblock secondary panic and abort FailModal's OpenWindow.
+				if armRollbackUnblockPanic != nil {
+					armRollbackUnblockPanic()
+				}
+				panic("fail_modal_open_primary_boom")
+			},
+		}); err != nil {
+			t.Fatalf("AttachAgentHook: %v", err)
+		}
+
+		err := app.runWithPlatform(plat, func() (gpuBackend, error) { return gpuBE, nil }, func(a *App) error {
+			a.quitOnLast = true
+			util, err := a.OpenWindow(WindowOptions{Title: "Util", Kind: WindowKindUtility}, Div())
+			if err != nil {
+				t.Fatalf("open Util: %v", err)
+			}
+			p, err := a.OpenWindow(WindowOptions{Title: "P"}, Div())
+			if err != nil {
+				t.Fatalf("open P: %v", err)
+			}
+
+			// FailModal opens as WindowModal on P, its OnWindowAdded attaches ChildOfFail +
+			// GrandChildOfFail (blocking P via syncModalState) and then panics to trigger
+			// rollbackFailedOpen(). During rollback, P's unblock SetModalBlockScope(None)
+			// throws a secondary panic that must be isolated without masking the primary panic.
+			unblockPanics := 0
+			armRollbackUnblockPanic = func() {
+				if p.platModalBlockScope() != platform.ModalBlockDirectSheetHost {
+					t.Errorf("expected P blocked as DirectSheetHost before rollback, got %v", p.platModalBlockScope())
+				}
+				fws["P"].onSetScope = func(_ *fakeModalScopeWindow, scope platform.ModalBlockScope) {
+					if scope == platform.ModalBlockNone {
+						unblockPanics++
+						panic("rollback_unblock_secondary_boom")
+					}
+				}
+			}
+
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				_, _ = a.OpenWindow(WindowOptions{
+					Title: "FailModal", Parent: p, Kind: WindowKindDialog, Modal: WindowModalityWindow,
+				}, Div())
+			}()
+			if pv != "fail_modal_open_primary_boom" {
+				t.Fatalf("rollbackFailedOpen panic = %v, want fail_modal_open_primary_boom", pv)
+			}
+			if unblockPanics == 0 {
+				t.Fatal("expected secondary panic during rollback unblock sync")
+			}
+			if childWin == nil || !childWin.closed || grandChildWin == nil || !grandChildWin.closed {
+				t.Fatalf("rollbackFailedOpen must cascade to subtree: childClosed=%v grandChildClosed=%v",
+					childWin != nil && childWin.closed, grandChildWin != nil && grandChildWin.closed)
+			}
+			if childClosedCalled != 0 {
+				t.Fatalf("rolled-back subtree children must not fire OnClosed: count=%d", childClosedCalled)
+			}
+			if util.closed || p.closed || len(a.windows) != 2 {
+				t.Fatalf("rollbackFailedOpen corrupted surviving windows: utilClosed=%v pClosed=%v wins=%d",
+					util.closed, p.closed, len(a.windows))
+			}
+			if !a.modalSyncDirty {
+				t.Fatal("secondary sync panic during rollback must leave modalSyncDirty and schedule safepoint")
+			}
+			fws["P"].onSetScope = nil
+			plat.drainPosts()
+			if a.modalSyncDirty || p.isModalBlocked() || p.platModalBlockScope() != platform.ModalBlockNone {
+				t.Fatalf("safepoint did not finish unblocking P: dirty=%v blocked=%v scope=%v",
+					a.modalSyncDirty, p.isModalBlocked(), p.platModalBlockScope())
+			}
+			a.Quit()
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("runWithPlatform: %v", err)
+		}
+	})
+
+	t.Run("headless_failed_open_rollback_isolates_modal_sync_panic", func(t *testing.T) {
+		app := NewApp()
+		defer app.closeApp()
+
+		p := newHeadlessCore(corebridge.HeadlessConfig{App: app, Title: "P", Root: Div()})
+		defer p.Close()
+
+		// Attach a sibling window whose overlay OnDismiss panics during rollback's
+		// syncModalStateForClose(true), while BoomChild is unwinding its Root panic.
+		panicOnBlock := false
+		ovOpen := NewState(true)
+		sibling := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Title: "Sib", Width: 200, Height: 120,
+			Root: Func(func(cx *Cx) Element {
+				var ov Element
+				if ovOpen.Get(cx) {
+					ov = Overlay(OverlaySpec{
+						Position:              &Point{X: 10, Y: 10},
+						DismissOnOutsideClick: true,
+						OnDismiss: func(*Cx) {
+							ovOpen.Set(false)
+							if panicOnBlock {
+								panic("headless_rollback_sync_secondary_boom")
+							}
+						},
+						Content: func(*Cx) Element {
+							return Div().Style(NewStyle().Width(60).Height(30).Build())
+						},
+					})
+				}
+				return Column(Div(), ov)
+			}),
+		})
+		defer sibling.Close()
+		sibling.Frame()
+
+		// Pre-create a hidden AppModal that becomes visible inside BoomChild's Root
+		// right before BoomChild panics, so rollback's syncModalStateForClose(true)
+		// hits Sib's overlay OnDismiss secondary panic right before commitCloseDestroy.
+		sideAppModal := newHeadlessCore(corebridge.HeadlessConfig{
+			App: app, Title: "SideAppModal",
+			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityApplication),
+			Root: Div(),
+		})
+		defer sideAppModal.Close()
+		sideAppModal.win.Hide()
+		// Re-arm Sib's overlay while unblocked so SideAppModal activation triggers OnDismiss.
+		ovOpen.Set(true)
+		sibling.Frame()
+
+		var pv any
+		func() {
+			defer func() { pv = recover() }()
+			newHeadlessCore(corebridge.HeadlessConfig{
+				App: app, Title: "BoomChild", Parent: p.win,
+				Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow),
+				Root: Func(func(*Cx) Element {
+					// Make SideAppModal visible in modal graph without running sync yet;
+					// rollback's syncModalStateForClose(true) will then block Sib and trigger
+					// the secondary panic, which must be isolated from our primary panic.
+					sideAppModal.win.hidden = false
+					sibling.win.meta.modalFlags &^= winModalBlocked
+					panicOnBlock = true
+					panic("headless_primary_construct_boom")
+				}),
+			})
+		}()
+		panicOnBlock = false
+		if pv != "headless_primary_construct_boom" {
+			t.Fatalf("rollback masked primary panic: got %v, want headless_primary_construct_boom", pv)
+		}
+		for _, w := range app.windows {
+			if w.meta.title == "BoomChild" {
+				t.Fatal("failed Headless window leaked as zombie in app.windows after rollback sync panic")
+			}
+		}
+		if !app.modalSyncDirty {
+			t.Fatal("secondary syncModalState panic during headless rollback must set modalSyncDirty")
+		}
+		app.syncModalState()
+		if app.modalSyncDirty {
+			t.Fatal("follow-up syncModalState did not clear modalSyncDirty")
+		}
+	})
+
+	t.Run("headless_hide_activate_reversal_presents_blocked_and_unblocked", func(t *testing.T) {
+		// (a) Headless P reverses Hide -> Activate while modal-blocked by M:
+		// P becomes visible+blocked+inactive and focuses blocker M at flushPendingNativeWindowOp.
+		app1 := NewApp()
+		defer app1.closeApp()
+
+		var p1, m1 *headlessCore
+		reversed1 := false
+		p1 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app1, Title: "P1", Width: 200, Height: 120,
+			Root: Div().
+				Style(NewStyle().Width(200).Height(120).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						return true
+					}
+					if ev.Phase != PointerCancel || reversed1 {
+						return false
+					}
+					reversed1 = true
+					m1.win.Activate()
+					m1.SetWindowActive(false)
+					p1.win.Activate()
+					return true
+				}),
+		})
+		defer p1.Close()
+
+		m1 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app1, Title: "M1", Parent: p1.win, Width: 200, Height: 120,
+			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow),
+			Root: Div(),
+		})
+		defer m1.Close()
+		m1.win.Hide()
+		p1.SetWindowActive(true)
+
+		p1.win.sendPointer(PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+			Position: Point{X: 20, Y: 20},
+		})
+		p1.win.Hide()
+		if !reversed1 {
+			t.Fatal("expected OnPointerCancel reversal with M1")
+		}
+		if !p1.win.Visible() || !p1.Blocked() || p1.win.Active() {
+			t.Fatalf("blocked P1 reversal state mismatch: visible=%v blocked=%v active=%v",
+				p1.win.Visible(), p1.Blocked(), p1.win.Active())
+		}
+		if !m1.win.Active() {
+			t.Fatal("blocked P1 reversal must focus modal blocker M1 at outermost flush")
+		}
+
+		// (b) Headless P reverses Hide -> Activate while blocked, then closes the blocker
+		// in the same callback: outermost flush presents P as visible and active.
+		app2 := NewApp()
+		defer app2.closeApp()
+		var p2, m2 *headlessCore
+		reversed2 := false
+		p2 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app2, Title: "P2", Width: 200, Height: 120,
+			Root: Div().
+				Style(NewStyle().Width(200).Height(120).Build()).
+				OnPointer(func(_ *Cx, ev PointerEvent) bool {
+					if ev.Phase == PointerDown {
+						return true
+					}
+					if ev.Phase != PointerCancel || reversed2 {
+						return false
+					}
+					reversed2 = true
+					m2.win.Activate()
+					p2.win.Activate()
+					m2.Close()
+					return true
+				}),
+		})
+		defer p2.Close()
+		m2 = newHeadlessCore(corebridge.HeadlessConfig{
+			App: app2, Title: "M2", Parent: p2.win, Width: 200, Height: 120,
+			Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow),
+			Root: Div(),
+		})
+		defer m2.Close()
+		m2.win.Hide()
+		p2.SetWindowActive(true)
+
+		p2.win.sendPointer(PointerEvent{
+			Phase: PointerDown, Type: PointerMouse, PointerID: MousePointerID,
+			Button: PointerButtonPrimary, Buttons: PointerButtonsPrimary,
+			Position: Point{X: 20, Y: 20},
+		})
+		p2.win.Hide()
+		if !reversed2 {
+			t.Fatal("expected OnPointerCancel reversal for P2")
+		}
+		if !p2.win.Visible() || p2.Blocked() || !p2.win.Active() {
+			t.Fatalf("unblocked P2 reversal must restore visible+active: visible=%v blocked=%v active=%v",
+				p2.win.Visible(), p2.Blocked(), p2.win.Active())
+		}
+	})
+}

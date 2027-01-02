@@ -83,7 +83,7 @@ const (
 	_ = -(uint(platform.ModalBlockAppExternal) ^ 3)
 )
 
-type windowModalFlags uint8
+type windowModalFlags uint16
 
 const (
 	winModalPlatScopeLo        windowModalFlags = 1 << iota // bit 0: 4-state platform ModalBlockScope low bit
@@ -94,6 +94,7 @@ const (
 	winModalClosingTree                                     // bit 5: committing subtree close guard
 	winModalUnblockingForClose                              // bit 6: exited modal graph V right before native destroy
 	winModalRollbackClose                                   // bit 7: failed-open rollback propagating to subtree children
+	winModalDeferredClose                                   // bit 8: defer closing parent until this closing child finishes destroyCore
 
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
@@ -937,15 +938,18 @@ func (w *Window) closeChildForRollback(c *Window) {
 	_ = callRecover(c.Close)
 }
 
-func (w *Window) closeChildrenPostOrder(rollback bool) {
+func (w *Window) closeChildrenPostOrder(rollback bool) (hasClosingChild bool) {
 	if !w.hasLiveModalApp() {
-		return
+		return false
 	}
 	for len(w.directChildren()) > 0 {
 		snap := w.postOrderSubtree()
 		closedAny := false
 		for _, c := range snap {
 			if !isLiveSubtreeDescendant(w, c) {
+				continue
+			}
+			if c.isClosingForModal() {
 				continue
 			}
 			if rollback {
@@ -961,6 +965,22 @@ func (w *Window) closeChildrenPostOrder(rollback bool) {
 			break
 		}
 	}
+	for _, c := range w.postOrderSubtree() {
+		if isLiveSubtreeDescendant(w, c) && c.isClosingForModal() {
+			hasClosingChild = true
+			if !rollback {
+				c.meta.modalFlags |= winModalDeferredClose
+			}
+		}
+	}
+	if hasClosingChild && !rollback {
+		for _, c := range w.directChildren() {
+			if isLiveSubtreeDescendant(w, c) {
+				c.meta.modalFlags |= winModalDeferredClose
+			}
+		}
+	}
+	return hasClosingChild
 }
 
 func (w *Window) canContinueCloseRequest(wh *realWindowHost) bool {
@@ -978,20 +998,22 @@ func (w *Window) closeChildrenForCloseRequest(wh *realWindowHost) bool {
 			if !isLiveSubtreeDescendant(w, c) {
 				continue
 			}
-			if !w.canContinueCloseRequest(wh) {
+			if c.isClosingForModal() || !w.canContinueCloseRequest(wh) {
 				return false
 			}
 			c.Close()
-			closedAny = true
+			if c.closed || c.isClosingForModal() {
+				closedAny = true
+			}
 			if !w.canContinueCloseRequest(wh) {
 				return false
 			}
 		}
 		if !closedAny {
-			break
+			return false
 		}
 	}
-	return w.canContinueCloseRequest(wh)
+	return w.canContinueCloseRequest(wh) && len(w.directChildren()) == 0
 }
 
 func (w *Window) canContinueHeadlessCloseRequest(hc *headlessCore) bool {
@@ -1009,24 +1031,50 @@ func (w *Window) closeChildrenForHeadlessCloseRequest(hc *headlessCore) bool {
 			if !isLiveSubtreeDescendant(w, c) {
 				continue
 			}
-			if !w.canContinueHeadlessCloseRequest(hc) {
+			if c.isClosingForModal() || !w.canContinueHeadlessCloseRequest(hc) {
 				return false
 			}
 			c.Close()
-			closedAny = true
+			if c.closed || c.isClosingForModal() {
+				closedAny = true
+			}
 			if !w.canContinueHeadlessCloseRequest(hc) {
 				return false
 			}
 		}
 		if !closedAny {
-			break
+			return false
 		}
 	}
-	return w.canContinueHeadlessCloseRequest(hc)
+	return w.canContinueHeadlessCloseRequest(hc) && len(w.directChildren()) == 0
+}
+
+func (a *App) syncModalStateForClose(rollback bool) {
+	if a == nil {
+		return
+	}
+	if rollback {
+		if _ = callRecover(a.syncModalState); a.modalSyncDirty {
+			a.scheduleModalSyncSafepoint()
+		}
+		return
+	}
+	a.syncModalState()
 }
 
 func (w *Window) isLiveRealWindowForClose() bool {
 	return w != nil && !w.closed && w.host != nil && w.host.state < realWinClosing
+}
+
+func (w *Window) resumeDeferredParentCloseOnAbort(normalReturn bool) {
+	if w == nil || w.closed || w.meta.modalFlags&winModalDeferredClose == 0 {
+		return
+	}
+	w.meta.modalFlags &^= winModalDeferredClose
+	if !normalReturn || w.isClosingForModal() || w.app == nil {
+		return
+	}
+	w.app.runDeferredParentClose(w.meta.parent)
 }
 
 func (w *Window) closeRealWindowTree() {
@@ -1036,46 +1084,65 @@ func (w *Window) closeRealWindowTree() {
 	if w.meta.modalFlags&winModalClosingTree != 0 {
 		return
 	}
+	rollback := w.meta.modalFlags&winModalRollbackClose != 0
 	committed := false
+	deferredByChild := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		w.meta.modalFlags &^= winModalClosingTree
-		if !committed && w.isLiveRealWindowForClose() && w.meta.modalFlags&winModalUnblockingForClose != 0 {
-			w.meta.modalFlags &^= winModalUnblockingForClose
-			if w.app != nil {
-				w.app.modalSyncDirty = true
-				w.app.scheduleModalSyncSafepoint()
+		if !committed && w.isLiveRealWindowForClose() {
+			if !deferredByChild {
+				w.meta.modalFlags &^= winModalDeferredClose
+			}
+			if w.meta.modalFlags&winModalUnblockingForClose != 0 {
+				w.meta.modalFlags &^= winModalUnblockingForClose
+				if w.app != nil {
+					w.app.modalSyncDirty = true
+					w.app.scheduleModalSyncSafepoint()
+				}
 			}
 		}
 	}()
-	w.closeChildrenPostOrder(false)
+	if hasClosingChild := w.closeChildrenPostOrder(rollback); hasClosingChild && !rollback {
+		deferredByChild = true
+		return
+	}
 	if !w.isLiveRealWindowForClose() {
 		return
 	}
 	w.meta.modalFlags |= winModalUnblockingForClose
-	if w.app != nil {
-		w.app.syncModalState()
-	}
+	w.app.syncModalStateForClose(rollback)
 	if !w.isLiveRealWindowForClose() {
 		return
+	}
+	if rollback {
+		w.host.rollbackInProgress = true
 	}
 	committed = true
 	w.host.requestForceClose()
 }
 
 type modalPostCloseState struct {
-	wasPrimary    bool
-	restoreParent *Window
+	wasPrimary          bool
+	restoreParent       *Window
+	deferredCloseParent *Window
 }
 
 func (w *Window) captureModalPostClose(isRollback bool) modalPostCloseState {
-	if w == nil || w.closed || isRollback {
+	if w == nil || w.closed {
 		return modalPostCloseState{}
 	}
-	res := modalPostCloseState{
-		wasPrimary: w.meta.kind != WindowKindUtility,
+	var res modalPostCloseState
+	if w.meta.modalFlags&winModalDeferredClose != 0 {
+		if p := w.meta.parent; p != nil && !p.closed && !p.isClosingForModal() {
+			res.deferredCloseParent = p
+		}
 	}
-	if w.app == nil || !w.app.canAcceptWindow() {
+	if isRollback {
+		return res
+	}
+	res.wasPrimary = w.meta.kind != WindowKindUtility
+	if w.app == nil || !w.app.canAcceptWindow() || res.deferredCloseParent != nil {
 		return res
 	}
 	if w.meta.modality != WindowModalityNone && !w.effectiveHidden() && !w.hasHiddenModalAncestor() {
@@ -1084,6 +1151,13 @@ func (w *Window) captureModalPostClose(isRollback bool) modalPostCloseState {
 		}
 	}
 	return res
+}
+
+func (a *App) runDeferredParentClose(parent *Window) {
+	if a == nil || parent == nil || parent.closed || parent.isClosingForModal() || !a.canAcceptWindow() {
+		return
+	}
+	parent.Close()
 }
 
 func (w *Window) clearModalTopologyOnClose() {

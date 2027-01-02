@@ -1732,6 +1732,10 @@ func (w *Window) setDesiredActive(active bool) {
 	if w == nil || w.closed {
 		return
 	}
+	if w.headless && !active &&
+		(w.ime.pendingNativeOp == imeNativeOpActivate || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate) {
+		w.ime.pendingNativeOp = imeNativeOpNone
+	}
 	if w.ime.lifeDepth == 0 {
 		if w.active == active {
 			return
@@ -1882,14 +1886,11 @@ func (w *Window) flushPendingNativeWindowOp() {
 		}
 	}
 	pw, permit := w.admitWindowOutbound()
-	if permit != outboundNative {
-		if permit == outboundHeadless && !w.effectiveHidden() && len(restored) > 0 {
-			w.presentRestoredSubtreeOnly(restored)
-		}
+	if permit == outboundDenied {
 		return
 	}
 	if op == imeNativeOpHide {
-		if w.effectiveHidden() {
+		if permit == outboundNative && w.effectiveHidden() {
 			pw.Hide()
 		}
 		return
@@ -1899,12 +1900,12 @@ func (w *Window) flushPendingNativeWindowOp() {
 	}
 	switch op {
 	case imeNativeOpRevealAndActivate:
-		w.presentActivatedSubtree(true, restored)
+		w.presentActivatedSubtree(permit == outboundNative, restored)
 	case imeNativeOpActivate:
-		needRevealSelf := w.host != nil && !w.host.platVisible
+		needRevealSelf := permit == outboundNative && w.host != nil && !w.host.platVisible
 		w.presentActivatedSubtree(needRevealSelf, restored)
 	case imeNativeOpNone:
-		// Fallback native presentation for restored hiddenByParent children when
+		// Fallback presentation for restored hiddenByParent children when
 		// outer lifecycle convergence revealed w without setting pendingNativeOp.
 		if len(restored) > 0 {
 			w.presentRestoredSubtreeOnly(restored)

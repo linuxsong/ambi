@@ -389,8 +389,19 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 		return
 	}
 	wh.rollbackInProgress = true
+	if wh.win != nil && !wh.win.closed {
+		wh.win.meta.modalFlags |= winModalClosingTree
+		defer func() {
+			wh.win.meta.modalFlags &^= winModalClosingTree
+		}()
+		wh.win.closeChildrenPostOrder(true)
+	}
 	if wh.state < realWinClosing {
 		wh.state = realWinClosing
+	}
+	if wh.win != nil && !wh.win.closed {
+		wh.win.meta.modalFlags |= winModalUnblockingForClose
+		wh.win.app.syncModalStateForClose(true)
 	}
 	defer func() {
 		wh.state = realWinClosed
@@ -405,7 +416,7 @@ func (wh *realWindowHost) rollbackFailedOpen() {
 	}
 	if !wh.win.closed {
 		_ = callRecover(func() {
-			wh.win.destroyCore(windowDestroyHooks{deferModalPostClose: true})
+			wh.win.destroyCore(windowDestroyHooks{deferModalPostClose: true, rollback: true})
 		})
 	}
 }
@@ -544,18 +555,23 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 		return false
 	}
 	committed := false
+	completed := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
 		w.meta.modalFlags &^= winModalClosingTree
-		if !committed && w.isLiveRealWindowForClose() && w.meta.modalFlags&winModalUnblockingForClose != 0 {
-			w.meta.modalFlags &^= winModalUnblockingForClose
-			if w.app != nil {
-				w.app.modalSyncDirty = true
-				w.app.scheduleModalSyncSafepoint()
+		if !committed && w.isLiveRealWindowForClose() {
+			if w.meta.modalFlags&winModalUnblockingForClose != 0 {
+				w.meta.modalFlags &^= winModalUnblockingForClose
+				if w.app != nil {
+					w.app.modalSyncDirty = true
+					w.app.scheduleModalSyncSafepoint()
+				}
 			}
+			w.resumeDeferredParentCloseOnAbort(completed)
 		}
 	}()
 	if !w.closeChildrenForCloseRequest(wh) {
+		completed = true
 		return false
 	}
 	w.meta.modalFlags |= winModalUnblockingForClose
@@ -563,9 +579,11 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 		w.app.syncModalState()
 	}
 	if w.closed || wh.state != realWinOpen {
+		completed = true
 		return false
 	}
 	committed = true
+	completed = true
 	return true
 }
 
@@ -637,7 +655,7 @@ func (wh *realWindowHost) handleClosed() {
 				completedOnClosed = true
 			}()
 		}
-		if !wh.rollbackInProgress {
+		if postClose.deferredCloseParent != nil || !wh.rollbackInProgress {
 			func() {
 				h.hostCallbackDepth++
 				h.enterAgentBusy()
@@ -648,8 +666,11 @@ func (wh *realWindowHost) handleClosed() {
 				}()
 				tok := pushActiveUIApp(a)
 				defer popActiveUIApp(tok)
-				a.closeRemainingUtilityWindows(postClose.wasPrimary)
-				a.restoreModalFocusAfterClose(postClose.restoreParent)
+				a.runDeferredParentClose(postClose.deferredCloseParent)
+				if !wh.rollbackInProgress {
+					a.closeRemainingUtilityWindows(postClose.wasPrimary)
+					a.restoreModalFocusAfterClose(postClose.restoreParent)
+				}
 				snapGen = h.winOpenGen
 				completedPostClose = true
 			}()

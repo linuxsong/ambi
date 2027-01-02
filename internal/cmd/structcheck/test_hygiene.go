@@ -6,7 +6,6 @@ import (
 	"go/parser"
 	"go/token"
 	"maps"
-	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -16,9 +15,10 @@ import (
 )
 
 const (
-	testHarnessFileName = "test_harness_test.go"
-	testFakesFileName   = "test_fakes_test.go"
-	minLargeFakeMethods = 6
+	testHarnessFileName  = "test_harness_test.go"
+	testFakesFileName    = "test_fakes_test.go"
+	corebridgeImportPath = "github.com/linuxsong/ambi/internal/corebridge"
+	minLargeFakeMethods  = 6
 )
 
 type testIssue struct {
@@ -53,6 +53,7 @@ type largeFakeLoc struct {
 }
 
 type testFileSummary struct {
+	pkgName            string
 	generated          bool
 	testFuncs          []testFuncLoc
 	testFuncSet        map[string]bool
@@ -64,27 +65,33 @@ type testFileSummary struct {
 	largeFakeSet       map[string]bool
 }
 
-var (
-	reTokRound      = regexp.MustCompile(`^r[0-9]+$`)
-	reTokRoundWord  = regexp.MustCompile(`^round[0-9]+$`)
-	reTokDecision   = regexp.MustCompile(`^d[0-9]{4}$`)
-	reTokADR        = regexp.MustCompile(`^adr[0-9]+$`)
-	reTokStage      = regexp.MustCompile(`^stage[0-9]+[a-z0-9]*$`)
-	reTokPhaseNum   = regexp.MustCompile(`^phase[0-9]+[a-z0-9]*$`)
-	reTokRouteWave  = regexp.MustCompile(`^(?:route|wave)[0-9]+$`)
-	reTokNumSuffix  = regexp.MustCompile(`^[0-9]+[a-z0-9]*$`)
-	reTokMilestoneM = regexp.MustCompile(`^m[0-9]+$`)
-	reTokPriority   = regexp.MustCompile(`^p[0-2]$`)
+type parsedTestCandidate struct {
+	candidate fileCandidate
+	before    *testFileSummary
+	after     *testFileSummary
+}
 
-	reSubReviewTicket = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:[A-Za-z]_)?[Pp][0-2]_[0-9]+`)
-	reSubPatchSmell   = regexp.MustCompile(`(?i)patch[_-]?smell`)
-	reSubRoundPrefix  = regexp.MustCompile(`^[Rr][0-9]+[_-](?:[Pp][0-2]|[A-Za-z])`)
-	reSubRoundTag     = regexp.MustCompile(`(?:^|[^A-Za-z0-9])[Rr][0-9]+[_-]?(?:[Rr]egress|[Cc]losure|[Ff]inal|[Pp][0-2])`)
-	reSubDecisionID   = regexp.MustCompile(`(?:^|[^A-Za-z0-9])[Dd][0-9]{4}(?:[^0-9]|$)`)
-	reSubADRID        = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:ADR|adr)[_-]?[0-9]+(?:[^0-9]|$)`)
-	reSubStageID      = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:Stage|stage)[0-9]+[A-Za-z0-9]*`)
-	reSubRoundWord    = regexp.MustCompile(`(?:^|[^A-Za-z0-9])(?:Round|round)[0-9]+(?:[^0-9]|$)`)
-	reSubMilestone    = regexp.MustCompile(`(?:^|[^A-Za-z0-9])M[0-9]+[a-z][0-9]*[A-Za-z0-9]*(?:[_-]|$)`)
+type pkgBeforePool struct {
+	funcs    map[string]int
+	subtests map[string]int
+	wrappers map[string]int
+	fakes    map[string]int
+}
+
+var (
+	reTokRound         = regexp.MustCompile(`^r[0-9]+$`)
+	reTokRoundWord     = regexp.MustCompile(`^round[0-9]+$`)
+	reTokDecision      = regexp.MustCompile(`^d[0-9]{4}$`)
+	reTokFourDigits    = regexp.MustCompile(`^[0-9]{4}$`)
+	reTokDigitsOnly    = regexp.MustCompile(`^[0-9]+$`)
+	reTokADR           = regexp.MustCompile(`^adr[0-9]+$`)
+	reTokStage         = regexp.MustCompile(`^stage[0-9]+[a-z0-9]*$`)
+	reTokPhaseDelivery = regexp.MustCompile(`^phase[0-9]+[a-z][a-z0-9]*$`)
+	reTokRouteWave     = regexp.MustCompile(`^(?:route|wave)[0-9]+$`)
+	reTokNumSuffix     = regexp.MustCompile(`^[0-9]+[a-z0-9]*$`)
+	reTokMilestoneM    = regexp.MustCompile(`^m[0-9]+$`)
+	reTokMilestoneSub  = regexp.MustCompile(`^M[0-9]+[a-c][0-9]*$`)
+	reTokPriority      = regexp.MustCompile(`^p[0-2]$`)
 )
 
 var graphicsR8Context = map[string]bool{
@@ -92,6 +99,13 @@ var graphicsR8Context = map[string]bool{
 	"format": true, "surface": true, "glyph": true, "glyphs": true, "atlas": true,
 	"channel": true, "buffer": true, "alpha": true, "unorm": true, "pixel": true,
 	"pixels": true, "image": true, "a8": true,
+}
+
+var bezierPointContext = map[string]bool{
+	"bezier": true, "cubic": true, "quad": true, "quadratic": true,
+	"curve": true, "curves": true, "control": true, "ctrl": true,
+	"spline": true, "segment": true, "vertex": true, "vertices": true,
+	"point": true, "points": true, "p3": true, "path": true, "arc": true,
 }
 
 func isProcessFilenameWord(tok string) bool {
@@ -112,6 +126,30 @@ func hasGraphicsR8Context(tokens []string) bool {
 	return false
 }
 
+func hasBezierPointContext(tokens []string) bool {
+	for _, tok := range tokens {
+		if bezierPointContext[strings.ToLower(tok)] {
+			return true
+		}
+	}
+	return false
+}
+
+func isRadiusContext(tokens []string, idx int) bool {
+	if idx+1 >= len(tokens) {
+		return false
+	}
+	next := strings.ToLower(tokens[idx+1])
+	return next == "radius" || next == "radii"
+}
+
+func isAllowedRoundToken(tokens []string, idx int, tok string) bool {
+	if tok == "r8" && hasGraphicsR8Context(tokens) {
+		return true
+	}
+	return isRadiusContext(tokens, idx)
+}
+
 // matchProcessTestFilename reports whether a *_test.go path uses process-oriented
 // naming (review rounds, decision/ADR numbers, delivery stages, milestones, or
 // generic closure/regression buckets) instead of a behavior domain name.
@@ -121,9 +159,6 @@ func matchProcessTestFilename(relPath string) (string, bool) {
 		return "", false
 	}
 	stem := strings.ToLower(strings.TrimSuffix(base, "_test.go"))
-	if stem == "smoke" || strings.HasSuffix(stem, "_smoke") {
-		return "", false
-	}
 	tokens := strings.Split(stem, "_")
 	for i, tok := range tokens {
 		if tok == "" {
@@ -136,10 +171,18 @@ func matchProcessTestFilename(relPath string) (string, bool) {
 	return "", false
 }
 
+func isSplitDecisionID(tokens []string, idx int, tok string) bool {
+	return tok == "d" && idx+1 < len(tokens) && reTokFourDigits.MatchString(tokens[idx+1])
+}
+
+func isSplitADRID(tokens []string, idx int, tok string) bool {
+	return tok == "adr" && idx+1 < len(tokens) && reTokDigitsOnly.MatchString(tokens[idx+1])
+}
+
 func matchFilenameToken(tokens []string, idx int, tok string) (string, bool) {
 	switch {
 	case reTokRound.MatchString(tok):
-		if tok == "r8" && hasGraphicsR8Context(tokens) {
+		if isAllowedRoundToken(tokens, idx, tok) {
 			return "", false
 		}
 		return fmt.Sprintf("process round token %q", tok), true
@@ -147,12 +190,16 @@ func matchFilenameToken(tokens []string, idx int, tok string) (string, bool) {
 		return fmt.Sprintf("process round token %q", tok), true
 	case reTokDecision.MatchString(tok):
 		return fmt.Sprintf("decision ID token %q (put D-number in comments)", tok), true
+	case isSplitDecisionID(tokens, idx, tok):
+		return fmt.Sprintf("decision ID token %q (put D-number in comments)", tok+"_"+tokens[idx+1]), true
 	case reTokADR.MatchString(tok):
 		return fmt.Sprintf("ADR ID token %q (put ADR-number in comments)", tok), true
+	case isSplitADRID(tokens, idx, tok):
+		return fmt.Sprintf("ADR ID token %q (put ADR-number in comments)", tok+"_"+tokens[idx+1]), true
 	case reTokStage.MatchString(tok):
 		return fmt.Sprintf("delivery stage token %q", tok), true
-	case reTokPhaseNum.MatchString(tok):
-		return fmt.Sprintf("numbered phase token %q", tok), true
+	case reTokPhaseDelivery.MatchString(tok):
+		return fmt.Sprintf("delivery phase token %q", tok), true
 	case reTokRouteWave.MatchString(tok):
 		return fmt.Sprintf("process route/wave token %q", tok), true
 	case isProcessFilenameWord(tok):
@@ -196,6 +243,17 @@ func splitIdentTokens(s string) []string {
 	return tokens
 }
 
+func splitSubtestTokens(s string) []string {
+	words := strings.FieldsFunc(s, func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9'))
+	})
+	tokens := make([]string, 0, len(words))
+	for _, w := range words {
+		tokens = append(tokens, splitIdentTokens(w)...)
+	}
+	return tokens
+}
+
 func shouldSplitIdentAt(s string, i int) bool {
 	if i <= 0 || !isUpperASCII(s[i]) {
 		return false
@@ -220,92 +278,107 @@ func matchProcessTestFuncName(name string) (string, bool) {
 	tokens := splitIdentTokens(name[len("Test"):])
 	for i, raw := range tokens {
 		tok := strings.ToLower(raw)
-		if reason, hit := matchTestFuncToken(tokens, i, tok); hit {
+		if reason, hit := matchCommonProcessToken(tokens, i, raw, tok); hit {
+			return reason, true
+		}
+		if reason, hit := matchTestFuncBucketToken(tokens, i, tok); hit {
 			return reason, true
 		}
 	}
 	return "", false
 }
 
-func matchTestFuncToken(tokens []string, idx int, tok string) (string, bool) {
+// matchProcessSubtestName reports whether a literal t.Run("...") subtest name
+// carries review tickets, round tags, decision/ADR numbers, or stage/milestone tags.
+func matchProcessSubtestName(name string) (string, bool) {
+	tokens := splitSubtestTokens(name)
+	for i, raw := range tokens {
+		tok := strings.ToLower(raw)
+		if reason, hit := matchCommonProcessToken(tokens, i, raw, tok); hit {
+			return reason, true
+		}
+		if reason, hit := matchSubtestOnlyToken(tokens, i, raw, tok); hit {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+func matchCommonProcessToken(tokens []string, idx int, raw, tok string) (string, bool) {
 	switch {
 	case reTokDecision.MatchString(tok):
-		return fmt.Sprintf("decision ID %q (put D-number in comments)", tokens[idx]), true
+		return fmt.Sprintf("decision ID %q (put D-number in comments)", raw), true
+	case isSplitDecisionID(tokens, idx, tok):
+		return fmt.Sprintf("decision ID %q (put D-number in comments)", raw+"_"+tokens[idx+1]), true
 	case reTokADR.MatchString(tok):
-		return fmt.Sprintf("ADR ID %q (put ADR-number in comments)", tokens[idx]), true
+		return fmt.Sprintf("ADR ID %q (put ADR-number in comments)", raw), true
+	case isSplitADRID(tokens, idx, tok):
+		return fmt.Sprintf("ADR ID %q (put ADR-number in comments)", raw+"_"+tokens[idx+1]), true
 	case reTokRound.MatchString(tok):
-		if tok == "r8" && hasGraphicsR8Context(tokens) {
+		if isAllowedRoundToken(tokens, idx, tok) {
 			return "", false
 		}
-		return fmt.Sprintf("review round tag %q", tokens[idx]), true
+		return fmt.Sprintf("review round tag %q", raw), true
 	case reTokRoundWord.MatchString(tok):
-		return fmt.Sprintf("review round tag %q", tokens[idx]), true
+		return fmt.Sprintf("review round tag %q", raw), true
 	case reTokPriority.MatchString(tok):
-		return fmt.Sprintf("review severity tag %q", tokens[idx]), true
+		if hasBezierPointContext(tokens) {
+			return "", false
+		}
+		return fmt.Sprintf("review severity tag %q", raw), true
 	case reTokStage.MatchString(tok):
-		return fmt.Sprintf("delivery stage tag %q", tokens[idx]), true
+		return fmt.Sprintf("delivery stage tag %q", raw), true
+	case reTokPhaseDelivery.MatchString(tok):
+		return fmt.Sprintf("delivery phase tag %q", raw), true
 	case reTokRouteWave.MatchString(tok):
-		return fmt.Sprintf("process route/wave tag %q", tokens[idx]), true
+		return fmt.Sprintf("process route/wave tag %q", raw), true
+	case reTokMilestoneM.MatchString(tok) && idx+1 < len(tokens) && reTokNumSuffix.MatchString(strings.ToLower(tokens[idx+1])):
+		return fmt.Sprintf("milestone tag %q", raw+"_"+tokens[idx+1]), true
+	case tok == "smell" && idx > 0 && strings.EqualFold(tokens[idx-1], "patch"):
+		return "review tag \"patch_smell\"", true
+	default:
+		return "", false
+	}
+}
+
+func matchTestFuncBucketToken(tokens []string, idx int, tok string) (string, bool) {
+	isLast := idx == len(tokens)-1
+	switch {
 	case tok == "regressions":
 		return fmt.Sprintf("generic bucket %q", tokens[idx]), true
-	case tok == "closure" && idx > 0 && strings.EqualFold(tokens[idx-1], "final"):
-		return "process tag \"FinalClosure\"", true
-	case tok == "smell" && idx > 0 && strings.EqualFold(tokens[idx-1], "patch"):
-		return "review tag \"PatchSmell\"", true
+	case (tok == "regression" || tok == "regress") && isLast:
+		return fmt.Sprintf("generic bucket suffix %q", tokens[idx]), true
+	case tok == "closure" && isProcessClosureFuncToken(tokens, idx):
+		return fmt.Sprintf("process tag %q", tokens[idx]), true
+	case tok == "converge" && isLast:
+		return fmt.Sprintf("process suffix %q", tokens[idx]), true
 	default:
 		return "", false
 	}
 }
 
-var geometrySubtestWords = map[string]bool{
-	"radius": true, "radii": true, "rect": true, "row": true, "rows": true,
-	"to": true, "vs": true, "x": true, "y": true,
-}
-
-func isGeometryRoundPrefix(name string) bool {
-	sep := strings.IndexAny(name, "_-")
-	if sep <= 0 || sep+1 >= len(name) {
-		return false
-	}
-	prefix := strings.ToLower(name[:sep])
-	rest := strings.ToLower(name[sep+1:])
-	if prefix == "r8" && hasGraphicsR8Context(strings.FieldsFunc(rest, func(r rune) bool {
-		return r == '_' || r == '-' || r == '/'
-	})) {
+func isProcessClosureFuncToken(tokens []string, idx int) bool {
+	if idx == len(tokens)-1 {
 		return true
 	}
-	nextWord := rest
-	if i := strings.IndexAny(rest, "_-/"); i >= 0 {
-		nextWord = rest[:i]
+	if idx == 0 {
+		return false
 	}
-	return geometrySubtestWords[nextWord]
+	prev := strings.ToLower(tokens[idx-1])
+	return prev == "final" || prev == "deep"
 }
 
-// matchProcessSubtestName reports whether a literal t.Run("...") subtest name
-// carries review tickets, round prefixes, decision/ADR numbers, or stage tags.
-func matchProcessSubtestName(name string) (string, bool) {
-	switch {
-	case reSubReviewTicket.MatchString(name):
-		return "review ticket tag (P0/P1/P2)", true
-	case reSubPatchSmell.MatchString(name):
-		return "review tag \"patch_smell\"", true
-	case reSubRoundPrefix.MatchString(name) && !isGeometryRoundPrefix(name):
-		return "review round prefix (rN_/RN_)", true
-	case reSubRoundTag.MatchString(name):
-		return "review round tag (rN/RN)", true
-	case reSubDecisionID.MatchString(name):
-		return "decision ID (Dxxxx; put in comments)", true
-	case reSubADRID.MatchString(name):
-		return "ADR ID (put in comments)", true
-	case reSubStageID.MatchString(name):
-		return "delivery stage tag (stageN)", true
-	case reSubRoundWord.MatchString(name):
-		return "review round tag (roundN)", true
-	case reSubMilestone.MatchString(name):
-		return "milestone tag (M1x...)", true
-	default:
-		return "", false
+func matchSubtestOnlyToken(tokens []string, idx int, raw, tok string) (string, bool) {
+	if reTokMilestoneSub.MatchString(raw) {
+		return fmt.Sprintf("milestone tag %q", raw), true
 	}
+	if tok == "patchsmell" {
+		return "review tag \"patch_smell\"", true
+	}
+	if tok == "pre" && idx+1 < len(tokens) && reTokNumSuffix.MatchString(strings.ToLower(tokens[idx+1])) {
+		return fmt.Sprintf("pre-milestone tag %q", raw+"_"+tokens[idx+1]), true
+	}
+	return "", false
 }
 
 func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) {
@@ -319,12 +392,14 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 	}
 
 	s := &testFileSummary{
+		pkgName:            file.Name.Name,
 		testFuncSet:        make(map[string]bool),
 		subtestCounts:      make(map[subtestKey]int),
 		headlessWrapperSet: make(map[string]bool),
 		largeFakeSet:       make(map[string]bool),
 	}
 
+	cbAliases := corebridgeImportAliases(file)
 	structLines := collectStructDeclLines(fset, file)
 	methodCounts := make(map[string]int)
 
@@ -344,10 +419,11 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 		if isGoTestFunc(fn) {
 			s.testFuncs = append(s.testFuncs, testFuncLoc{name: name, line: line})
 			s.testFuncSet[name] = true
-			collectSubtestLiterals(fset, name, fn.Body, s)
+			collectSubtestLiterals(fset, name, fn.Body, testingParamNames(fn.Type), s)
 			continue
 		}
-		if isHeadlessHelperWrapper(fn) {
+		collectSubtestLiterals(fset, name, fn.Body, testingParamNames(fn.Type), s)
+		if isHeadlessHelperWrapper(fn, cbAliases) {
 			s.headlessWrappers = append(s.headlessWrappers, testFuncLoc{name: name, line: line})
 			s.headlessWrapperSet[name] = true
 		}
@@ -368,6 +444,24 @@ func parseTestFileSummary(relPath string, src []byte) (*testFileSummary, error) 
 	return s, nil
 }
 
+func corebridgeImportAliases(file *ast.File) map[string]bool {
+	aliases := make(map[string]bool)
+	for _, imp := range file.Imports {
+		val, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || val != corebridgeImportPath {
+			continue
+		}
+		if imp.Name == nil {
+			aliases["corebridge"] = true
+			continue
+		}
+		if imp.Name.Name != "_" && imp.Name.Name != "." {
+			aliases[imp.Name.Name] = true
+		}
+	}
+	return aliases
+}
+
 func isGoTestFunc(fn *ast.FuncDecl) bool {
 	if fn.Recv != nil || fn.Body == nil {
 		return false
@@ -375,17 +469,40 @@ func isGoTestFunc(fn *ast.FuncDecl) bool {
 	return strings.HasPrefix(fn.Name.Name, "Test")
 }
 
-func collectSubtestLiterals(fset *token.FileSet, enclosing string, body *ast.BlockStmt, s *testFileSummary) {
-	if body == nil {
+func testingParamNames(ft *ast.FuncType) map[string]bool {
+	names := make(map[string]bool)
+	if ft == nil || ft.Params == nil {
+		return names
+	}
+	for _, field := range ft.Params.List {
+		if !isTestingRunReceiverType(field.Type) {
+			continue
+		}
+		for _, id := range field.Names {
+			if id != nil && id.Name != "_" {
+				names[id.Name] = true
+			}
+		}
+	}
+	return names
+}
+
+func collectSubtestLiterals(fset *token.FileSet, enclosing string, node ast.Node, testingIdents map[string]bool, s *testFileSummary) {
+	if node == nil || len(testingIdents) == 0 {
 		return
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
+	ast.Inspect(node, func(n ast.Node) bool {
+		if lit, ok := n.(*ast.FuncLit); ok {
+			nested := maps.Clone(testingIdents)
+			maps.Copy(nested, testingParamNames(lit.Type))
+			collectSubtestLiterals(fset, enclosing, lit.Body, nested, s)
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
-		if !ok || len(call.Args) < 2 {
+		if !ok || len(call.Args) != 2 {
 			return true
 		}
-		sel, ok := call.Fun.(*ast.SelectorExpr)
-		if !ok || sel.Sel.Name != "Run" {
+		if !isTestingRunCall(call.Fun, testingIdents) {
 			return true
 		}
 		lit, ok := call.Args[0].(*ast.BasicLit)
@@ -403,12 +520,21 @@ func collectSubtestLiterals(fset *token.FileSet, enclosing string, body *ast.Blo
 	})
 }
 
-func isHeadlessHelperWrapper(fn *ast.FuncDecl) bool {
+func isTestingRunCall(fun ast.Expr, testingIdents map[string]bool) bool {
+	sel, ok := fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Run" {
+		return false
+	}
+	recv, ok := sel.X.(*ast.Ident)
+	return ok && testingIdents[recv.Name]
+}
+
+func isHeadlessHelperWrapper(fn *ast.FuncDecl, cbAliases map[string]bool) bool {
 	if fn.Recv != nil || fn.Body == nil {
 		return false
 	}
 	name := fn.Name.Name
-	if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Benchmark") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example") {
+	if ast.IsExported(name) {
 		return false
 	}
 	if !hasTestingParam(fn.Type) {
@@ -419,23 +545,32 @@ func isHeadlessHelperWrapper(fn *ast.FuncDecl) bool {
 		if callsHeadless {
 			return false
 		}
+		if _, isClosure := n.(*ast.FuncLit); isClosure {
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		switch fun := call.Fun.(type) {
-		case *ast.Ident:
-			if fun.Name == "newHeadlessCore" {
-				callsHeadless = true
-			}
-		case *ast.SelectorExpr:
-			if fun.Sel.Name == "NewHeadless" {
-				callsHeadless = true
-			}
+		if isDirectHeadlessCall(call.Fun, cbAliases) {
+			callsHeadless = true
+			return false
 		}
-		return !callsHeadless
+		return true
 	})
 	return callsHeadless
+}
+
+func isDirectHeadlessCall(fun ast.Expr, cbAliases map[string]bool) bool {
+	switch f := fun.(type) {
+	case *ast.Ident:
+		return f.Name == "newHeadlessCore"
+	case *ast.SelectorExpr:
+		pkg, ok := f.X.(*ast.Ident)
+		return ok && f.Sel.Name == "NewHeadless" && cbAliases[pkg.Name]
+	default:
+		return false
+	}
 }
 
 func hasTestingParam(ft *ast.FuncType) bool {
@@ -443,14 +578,22 @@ func hasTestingParam(ft *ast.FuncType) bool {
 		return false
 	}
 	for _, field := range ft.Params.List {
-		if isTestingType(field.Type) {
+		if isTestingHarnessParamType(field.Type) {
 			return true
 		}
 	}
 	return false
 }
 
-func isTestingType(expr ast.Expr) bool {
+func isTestingRunReceiverType(expr ast.Expr) bool {
+	return isTestingSelectorType(expr, "T") || isTestingSelectorType(expr, "B")
+}
+
+func isTestingHarnessParamType(expr ast.Expr) bool {
+	return isTestingSelectorType(expr, "T") || isTestingSelectorType(expr, "TB")
+}
+
+func isTestingSelectorType(expr ast.Expr, typeName string) bool {
 	if star, ok := expr.(*ast.StarExpr); ok {
 		expr = star.X
 	}
@@ -459,10 +602,7 @@ func isTestingType(expr ast.Expr) bool {
 		return false
 	}
 	pkg, ok := sel.X.(*ast.Ident)
-	if !ok || pkg.Name != "testing" {
-		return false
-	}
-	return sel.Sel.Name == "T" || sel.Sel.Name == "TB" || sel.Sel.Name == "B"
+	return ok && pkg.Name == "testing" && sel.Sel.Name == typeName
 }
 
 func collectStructDeclLines(fset *token.FileSet, file *ast.File) map[string]int {
@@ -508,33 +648,126 @@ func receiverBaseIdent(recv *ast.FieldList) string {
 	return ""
 }
 
-func compareTestHygiene(repoRoot string, c fileCandidate, before, after *testFileSummary, rep *analysisReport) {
-	if c.newPath {
-		if reason, hit := matchProcessTestFilename(c.afterPath); hit {
-			rep.addTestIssue(testIssue{
-				file:     c.afterPath,
-				line:     1,
-				symbol:   path.Base(c.afterPath),
-				rule:     "T1-filename",
-				detail:   fmt.Sprintf("FAIL (%s; name test file by behavior domain)", reason),
-				severity: "FAIL",
-			})
-		}
+func comparePackageTestHygiene(repoRoot string, parsed []parsedTestCandidate, rep *analysisReport) {
+	byDir := make(map[string][]parsedTestCandidate)
+	for _, pc := range parsed {
+		dir := path.Dir(pc.candidate.afterPath)
+		byDir[dir] = append(byDir[dir], pc)
 	}
-
-	compareAddedTestFuncs(c.afterPath, before, after, rep)
-	compareAddedSubtests(c.afterPath, before, after, rep)
-	compareSharedTestBaseHints(repoRoot, c.afterPath, before, after, rep)
+	for _, group := range byDir {
+		compareDirTestHygiene(repoRoot, group, rep)
+	}
 }
 
-func compareAddedTestFuncs(relPath string, before, after *testFileSummary, rep *analysisReport) {
-	for _, fn := range after.testFuncs {
-		if before != nil && before.testFuncSet[fn.name] {
+func compareDirTestHygiene(repoRoot string, group []parsedTestCandidate, rep *analysisReport) {
+	pool := buildPkgBeforePool(group)
+	remainingSubtests := make([]map[subtestKey]int, len(group))
+	for i, pc := range group {
+		if pc.candidate.deleted || pc.after == nil {
+			continue
+		}
+		if pc.before != nil {
+			remainingSubtests[i] = maps.Clone(pc.before.subtestCounts)
+		}
+		consumeInPlaceBefore(pc, remainingSubtests[i], &pool)
+	}
+
+	for i, pc := range group {
+		if pc.candidate.deleted || pc.after == nil {
+			continue
+		}
+		if pc.candidate.newPath {
+			if reason, hit := matchProcessTestFilename(pc.candidate.afterPath); hit {
+				rep.addTestIssue(testIssue{
+					file:     pc.candidate.afterPath,
+					line:     1,
+					symbol:   path.Base(pc.candidate.afterPath),
+					rule:     "T1-filename",
+					detail:   fmt.Sprintf("FAIL (%s; name test file by behavior domain)", reason),
+					severity: "FAIL",
+				})
+			}
+		}
+		compareAddedTestFuncs(pc, &pool, rep)
+		compareAddedSubtests(pc, remainingSubtests[i], &pool, rep)
+		compareSharedTestBaseHints(repoRoot, pc, &pool, rep)
+	}
+}
+
+func buildPkgBeforePool(group []parsedTestCandidate) pkgBeforePool {
+	pool := pkgBeforePool{
+		funcs:    make(map[string]int),
+		subtests: make(map[string]int),
+		wrappers: make(map[string]int),
+		fakes:    make(map[string]int),
+	}
+	for _, pc := range group {
+		if pc.before == nil {
+			continue
+		}
+		for _, fn := range pc.before.testFuncs {
+			pool.funcs[fn.name]++
+		}
+		for _, sub := range pc.before.subtests {
+			pool.subtests[sub.name]++
+		}
+		for _, w := range pc.before.headlessWrappers {
+			pool.wrappers[w.name]++
+		}
+		for _, f := range pc.before.largeFakes {
+			pool.fakes[f.name]++
+		}
+	}
+	return pool
+}
+
+func consumeInPlaceBefore(pc parsedTestCandidate, fileBeforeSubtests map[subtestKey]int, pool *pkgBeforePool) {
+	if pc.before == nil {
+		return
+	}
+	for _, fn := range pc.after.testFuncs {
+		if pc.before.testFuncSet[fn.name] {
+			decrementPool(pool.funcs, fn.name)
+		}
+	}
+	localSubs := maps.Clone(fileBeforeSubtests)
+	for _, sub := range pc.after.subtests {
+		key := subtestKey{enclosing: sub.enclosing, name: sub.name}
+		if localSubs[key] > 0 {
+			localSubs[key]--
+			decrementPool(pool.subtests, sub.name)
+		}
+	}
+	for _, w := range pc.after.headlessWrappers {
+		if pc.before.headlessWrapperSet[w.name] {
+			decrementPool(pool.wrappers, w.name)
+		}
+	}
+	for _, f := range pc.after.largeFakes {
+		if pc.before.largeFakeSet[f.name] {
+			decrementPool(pool.fakes, f.name)
+		}
+	}
+}
+
+func decrementPool(m map[string]int, key string) {
+	if m[key] > 0 {
+		m[key]--
+	}
+}
+
+func compareAddedTestFuncs(pc parsedTestCandidate, pool *pkgBeforePool, rep *analysisReport) {
+	for _, fn := range pc.after.testFuncs {
+		if pc.before != nil && pc.before.testFuncSet[fn.name] {
+			continue
+		}
+		if pool.funcs[fn.name] > 0 {
+			pool.funcs[fn.name]--
 			continue
 		}
 		if reason, hit := matchProcessTestFuncName(fn.name); hit {
 			rep.addTestIssue(testIssue{
-				file:     relPath,
+				file:     pc.candidate.afterPath,
 				line:     fn.line,
 				symbol:   fn.name,
 				rule:     "T2-func",
@@ -545,20 +778,20 @@ func compareAddedTestFuncs(relPath string, before, after *testFileSummary, rep *
 	}
 }
 
-func compareAddedSubtests(relPath string, before, after *testFileSummary, rep *analysisReport) {
-	var remainingBefore map[subtestKey]int
-	if before != nil {
-		remainingBefore = maps.Clone(before.subtestCounts)
-	}
-	for _, sub := range after.subtests {
+func compareAddedSubtests(pc parsedTestCandidate, remainingBefore map[subtestKey]int, pool *pkgBeforePool, rep *analysisReport) {
+	for _, sub := range pc.after.subtests {
 		key := subtestKey{enclosing: sub.enclosing, name: sub.name}
 		if remainingBefore[key] > 0 {
 			remainingBefore[key]--
 			continue
 		}
+		if pool.subtests[sub.name] > 0 {
+			pool.subtests[sub.name]--
+			continue
+		}
 		if reason, hit := matchProcessSubtestName(sub.name); hit {
 			rep.addTestIssue(testIssue{
-				file:     relPath,
+				file:     pc.candidate.afterPath,
 				line:     sub.line,
 				symbol:   sub.enclosing + "/" + sub.name,
 				rule:     "T2-subtest",
@@ -569,13 +802,18 @@ func compareAddedSubtests(relPath string, before, after *testFileSummary, rep *a
 	}
 }
 
-func compareSharedTestBaseHints(repoRoot, relPath string, before, after *testFileSummary, rep *analysisReport) {
+func compareSharedTestBaseHints(repoRoot string, pc parsedTestCandidate, pool *pkgBeforePool, rep *analysisReport) {
+	relPath := pc.candidate.afterPath
 	base := path.Base(relPath)
 	pkgDir := filepath.Join(repoRoot, filepath.Dir(filepath.FromSlash(relPath)))
 
-	if base != testHarnessFileName && fileExists(filepath.Join(pkgDir, testHarnessFileName)) {
-		for _, w := range after.headlessWrappers {
-			if before != nil && before.headlessWrapperSet[w.name] {
+	if base != testHarnessFileName && samePackageTestFileExists(filepath.Join(pkgDir, testHarnessFileName), pc.after.pkgName) {
+		for _, w := range pc.after.headlessWrappers {
+			if pc.before != nil && pc.before.headlessWrapperSet[w.name] {
+				continue
+			}
+			if pool.wrappers[w.name] > 0 {
+				pool.wrappers[w.name]--
 				continue
 			}
 			rep.addTestIssue(testIssue{
@@ -589,9 +827,13 @@ func compareSharedTestBaseHints(repoRoot, relPath string, before, after *testFil
 		}
 	}
 
-	if base != testFakesFileName && fileExists(filepath.Join(pkgDir, testFakesFileName)) {
-		for _, f := range after.largeFakes {
-			if before != nil && before.largeFakeSet[f.name] {
+	if base != testFakesFileName && samePackageTestFileExists(filepath.Join(pkgDir, testFakesFileName), pc.after.pkgName) {
+		for _, f := range pc.after.largeFakes {
+			if pc.before != nil && pc.before.largeFakeSet[f.name] {
+				continue
+			}
+			if pool.fakes[f.name] > 0 {
+				pool.fakes[f.name]--
 				continue
 			}
 			rep.addTestIssue(testIssue{
@@ -606,7 +848,14 @@ func compareSharedTestBaseHints(repoRoot, relPath string, before, after *testFil
 	}
 }
 
-func fileExists(p string) bool {
-	info, err := os.Stat(p)
-	return err == nil && !info.IsDir()
+func samePackageTestFileExists(filePath, wantPkg string) bool {
+	if wantPkg == "" {
+		return false
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filePath, nil, parser.PackageClauseOnly)
+	if err != nil {
+		return false
+	}
+	return file.Name != nil && file.Name.Name == wantPkg
 }

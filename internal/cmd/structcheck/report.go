@@ -68,16 +68,18 @@ func analyzeCandidates(ctx context.Context, repoRoot, baseSHA string, candidates
 	rep := &analysisReport{
 		baseSHA: baseSHA,
 	}
+	var testCandidates []fileCandidate
 	for _, c := range candidates {
 		if c.isTest {
-			if err := analyzeTestCandidate(ctx, repoRoot, baseSHA, c, rep); err != nil {
-				return nil, err
-			}
+			testCandidates = append(testCandidates, c)
 			continue
 		}
 		if err := analyzeCandidate(ctx, repoRoot, baseSHA, c, rep); err != nil {
 			return nil, err
 		}
+	}
+	if err := analyzeTestCandidates(ctx, repoRoot, baseSHA, testCandidates, rep); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(rep.funcRows, func(a, b funcRow) int {
 		return cmp.Or(cmp.Compare(a.file, b.file), cmp.Compare(a.line, b.line), cmp.Compare(a.name, b.name))
@@ -96,39 +98,64 @@ func analyzeCandidates(ctx context.Context, repoRoot, baseSHA string, candidates
 	return rep, nil
 }
 
-func analyzeTestCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandidate, rep *analysisReport) error {
-	afterSrc, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(c.afterPath)))
-	if err != nil {
-		return fmt.Errorf("read %s: %w", c.afterPath, err)
-	}
-	after, err := parseTestFileSummary(c.afterPath, afterSrc)
-	if err != nil {
-		return err
-	}
-	if after.generated {
+func analyzeTestCandidates(ctx context.Context, repoRoot, baseSHA string, candidates []fileCandidate, rep *analysisReport) error {
+	if len(candidates) == 0 {
 		return nil
+	}
+	parsed := make([]parsedTestCandidate, 0, len(candidates))
+	for _, c := range candidates {
+		pc, ok, err := loadTestCandidate(ctx, repoRoot, baseSHA, c)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			continue
+		}
+		if !c.deleted {
+			rep.scannedTestFiles++
+		}
+		parsed = append(parsed, pc)
+	}
+	comparePackageTestHygiene(repoRoot, parsed, rep)
+	return nil
+}
+
+func loadTestCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandidate) (parsedTestCandidate, bool, error) {
+	var after *testFileSummary
+	if !c.deleted {
+		afterSrc, err := os.ReadFile(filepath.Join(repoRoot, filepath.FromSlash(c.afterPath)))
+		if err != nil {
+			return parsedTestCandidate{}, false, fmt.Errorf("read %s: %w", c.afterPath, err)
+		}
+		after, err = parseTestFileSummary(c.afterPath, afterSrc)
+		if err != nil {
+			return parsedTestCandidate{}, false, err
+		}
+		if after.generated {
+			return parsedTestCandidate{}, false, nil
+		}
 	}
 
 	var before *testFileSummary
 	if c.hasBefore {
 		beforeSrc, ok, err := readFileAtCommit(ctx, repoRoot, baseSHA, c.beforePath)
 		if err != nil {
-			return err
+			return parsedTestCandidate{}, false, err
 		}
 		if ok {
 			before, err = parseTestFileSummary(c.beforePath, beforeSrc)
 			if err != nil {
-				return err
+				return parsedTestCandidate{}, false, err
 			}
 			if before.generated {
 				before = nil
 			}
 		}
 	}
-
-	rep.scannedTestFiles++
-	compareTestHygiene(repoRoot, c, before, after, rep)
-	return nil
+	if c.deleted && before == nil {
+		return parsedTestCandidate{}, false, nil
+	}
+	return parsedTestCandidate{candidate: c, before: before, after: after}, true, nil
 }
 
 func analyzeCandidate(ctx context.Context, repoRoot, baseSHA string, c fileCandidate, rep *analysisReport) error {
@@ -524,7 +551,7 @@ func writeReport(w io.Writer, rep *analysisReport) {
 	if len(shortSHA) > 12 {
 		shortSHA = shortSHA[:12]
 	}
-	if rep.scannedFiles == 0 && len(rep.testIssues) == 0 {
+	if rep.scannedFiles == 0 && rep.scannedTestFiles == 0 {
 		_, _ = fmt.Fprintf(w, "structcheck: base %s, no modified production Go files\n", shortSHA)
 		return
 	}
@@ -541,8 +568,8 @@ func writeReport(w io.Writer, rep *analysisReport) {
 		}
 		writeTestHygieneTable(w, rep.testIssues)
 	}
-	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d file(s) scanned, %d function(s) touched, %d guard group(s) flagged, %d test issue(s), %d warning(s), %d failure(s)\n",
-		rep.scannedFiles, len(rep.funcRows), len(rep.guardRows), len(rep.testIssues), rep.warnings, rep.failures)
+	_, _ = fmt.Fprintf(w, "\nstructcheck: summary: %d production + %d test file(s) scanned, %d function(s) touched, %d guard group(s) flagged, %d test issue(s), %d warning(s), %d failure(s)\n",
+		rep.scannedFiles, rep.scannedTestFiles, len(rep.funcRows), len(rep.guardRows), len(rep.testIssues), rep.warnings, rep.failures)
 }
 
 func writeTestHygieneTable(w io.Writer, issues []testIssue) {

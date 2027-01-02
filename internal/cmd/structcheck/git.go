@@ -27,6 +27,7 @@ type fileCandidate struct {
 	hasBefore  bool
 	isTest     bool
 	newPath    bool
+	deleted    bool
 }
 
 type targetFilter struct {
@@ -152,6 +153,10 @@ func isTestGoPath(relPath string) bool {
 	return strings.HasSuffix(relPath, "_test.go")
 }
 
+func isGovernedTestGoPath(relPath string) bool {
+	return isTestGoPath(relPath) && !hasPathSegment(relPath, "testdata")
+}
+
 func isNonProductionGoPath(relPath string) bool {
 	return isTestGoPath(relPath) || hasPathSegment(relPath, "testdata")
 }
@@ -181,7 +186,7 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 			newPath := filepath.ToSlash(string(tokens[i+1]))
 			i += 2
 			afterIsTest := isTestGoPath(newPath)
-			sameDomainBefore := (afterIsTest && isTestGoPath(oldPath)) || (!afterIsTest && !isNonProductionGoPath(oldPath))
+			sameDomainBefore := (afterIsTest && isGovernedTestGoPath(oldPath)) || (!afterIsTest && !isNonProductionGoPath(oldPath))
 			out = append(out, fileCandidate{
 				beforePath: oldPath,
 				afterPath:  newPath,
@@ -194,6 +199,15 @@ func parseDiffNameStatus(data []byte) []fileCandidate {
 		filePath := filepath.ToSlash(string(tokens[i]))
 		i++
 		if kind == 'D' {
+			if isGovernedTestGoPath(filePath) {
+				out = append(out, fileCandidate{
+					beforePath: filePath,
+					afterPath:  filePath,
+					hasBefore:  true,
+					isTest:     true,
+					deleted:    true,
+				})
+			}
 			continue
 		}
 		out = append(out, fileCandidate{

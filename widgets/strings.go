@@ -29,6 +29,10 @@ type Strings struct {
 	RangeSliderEnd   func(label string) string
 	Clear            string
 	Suggestions      string
+	ShowPassword     string
+	HidePassword     string
+	Increment        string
+	Decrement        string
 
 	// Overlay, dialog, panel, toolbar, split, and tab labels.
 	Close                 string
@@ -119,6 +123,10 @@ type stringSetData struct {
 	rangeSliderEnd   func(label string) string
 	clear            string
 	suggestions      string
+	showPassword     string
+	hidePassword     string
+	increment        string
+	decrement        string
 
 	close                 string
 	done                  string
@@ -194,6 +202,10 @@ var defaultStringSet = &stringSetData{
 	rangeSliderEnd:   defaultRangeSliderEnd,
 	clear:            "Clear",
 	suggestions:      "Suggestions",
+	showPassword:     "Show password",
+	hidePassword:     "Hide password",
+	increment:        "Increment",
+	decrement:        "Decrement",
 
 	close:                 "Close",
 	done:                  "Done",
@@ -359,6 +371,10 @@ func DefaultStrings() Strings {
 		DismissToast: d.dismissToast,
 		Clear:        d.clear,
 		Suggestions:  d.suggestions,
+		ShowPassword: d.showPassword,
+		HidePassword: d.hidePassword,
+		Increment:    d.increment,
+		Decrement:    d.decrement,
 
 		Close:       d.close,
 		Done:        d.done,
@@ -420,6 +436,10 @@ func NewStrings(cfg Strings) StringSet {
 	data.dismissToast = fillString(cfg.DismissToast, d.dismissToast)
 	data.clear = fillString(cfg.Clear, d.clear)
 	data.suggestions = fillString(cfg.Suggestions, d.suggestions)
+	data.showPassword = fillString(cfg.ShowPassword, d.showPassword)
+	data.hidePassword = fillString(cfg.HidePassword, d.hidePassword)
+	data.increment = fillString(cfg.Increment, d.increment)
+	data.decrement = fillString(cfg.Decrement, d.decrement)
 
 	data.close = fillString(cfg.Close, d.close)
 	data.done = fillString(cfg.Done, d.done)
@@ -540,6 +560,10 @@ func stringFieldsEqual(a, b *stringSetData) bool {
 		a.dismissToast == b.dismissToast &&
 		a.clear == b.clear &&
 		a.suggestions == b.suggestions &&
+		a.showPassword == b.showPassword &&
+		a.hidePassword == b.hidePassword &&
+		a.increment == b.increment &&
+		a.decrement == b.decrement &&
 		a.close == b.close &&
 		a.done == b.done &&
 		a.ok == b.ok &&

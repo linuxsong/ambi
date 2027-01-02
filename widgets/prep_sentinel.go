@@ -42,4 +42,14 @@ var (
 	_ func(*core.DivElement, *core.Ref) *core.DivElement                               = (*core.DivElement).FocusDelegate
 	_ func(*core.SemanticsBuilder, bool) *core.SemanticsBuilder                        = (*core.SemanticsBuilder).Disabled
 	_ func(*core.SemanticsBuilder, func(*core.Cx, string) bool) *core.SemanticsBuilder = (*core.SemanticsBuilder).OnSetValue
+	_                                                                                  = core.EditableTextSpec{Secure: true, RevealText: true}
+	_                                                                                  = core.EditEndEvent{Disabled: true}
+	_ core.NumberFormat                                                                = core.Locale{}.ResolvedNumberFormat()
+	_ core.NumberGrouping                                                              = core.DisabledNumberGrouping()
+	_ func(*core.SemanticsBuilder, bool) *core.SemanticsBuilder                        = (*core.SemanticsBuilder).Secure
+	_ func(*core.SemanticsBuilder, float64, float64) *core.SemanticsBuilder            = (*core.SemanticsBuilder).Range
+	_ func(*core.SemanticsBuilder, string) *core.SemanticsBuilder                      = (*core.SemanticsBuilder).Value
+	_ func(*core.SemanticsBuilder, string) *core.SemanticsBuilder                      = (*core.SemanticsBuilder).ValueText
+	_ func(*core.SemanticsBuilder, func(*core.Cx)) *core.SemanticsBuilder              = (*core.SemanticsBuilder).OnIncrement
+	_ func(*core.SemanticsBuilder, func(*core.Cx)) *core.SemanticsBuilder              = (*core.SemanticsBuilder).OnDecrement
 )

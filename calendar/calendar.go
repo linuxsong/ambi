@@ -294,6 +294,19 @@ func (element *CalendarElement) Element() core.Element {
 				yearScroll:    core.NewScrollController(),
 				staticToday:   initialToday,
 			}
+			if props.value.IsZero() && environment.now != nil {
+				sampleNow := environment.now
+				core.Effect(initContext, func(effectContext *core.Cx) func() {
+					liveToday := DateFromTime(sampleClockNow(sampleNow))
+					latestProps := component.props.Peek()
+					if liveToday != initialToday && latestProps.value.IsZero() {
+						next := component.view.Peek()
+						next.focusedDay = calendarEntryDay(latestProps, liveToday)
+						component.transition(effectContext, next, false)
+					}
+					return nil
+				})
+			}
 			core.Effect(initContext, component.synchronize)
 			return component
 		})
@@ -637,11 +650,8 @@ func (component *calendarComp) today(cx *core.Cx) Date {
 
 func (component *calendarComp) fallbackToday(cx *core.Cx) Date {
 	environment := core.ReadEnvironment(cx, clockEnvKey)
-	if environment.hasNow && environment.now != nil {
+	if environment.now != nil {
 		return DateFromTime(sampleClockNow(environment.now))
-	}
-	if !environment.today.IsZero() {
-		return environment.today
 	}
 	return component.staticToday
 }
@@ -702,13 +712,26 @@ func (component *calendarComp) focusCell(cx *core.Cx, day Date) {
 	crossMonth := calendarMonthStart(previous.focusedDay) != calendarMonthStart(day)
 	force := crossMonth || effective.hostKey() != next.hostKey()
 	component.transition(cx, next, force)
-	if props.value == component.adoptedValue && !effective.inverted() {
-		component.reportVisibleMonth(cx, previous.focusedDay, effective.focusedDay)
+	if crossMonth && props.value == component.adoptedValue && !effective.inverted() &&
+		calendarMonthStart(effective.focusedDay) == calendarMonthStart(day) {
+		component.reportVisibleMonth(cx, previous.focusedDay, day)
 	}
 }
 
-func (component *calendarComp) selectCell(cx *core.Cx, day Date) {
+func canSelectGridDay(view calendarView, props calendarProps, adoptedValue, renderedMonth, day Date) bool {
+	return view.mode == calendarModeGrid && !props.disabled && !view.inverted() &&
+		props.value == adoptedValue &&
+		renderedMonth == calendarMonthStart(view.focusedDay) &&
+		calendarFitsDay(day, view.minimum, view.maximum) &&
+		calendarFitsDay(day, props.minimum, props.maximum)
+}
+
+func (component *calendarComp) selectCell(cx *core.Cx, renderedMonth, day Date) {
 	previous := component.view.Peek()
+	props := component.props.Peek()
+	if !canSelectGridDay(previous, props, component.adoptedValue, renderedMonth, day) {
+		return
+	}
 	component.boundaryKey = core.Keystroke{}
 	next := previous
 	next.focusedDay = day
@@ -728,7 +751,7 @@ func (component *calendarComp) stepMonth(cx *core.Cx, navigation calendarNavigat
 	target, _ := calendarNavigationTarget(
 		previous.focusedDay, navigation, previous.firstWeekday, rightToLeft, previous.minimum, previous.maximum,
 	)
-	if target == previous.focusedDay {
+	if calendarMonthStart(target) == calendarMonthStart(previous.focusedDay) {
 		return
 	}
 	component.boundaryKey = core.Keystroke{}
@@ -1123,8 +1146,9 @@ func (component *calendarComp) buildDayCell(
 		Disabled(disabled || unavailable).Description(strings.Join(descriptions, ", "))
 	canSelect := fits && !unavailable && !props.readOnly && !props.disabled && (props.onChange != nil || props.onAccept != nil)
 	if canSelect {
+		renderedMonth := calendarMonthStart(view.focusedDay)
 		cell.OnClick(func(clickContext *core.Cx) {
-			component.selectCell(clickContext, day)
+			component.selectCell(clickContext, renderedMonth, day)
 		})
 		semantics.OnActivate(func(actionContext *core.Cx) {
 			component.trySelect(actionContext, day)

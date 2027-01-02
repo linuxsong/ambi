@@ -247,6 +247,23 @@ func TestCalendarPrivateAcceptHook(t *testing.T) {
 	if !keyboardComponent.gridKeyDown(nil, core.KeyEvent{Key: core.KeyEnter}) || keyboardAccepts != 1 {
 		t.Fatalf("grid Enter handler accepts=%d", keyboardAccepts)
 	}
+	jan15 := DateOf(2025, time.January, 15)
+	jan1 := DateOf(2025, time.January, 1)
+	feb1 := DateOf(2025, time.February, 1)
+	validView := calendarView{focusedDay: jan15, mode: calendarModeGrid, minimum: jan1, maximum: DateOf(2025, time.March, 31), firstWeekday: time.Sunday}
+	validProps := calendarProps{value: jan15, minimum: jan1, maximum: DateOf(2025, time.March, 31)}
+	if !canSelectGridDay(validView, validProps, jan15, jan1, feb1) {
+		t.Fatal("valid grid day should pass canSelectGridDay")
+	}
+	if canSelectGridDay(calendarView{focusedDay: jan15, mode: calendarModeYears}, validProps, jan15, jan1, feb1) ||
+		canSelectGridDay(validView, calendarProps{value: jan15, disabled: true}, jan15, jan1, feb1) ||
+		canSelectGridDay(calendarView{focusedDay: jan15, minimum: feb1, maximum: jan1}, validProps, jan15, jan1, feb1) ||
+		canSelectGridDay(validView, calendarProps{value: feb1, minimum: jan1, maximum: DateOf(2025, time.March, 31)}, jan15, jan1, feb1) ||
+		canSelectGridDay(validView, validProps, jan15, feb1, feb1) ||
+		canSelectGridDay(calendarView{focusedDay: jan15, minimum: DateOf(2025, time.February, 10)}, validProps, jan15, jan1, feb1) ||
+		canSelectGridDay(validView, calendarProps{value: jan15, minimum: DateOf(2025, time.February, 10)}, jan15, jan1, feb1) {
+		t.Fatal("invalid mode, disabled, inverted, pending value, stale month, or out-of-range props must be rejected by canSelectGridDay")
+	}
 }
 
 func TestM25B2A1StructAndAllocBudget(t *testing.T) {

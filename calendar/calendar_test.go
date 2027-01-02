@@ -2182,4 +2182,279 @@ func TestCalendarModelBRegressionSuite(t *testing.T) {
 			t.Fatalf("re-pressing End did not scroll 2100 back into view: got %q", got)
 		}
 	})
+
+	t.Run("R3-P1-1 focusCell suppresses OnVisibleMonthChange when bounds change month", func(t *testing.T) {
+		t.Run("same-month focus plus cross-month Min clamp suppresses month callback", func(t *testing.T) {
+			minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+					Min(minimum.Get(cx)).
+					OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+			}))
+			calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+			sameMonth := calendarTestNode(t, headless, "calendar/grid/2025-01-20")
+			minimum.Set(calendarTestDate(2025, time.February, 5))
+			headless.Focus(sameMonth.NodeID())
+			headless.Settle()
+			want := calendarTestNode(t, headless, "calendar/grid/2025-02-05")
+			if headless.FocusedNode() != want.NodeID() || len(months) != 0 {
+				t.Fatalf("same-month focus + cross-month Min: focus=%d want=%d months=%v", headless.FocusedNode(), want.NodeID(), months)
+			}
+		})
+		t.Run("adjacent February focus pushed to March by Min suppresses month callback", func(t *testing.T) {
+			minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+					Min(minimum.Get(cx)).
+					OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+			}))
+			calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+			adjacent := calendarTestNode(t, headless, "calendar/grid/2025-02-01")
+			minimum.Set(calendarTestDate(2025, time.March, 5))
+			headless.Focus(adjacent.NodeID())
+			headless.Settle()
+			want := calendarTestNode(t, headless, "calendar/grid/2025-03-05")
+			if headless.FocusedNode() != want.NodeID() || len(months) != 0 {
+				t.Fatalf("adjacent Feb focus pushed to Mar: focus=%d want=%d months=%v", headless.FocusedNode(), want.NodeID(), months)
+			}
+		})
+		t.Run("adjacent February focus clamped back to January by Max suppresses month callback", func(t *testing.T) {
+			maximum := core.NewState(calendarTestDate(2025, time.December, 31))
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+					Max(maximum.Get(cx)).
+					OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+			}))
+			calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+			adjacent := calendarTestNode(t, headless, "calendar/grid/2025-02-01")
+			maximum.Set(calendarTestDate(2025, time.January, 25))
+			headless.Focus(adjacent.NodeID())
+			headless.Settle()
+			want := calendarTestNode(t, headless, "calendar/grid/2025-01-25")
+			if headless.FocusedNode() != want.NodeID() || len(months) != 0 {
+				t.Fatalf("adjacent Feb focus clamped back to Jan: focus=%d want=%d months=%v", headless.FocusedNode(), want.NodeID(), months)
+			}
+		})
+		t.Run("adjacent February focus with Min still inside February emits February once", func(t *testing.T) {
+			minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+					Min(minimum.Get(cx)).
+					OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+			}))
+			calendarTestFocus(t, headless, "calendar/grid/2025-01-15")
+			adjacent := calendarTestNode(t, headless, "calendar/grid/2025-02-01")
+			minimum.Set(calendarTestDate(2025, time.February, 5))
+			headless.Focus(adjacent.NodeID())
+			headless.Settle()
+			want := calendarTestNode(t, headless, "calendar/grid/2025-02-05")
+			if calendarTestNode(t, headless, "calendar/month").Label() != "February 2025" ||
+				headless.FocusedNode() != want.NodeID() ||
+				len(months) != 1 || months[0] != calendarTestDate(2025, time.February, 1) {
+				t.Fatalf("adjacent Feb focus with Min in Feb: month=%q focus=%d want=%d months=%v",
+					calendarTestNode(t, headless, "calendar/month").Label(), headless.FocusedNode(), want.NodeID(), months)
+			}
+		})
+	})
+
+	t.Run("R3-P1-2 selectCell guards two-frame adoption window and pending value", func(t *testing.T) {
+		t.Run("holding adjacent cell while Min narrows across two-frame window ignores stale click cleanly", func(t *testing.T) {
+			for _, tc := range []struct {
+				name      string
+				nextMin   calendar.Date
+				wantMonth string
+			}{
+				{"same-month narrow past clicked day", calendarTestDate(2025, time.February, 10), "February 2025"},
+				{"cross-month narrow past clicked day", calendarTestDate(2025, time.March, 10), "March 2025"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+					var changes []calendar.Date
+					var months []calendar.Date
+					headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+						return calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+							Min(minimum.Get(cx)).
+							OnChange(func(_ *core.Cx, d calendar.Date) { changes = append(changes, d) }).
+							OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+					}))
+					info, err := dev.InspectPath(headless, "calendar/grid/2025-02-01")
+					if err != nil {
+						t.Fatalf("inspect adjacent cell: %v", err)
+					}
+					center := info.Bounds.Center()
+					headless.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+					headless.Settle()
+					headless.Blur()
+					headless.Settle()
+					minimum.Set(tc.nextMin)
+					headless.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+					headless.Settle()
+					if calendarTestNode(t, headless, "calendar/month").Label() != tc.wantMonth ||
+						headless.FocusedNode() != 0 || len(changes) != 0 || len(months) != 0 || len(headless.Errors()) != 0 {
+						t.Fatalf("stale adjacent click after Min narrowing: month=%q focus=%d changes=%v months=%v errors=%v",
+							calendarTestNode(t, headless, "calendar/month").Label(), headless.FocusedNode(), changes, months, headless.Errors())
+					}
+					for range 4 {
+						headless.Press(core.KeyTab)
+					}
+					want := calendarTestNode(t, headless, "calendar/grid/"+tc.nextMin.String())
+					if headless.FocusedNode() != want.NodeID() {
+						t.Fatalf("active day after stale click was corrupted: focus=%d want=%d", headless.FocusedNode(), want.NodeID())
+					}
+				})
+			}
+		})
+		t.Run("same-frame value change plus adjacent cell release suppresses stale month transition", func(t *testing.T) {
+			value := core.NewState(calendarTestDate(2025, time.January, 15))
+			var changes []calendar.Date
+			var months []calendar.Date
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				return calendar.Calendar(value.Get(cx)).ID("calendar").
+					OnChange(func(_ *core.Cx, d calendar.Date) { changes = append(changes, d) }).
+					OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+			}))
+			info, err := dev.InspectPath(headless, "calendar/grid/2025-02-01")
+			if err != nil {
+				t.Fatalf("inspect adjacent cell: %v", err)
+			}
+			center := info.Bounds.Center()
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.Settle()
+			headless.Blur()
+			headless.Settle()
+			value.Set(calendarTestDate(2025, time.April, 20))
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.Settle()
+			calendarTestNode(t, headless, "calendar/grid/2025-04-20")
+			if calendarTestNode(t, headless, "calendar/month").Label() != "April 2025" ||
+				len(changes) != 0 || len(months) != 0 {
+				t.Fatalf("same-frame value + adjacent click: month=%q changes=%v months=%v",
+					calendarTestNode(t, headless, "calendar/month").Label(), changes, months)
+			}
+		})
+	})
+
+	t.Run("R3-P2-1 clock switch to nil and newly mounted zero-value calendar use live clock", func(t *testing.T) {
+		t.Run("switching custom WithClock to nil while clearing value adopts system clock", func(t *testing.T) {
+			useCustom := core.NewState(true)
+			value := core.NewState(calendarTestDate(2020, time.March, 10))
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				var nowFn func() time.Time
+				if useCustom.Get(cx) {
+					nowFn = func() time.Time { return time.Date(2020, time.January, 15, 12, 0, 0, 0, time.UTC) }
+				}
+				return calendar.WithClock(nowFn, calendar.Calendar(value.Get(cx)).ID("calendar").Element())
+			}))
+			calendarTestFocus(t, headless, "calendar/grid/2020-03-10")
+			useCustom.Set(false)
+			value.Set(calendar.Date{})
+			headless.Settle()
+			if headless.FocusedNode() == 0 || calendarTestNode(t, headless, "calendar/month").Label() == "January 2020" {
+				t.Fatalf("custom->nil clock switch fell back to stale custom date: focus=%d month=%q",
+					headless.FocusedNode(), calendarTestNode(t, headless, "calendar/month").Label())
+			}
+		})
+		t.Run("same-frame WithClock switch plus newly mounted zero-value Calendar adopts live clock", func(t *testing.T) {
+			clockNow := core.NewState(time.Date(2026, time.February, 28, 12, 0, 0, 0, time.UTC))
+			show := core.NewState(false)
+			headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+				now := clockNow.Get(cx)
+				var child core.Element = core.Div()
+				if show.Get(cx) {
+					child = calendar.Calendar(calendar.Date{}).ID("calendar").Element()
+				}
+				return calendar.WithClock(func() time.Time { return now }, child)
+			}))
+			clockNow.Set(time.Date(2026, time.March, 1, 12, 0, 0, 0, time.UTC))
+			show.Set(true)
+			headless.Settle()
+			if calendarTestNode(t, headless, "calendar/month").Label() != "March 2026" {
+				t.Fatalf("newly mounted zero-value calendar after clock switch: month=%q, want March 2026",
+					calendarTestNode(t, headless, "calendar/month").Label())
+			}
+			for range 4 {
+				headless.Press(core.KeyTab)
+			}
+			want := calendarTestNode(t, headless, "calendar/grid/2026-03-01")
+			if headless.FocusedNode() != want.NodeID() {
+				t.Fatalf("newly mounted zero-value calendar active day focus=%d want=%d", headless.FocusedNode(), want.NodeID())
+			}
+		})
+	})
+
+	t.Run("R3-P2-2 stale previous-month click after same-month Min narrowing is ignored", func(t *testing.T) {
+		minimum := core.NewState(calendarTestDate(2025, time.January, 1))
+		var months []calendar.Date
+		headless := calendarTestHost(t, core.Func(func(cx *core.Cx) core.Element {
+			return calendar.Calendar(calendarTestDate(2025, time.February, 15)).ID("calendar").
+				Min(minimum.Get(cx)).
+				OnVisibleMonthChange(func(_ *core.Cx, m calendar.Date) { months = append(months, m) }).Element()
+		}))
+		info, err := dev.InspectPath(headless, "calendar/previous")
+		if err != nil {
+			t.Fatalf("inspect previous button: %v", err)
+		}
+		center := info.Bounds.Center()
+		headless.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+		headless.Settle()
+		minimum.Set(calendarTestDate(2025, time.February, 5))
+		headless.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+		headless.Settle()
+		headless.Press(core.KeyTab)
+		headless.Press(core.KeyTab)
+		headless.Press(core.KeyTab)
+		want := calendarTestNode(t, headless, "calendar/grid/2025-02-15")
+		if headless.FocusedNode() != want.NodeID() ||
+			calendarTestNode(t, headless, "calendar/month").Label() != "February 2025" ||
+			len(months) != 0 {
+			t.Fatalf("stale previous button click moved active day: focus=%d want=%d month=%q months=%v",
+				headless.FocusedNode(), want.NodeID(), calendarTestNode(t, headless, "calendar/month").Label(), months)
+		}
+	})
+
+	t.Run("R3-P2-3 same-row inactive pointer focus and Today description ordering", func(t *testing.T) {
+		t.Run("clicking same-month same-row inactive cell keeps FocusVisible false", func(t *testing.T) {
+			var changes []calendar.Date
+			headless := calendarTestHost(t, calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+				OnChange(func(_ *core.Cx, d calendar.Date) { changes = append(changes, d) }).Element())
+			info, err := dev.InspectPath(headless, "calendar/grid/2025-01-16")
+			if err != nil {
+				t.Fatalf("inspect same-row cell: %v", err)
+			}
+			center := info.Bounds.Center()
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerDown, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.Settle()
+			target := calendarTestNode(t, headless, "calendar/grid/2025-01-16")
+			if headless.FocusedNode() != target.NodeID() || headless.FocusVisible() {
+				t.Fatalf("pointer down on same-row cell: focus=%d want=%d focusVisible=%v",
+					headless.FocusedNode(), target.NodeID(), headless.FocusVisible())
+			}
+			headless.SendPointer(core.PointerEvent{Phase: core.PointerUp, Type: core.PointerMouse, Primary: true, PointerID: core.MousePointerID, Button: core.PointerButtonPrimary, Position: center})
+			headless.Settle()
+			if headless.FocusedNode() != target.NodeID() || headless.FocusVisible() ||
+				len(changes) != 1 || changes[0] != calendarTestDate(2025, time.January, 16) {
+				t.Fatalf("pointer click on same-row cell: focus=%d focusVisible=%v changes=%v",
+					headless.FocusedNode(), headless.FocusVisible(), changes)
+			}
+		})
+		t.Run("Today appears before Unavailable and OutOfRange in combined cell description", func(t *testing.T) {
+			todayTime := time.Date(2025, time.January, 15, 12, 0, 0, 0, time.UTC)
+			unavailHost := calendarTestHost(t, calendar.WithClock(func() time.Time { return todayTime },
+				calendar.Calendar(calendarTestDate(2025, time.January, 15)).ID("calendar").
+					Unavailable(func(d calendar.Date) bool { return d == calendarTestDate(2025, time.January, 15) }).Element()))
+			if got := calendarTestNode(t, unavailHost, "calendar/grid/2025-01-15").Description(); got != "today, Unavailable" {
+				t.Fatalf("Today+Unavailable description = %q, want %q", got, "today, Unavailable")
+			}
+			outOfRangeHost := calendarTestHost(t, calendar.WithClock(func() time.Time { return todayTime },
+				calendar.Calendar(calendarTestDate(2025, time.January, 20)).ID("calendar").
+					Min(calendarTestDate(2025, time.January, 20)).Element()))
+			if got := calendarTestNode(t, outOfRangeHost, "calendar/grid/2025-01-15").Description(); got != "today, Outside allowed range" {
+				t.Fatalf("Today+OutOfRange description = %q, want %q", got, "today, Outside allowed range")
+			}
+		})
+	})
 }

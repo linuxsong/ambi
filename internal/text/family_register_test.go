@@ -2530,7 +2530,7 @@ func TestCoreTextAndOutlineParseIsolation(t *testing.T) {
 	k := fontKey{path: path, index: 0}
 	rShape := fs.register(&faceRec{family: "Shared", weight: WeightRegular, path: path, index: 0})
 	fs.mu.Lock()
-	ftShape, _ := parseFontWithTemp(rShape, nil)
+	ftShape, _, _ := parseFontWithTemp(rShape, nil)
 	fs.fonts[k] = &parsedFont{shapingFt: ftShape}
 	fs.mu.Unlock()
 

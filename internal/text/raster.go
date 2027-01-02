@@ -56,6 +56,7 @@ type rasterFaceSpec struct {
 	wght          float32
 	opsz          float32
 	variable      bool
+	hasFvar       bool
 	oblique       bool
 	syntheticBold bool
 	webEvicted    bool
@@ -839,6 +840,8 @@ func rasterizeCTRef(ref *ctReleaseRefs, oblique, syntheticBold bool, ink *inkCac
 	return mask, b.x0, b.y0, mask != nil
 }
 
+const variableOutlineFlattenTol = 0.05
+
 func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, key scene.GlyphKey) (mask *image.Alpha, offsetX, offsetY int, ok bool) {
 	size := float64(Style{Size: key.Size}.normalize().Size)
 	gid := font.GID(key.Glyph)
@@ -867,9 +870,25 @@ func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, key scene.GlyphKey) (m
 		skew = obliqueSkew
 	}
 	pt := func(p ot.SegmentPoint) (float32, float32) { return (p.X+skew*p.Y)*s + ox, -p.Y*s - dy }
+	if spec.hasFvar || spec.variable {
+		p := buildOutlinePath(outline.Segments, pt)
+		mask = rasterizeOutlineUnion(w, h, &p)
+		if spec.syntheticBold {
+			blendSyntheticBoldStrokePath(mask, &p, size)
+		}
+		return mask, b.x0, b.y0, true
+	}
+	mask = rasterizeOutlineVector(w, h, outline.Segments, pt)
+	if spec.syntheticBold {
+		blendSyntheticBoldStroke(mask, outline.Segments, pt, size)
+	}
+	return mask, b.x0, b.y0, true
+}
+
+func rasterizeOutlineVector(w, h int, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32)) *image.Alpha {
 	z := vector.NewRasterizer(w, h)
 	open := false
-	for _, seg := range outline.Segments {
+	for _, seg := range segs {
 		switch seg.Op {
 		case ot.SegmentOpMoveTo:
 			if open {
@@ -893,22 +912,42 @@ func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, key scene.GlyphKey) (m
 	if open {
 		z.ClosePath()
 	}
-	mask = image.NewAlpha(image.Rect(0, 0, w, h))
+	mask := image.NewAlpha(image.Rect(0, 0, w, h))
 	z.Draw(mask, mask.Bounds(), image.Opaque, image.Point{})
-	if spec.syntheticBold {
-		blendSyntheticBoldStroke(mask, outline.Segments, pt, size)
-	}
-	return mask, b.x0, b.y0, true
+	return mask
 }
 
-// blendSyntheticBoldStroke strokes the glyph outline with SVG-semantics
-// rounded caps and joins (paint.Stroke) and composites its nonzero-union
-// coverage (paint.BlendCoverage) over the already-filled glyph mask using
-// SrcOver. Union fill counts overlapping stroke regions once, preventing both
-// winding-cancellation cutouts and overlap darkening at sharp or
-// self-intersecting corners (such as A, W, M, 8, and @).
-func blendSyntheticBoldStroke(mask *image.Alpha, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32), size float64) {
-	var p paint.Path
+func outlinePathCaps(segs []ot.Segment) (verbsCap, argsCap int) {
+	open := false
+	for _, seg := range segs {
+		switch seg.Op {
+		case ot.SegmentOpMoveTo:
+			if open {
+				verbsCap++
+			}
+			verbsCap++
+			argsCap += 2
+			open = true
+		case ot.SegmentOpLineTo:
+			verbsCap++
+			argsCap += 2
+		case ot.SegmentOpQuadTo:
+			verbsCap++
+			argsCap += 4
+		case ot.SegmentOpCubeTo:
+			verbsCap++
+			argsCap += 6
+		}
+	}
+	if open {
+		verbsCap++
+	}
+	return verbsCap, argsCap
+}
+
+func buildOutlinePath(segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32)) paint.Path {
+	verbsCap, argsCap := outlinePathCaps(segs)
+	p := paint.NewPathCap(verbsCap, argsCap)
 	open := false
 	for _, seg := range segs {
 		switch seg.Op {
@@ -934,7 +973,38 @@ func blendSyntheticBoldStroke(mask *image.Alpha, segs []ot.Segment, pt func(ot.S
 	if open {
 		p.Close()
 	}
-	cs, ok := paint.Flatten(&p, paint.Transform{Scale: 1}, 0.15)
+	return p
+}
+
+// rasterizeOutlineUnion flattens p and fills it with exact nonzero-union
+// coverage (paint.Coverage) so overlapping variable-font sub-contours count
+// once instead of accumulating darkening on anti-aliased edges. Callers ensure
+// 0 < w <= maxMask and 0 < h <= maxMask.
+func rasterizeOutlineUnion(w, h int, p *paint.Path) *image.Alpha {
+	cs, ok := paint.Flatten(p, paint.Transform{Scale: 1}, variableOutlineFlattenTol)
+	if !ok || len(cs) == 0 {
+		return image.NewAlpha(image.Rect(0, 0, w, h))
+	}
+	shape := paint.FillShape(cs)
+	if shape.Polygons() == 0 {
+		return image.NewAlpha(image.Rect(0, 0, w, h))
+	}
+	return paint.Coverage(shape, image.Rect(0, 0, w, h))
+}
+
+// blendSyntheticBoldStroke strokes the glyph outline with SVG-semantics
+// rounded caps and joins (paint.Stroke) and composites its nonzero-union
+// coverage (paint.BlendCoverage) over the already-filled glyph mask using
+// SrcOver. Union fill counts overlapping stroke regions once, preventing both
+// winding-cancellation cutouts and overlap darkening at sharp or
+// self-intersecting corners (such as A, W, M, 8, and @).
+func blendSyntheticBoldStroke(mask *image.Alpha, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32), size float64) {
+	p := buildOutlinePath(segs, pt)
+	blendSyntheticBoldStrokePath(mask, &p, size)
+}
+
+func blendSyntheticBoldStrokePath(mask *image.Alpha, p *paint.Path, size float64) {
+	cs, ok := paint.Flatten(p, paint.Transform{Scale: 1}, 0.15)
 	if !ok || len(cs) == 0 {
 		return
 	}

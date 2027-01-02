@@ -189,6 +189,7 @@ type fontKey struct {
 type parsedFont struct {
 	ft         *font.Font
 	colr       *colrTable
+	hasFvar    bool
 	err        error
 	shapingFt  *font.Font
 	shapingErr error
@@ -453,7 +454,7 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 			r.ft = ftFace
 		}
 	}
-	ft, err := fs.parse(r, data)
+	ft, hasFvar, err := fs.parse(r, data)
 	if err != nil {
 		closeFaceRec(r)
 		r.err = err
@@ -496,6 +497,7 @@ func (fs *FontSystem) load(r *faceRec) *font.Face {
 		wght:          r.wght,
 		opsz:          r.opszValue(),
 		variable:      r.variable,
+		hasFvar:       hasFvar,
 		oblique:       r.oblique,
 		syntheticBold: r.syntheticBold,
 		color:         r.color,
@@ -557,11 +559,11 @@ func (fs *FontSystem) readSourceLocked(src *fontSource, index int, color ColorFo
 	if useCT || cached {
 		return data, nil, digest, nil
 	}
-	ft, colr, err := parseSFNTResource(res, src.size, nil, src.path, index, color == ColorLayers)
+	parsed, err := parseSFNTResource(res, src.size, nil, src.path, index, color == ColorLayers)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return nil, &parsedFont{ft: ft, colr: colr}, digest, nil
+	return nil, &parsedFont{ft: parsed.ft, colr: parsed.colr, hasFvar: parsed.hasFvar}, digest, nil
 }
 
 func quantizeHalfPt(v float64) float32 {
@@ -627,25 +629,25 @@ func (fs *FontSystem) instance(r *faceRec, logical float64) *faceRec {
 
 // parse returns the parsed font shared by all instances of a face source,
 // separating CoreText shaping-only faces (outlines stripped) from full-outline
-// faces and preserving COLRv0 data when needed.
-func (fs *FontSystem) parse(r *faceRec, tempData []byte) (*font.Font, error) {
+// faces and preserving COLRv0 and fvar metadata when needed.
+func (fs *FontSystem) parse(r *faceRec, tempData []byte) (*font.Font, bool, error) {
 	if r.path == "" {
-		ft, err := parseFontWithTemp(r, tempData)
+		ft, hasFvar, err := parseFontWithTemp(r, tempData)
 		if r.cmap != nil {
 			r.cmap.cm = nil
 			if ft != nil {
 				r.cmap.cm = ft.Cmap
 			}
 		}
-		return ft, err
+		return ft, hasFvar, err
 	}
 	k := fontKey{r.path, r.index}
 	p := fs.fonts[k]
 	if r.ct != nil || r.dw != nil || r.ft != nil {
 		if p != nil && (p.shapingFt != nil || p.shapingErr != nil) {
-			return p.shapingFt, p.shapingErr
+			return p.shapingFt, false, p.shapingErr
 		}
-		ft, err := parseFontWithTemp(r, tempData)
+		ft, _, err := parseFontWithTemp(r, tempData)
 		if p == nil {
 			p = &parsedFont{}
 			fs.fonts[k] = p
@@ -657,76 +659,81 @@ func (fs *FontSystem) parse(r *faceRec, tempData []byte) (*font.Font, error) {
 				e.cm = ft.Cmap
 			}
 		}
-		return ft, err
+		return ft, false, err
 	}
 	if p != nil && (p.ft != nil || p.err != nil) {
 		if p.err == nil && r.color == ColorLayers && p.colr == nil {
-			if _, colrErr := parseFontWithTemp(r, tempData); colrErr == nil && r.colr != nil {
+			if _, hasFvar, colrErr := parseFontWithTemp(r, tempData); colrErr == nil && r.colr != nil {
 				p.colr = r.colr
+				p.hasFvar = p.hasFvar || hasFvar
 			}
 		}
 		if r.colr == nil && p.colr != nil {
 			r.colr = p.colr
 		}
-		return p.ft, p.err
+		return p.ft, p.hasFvar, p.err
 	}
-	ft, err := parseFontWithTemp(r, tempData)
+	ft, hasFvar, err := parseFontWithTemp(r, tempData)
 	if p == nil {
 		p = &parsedFont{}
 		fs.fonts[k] = p
 	}
-	p.ft, p.colr, p.err = ft, r.colr, err
+	p.ft, p.colr, p.hasFvar, p.err = ft, r.colr, hasFvar, err
 	if e := fs.cmaps[k]; e != nil {
 		e.cm = nil // drop the map read alone
 		if ft != nil {
 			e.cm = ft.Cmap
 		}
 	}
-	return ft, err
+	return ft, hasFvar, err
 }
 
 func parseFont(r *faceRec) (*font.Font, error) {
-	return parseFontWithTemp(r, nil)
+	ft, _, err := parseFontWithTemp(r, nil)
+	return ft, err
 }
 
-func parseFontWithTemp(r *faceRec, tempData []byte) (*font.Font, error) {
+func parseFontWithTemp(r *faceRec, tempData []byte) (*font.Font, bool, error) {
 	if r.ct != nil {
-		return r.ct.shapingFont()
+		ft, err := r.ct.shapingFont()
+		return ft, false, err
 	}
 	if r.dw != nil {
-		return r.dw.shapingFont()
+		ft, err := r.dw.shapingFont()
+		return ft, false, err
 	}
 	if r.ft != nil {
-		return r.ft.shapingFont()
+		ft, err := r.ft.shapingFont()
+		return ft, false, err
 	}
 	data := r.data
 	if tempData != nil {
 		data = tempData
 	}
 	if data != nil {
-		ft, colr, err := parseSFNTBytes(data, r.index, r.color == ColorLayers)
+		parsed, err := parseSFNTBytes(data, r.index, r.color == ColorLayers)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		r.colr = colr
-		return ft, nil
+		r.colr = parsed.colr
+		return parsed.ft, parsed.hasFvar, nil
 	}
 	if r.source != nil {
-		return nil, errFontChanged
+		return nil, false, errFontChanged
 	}
 	// shapingResource reads each needed table into an independent slice, so
 	// the file can be closed as soon as parsing completes.
 	file, err := os.Open(r.path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer file.Close()
-	ft, colr, err := parseSFNTFile(file, r.path, r.index, r.color == ColorLayers)
+	parsed, err := parseSFNTFile(file, r.path, r.index, r.color == ColorLayers)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	r.colr = colr
-	return ft, nil
+	r.colr = parsed.colr
+	return parsed.ft, parsed.hasFvar, nil
 }
 
 // openFace opens a font file and returns the loader of face index. The

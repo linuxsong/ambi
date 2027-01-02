@@ -179,7 +179,8 @@ func TestFreeTypeShapeMatchesFullFont(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ftFull, _, err := parseSFNTFile(file, path, 0, false)
+		parsedFull, err := parseSFNTFile(file, path, 0, false)
+		ftFull := parsedFull.ft
 		file.Close()
 		if err != nil {
 			t.Fatalf("parseSFNTFile(%s): %v", tc.name, err)

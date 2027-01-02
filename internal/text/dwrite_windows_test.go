@@ -182,7 +182,8 @@ func TestDWriteShapeMatchesFullFont(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		ftFull, _, err := parseSFNTFile(f, path, tgt.index, false)
+		parsedFull, err := parseSFNTFile(f, path, tgt.index, false)
+		ftFull := parsedFull.ft
 		f.Close()
 		if err != nil {
 			t.Fatalf("parseSFNTFile(%s[%d]): %v", tgt.file, tgt.index, err)

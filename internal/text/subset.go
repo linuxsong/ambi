@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
+	"github.com/go-text/typesetting/font/opentype/tables"
 )
 
 const (
@@ -581,18 +582,40 @@ func buildShapingFont(table func(ot.Tag) []byte, hasTable func(ot.Tag) bool, all
 	return ft, nil
 }
 
+type parsedSFNT struct {
+	ft      *font.Font
+	colr    *colrTable
+	hasFvar bool
+}
+
+func hasValidFvarTable(raw []byte) bool {
+	if len(raw) < 16 {
+		return false
+	}
+	fv, _, err := tables.ParseFvar(raw)
+	return err == nil && len(fv.FvarRecords.Axis) > 0
+}
+
+func loaderHasValidFvar(ld *ot.Loader) bool {
+	if !ld.HasTable(tagFvar) {
+		return false
+	}
+	raw, err := ld.RawTable(tagFvar)
+	return err == nil && hasValidFvarTable(raw)
+}
+
 // parseSFNTBytes parses an in-memory font (single face, collection, or WOFF)
 // keeping outlines and color bitmaps for non-CoreText rasterization, while
 // excluding STAT (and trak without STAT), excluding COLR for ColorLayers faces,
 // and isolating non-trailing 'morx' ligature subtables before font.NewFont.
-func parseSFNTBytes(data []byte, index int, colrLayers bool) (*font.Font, *colrTable, error) {
+func parseSFNTBytes(data []byte, index int, colrLayers bool) (parsedSFNT, error) {
 	return parseSFNTResource(nil, -1, data, "", index, colrLayers)
 }
 
 // parseSFNTFile parses an on-disk font file on demand via shapingResource,
 // keeping outlines and color bitmaps for non-CoreText rasterization and
 // replacing the legacy withoutCOLR/hiddenTag and trimMorx paths.
-func parseSFNTFile(file *os.File, path string, index int, colrLayers bool) (*font.Font, *colrTable, error) {
+func parseSFNTFile(file *os.File, path string, index int, colrLayers bool) (parsedSFNT, error) {
 	fileSize := int64(-1)
 	if fi, err := file.Stat(); err == nil && fi.Size() >= 0 {
 		fileSize = fi.Size()
@@ -600,7 +623,7 @@ func parseSFNTFile(file *os.File, path string, index int, colrLayers bool) (*fon
 	return parseSFNTResource(file, fileSize, nil, path, index, colrLayers)
 }
 
-func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, index int, colrLayers bool) (*font.Font, *colrTable, error) {
+func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, index int, colrLayers bool) (parsedSFNT, error) {
 	var dir sfntDir
 	var err error
 	if raw != nil {
@@ -615,12 +638,12 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 		} else if f, ok := r.(ot.Resource); ok {
 			src = f
 		} else {
-			return nil, nil, err
+			return parsedSFNT{}, err
 		}
 		return parseNonSFNT(src, path, index, colrLayers)
 	}
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 
 	var hasOutline, hasMonoBitmap, hasColorBitmap bool
@@ -629,6 +652,7 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 		hasTrak   bool
 		colrEntry sfntDirEntry
 		cpalEntry sfntDirEntry
+		fvarEntry sfntDirEntry
 		morxEntry sfntDirEntry
 	)
 	for _, e := range dir.entries {
@@ -647,6 +671,8 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 			colrEntry = e
 		case tagCPAL:
 			cpalEntry = e
+		case tagFvar:
+			fvarEntry = e
 		case tagMorx:
 			morxEntry = e
 		}
@@ -680,7 +706,18 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 		cpalRaw, _ := readEntry(cpalEntry)
 		colr = parseCOLRv0(colrRaw, cpalRaw)
 		if colr == nil {
-			return nil, nil, fmt.Errorf("text: no usable COLRv0 layers in %s", path)
+			return parsedSFNT{}, fmt.Errorf("text: no usable COLRv0 layers in %s", path)
+		}
+	}
+
+	var (
+		fvarRaw []byte
+		hasFvar bool
+	)
+	if fvarEntry.length >= 16 {
+		if b, err := readEntry(fvarEntry); err == nil {
+			fvarRaw = b
+			hasFvar = hasValidFvarTable(fvarRaw)
 		}
 	}
 
@@ -706,13 +743,16 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 	if raw != nil && !hasSTAT && !hasTrak && !colrLayers && !needsSplit && !hideMonoBitmap {
 		lds, err := ot.NewLoaders(ot.NewSlicedResource(raw))
 		if err != nil {
-			return nil, nil, err
+			return parsedSFNT{}, err
 		}
 		if index < 0 || index >= len(lds) {
-			return nil, nil, fmt.Errorf("text: face index %d out of range in %s", index, path)
+			return parsedSFNT{}, fmt.Errorf("text: face index %d out of range in %s", index, path)
 		}
 		ft, err := font.NewFont(lds[index])
-		return ft, nil, err
+		if err != nil {
+			return parsedSFNT{}, err
+		}
+		return parsedSFNT{ft: ft, hasFvar: hasFvar}, nil
 	}
 
 	var res shapingResource
@@ -738,6 +778,9 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 			if colrLayers {
 				continue
 			}
+		case tagFvar:
+			res.addBacking(e.tag, int64(e.offset), e.length, fvarRaw)
+			continue
 		case tagMorx:
 			if needsSplit {
 				continue
@@ -749,15 +792,15 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 	}
 
 	if err := res.finalize(); err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	ld, err := ot.NewLoader(&res)
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	ft, err := font.NewFont(ld)
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	if needsSplit {
 		headRaw := res.cached(tagBhed)
@@ -767,24 +810,25 @@ func parseSFNTResource(r io.ReaderAt, fileSize int64, raw []byte, path string, i
 		maxpRaw := res.cached(tagMaxp)
 		ft.Morx = parseMorxSplit(&plan, morxRaw, headRaw, maxpRaw)
 	}
-	return ft, colr, nil
+	return parsedSFNT{ft: ft, colr: colr, hasFvar: hasFvar}, nil
 }
 
 // parseNonSFNT handles WOFF and dfont containers through ot.NewLoaders while
 // applying the exact same pre-parse STAT/trak/COLR/morx filtering.
-func parseNonSFNT(src ot.Resource, path string, index int, colrLayers bool) (*font.Font, *colrTable, error) {
+func parseNonSFNT(src ot.Resource, path string, index int, colrLayers bool) (parsedSFNT, error) {
 	lds, err := ot.NewLoaders(src)
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	if index < 0 || index >= len(lds) {
-		return nil, nil, fmt.Errorf("text: face index %d out of range in %s", index, path)
+		return parsedSFNT{}, fmt.Errorf("text: face index %d out of range in %s", index, path)
 	}
 	ld := lds[index]
 	if !isSFNTFlavor(ld.Type) {
-		return nil, nil, fmt.Errorf("text: unsupported font flavor %s in %s", ld.Type, path)
+		return parsedSFNT{}, fmt.Errorf("text: unsupported font flavor %s in %s", ld.Type, path)
 	}
 	hasSTAT := ld.HasTable(tagSTAT)
+	hasFvar := loaderHasValidFvar(ld)
 	hideMonoBitmap := !ld.HasTable(tagCBDT) && !ld.HasTable(tagSbix) &&
 		(ld.HasTable(tagGlyf) || ld.HasTable(tagCFF) || ld.HasTable(tagCFF2))
 
@@ -794,7 +838,7 @@ func parseNonSFNT(src ot.Resource, path string, index int, colrLayers bool) (*fo
 		cpalRaw, _ := ld.RawTable(tagCPAL)
 		colr = parseCOLRv0(colrRaw, cpalRaw)
 		if colr == nil {
-			return nil, nil, fmt.Errorf("text: no usable COLRv0 layers in %s", path)
+			return parsedSFNT{}, fmt.Errorf("text: no usable COLRv0 layers in %s", path)
 		}
 	}
 
@@ -840,15 +884,15 @@ func parseNonSFNT(src ot.Resource, path string, index int, colrLayers bool) (*fo
 		}
 	}
 	if err := res.finalize(); err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	filtered, err := ot.NewLoader(&res)
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	ft, err := font.NewFont(filtered)
 	if err != nil {
-		return nil, nil, err
+		return parsedSFNT{}, err
 	}
 	if needsSplit {
 		headRaw := res.cached(tagBhed)
@@ -858,7 +902,7 @@ func parseNonSFNT(src ot.Resource, path string, index int, colrLayers bool) (*fo
 		maxpRaw := res.cached(tagMaxp)
 		ft.Morx = parseMorxSplit(&plan, morxRaw, headRaw, maxpRaw)
 	}
-	return ft, colr, nil
+	return parsedSFNT{ft: ft, colr: colr, hasFvar: hasFvar}, nil
 }
 
 type sfntDirEntry struct {

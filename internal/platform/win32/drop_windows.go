@@ -275,13 +275,23 @@ func (st *dropTargetState) leaveForClose() {
 	st.leaveWithClosed(true)
 }
 
+// dropTargetHelperLeaveFn is overridden only by package-internal tests to
+// observe IDropTargetHelper::DragLeave dispatch without live COM objects.
+var dropTargetHelperLeaveFn = func(h comObject) {
+	h.call(dropTargetHelperDragLeave)
+}
+
 func (st *dropTargetState) leaveWithClosed(closing bool) {
 	if st == nil {
 		return
 	}
-	if st.helper != 0 {
-		defer st.helper.call(dropTargetHelperDragLeave)
-	}
+	// Re-read st.helper lazily on unwind so a re-entrant Close()/revokeDropTarget()
+	// that released and cleared st.helper during ExternalDragLeave cannot UAF.
+	defer func() {
+		if st.helper != 0 {
+			dropTargetHelperLeaveFn(st.helper)
+		}
+	}()
 	wasActive := st.active
 	st.active = false
 	st.formats = 0

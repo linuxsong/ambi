@@ -763,56 +763,148 @@ func (h *win32FullScreenPanicHandler) TitleBarChanged() {
 }
 
 func TestWin32FullScreenSyncAndDropLeavePanicRecovery(t *testing.T) {
-	// (a) syncAfterFullScreenTransition isolates panics across StateChanged / Resized /
-	// TitleBarChanged, restores p.uiBusy == 0 via defer leaveUI(), still invokes trailing
-	// notifications, and rethrows the first panic.
-	p := &plat{windows: make(map[uintptr]*window)}
-	h := &win32FullScreenPanicHandler{
-		onStateChanged: func() { panic("fs_state_changed_boom") },
+	// (a) syncAfterFullScreenTransition isolates panics across StateChanged, Resized,
+	// and TitleBarChanged, restores p.uiBusy == 0 via defer leaveUI(), invokes all
+	// trailing notifications, and rethrows the first panic.
+	fullScreenCases := []struct {
+		name           string
+		panicState     string
+		panicResized   string
+		panicTitleBar  string
+		wantFirstPanic string
+	}{
+		{
+			name:           "state_changed_panic",
+			panicState:     "fs_state_changed_boom",
+			wantFirstPanic: "fs_state_changed_boom",
+		},
+		{
+			name:           "resized_panic",
+			panicResized:   "fs_resized_boom",
+			wantFirstPanic: "fs_resized_boom",
+		},
+		{
+			name:           "titlebar_panic",
+			panicTitleBar:  "fs_titlebar_boom",
+			wantFirstPanic: "fs_titlebar_boom",
+		},
+		{
+			name:           "state_and_resized_both_panic_keep_first",
+			panicState:     "fs_first_state_boom",
+			panicResized:   "fs_second_resized_boom",
+			panicTitleBar:  "fs_third_titlebar_boom",
+			wantFirstPanic: "fs_first_state_boom",
+		},
 	}
-	w := &window{
-		p:              p,
-		h:              h,
-		ready:          true,
-		dpi:            96,
-		titleBarHeight: 36,
-		reportedState:  platform.WindowStateFullScreen,
-		reported:       [3]float32{999, 999, 1},
-		geomPhase:      win32PhaseIdle,
-	}
-	var pvFS any
-	func() {
-		defer func() { pvFS = recover() }()
-		w.syncAfterFullScreenTransition(true)
-	}()
-	if pvFS != "fs_state_changed_boom" {
-		t.Fatalf("syncAfterFullScreenTransition panic = %v, want fs_state_changed_boom", pvFS)
-	}
-	if p.uiBusy != 0 || h.stateChanges != 1 || len(h.resized) != 1 || h.titleBarChanges != 1 {
-		t.Fatalf("syncAfterFullScreenTransition post-panic state = (uiBusy=%d state=%d resized=%d titleBar=%d), want 0/1/1/1",
-			p.uiBusy, h.stateChanges, len(h.resized), h.titleBarChanges)
+	for _, tc := range fullScreenCases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &plat{windows: make(map[uintptr]*window)}
+			h := &win32FullScreenPanicHandler{}
+			if tc.panicState != "" {
+				msg := tc.panicState
+				h.onStateChanged = func() { panic(msg) }
+			}
+			if tc.panicResized != "" {
+				msg := tc.panicResized
+				h.onResized = func() { panic(msg) }
+			}
+			if tc.panicTitleBar != "" {
+				msg := tc.panicTitleBar
+				h.onTitleBarChanged = func() { panic(msg) }
+			}
+			w := &window{
+				p:              p,
+				h:              h,
+				ready:          true,
+				dpi:            96,
+				titleBarHeight: 36,
+				reportedState:  platform.WindowStateFullScreen,
+				reported:       [3]float32{999, 999, 1},
+				geomPhase:      win32PhaseIdle,
+			}
+			var pvFS any
+			func() {
+				defer func() { pvFS = recover() }()
+				w.syncAfterFullScreenTransition(true)
+			}()
+			if pvFS != tc.wantFirstPanic {
+				t.Fatalf("syncAfterFullScreenTransition panic = %v, want %v", pvFS, tc.wantFirstPanic)
+			}
+			if p.uiBusy != 0 || h.stateChanges != 1 || len(h.resized) != 1 || h.titleBarChanges != 1 {
+				t.Fatalf("syncAfterFullScreenTransition post-panic state = (uiBusy=%d state=%d resized=%d titleBar=%d), want 0/1/1/1",
+					p.uiBusy, h.stateChanges, len(h.resized), h.titleBarChanges)
+			}
+		})
 	}
 
-	// (b) dropTargetState.leaveWithClosed restores p.uiBusy == 0 and clears active state
-	// even when ExternalDragLeave callback panics.
-	pDrop := &plat{windows: make(map[uintptr]*window)}
-	hDrop := &win32PointerSpyHandler{}
-	hDrop.onDrag = func(e platform.ExternalDragEvent) {
-		if e.Kind == platform.ExternalDragLeave {
-			panic("drop_leave_boom")
+	// (b) dropTargetState.leaveWithClosed invokes IDropTargetHelper::DragLeave on unwind
+	// when st.helper stays live through an ExternalDragLeave panic, and skips calling it
+	// (preventing COM UAF) when the callback re-entrantly closes/releases st.helper.
+	t.Run("drop_leave_invokes_live_helper_on_panic", func(t *testing.T) {
+		origLeave := dropTargetHelperLeaveFn
+		defer func() { dropTargetHelperLeaveFn = origLeave }()
+		var helperCalls []comObject
+		dropTargetHelperLeaveFn = func(h comObject) {
+			helperCalls = append(helperCalls, h)
 		}
-	}
-	wDrop := &window{p: pDrop, h: hDrop, ready: true}
-	st := &dropTargetState{w: wDrop, active: true}
-	var pvDrop any
-	func() {
-		defer func() { pvDrop = recover() }()
-		st.leaveWithClosed(false)
-	}()
-	if pvDrop != "drop_leave_boom" {
-		t.Fatalf("leaveWithClosed panic = %v, want drop_leave_boom", pvDrop)
-	}
-	if st.active || pDrop.uiBusy != 0 {
-		t.Fatalf("leaveWithClosed post-panic state = (active=%v uiBusy=%d), want false/0", st.active, pDrop.uiBusy)
-	}
+
+		pDrop := &plat{windows: make(map[uintptr]*window)}
+		hDrop := &win32PointerSpyHandler{}
+		hDrop.onDrag = func(e platform.ExternalDragEvent) {
+			if e.Kind == platform.ExternalDragLeave {
+				panic("drop_leave_boom")
+			}
+		}
+		wDrop := &window{p: pDrop, h: hDrop, ready: true}
+		const fakeHelper comObject = 0x1234
+		st := &dropTargetState{w: wDrop, active: true, helper: fakeHelper}
+		var pvDrop any
+		func() {
+			defer func() { pvDrop = recover() }()
+			st.leaveWithClosed(false)
+		}()
+		if pvDrop != "drop_leave_boom" {
+			t.Fatalf("leaveWithClosed panic = %v, want drop_leave_boom", pvDrop)
+		}
+		if st.active || pDrop.uiBusy != 0 {
+			t.Fatalf("leaveWithClosed post-panic state = (active=%v uiBusy=%d), want false/0", st.active, pDrop.uiBusy)
+		}
+		if len(helperCalls) != 1 || helperCalls[0] != fakeHelper {
+			t.Fatalf("dropTargetHelperLeaveFn calls = %v, want [%#x]", helperCalls, fakeHelper)
+		}
+	})
+
+	t.Run("drop_leave_skips_released_helper_on_reentrant_close", func(t *testing.T) {
+		origLeave := dropTargetHelperLeaveFn
+		defer func() { dropTargetHelperLeaveFn = origLeave }()
+		helperCalls := 0
+		dropTargetHelperLeaveFn = func(comObject) {
+			helperCalls++
+		}
+
+		pDrop := &plat{windows: make(map[uintptr]*window)}
+		hDrop := &win32PointerSpyHandler{}
+		wDrop := &window{p: pDrop, h: hDrop, ready: true}
+		st := &dropTargetState{w: wDrop, active: true, helper: 0x5678}
+		hDrop.onDrag = func(e platform.ExternalDragEvent) {
+			if e.Kind == platform.ExternalDragLeave {
+				// Simulate re-entrant Close() -> revokeDropTarget() -> dropTargetRelease()
+				// releasing and clearing st.helper before unwinding.
+				st.helper = 0
+				panic("drop_leave_reentrant_close_boom")
+			}
+		}
+		var pvDrop any
+		func() {
+			defer func() { pvDrop = recover() }()
+			st.leaveWithClosed(false)
+		}()
+		if pvDrop != "drop_leave_reentrant_close_boom" {
+			t.Fatalf("leaveWithClosed re-entrant close panic = %v, want drop_leave_reentrant_close_boom", pvDrop)
+		}
+		if st.active || pDrop.uiBusy != 0 || helperCalls != 0 {
+			t.Fatalf("re-entrant close post-panic state = (active=%v uiBusy=%d helperCalls=%d), want false/0/0",
+				st.active, pDrop.uiBusy, helperCalls)
+		}
+	})
 }

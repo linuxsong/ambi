@@ -1571,9 +1571,11 @@ func (w *window) showWindow(activate bool) {
 		if w.closed || w.hidden {
 			return
 		}
-		w.p.enterUI()
-		w.h.VisibilityChanged(true)
-		w.p.leaveUI()
+		func() {
+			w.p.enterUI()
+			defer w.p.leaveUI()
+			w.h.VisibilityChanged(true)
+		}()
 	}
 	if !w.closed && !w.hidden && w.hasPendingInitialState() && w.canApplyPendingInitialStateNow() {
 		if allowActivate && call(procIsIconic, w.hwnd) == 0 &&

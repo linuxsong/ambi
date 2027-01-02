@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-const expectedCurrentWGSLSHA256 = "4bf37c1cf0d9a7354884b8abc8aa01263aabe756fecde5d17f36bb2de72ad5ba"
+const expectedCurrentWGSLSHA256 = "06a57bfdfd727a3c8f9935c8e4d932eb30ab9e6a84d9188c9025293598aaf562"
 
 // TestGeneratedSPIRVAssetsInSync verifies digests, 13-entry completeness,
 // SPIR-V header/instruction invariants, OpCapability allowlist, and exact

@@ -3,7 +3,7 @@ struct _11
     float4 _m0;
     float2 _m1;
     float4 _m2;
-    float _m3;
+    float2 _m3;
 };
 
 Texture2D<float4> _14 : register(t1);
@@ -12,20 +12,20 @@ Texture2D<float4> _16 : register(t0);
 static float4 gl_FragCoord;
 static float2 _468;
 static float4 _471;
-static float _473;
-static float4 _476;
+static float2 _473;
+static float4 _475;
 
 struct SPIRV_Cross_Input
 {
     float2 _468 : TEXCOORD0;
     nointerpolation float4 _471 : TEXCOORD1;
-    nointerpolation float _473 : TEXCOORD2;
+    nointerpolation float2 _473 : TEXCOORD2;
     float4 gl_FragCoord : SV_Position;
 };
 
 struct SPIRV_Cross_Output
 {
-    float4 _476 : SV_Target0;
+    float4 _475 : SV_Target0;
 };
 
 uint2 spvTextureSize(Texture2D<float4> Tex, uint Level, out uint Param)
@@ -249,28 +249,28 @@ float _332(float2 _330, float _331)
 void frag_main()
 {
     _11 _464 = { gl_FragCoord, _468, _471, _473 };
-    int2 _490 = int2(clamp(floor(_464._m1), (-2147483648.0f).xx, 2147483520.0f.xx));
-    int _491;
-    spvTextureSize(_16, 0u, _491);
-    float4 _500;
-    if (uint(0) < uint(int(_491)))
+    int2 _489 = int2(clamp(floor(_464._m1), (-2147483648.0f).xx, 2147483520.0f.xx));
+    int _490;
+    spvTextureSize(_16, 0u, _490);
+    float4 _499;
+    if (uint(0) < uint(int(_490)))
     {
-        uint _495_dummy_parameter;
-        int2 _495 = int2(spvTextureSize(_16, uint(0), _495_dummy_parameter));
-        if (all(bool2(uint(_490.x) < uint(_495.x), uint(_490.y) < uint(_495.y))))
+        uint _494_dummy_parameter;
+        int2 _494 = int2(spvTextureSize(_16, uint(0), _494_dummy_parameter));
+        if (all(bool2(uint(_489.x) < uint(_494.x), uint(_489.y) < uint(_494.y))))
         {
-            _500 = _16.Load(int3(_490, 0));
+            _499 = _16.Load(int3(_489, 0));
         }
         else
         {
-            _500 = 0.0f.xxxx;
+            _499 = 0.0f.xxxx;
         }
     }
     else
     {
-        _500 = 0.0f.xxxx;
+        _499 = 0.0f.xxxx;
     }
-    _476 = float4(_464._m2.xyz, (_464._m2.w * _500.x) * _332(_464._m0.xy, _464._m3));
+    _475 = float4(_464._m2.xyz, (_464._m2.w * ((_499.x * (_464._m3.y + 1.0f)) / ((_499.x * _464._m3.y) + 1.0f))) * _332(_464._m0.xy, _464._m3.x));
 }
 
 SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
@@ -282,6 +282,6 @@ SPIRV_Cross_Output main(SPIRV_Cross_Input stage_input)
     _473 = stage_input._473;
     frag_main();
     SPIRV_Cross_Output stage_output;
-    stage_output._476 = _476;
+    stage_output._475 = _475;
     return stage_output;
 }

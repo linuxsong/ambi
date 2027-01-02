@@ -384,12 +384,15 @@ func roundInto(l *nodeLayout, u *nodeLayout64, parent, self *physicalFrame, layo
 // frame. They are converted to the parent's scroll origin (mirrored for RTL).
 // size is the node's own border-box size: it can differ from the span by a few
 // ULP, and the node's overflow rect is measured against it, not the span.
-// The node's own scrollable overflow
-// propagates only where its overflow is visible; a scroll container
-// contributes only its border box. Boxes wholly before the scroll origin add
-// no forward extent to a scroll container. (Taffy also
-// handles CSS containment, which is not supported here.)
-func computeScrollableOverflowContribution(spanX, spanY line[float64], size Size[float64], scrollableOverflowRect Rect[float64], overflow Point[Overflow], parentIsScrollContainer bool, direction Direction, reverseInline bool, frame *boxFrame) Rect[float64] {
+// scrollableOverflowRect is relative to the child's own padding-box start
+// (childBorder.Left in LTR, childBorder.Right in RTL; childBorder.Top
+// vertically), so propagating axes shift it into the child's border-box frame
+// before mirroring when childDirection differs from direction.
+// The node's own scrollable overflow propagates only where its overflow is
+// visible; a scroll container contributes only its border box. Boxes wholly
+// before the scroll origin add no forward extent to a scroll container.
+// (Taffy also handles CSS containment, which is not supported here.)
+func computeScrollableOverflowContribution(spanX, spanY line[float64], size Size[float64], childBorder, scrollableOverflowRect Rect[float64], overflow Point[Overflow], parentIsScrollContainer bool, direction, childDirection Direction, frame *boxFrame) Rect[float64] {
 	originX := frame.x[framePaddingStart]
 	locationX, endX := spanX.start-originX, spanX.end-originX
 	if direction.isRTL() {
@@ -398,27 +401,29 @@ func computeScrollableOverflowContribution(spanX, spanY line[float64], size Size
 	}
 	location := Point[float64]{X: locationX, Y: spanY.start - frame.y[framePaddingStart]}
 	canonicalEnd := Point[float64]{X: endX, Y: spanY.end - frame.y[framePaddingStart]}
-	// Each overflow rect is relative to its own inline start. Express the
-	// child's extent in its parent's axes before applying the child's origin.
-	if reverseInline {
-		scrollableOverflowRect.Left, scrollableOverflowRect.Right = size.Width-scrollableOverflowRect.Right, size.Width-scrollableOverflowRect.Left
-	}
 	isScrollContainer := overflow.X.isScrollContainer() || overflow.Y.isScrollContainer()
 	propagatesX := !isScrollContainer && overflow.X == OverflowVisible
 	propagatesY := !isScrollContainer && overflow.Y == OverflowVisible
 	endWidth, endHeight := size.Width, size.Height
-	if propagatesX {
-		endWidth = f64Max(size.Width, scrollableOverflowRect.Right)
-	}
-	if propagatesY {
-		endHeight = f64Max(size.Height, scrollableOverflowRect.Bottom)
-	}
 	var startX, startY float64
 	if propagatesX {
-		startX = f64Min(0, scrollableOverflowRect.Left)
+		childStartBorder := childBorder.Left
+		if childDirection.isRTL() {
+			childStartBorder = childBorder.Right
+		}
+		ovLeft := scrollableOverflowRect.Left + childStartBorder
+		ovRight := scrollableOverflowRect.Right + childStartBorder
+		if childDirection != direction {
+			ovLeft, ovRight = size.Width-ovRight, size.Width-ovLeft
+		}
+		endWidth = f64Max(size.Width, ovRight)
+		startX = f64Min(0, ovLeft)
 	}
 	if propagatesY {
-		startY = f64Min(0, scrollableOverflowRect.Top)
+		ovTop := scrollableOverflowRect.Top + childBorder.Top
+		ovBottom := scrollableOverflowRect.Bottom + childBorder.Top
+		endHeight = f64Max(size.Height, ovBottom)
+		startY = f64Min(0, ovTop)
 	}
 	// Evaluate each axis independently so a zero forward extent on one axis
 	// never discards negative overflow on the other axis.

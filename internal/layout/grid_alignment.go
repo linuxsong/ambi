@@ -268,8 +268,8 @@ func (t *Tree) placeGridItem(it *gridItem, box *nodeLayout64, c *gridContainerCo
 	t.setPhysBorder(it.node, it.physBorder)
 	return computeScrollableOverflowContribution(
 		line[float64]{start: box.location.X, end: it.end.X}, line[float64]{start: box.location.Y, end: y.end}, box.size,
-		box.scrollableOverflowRect, it.overflow, c.isScrollContainer, c.direction,
-		t.nodes[it.node].style.Direction != c.direction, &c.frame)
+		box.border, box.scrollableOverflowRect, it.overflow, c.isScrollContainer, c.direction,
+		style.Direction, &c.frame)
 }
 
 // alignItemWithinArea returns the edges of an item's border box and its used

@@ -24,7 +24,7 @@ type quadInstance struct {
 
 type glyphInstance struct {
 	rect  [4]float32 // x, y, w, h (whole pixels; also the atlas texel size)
-	uv    [4]float32 // atlas x, y in texels, clipIndex, unused
+	uv    [4]float32 // atlas x, y in texels, clipIndex, linearContrast (0 outside linear text)
 	color [4]float32
 }
 
@@ -518,7 +518,7 @@ struct GlyphOut {
 	@builtin(position) pos: vec4<f32>,
 	@location(0) uv: vec2<f32>,
 	@location(1) @interpolate(flat) color: vec4<f32>,
-	@location(2) @interpolate(flat) clip_idx: f32,
+	@location(2) @interpolate(flat) params: vec2<f32>,
 };
 
 @vertex
@@ -530,14 +530,16 @@ fn vs_glyph(@builtin(vertex_index) vi: u32,
 	o.pos = to_clip(rect.xy + c * rect.zw);
 	o.uv = uv.xy + c * rect.zw;
 	o.color = color;
-	o.clip_idx = uv.z;
+	o.params = uv.zw;
 	return o;
 }
 
 @fragment
 fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
-	let coverage = textureLoad(tex, vec2<i32>(floor(in.uv)), 0).r;
-	return vec4<f32>(in.color.rgb, in.color.a * coverage * clip_mask_chain(in.pos.xy, in.clip_idx));
+	let raw_coverage = textureLoad(tex, vec2<i32>(floor(in.uv)), 0).r;
+	let k = in.params.y;
+	let coverage = (raw_coverage * (k + 1.0)) / (raw_coverage * k + 1.0);
+	return vec4<f32>(in.color.rgb, in.color.a * coverage * clip_mask_chain(in.pos.xy, in.params.x));
 }
 
 // Atlas eviction: drawn with vs_glyph into a new R8 atlas, copies the old

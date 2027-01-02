@@ -6,6 +6,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/linuxsong/ambi/internal/gpu/webgpu"
 	"github.com/linuxsong/ambi/internal/scene"
 	"github.com/linuxsong/ambi/internal/text"
 )
@@ -90,7 +91,7 @@ func TestAtlasFullAxisEviction(t *testing.T) {
 		}
 	}
 	c.cache.frame++
-	if err := c.evictGlyphs(&scene.Scene{}); err != nil {
+	if err := c.evictGlyphs(&scene.Scene{}, webgpu.SurfaceColorSpaceSRGB); err != nil {
 		t.Fatal(err)
 	}
 	if len(c.atlas.entries) != 1 || !c.atlas.entries[key(1)].ink || c.atlas.packer.nextY != 16 {

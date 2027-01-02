@@ -116,11 +116,10 @@ func (t *Tree) answersUnchanged(id NodeID, old *cache) bool {
 			overflow := n.style.Overflow
 			parent := &t.nodes[n.parent]
 			parentIsScroll := parent.style.Overflow.X.isScrollContainer() || parent.style.Overflow.Y.isScrollContainer()
-			reverseInline := n.style.Direction != parent.style.Direction
-			zeroFrame := boxFrame{}
+			childFrame := newBoxFrame(l.size, Rect[float64]{}, Rect[float64]{}, Rect[float64]{})
 			if !rect64BitEq(
-				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, got.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
-				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, e.scrollableOverflowRect, overflow, parentIsScroll, DirectionLTR, reverseInline, &zeroFrame),
+				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, l.border, got.scrollableOverflowRect, overflow, parentIsScroll, parent.style.Direction, n.style.Direction, &childFrame),
+				computeScrollableOverflowContribution(line[float64]{end: l.size.Width}, line[float64]{end: l.size.Height}, l.size, l.border, e.scrollableOverflowRect, overflow, parentIsScroll, parent.style.Direction, n.style.Direction, &childFrame),
 			) {
 				return false
 			}

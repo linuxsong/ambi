@@ -184,3 +184,220 @@ func TestRGBA16FloatLinearNestedLayerNoDoubleGamma(t *testing.T) {
 		}
 	}
 }
+
+func linearLightReadHalfRGBA(data []byte, stride, x, y int) [4]float32 {
+	offset := y*stride + x*8
+	return [4]float32{
+		linearLightTestHalfToFloat32(binary.LittleEndian.Uint16(data[offset:])),
+		linearLightTestHalfToFloat32(binary.LittleEndian.Uint16(data[offset+2:])),
+		linearLightTestHalfToFloat32(binary.LittleEndian.Uint16(data[offset+4:])),
+		linearLightTestHalfToFloat32(binary.LittleEndian.Uint16(data[offset+6:])),
+	}
+}
+
+func TestRGBA16FloatLinearGlyphContrastCompensation(t *testing.T) {
+	const rawByte = 128
+	const rawCov = float32(rawByte) / 255.0 // 0.5019607843 (nearest R8Unorm to 0.5)
+	rationalCov := func(k float32) float32 {
+		return (rawCov * (k + 1)) / (rawCov*k + 1)
+	}
+
+	t.Run("small_black_glyph_14px_boosted_to_two_thirds", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(1, 4, 4, rawByte)
+
+		// Over transparent background: output alpha directly equals compensated coverage.
+		var sc scene.Scene
+		sc.Reset(8, 8, scene.Color{})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 1, Size: 14},
+			X:     2,
+			Y:     6,
+			Color: black,
+		})
+		data := renderRGBA16FloatTestScene(t, c, &sc, raster)
+		got := linearLightReadHalfRGBA(data, readbackStrideFor(8, 8), 3, 3)
+		wantCov := rationalCov(1.0) // 256/383 ~= 0.6684073 (vs 2/3 ~= 0.6666667 for exact 0.5)
+		if math.Abs(float64(got[3]-wantCov)) > 0.002 {
+			t.Fatalf("14px black glyph alpha = %.6f, want %.6f (+/- 0.002)", got[3], wantCov)
+		}
+		if math.Abs(float64(got[3]-2.0/3.0)) > 0.003 {
+			t.Fatalf("14px black glyph alpha = %.6f, expected near 2/3", got[3])
+		}
+		if got[0] != 0 || got[1] != 0 || got[2] != 0 {
+			t.Fatalf("14px black glyph over transparent RGB = %v, want 0", got[:3])
+		}
+
+		// Over opaque white background: linear-light blend yields 1 - compensated coverage.
+		var onWhite scene.Scene
+		onWhite.Reset(8, 8, white)
+		onWhite.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 1, Size: 14},
+			X:     2,
+			Y:     6,
+			Color: black,
+		})
+		whiteData := renderRGBA16FloatTestScene(t, c, &onWhite, raster)
+		gotOnWhite := linearLightReadHalfRGBA(whiteData, readbackStrideFor(8, 8), 3, 3)
+		wantGray := 1 - wantCov
+		for ch := range 3 {
+			if math.Abs(float64(gotOnWhite[ch]-wantGray)) > 0.002 {
+				t.Errorf("14px black on white ch %d = %.6f, want %.6f", ch, gotOnWhite[ch], wantGray)
+			}
+		}
+	})
+
+	t.Run("mid_size_black_glyph_24px_half_ramp", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(2, 4, 4, rawByte)
+		var sc scene.Scene
+		sc.Reset(8, 8, scene.Color{})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 2, Size: 24},
+			X:     2,
+			Y:     6,
+			Color: black,
+		})
+		data := renderRGBA16FloatTestScene(t, c, &sc, raster)
+		got := linearLightReadHalfRGBA(data, readbackStrideFor(8, 8), 3, 3)
+		wantCov := rationalCov(0.5)
+		if math.Abs(float64(got[3]-wantCov)) > 0.002 {
+			t.Fatalf("24px black glyph alpha = %.6f, want %.6f (+/- 0.002)", got[3], wantCov)
+		}
+	})
+
+	t.Run("large_black_glyph_32px_unchanged", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(3, 4, 4, rawByte)
+		var sc scene.Scene
+		sc.Reset(8, 8, scene.Color{})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 3, Size: 32},
+			X:     2,
+			Y:     6,
+			Color: black,
+		})
+		data := renderRGBA16FloatTestScene(t, c, &sc, raster)
+		wantHalf := linearLightTestHalfBits(rawCov)
+		assertLinearLightHalfPixel(t, data, readbackStrideFor(8, 8), 3, 3, [4]uint16{0, 0, 0, wantHalf}, 1)
+	})
+
+	t.Run("white_and_hdr_14px_glyphs_unchanged", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(4, 4, 4, rawByte)
+		wantRawHalf := linearLightTestHalfBits(rawCov)
+
+		var scWhite scene.Scene
+		scWhite.Reset(8, 8, scene.Color{})
+		scWhite.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 4, Size: 14},
+			X:     2,
+			Y:     6,
+			Color: white,
+		})
+		dataWhite := renderRGBA16FloatTestScene(t, c, &scWhite, raster)
+		assertLinearLightHalfPixel(t, dataWhite, readbackStrideFor(8, 8), 3, 3, [4]uint16{wantRawHalf, wantRawHalf, wantRawHalf, wantRawHalf}, 1)
+
+		hdrCol := scene.Color{R: 2, G: 2, B: 2, A: 1}
+		var scHDR scene.Scene
+		scHDR.Reset(8, 8, scene.Color{})
+		scHDR.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 4, Size: 14},
+			X:     2,
+			Y:     6,
+			Color: hdrCol,
+		})
+		dataHDR := renderRGBA16FloatTestScene(t, c, &scHDR, raster)
+		linHDR := float32(extendedSRGBChannelToLinear(2))
+		wantHDRHalf := linearLightTestHalfBits(linHDR * rawCov)
+		assertLinearLightHalfPixel(t, dataHDR, readbackStrideFor(8, 8), 3, 3, [4]uint16{wantHDRHalf, wantHDRHalf, wantHDRHalf, wantRawHalf}, 2)
+	})
+
+	t.Run("black_geometric_mask_zero_distortion", func(t *testing.T) {
+		c := newTestContext(t)
+		mask := image.NewAlpha(image.Rect(0, 0, 4, 4))
+		for i := range mask.Pix {
+			mask.Pix[i] = rawByte
+		}
+		var sc scene.Scene
+		sc.Reset(8, 8, scene.Color{})
+		sc.AddMask(scene.Mask{Src: mask, Key: 910, X: 2, Y: 2, Color: black})
+		data := renderRGBA16FloatTestScene(t, c, &sc, nil)
+		wantRawHalf := linearLightTestHalfBits(rawCov)
+		assertLinearLightHalfPixel(t, data, readbackStrideFor(8, 8), 3, 3, [4]uint16{0, 0, 0, wantRawHalf}, 1)
+	})
+
+	t.Run("small_black_glyph_with_rounded_clip_preserves_both_params", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(6, 12, 12, rawByte)
+		var sc scene.Scene
+		sc.Reset(16, 16, scene.Color{})
+		clipRect := scene.Rect{X: 2, Y: 2, W: 12, H: 12}
+		sc.PushRoundedClip(clipRect, [4]float32{4, 4, 4, 4})
+		sc.AddGlyph(scene.Glyph{
+			Key:   scene.GlyphKey{Face: 1, Glyph: 6, Size: 14},
+			X:     2,
+			Y:     14,
+			Color: black,
+		})
+		sc.PopClip()
+		data := renderRGBA16FloatTestScene(t, c, &sc, raster)
+		stride := readbackStrideFor(16, 16)
+		center := linearLightReadHalfRGBA(data, stride, 8, 8)
+		wantCov := rationalCov(1.0)
+		if math.Abs(float64(center[3]-wantCov)) > 0.002 {
+			t.Fatalf("clipped center alpha = %.6f, want %.6f", center[3], wantCov)
+		}
+		corner := linearLightReadHalfRGBA(data, stride, 2, 2)
+		if corner[3] != 0 {
+			t.Fatalf("rounded-clip exterior corner alpha = %.6f, want 0", corner[3])
+		}
+	})
+
+	t.Run("encoded_srgb_and_display_p3_glyphs_bitwise_unchanged", func(t *testing.T) {
+		c := newTestContext(t)
+		raster := newFakeRaster()
+		raster.solid(5, 4, 4, rawByte)
+		for _, tc := range []struct {
+			name  string
+			space webgpu.SurfaceColorSpace
+		}{
+			{"srgb", webgpu.SurfaceColorSpaceSRGB},
+			{"display_p3", webgpu.SurfaceColorSpaceDisplayP3},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var scTransparent scene.Scene
+				scTransparent.Reset(8, 8, scene.Color{})
+				scTransparent.AddGlyph(scene.Glyph{
+					Key:   scene.GlyphKey{Face: 1, Glyph: 5, Size: 14},
+					X:     2,
+					Y:     6,
+					Color: black,
+				})
+				imgT := renderWithWorkingSpaceRaster(t, c, &scTransparent, raster, tc.space)
+				if got := imgT.RGBAAt(3, 3); got != (color.RGBA{R: 0, G: 0, B: 0, A: rawByte}) {
+					t.Fatalf("%s transparent bg pixel = %v, want {0 0 0 %d}", tc.name, got, rawByte)
+				}
+
+				var scWhite scene.Scene
+				scWhite.Reset(8, 8, white)
+				scWhite.AddGlyph(scene.Glyph{
+					Key:   scene.GlyphKey{Face: 1, Glyph: 5, Size: 14},
+					X:     2,
+					Y:     6,
+					Color: black,
+				})
+				imgW := renderWithWorkingSpaceRaster(t, c, &scWhite, raster, tc.space)
+				// Over white: dst*(1-128/255) = 255 * 127/255 = 127 exactly.
+				if got := imgW.RGBAAt(3, 3); got != (color.RGBA{R: 127, G: 127, B: 127, A: 255}) {
+					t.Fatalf("%s white bg pixel = %v, want {127 127 127 255}", tc.name, got)
+				}
+			})
+		}
+	})
+}

@@ -800,10 +800,12 @@ func rasterizeSpec(spec *rasterFaceSpec, face *font.Face, key scene.GlyphKey) (m
 	return mask, b.x0, b.y0, true
 }
 
-// blendSyntheticBoldStroke strokes the glyph outline with rounded joins and
-// unions it over the already-filled coverage mask using SrcOver (all stroke
-// convex primitives wind positively under nonzero fill, preventing self-
-// intersection winding cutouts at sharp corners like A/W/M).
+// blendSyntheticBoldStroke strokes the glyph outline with SVG-semantics
+// rounded caps and joins (paint.Stroke) and composites its nonzero-union
+// coverage (paint.BlendCoverage) over the already-filled glyph mask using
+// SrcOver. Union fill counts overlapping stroke regions once, preventing both
+// winding-cancellation cutouts and overlap darkening at sharp or
+// self-intersecting corners (such as A, W, M, 8, and @).
 func blendSyntheticBoldStroke(mask *image.Alpha, segs []ot.Segment, pt func(ot.SegmentPoint) (float32, float32), size float64) {
 	var p paint.Path
 	open := false

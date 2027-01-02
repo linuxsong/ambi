@@ -80,7 +80,8 @@ func (k axClassKind) objcClass() objc.ID {
 }
 
 // axCollectionCtx tracks the enclosing table or treegrid semantics for its
-// direct flattened row children; retained child containers reset it to none.
+// row descendants; retained table wrappers forward tableCtx.ctx to their
+// children, while ordinary non-wrapper child containers reset it to none.
 type axCollectionCtx uint8
 
 const (

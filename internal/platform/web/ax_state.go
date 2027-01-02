@@ -452,8 +452,8 @@ func rowHasInteractiveCells(row *platform.AXNode) bool {
 
 func buildWebTablePlan(table *platform.AXNode) axTablePlan {
 	tp := axplan.PlanTable(table)
-	interactive := table.Multiselectable || axplan.HasAction(table, "focus")
-	if tp.DataList != nil && (tp.DataList.Multiselectable || axplan.HasAction(tp.DataList, "focus")) {
+	interactive := table.Multiselectable || tp.DataListMultiselectable || axplan.HasAction(table, "focus")
+	if tp.DataList != nil && axplan.HasAction(tp.DataList, "focus") {
 		interactive = true
 	}
 	if !interactive {

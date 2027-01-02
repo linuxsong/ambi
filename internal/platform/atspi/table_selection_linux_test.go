@@ -1338,6 +1338,41 @@ func TestTableAndSelectionBatchErrorBranches(t *testing.T) {
 	if idx, ok := tableFlatIndex(1, 2, 3, 4); !ok || idx != 6 {
 		t.Fatalf("tableFlatIndex(1,2,3,4) = (%d,%v)", idx, ok)
 	}
+
+	// Neutral table wrapper with Multiselectable:true propagates StateMultiselectable
+	// to the table container and unlocks SelectAll while eliding the neutral wrapper.
+	mwTbl := &platform.AXNode{
+		ID: "mw-tbl", Role: "table", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "mw-grp", Role: "group", Multiselectable: true, Checked: -1,
+				Children: []*platform.AXNode{
+					{ID: "mw-r0", Role: "row", Checked: -1, Actions: []string{"select"}},
+					{ID: "mw-r1", Role: "row", Checked: -1, Actions: []string{"select"}},
+				},
+			},
+		},
+	}
+	mwRoot := &platform.AXNode{ID: "mw-win", Role: "window", Checked: -1, Children: []*platform.AXNode{mwTbl}}
+	a.root = mwRoot
+	rec.actions = nil
+	mwSnap, mwKeys, _ := buildWindowSnapshot(1, 1, 2, 1, mwRoot, true, 1, false, image.Rectangle{}, nil, &mgr.nextID, &mgr.nextIncarnation)
+	a.byKey = mwKeys
+	a.pubEpoch = 2
+	if findPubByID(mwSnap, "mw-grp") != nil {
+		t.Fatal("neutral multiselectable table wrapper was not elided")
+	}
+	mwTblPub := findPubByID(mwSnap, "mw-tbl")
+	if mwTblPub == nil || !hasStateBit(mwTblPub.states, StateMultiselectable) {
+		t.Fatalf("table did not inherit StateMultiselectable from neutral wrapper: %+v", mwTblPub)
+	}
+	mwTblEntry := a.byKey[nodeKey{hasRawID: true, rawID: "mw-tbl"}]
+	if res := run(writeRequest{kind: writeSelectAll, pubEpoch: 2, winEpoch: 1, nodeID: mwTblEntry.id, incarnation: mwTblEntry.incarnation, actionNodeID: "mw-tbl", fp: captureFingerprint(mwTbl)}); res.status != outcomeTrue {
+		t.Fatalf("table SelectAll via neutral wrapper multiselectable = %+v, want outcomeTrue", res)
+	}
+	if !reflect.DeepEqual(rec.actions, []string{"mw-r0:select", "mw-r1:select"}) {
+		t.Fatalf("table SelectAll actions = %v, want [mw-r0:select mw-r1:select]", rec.actions)
+	}
 }
 
 func condStr(cond bool, a, b string) string {

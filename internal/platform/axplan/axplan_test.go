@@ -878,4 +878,47 @@ func TestPlanTableRetainedAndNestedWrappers(t *testing.T) {
 	if cycPlan.RowCount != 1 || !cycPlan.IsRetainedWrapper(cycRet) {
 		t.Fatalf("retained wrapper cycle plan = rowCount=%d kind=%v", cycPlan.RowCount, cycPlan.WrapperKind(cycRet))
 	}
+
+	// Multiselectable on a Neutral or Retained wrapper propagates to DataListMultiselectable
+	// and suppresses single-row TrackSelection focus projection regardless of wrapper order.
+	preWrap := &platform.AXNode{
+		ID: "pre-m", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "pre-dl", Role: "list", Focused: true, Checked: -1,
+				Children: []*platform.AXNode{{ID: "pre-r0", Role: "row", Selected: true, Checked: -1}},
+			},
+		},
+	}
+	prePlan := axplan.PlanTable(&platform.AXNode{ID: "pre-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{preWrap}})
+	if !prePlan.IsNeutralWrapper(preWrap) || !prePlan.DataListMultiselectable || prePlan.TrackSelection || prePlan.FocusActiveID != "" {
+		t.Fatalf("ancestor multiselectable wrapper plan = (kind=%v multi=%v track=%v active=%q)",
+			prePlan.WrapperKind(preWrap), prePlan.DataListMultiselectable, prePlan.TrackSelection, prePlan.FocusActiveID)
+	}
+	postWrap := &platform.AXNode{
+		ID: "post-m", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "post-r1", Role: "row", Checked: -1}},
+	}
+	postPlan := axplan.PlanTable(&platform.AXNode{
+		ID: "post-tbl", Role: "table", Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "post-dl", Role: "list", Focused: true, Checked: -1,
+				Children: []*platform.AXNode{{ID: "post-r0", Role: "row", Selected: true, Checked: -1}},
+			},
+			postWrap,
+		},
+	})
+	if !postPlan.IsNeutralWrapper(postWrap) || !postPlan.DataListMultiselectable || postPlan.TrackSelection || postPlan.FocusActiveID != "" {
+		t.Fatalf("trailing multiselectable wrapper plan = (kind=%v multi=%v track=%v active=%q)",
+			postPlan.WrapperKind(postWrap), postPlan.DataListMultiselectable, postPlan.TrackSelection, postPlan.FocusActiveID)
+	}
+	retMultiWrap := &platform.AXNode{
+		ID: "ret-m", Role: "rowgroup", Label: "MultiSec", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{{ID: "ret-r0", Role: "row", Checked: -1}},
+	}
+	retMultiPlan := axplan.PlanTable(&platform.AXNode{ID: "ret-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{retMultiWrap}})
+	if !retMultiPlan.IsRetainedWrapper(retMultiWrap) || !retMultiPlan.DataListMultiselectable {
+		t.Fatalf("retained multiselectable wrapper plan = (kind=%v multi=%v)", retMultiPlan.WrapperKind(retMultiWrap), retMultiPlan.DataListMultiselectable)
+	}
 }

@@ -1780,4 +1780,30 @@ func TestAXTableWrapperRetentionAndPointerReuse(t *testing.T) {
 	if _, okd, ovd := sd.sync(&platform.AXNode{ID: "wd-tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{deep}}); !okd || ovd {
 		t.Fatalf("deep wrapper table sync failed: ok=%v ov=%v", okd, ovd)
 	}
+
+	// Multiselectable on a Neutral table wrapper elevates table -> grid and sets
+	// aria-multiselectable="true" on the grid while stripping the neutral wrapper.
+	multiWrap := &platform.AXNode{
+		ID: "mw-grp", Role: "group", Multiselectable: true, Checked: -1,
+		Children: []*platform.AXNode{
+			{
+				ID: "mw-r0", Role: "row", Checked: -1,
+				Children: []*platform.AXNode{{ID: "mw-c0", Role: "cell", Label: "A", Checked: -1}},
+			},
+		},
+	}
+	sm := newActiveAXState()
+	pm, okm, ovm := sm.sync(&platform.AXNode{ID: "mw-tbl", Role: "table", Label: "Multi", Checked: -1, Children: []*platform.AXNode{multiWrap}})
+	if !okm || ovm {
+		t.Fatalf("multiselectable wrapper table sync failed: ok=%v ov=%v", okm, ovm)
+	}
+	if u, found := upsertBySemID(sm, pm, "mw-tbl"); !found || u.role != "grid" || u.attrs["aria-multiselectable"] != "true" {
+		t.Fatalf("multiselectable wrapper table = (found=%v %+v), want role=grid aria-multiselectable=true", found, u)
+	}
+	if u, found := upsertBySemID(sm, pm, "mw-grp"); !found || u.role != "none" || len(u.attrs) != 0 {
+		t.Fatalf("neutral multiselectable wrapper = (found=%v %+v), want role=none with empty attrs", found, u)
+	}
+	if u, found := upsertBySemID(sm, pm, "mw-c0"); !found || u.role != "gridcell" {
+		t.Fatalf("cell inside elevated table = (found=%v %+v), want role=gridcell", found, u)
+	}
 }

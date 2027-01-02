@@ -2299,5 +2299,58 @@ func TestGUIAXTableRetainedAndNeutralWrappers(t *testing.T) {
 		} else if got := msgRange(dbCellInfo.el, sel("accessibilityRowIndexRange")); got != (nsRange{}) {
 			t.Errorf("moved-out cell retained AXRowIndexRange %+v", got)
 		}
+
+		// 8. Re-inserting the moved-out retained wrapper back into a table while reusing
+		// all child pointers re-flattens the neutral scrollarea and restores AXTableRow
+		// and cell AXRowIndexRange.
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "db/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{moveRG}},
+		}})
+		if w.ax.nodes[axKey{id: "db/sc"}] != nil {
+			t.Errorf("re-entered neutral scrollarea was not flattened inside table")
+		}
+		reRowInfo := w.ax.nodes[axKey{id: "db/r0"}]
+		reCellInfo := w.ax.nodes[axKey{id: "db/c0"}]
+		if reRowInfo == nil || goString(send(reRowInfo.el, "accessibilitySubrole")) != "AXTableRow" {
+			t.Errorf("re-entered row did not restore AXTableRow: %v", reRowInfo)
+		} else if send(reRowInfo.el, "accessibilityParent") != w.ax.nodes[axKey{id: "db/rg"}].el {
+			t.Errorf("re-entered row AXParent does not point to retained rowgroup")
+		}
+		if reCellInfo == nil {
+			t.Errorf("re-entered cell missing")
+		} else if got := msgRange(reCellInfo.el, sel("accessibilityRowIndexRange")); got != (nsRange{Location: 0, Length: 1}) {
+			t.Errorf("re-entered cell AXRowIndexRange = %+v, want {0,1}", got)
+		}
+		if got := axArray(send(w.ax.nodes[axKey{id: "db/tbl"}].el, "accessibilityRows")); reRowInfo == nil || !slices.Equal(got, []objc.ID{reRowInfo.el}) {
+			t.Errorf("re-entered table AXRows = %v, want [db/r0]", got)
+		}
+
+		// 9. Switching a retained wrapper to Neutral in-place (clearing Label) retires the
+		// wrapper element and reparents its row directly under AXTable while preserving AXTableRow.
+		flipRow := &platform.AXNode{ID: "fl/r0", Role: "row", Checked: -1}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "fl/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{
+				{ID: "fl/rg", Role: "rowgroup", Label: "Section", Checked: -1, Children: []*platform.AXNode{flipRow}},
+			}},
+		}})
+		flTblEl := w.ax.nodes[axKey{id: "fl/tbl"}].el
+		if w.ax.nodes[axKey{id: "fl/rg"}] == nil {
+			t.Errorf("fl/rg was not retained initially")
+		}
+		publishAXNow(w, &platform.AXNode{Role: "window", Checked: -1, Children: []*platform.AXNode{
+			{ID: "fl/tbl", Role: "table", Checked: -1, Children: []*platform.AXNode{
+				{ID: "fl/rg", Role: "rowgroup", Checked: -1, Children: []*platform.AXNode{flipRow}},
+			}},
+		}})
+		if w.ax.nodes[axKey{id: "fl/rg"}] != nil {
+			t.Errorf("demoted neutral fl/rg was not retired")
+		}
+		flRowInfo := w.ax.nodes[axKey{id: "fl/r0"}]
+		if flRowInfo == nil || send(flRowInfo.el, "accessibilityParent") != flTblEl || goString(send(flRowInfo.el, "accessibilitySubrole")) != "AXTableRow" {
+			t.Errorf("row after Retained->Neutral flip = %v, want parent=AXTable subrole=AXTableRow", flRowInfo)
+		}
+		if got := axArray(send(flTblEl, "accessibilityRows")); flRowInfo == nil || !slices.Equal(got, []objc.ID{flRowInfo.el}) {
+			t.Errorf("AXRows after Retained->Neutral flip = %v, want [fl/r0]", got)
+		}
 	})
 }

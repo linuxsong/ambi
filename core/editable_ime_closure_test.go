@@ -1325,12 +1325,12 @@ func TestIMENativeWindowOpFollowsOutermostConvergence(t *testing.T) {
 	t.Run("closing_host_drops_request", func(t *testing.T) {
 		runIMERealWindow(t, WindowOptions{}, field(), func(w *Window, native *imeSpyRealWindow) {
 			raised := native.activateCnt
-			w.ime.pendingNativeOp = imeNativeOpActivate
+			w.ime.pendingActivate = true
 			w.host.state = realWinClosing
-			w.flushPendingNativeWindowOp()
+			w.flushNativeLifecycle()
 			w.host.state = realWinOpen
-			if native.activateCnt != raised || w.ime.pendingNativeOp != imeNativeOpNone {
-				t.Fatalf("native Activate x%d pending=%v, want the request dropped", native.activateCnt-raised, w.ime.pendingNativeOp)
+			if native.activateCnt != raised || w.ime.pendingActivate {
+				t.Fatalf("native Activate x%d pendingActivate=%v, want the request dropped", native.activateCnt-raised, w.ime.pendingActivate)
 			}
 		})
 	})

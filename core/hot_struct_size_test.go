@@ -580,9 +580,6 @@ func TestWindowModalityStructSizes(t *testing.T) {
 	if got := unsafe.Sizeof(windowModalFlags(0)); got != 2 {
 		t.Fatalf("sizeof(windowModalFlags) = %d, want 2 (fits in windowMeta alignment padding)", got)
 	}
-	if got := unsafe.Sizeof(imeNativeOp(0)); got != 1 {
-		t.Fatalf("sizeof(imeNativeOp) = %d, want 1", got)
-	}
 	if got := unsafe.Sizeof(appModalState{}); got != 8 {
 		t.Fatalf("sizeof(appModalState) = %d, want 8", got)
 	}

@@ -1163,100 +1163,46 @@ func (w *Window) Activate() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Activate")
+	w.app.resetModalSafepointPanicBudget()
 	if st := w.modalBlock(); st.blocked() {
 		w.bounceModalBlock(st, true)
 		return
 	}
 	_, permit := w.admitWindowOutbound()
-	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
-		w.activateNested(permit)
-		return
-	}
-	wasHidden, needRevealSelf, restored := w.runActivateConvergence(permit)
-	if w.closed || w.effectiveHidden() {
-		return
-	}
-	w.presentActivatedSubtree(wasHidden || needRevealSelf, restored)
-}
-
-func (w *Window) activateNested(permit outboundPermit) {
+	completed := false
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+		if completed {
+			w.flushNativeLifecycle()
+		} else {
+			w.onConvergencePanic()
+		}
+	}()
 	wasHidden := w.effectiveHidden() || w.isHiddenTarget()
-	wasPendingHide := w.ime.pendingNativeOp == imeNativeOpHide
 	w.meta.modalFlags &^= winModalHiddenByParent
 	if wasHidden {
+		w.ime.nativeVisDirty = true
 		w.show()
 	}
 	if w.closed || w.isHiddenTarget() {
+		completed = true
 		return
 	}
-	if w.app != nil && (w.app.modal.syncing() || wasHidden || wasPendingHide) {
+	if w.app != nil && (w.app.modal.syncing() || wasHidden || w.ime.nativeHidden || w.ime.nativeVisUnknown) {
 		w.app.modal.setSyncDirty()
 	}
-	if permit == outboundNative || permit == outboundHeadless {
-		// Unconditionally record pending reveal/activate op (never gated on
-		// !w.isModalBlocked()), so an outer Hide->Activate reversal whose w.show()
-		// became modal-blocked or revealed a modal window always runs
-		// syncModalState() at flushPendingNativeWindowOp() and never leaves
-		// pendingNativeOp stuck on imeNativeOpHide.
-		if wasHidden || wasPendingHide || w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
-			w.ime.pendingNativeOp = imeNativeOpRevealAndActivate
-		} else {
-			w.ime.pendingNativeOp = imeNativeOpActivate
-		}
-		if permit == outboundNative {
-			return
-		}
-	}
+	w.ime.pendingActivate = true
 	if permit == outboundHeadless && !w.isModalBlocked() {
 		if w.meta.geometry.tuple.state == WindowStateMinimized ||
 			len(w.meta.geometry.headlessReqs) > 0 {
 			w.enqueueHeadlessStateReq(headlessReqRestore)
 		}
-		if w.ime.lifeDepth == 0 && w.hasReachableChildHiddenByParent() {
-			return
-		}
-		if !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
+		if w.ime.lifeDepth > 0 && !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
 			w.setActive(true)
 		}
 	}
-}
-
-func (w *Window) runActivateConvergence(permit outboundPermit) (wasHidden, needRevealSelf bool, restored []*Window) {
-	completed := false
-	w.ime.convergeDepth++
-	defer func() {
-		w.ime.convergeDepth--
-		if !completed {
-			w.reconcilePendingNativeOpOnPanic()
-			return
-		}
-		if w.ime.convergeDepth == 0 {
-			if w.closed || w.effectiveHidden() {
-				w.flushPendingNativeWindowOp()
-			} else {
-				if w.ime.pendingNativeOp == imeNativeOpRevealAndActivate {
-					needRevealSelf = true
-				}
-				w.ime.pendingNativeOp = imeNativeOpNone
-			}
-		}
-	}()
-	wasHidden = w.effectiveHidden()
-	w.meta.modalFlags &^= winModalHiddenByParent
-	if wasHidden {
-		w.show()
-	}
-	if permit == outboundHeadless && !w.closed && !w.isHiddenTarget() && !w.isModalBlocked() {
-		if w.meta.geometry.tuple.state == WindowStateMinimized ||
-			len(w.meta.geometry.headlessReqs) > 0 {
-			w.enqueueHeadlessStateReq(headlessReqRestore)
-		}
-	}
-	if !w.closed && !w.effectiveHidden() {
-		restored = w.convergeHiddenByParentSubtree()
-	}
 	completed = true
-	return wasHidden, needRevealSelf, restored
 }
 
 // Hide logically hides w and asks the window system to hide it.
@@ -1269,30 +1215,28 @@ func (w *Window) Hide() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Hide")
-	if _, permit := w.admitWindowOutbound(); permit == outboundNative || permit == outboundHeadless {
-		w.ime.pendingNativeOp = imeNativeOpHide
-	}
-	var firstPanic any
+	w.app.resetModalSafepointPanicBudget()
+	w.ime.nativeVisDirty = true
+	w.ime.pendingActivate = false
+	completed := false
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
-		if firstPanic == nil {
-			firstPanic = mergePanic(firstPanic, callRecover(w.flushPendingNativeWindowOp))
+		if completed {
+			w.flushNativeLifecycle()
 		} else {
-			w.reconcilePendingNativeOpOnPanic()
-		}
-		if firstPanic != nil {
-			panic(firstPanic)
+			w.onConvergencePanic()
 		}
 	}()
 	w.meta.modalFlags &^= winModalHiddenByParent
-	firstPanic = mergePanic(firstPanic, callRecover(w.hide))
+	w.hide()
 	if !w.closed && w.effectiveHidden() {
-		firstPanic = mergePanic(firstPanic, w.hideSubtreeByParent())
+		w.hideSubtreeByParent()
 		if !w.closed && w.effectiveHidden() && w.app != nil {
-			firstPanic = mergePanic(firstPanic, callRecover(w.app.syncModalState))
+			w.app.syncModalState()
 		}
 	}
+	completed = true
 }
 
 // Close closes w unconditionally, bypassing OnCloseRequest.

@@ -157,6 +157,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		active:   false,
 		hidden:   initialHidden,
 		headless: false,
+		ime:      windowIMEState{nativeHidden: initialHidden},
 		meta: windowMeta{
 			title:            opts.Title,
 			minSize:          Size{Width: minW, Height: minH},
@@ -333,9 +334,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		return nil, errWindowClosedDuringOpen
 	}
 	if needPostCommitHide && !w.closed && wh.state == realWinOpen && w.effectiveHidden() {
-		if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
-			pw.Hide()
-		}
+		w.dispatchNativeHide()
 		if w.closed || wh.state >= realWinClosing {
 			committed = true
 			return nil, errWindowClosedDuringOpen
@@ -348,9 +347,9 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 	}
 	if needPostCommitShow && !w.effectiveHidden() {
 		if w.isModalBlocked() {
-			w.showNativeWithoutActivatingOrFallback()
-		} else if pw, permit := w.admitWindowOutbound(); permit == outboundNative {
-			pw.Activate()
+			w.dispatchNativeShowWithoutActivating()
+		} else {
+			w.dispatchNativeActivate()
 		}
 		if w.closed || wh.state >= realWinClosing {
 			committed = true

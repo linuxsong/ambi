@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"strconv"
 
@@ -100,7 +101,12 @@ const (
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
 
-const maxModalSyncSteps = 16
+const (
+	maxModalSyncSteps             = 16
+	maxModalSafepointPanicRetries = 4
+)
+
+var errModalSafepointPanicLimit = errors.New("core: modal safepoint reconciliation paused after repeated panics")
 
 // Parent returns the owning parent window of w, or nil if w is nil, closed,
 // top-level, or its parent is closed. Parent is UI-thread-only.
@@ -541,18 +547,51 @@ func (w *Window) applyPlatModalBlockScope(wantScope platform.ModalBlockScope) {
 	w.setPlatModalBlockScope(wantScope)
 }
 
+func (a *App) hasPendingModalSafepointWork() bool {
+	if a == nil || !a.canAcceptWindow() || a.modal.safepointConsecPanics >= maxModalSafepointPanicRetries {
+		return false
+	}
+	return a.modal.reconcileDirty() ||
+		a.modal.syncDirty() ||
+		a.hasDeferredParentClose() ||
+		(a.modal.utilityClose == utilityClosePending && a.quitOnLast)
+}
+
+func (a *App) resetModalSafepointPanicBudget() {
+	if a == nil {
+		return
+	}
+	wasPaused := a.modal.safepointConsecPanics >= maxModalSafepointPanicRetries
+	a.modal.safepointConsecPanics = 0
+	if wasPaused && a.hasPendingModalSafepointWork() {
+		a.scheduleModalSyncSafepoint()
+	}
+}
+
 func (a *App) scheduleModalSyncSafepoint() {
-	if a == nil || a.modal.safepointSched() || !a.canAcceptWindow() {
+	if a == nil || a.modal.safepointSched() || !a.hasPendingModalSafepointWork() {
 		return
 	}
 	a.modal.setSafepointSched(true)
 	if !a.Post(func() {
-		a.modal.setSafepointSched(false)
+		completed := false
 		defer func() {
-			if a.canAcceptWindow() && (a.modal.syncDirty() || a.hasDeferredParentClose() || (a.modal.utilityClose == utilityClosePending && a.quitOnLast)) {
+			if !completed {
+				a.modal.safepointConsecPanics++
+				if a.modal.safepointConsecPanics >= maxModalSafepointPanicRetries {
+					a.errLedger.record(errModalSafepointPanicLimit)
+				}
+			} else {
+				a.modal.safepointConsecPanics = 0
+			}
+			a.modal.setSafepointSched(false)
+			if a.hasPendingModalSafepointWork() {
 				a.scheduleModalSyncSafepoint()
 			}
 		}()
+		if a.modal.reconcileDirty() && a.canAcceptWindow() {
+			a.reconcileWindowsAtSafepoint()
+		}
 		if a.modal.syncDirty() && a.canAcceptWindow() {
 			a.syncModalState()
 		}
@@ -562,9 +601,81 @@ func (a *App) scheduleModalSyncSafepoint() {
 		if a.modal.utilityClose == utilityClosePending && a.canAcceptWindow() {
 			a.closeRemainingUtilityWindows(true)
 		}
+		completed = true
 	}) {
 		a.modal.setSafepointSched(false)
 	}
+}
+
+func (w *Window) syncNativeVisibilityUnderBarrier() bool {
+	if !w.needsNativeVisibilitySync() {
+		return false
+	}
+	w.ime.nativeVisDirty = false
+	w.ime.pendingActivate = false
+	w.ime.convergeDepth++
+	defer func() {
+		w.ime.convergeDepth--
+	}()
+	if w.effectiveHidden() {
+		w.dispatchNativeHide()
+	} else {
+		w.dispatchNativeShowWithoutActivating()
+	}
+	return true
+}
+
+func (a *App) reconcileWindowsAtSafepoint() {
+	if a == nil || !a.canAcceptWindow() {
+		return
+	}
+	completed := false
+	a.modal.clearReconcileDirty()
+	defer func() {
+		if !completed && a.canAcceptWindow() {
+			a.modal.setReconcileDirty()
+			a.modal.setSyncDirty()
+		}
+	}()
+	for range maxIMELifecycleConvergeItr {
+		if !a.canAcceptWindow() {
+			completed = true
+			return
+		}
+		changed := false
+		for _, w := range slices.Clone(a.windows) {
+			if w == nil || w.closed {
+				continue
+			}
+			if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
+				w.convergeHiddenByParentSubtree()
+				changed = true
+			} else if w.effectiveHidden() && w.hasVisibleChildForParentHide() {
+				w.hideSubtreeByParent()
+				changed = true
+			}
+		}
+		a.syncModalState()
+		for _, w := range slices.Clone(a.windows) {
+			if w == nil || w.closed {
+				continue
+			}
+			if w.syncNativeVisibilityUnderBarrier() {
+				changed = true
+			} else if w.ime.nativeVisDirty || w.ime.pendingActivate {
+				w.ime.nativeVisDirty = false
+				w.ime.pendingActivate = false
+			}
+		}
+		if !changed && !a.modal.reconcileDirty() && !a.modal.syncDirty() {
+			completed = true
+			return
+		}
+		a.modal.clearReconcileDirty()
+	}
+	a.modal.setReconcileDirty()
+	a.modal.setSyncDirty()
+	completed = true
 }
 
 func (w *Window) applyLocalModalUnblock() {
@@ -780,9 +891,7 @@ func (w *Window) focusModalBlocker(st modalBlockState) {
 		return
 	}
 	if target.isModalBlocked() {
-		if pw, permit := target.admitWindowOutbound(); permit == outboundNative {
-			pw.Activate()
-		}
+		target.dispatchNativeActivate()
 		return
 	}
 	target.Activate()
@@ -1368,34 +1477,43 @@ func (w *Window) collectVisibleSubtreePostOrder() []*Window {
 	return out
 }
 
-func (c *Window) hideChildByParent() {
-	if _, permit := c.admitWindowOutbound(); permit == outboundNative || permit == outboundHeadless {
-		c.ime.pendingNativeOp = imeNativeOpHide
+func (w *Window) hasVisibleChildForParentHide() bool {
+	if w == nil || w.closed || !w.effectiveHidden() || w.app == nil {
+		return false
 	}
-	var firstPanic any
+	for _, c := range w.app.windows {
+		if c != nil && !c.closed && c.meta.parent == w && !c.effectiveHidden() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Window) hideChildByParent() {
+	c.ime.nativeVisDirty = true
+	c.ime.pendingActivate = false
+	completed := false
 	c.ime.convergeDepth++
 	defer func() {
 		c.ime.convergeDepth--
-		if firstPanic == nil {
-			firstPanic = mergePanic(firstPanic, callRecover(c.flushPendingNativeWindowOp))
+		if completed {
+			c.flushNativeLifecycle()
 		} else {
-			c.reconcilePendingNativeOpOnPanic()
-		}
-		if firstPanic != nil {
-			panic(firstPanic)
+			c.onConvergencePanic()
 		}
 	}()
-	firstPanic = mergePanic(firstPanic, callRecover(c.hide))
+	c.hide()
 	if !c.closed && c.effectiveHidden() && c.app != nil &&
 		(c.meta.modality != WindowModalityNone || c.app.hasActiveFilePanelForParent(c)) {
-		firstPanic = mergePanic(firstPanic, callRecover(c.app.syncModalState))
+		c.app.syncModalState()
 	}
+	completed = true
 }
 
-func (w *Window) hideSubtreeByParent() (firstPanic any) {
+func (w *Window) hideSubtreeByParent() {
 	snap := w.collectVisibleSubtreePostOrder()
 	if len(snap) == 0 {
-		return nil
+		return
 	}
 	for _, c := range snap {
 		c.meta.modalFlags |= winModalHiddenByParent
@@ -1409,14 +1527,13 @@ func (w *Window) hideSubtreeByParent() (firstPanic any) {
 	}()
 	for _, c := range snap {
 		if w.closed || !w.effectiveHidden() {
-			return firstPanic
+			return
 		}
 		if c.closed || c.effectiveHidden() || c.meta.modalFlags&winModalHiddenByParent == 0 {
 			continue
 		}
-		firstPanic = mergePanic(firstPanic, callRecover(c.hideChildByParent))
+		c.hideChildByParent()
 	}
-	return firstPanic
 }
 
 func (w *Window) hasReachableChildHiddenByParent() bool {
@@ -1450,6 +1567,28 @@ func (w *Window) hasReachableChildHiddenByParent() bool {
 	return walk(w)
 }
 
+func (c *Window) showChildHiddenByParent() {
+	completed := false
+	c.ime.convergeDepth++
+	defer func() {
+		c.ime.convergeDepth--
+		if !completed {
+			c.onConvergencePanic()
+			return
+		}
+		if c.ime.convergeDepth == 0 {
+			if c.closed || c.effectiveHidden() || c.ime.pendingActivate {
+				c.flushNativeLifecycle()
+			} else {
+				c.ime.nativeVisDirty = false
+			}
+		}
+	}()
+	c.meta.modalFlags &^= winModalHiddenByParent
+	c.show()
+	completed = true
+}
+
 func (w *Window) showSubtreeHiddenByParent(restored *[]*Window, seen map[*Window]struct{}) {
 	if !w.isLiveVisibleModalWindow() {
 		return
@@ -1465,8 +1604,7 @@ func (w *Window) showSubtreeHiddenByParent(restored *[]*Window, seen map[*Window
 			if c.meta.modalFlags&winModalHiddenByParent == 0 {
 				continue
 			}
-			c.meta.modalFlags &^= winModalHiddenByParent
-			c.show()
+			c.showChildHiddenByParent()
 			if c.closed || c.effectiveHidden() {
 				continue
 			}
@@ -1507,21 +1645,6 @@ func (w *Window) convergeHiddenByParentSubtree() []*Window {
 	return restored
 }
 
-func (w *Window) showNativeWithoutActivatingOrFallback() {
-	if !w.isLiveVisibleModalWindow() {
-		return
-	}
-	pw, permit := w.admitWindowOutbound()
-	if permit != outboundNative {
-		return
-	}
-	if nas, ok := pw.(platform.NonActivatingShowWindow); ok {
-		nas.ShowWithoutActivating()
-		return
-	}
-	pw.Activate()
-}
-
 func shouldPresentRestoredChild(c *Window, cur modalBlockState) bool {
 	return c.isLiveVisibleModalWindow() && !(cur.blocked() && c == cur.blocker)
 }
@@ -1535,7 +1658,7 @@ func (w *Window) presentActivatedSubtree(needRevealSelf bool, restored []*Window
 			return true
 		}
 		needRevealSelf = false
-		w.showNativeWithoutActivatingOrFallback()
+		w.dispatchNativeShowWithoutActivating()
 		return !w.closed && !w.effectiveHidden()
 	}
 	if !revealSelfIfBlocked(w.modalBlock()) {
@@ -1553,7 +1676,9 @@ func (w *Window) presentActivatedSubtree(needRevealSelf bool, restored []*Window
 		if !shouldPresentRestoredChild(c, cur) {
 			continue
 		}
-		c.showNativeWithoutActivatingOrFallback()
+		if c.needsNativeVisibilitySync() {
+			c.dispatchNativeShowWithoutActivating()
+		}
 	}
 	if w.closed || w.effectiveHidden() {
 		return
@@ -1569,10 +1694,10 @@ func (w *Window) presentActivatedSubtree(needRevealSelf bool, restored []*Window
 			return
 		}
 	}
-	pw, permit := w.admitWindowOutbound()
+	_, permit := w.admitWindowOutbound()
 	switch permit {
 	case outboundNative:
-		pw.Activate()
+		w.dispatchNativeActivate()
 	case outboundHeadless:
 		if !w.isHiddenTarget() {
 			w.setActive(true)
@@ -1593,7 +1718,9 @@ func (w *Window) presentRestoredSubtreeOnly(restored []*Window) {
 		if !shouldPresentRestoredChild(c, cur) {
 			continue
 		}
-		c.showNativeWithoutActivatingOrFallback()
+		if c.needsNativeVisibilitySync() {
+			c.dispatchNativeShowWithoutActivating()
+		}
 	}
 	if w.closed || w.effectiveHidden() {
 		return

@@ -364,6 +364,10 @@ func (t *treeStore) runRootPhase1(rootEl Element, baseCx *Cx, forceRun bool, onB
 }
 
 func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun, commitRefsNow bool) *phase1State {
+	return t.runRootPhase1Internal(nil, rootEl, baseCx, forceRun, onBoundaryError, oracle, commitRefsNow)
+}
+
+func (t *treeStore) runRootPhase1Internal(p *framePipeline, rootEl Element, baseCx *Cx, forceRun bool, onBoundaryError func(func(error), error), oracle *frameOracleRun, commitRefsNow bool) *phase1State {
 	if t == nil {
 		return nil
 	}
@@ -371,6 +375,12 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 	st.baseCx = baseCx
 	st.oracle = oracle
 	st.onBoundaryError = onBoundaryError
+	phase1Completed := false
+	defer func() {
+		if !phase1Completed {
+			t.unwindPhase1Failure(p, st)
+		}
+	}()
 	runBody := func() {
 		oldRoot := t.rootNode()
 		if forceRun || t.rootSub.needsRun(t.app) {
@@ -405,7 +415,214 @@ func (t *treeStore) runRootPhase1WithOracle(rootEl Element, baseCx *Cx, forceRun
 		t.commitPhase1TextFieldHosts(st)
 		t.commitPhase1ScrollControllers(st)
 	}
+	phase1Completed = true
 	return st
+}
+
+type parentChildMismatch struct {
+	parent *RenderNode
+	child  *RenderNode
+}
+
+// unwindPhase1Failure settles live-tree reachability when Phase 1 unwinds via
+// an uncaught panic without swallowing or masking the original panic.
+func (t *treeStore) unwindPhase1Failure(p *framePipeline, st *phase1State) {
+	if t == nil || st == nil {
+		return
+	}
+	reachable, order := t.collectLiveReachableAndRepairTopology()
+	unreachable := collectUnreachablePhase1Nodes(st, reachable)
+	if len(unreachable) > 0 {
+		if p != nil {
+			p.stageUnmountNodes(unreachable)
+		} else {
+			for _, u := range unreachable {
+				markNodeDead(t, u)
+			}
+		}
+	}
+	if p != nil && !p.verifyOnly {
+		for _, n := range st.pendingMount {
+			if n == nil || n.flags&(flagDead|flagMounted) != 0 || n.id == 0 {
+				continue
+			}
+			if _, live := reachable[n.id]; live {
+				p.lifecycle.pendingMount = append(p.lifecycle.pendingMount, n.id)
+			}
+		}
+	}
+	t.repairGlobalKeysAfterUnwind(reachable, order)
+	clear(st.detachedRoots)
+	st.detachedRoots = st.detachedRoots[:0]
+	clear(st.pendingUnmount)
+	st.pendingUnmount = st.pendingUnmount[:0]
+	clear(st.pendingMount)
+	st.pendingMount = st.pendingMount[:0]
+}
+
+func (t *treeStore) collectLiveReachableAndRepairTopology() (map[NodeID]struct{}, []*RenderNode) {
+	root := t.rootNode()
+	if root == nil {
+		return nil, nil
+	}
+	if root.parentPtr != nil {
+		root.parentPtr = nil
+		delete(t.migratedPrevOps, root.id)
+	}
+	reachable := make(map[NodeID]struct{})
+	var order []*RenderNode
+	var mismatches []parentChildMismatch
+	var walk func(n *RenderNode)
+	walk = func(n *RenderNode) {
+		if n == nil || n.flags&flagDead != 0 {
+			return
+		}
+		if _, seen := reachable[n.id]; seen {
+			return
+		}
+		reachable[n.id] = struct{}{}
+		order = append(order, n)
+		for _, ch := range n.children {
+			if ch == nil || ch.flags&flagDead != 0 {
+				continue
+			}
+			if ch.parentPtr != n {
+				mismatches = append(mismatches, parentChildMismatch{parent: n, child: ch})
+			}
+			walk(ch)
+		}
+	}
+	walk(root)
+	if len(mismatches) > 0 {
+		t.repairParentChildMismatches(reachable, mismatches)
+	}
+	return reachable, order
+}
+
+func (t *treeStore) repairParentChildMismatches(reachable map[NodeID]struct{}, mismatches []parentChildMismatch) {
+	for _, m := range mismatches {
+		ch := m.child
+		curParent := ch.parentPtr
+		if curParent != nil && curParent != m.parent {
+			if _, curLive := reachable[curParent.id]; curLive && slices.Contains(curParent.children, ch) {
+				// ch is already attached to another live parent; strip the stale slot from
+				// this unvisited old parent to preserve single-parent tree topology and mark
+				// its rebuild owner dirty so genuine duplicate GlobalKeys still fail next frame.
+				t.stripStaleMigratedChild(m.parent, ch)
+				continue
+			}
+		}
+		// ch.parentPtr pointed to an unattached orphan or uncommitted parent; restore it.
+		ch.parentPtr = m.parent
+		delete(t.migratedPrevOps, ch.id)
+	}
+}
+
+func (t *treeStore) stripStaleMigratedChild(parent, child *RenderNode) {
+	kept := parent.children[:0]
+	removed := false
+	for _, ch := range parent.children {
+		if ch == child {
+			removed = true
+			continue
+		}
+		kept = append(kept, ch)
+	}
+	if !removed {
+		return
+	}
+	clear(parent.children[len(kept):])
+	parent.children = kept
+	t.markDirty(parent, dirtyLayout|dirtyPaint|dirtySemantics|dirtySummary)
+	t.markRebuildOwnerDirty(parent)
+}
+
+func (t *treeStore) markRebuildOwnerDirty(n *RenderNode) {
+	for cur := n; cur != nil; cur = cur.parentPtr {
+		if cur.kind == kindComponent || cur.kind == kindFunc || cur.kind == kindErrorBoundary {
+			if cur.cold != nil && cur.cold.buildSub != nil {
+				cur.cold.buildSub.state = computedDirty
+			}
+			t.markDirty(cur, dirtyReconcile)
+			return
+		}
+	}
+	if t.rootSub != nil {
+		t.rootSub.state = computedDirty
+	}
+}
+
+func collectUnreachablePhase1Nodes(st *phase1State, reachable map[NodeID]struct{}) []*RenderNode {
+	total := len(st.detachedRoots) + len(st.pendingUnmount) + len(st.claimedOrder) + len(st.pendingMount)
+	if total == 0 {
+		return nil
+	}
+	visited := make(map[NodeID]struct{}, min(total, 64))
+	var unreachable []*RenderNode
+	var prune func(u *RenderNode)
+	prune = func(u *RenderNode) {
+		if u == nil || u.flags&flagDead != 0 {
+			return
+		}
+		if _, live := reachable[u.id]; live {
+			return
+		}
+		if _, seen := visited[u.id]; seen {
+			return
+		}
+		visited[u.id] = struct{}{}
+		hasLiveChild := false
+		for i := len(u.children) - 1; i >= 0; i-- {
+			ch := u.children[i]
+			if ch == nil {
+				continue
+			}
+			if _, live := reachable[ch.id]; live {
+				u.children[i] = nil
+				hasLiveChild = true
+				continue
+			}
+			prune(ch)
+		}
+		if hasLiveChild {
+			clear(u.children)
+			u.children = u.children[:0]
+		}
+		unreachable = append(unreachable, u)
+	}
+	for _, root := range slices.Backward(st.detachedRoots) {
+		prune(root)
+	}
+	for _, u := range st.pendingUnmount {
+		prune(u)
+	}
+	for _, u := range slices.Backward(st.claimedOrder) {
+		prune(u)
+	}
+	for _, u := range slices.Backward(st.pendingMount) {
+		prune(u)
+	}
+	return unreachable
+}
+
+func (t *treeStore) repairGlobalKeysAfterUnwind(reachable map[NodeID]struct{}, order []*RenderNode) {
+	for sgk, id := range t.globalKeys {
+		_, live := reachable[id]
+		n := t.arena.resolve(id)
+		if !live || n == nil || n.globalKey() != sgk.key || nodeDeferredHostID(n) != sgk.hostID {
+			delete(t.globalKeys, sgk)
+		}
+	}
+	for _, n := range order {
+		gk := n.globalKey()
+		if !gk.Valid() {
+			continue
+		}
+		sgk := scopedGlobalKey{hostID: nodeDeferredHostID(n), key: gk}
+		if existingID, ok := t.globalKeys[sgk]; !ok || existingID == 0 {
+			t.globalKeys[sgk] = n.id
+		}
+	}
 }
 
 func (t *treeStore) commitPhase1TextFieldHosts(st *phase1State) {

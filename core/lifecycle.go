@@ -632,7 +632,7 @@ func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
 		baseCx = p.tree.baseCx()
 		baseCx.now = p.now
 		presentSt.phase1Started = true
-		st := p.tree.runRootPhase1WithOracle(p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
+		st := p.tree.runRootPhase1Internal(p, p.rootEl, baseCx, false, p.enqueueBoundaryError, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
 		p.appendLifecycleFromPhase1(st)

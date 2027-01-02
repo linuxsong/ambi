@@ -358,7 +358,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 			onErr = p.enqueueBoundaryError
 		}
 		presentSt.phase1Started = true
-		st := p.tree.runRootPhase1WithOracle(rootEl, baseCx, false, onErr, p.oracle, false)
+		st := p.tree.runRootPhase1Internal(p, rootEl, baseCx, false, onErr, p.oracle, false)
 		presentSt.importPhase1Tombstones(st.seenGlobalKeys)
 		p.handleIndex.openFrame()
 		if !p.verifyOnly {

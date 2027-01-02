@@ -3184,12 +3184,25 @@ func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
 			t.Fatalf("nil Platform invoked outbound callback %d times", called)
 		}
 
+		if nilPlat.OpenFileSupport() != platform.CapabilityUnsupported {
+			t.Fatalf("nil Platform.OpenFileSupport = %v, want CapabilityUnsupported", nilPlat.OpenFileSupport())
+		}
+		if nilPlat.ShellFilesSupport() != platform.CapabilityUnsupported {
+			t.Fatalf("nil Platform.ShellFilesSupport = %v, want CapabilityUnsupported", nilPlat.ShellFilesSupport())
+		}
+
 		p := newWithHost(js.Undefined())
 		if _, ok := platform.Platform(p).(platform.Launcher); !ok {
 			t.Fatal("Platform does not implement platform.Launcher")
 		}
+		if probe, ok := platform.Platform(p).(platform.LauncherFileSupport); !ok || probe.OpenFileSupport() != platform.CapabilityUnsupported {
+			t.Fatalf("Platform LauncherFileSupport = (ok=%v support=%v), want (true, CapabilityUnsupported)", ok, p.OpenFileSupport())
+		}
 		if _, ok := platform.Platform(p).(platform.ShellFiles); !ok {
 			t.Fatal("Platform does not implement platform.ShellFiles")
+		}
+		if probe, ok := platform.Platform(p).(platform.ShellFileSupport); !ok || probe.ShellFilesSupport() != platform.CapabilityUnsupported {
+			t.Fatalf("Platform ShellFileSupport = (ok=%v support=%v), want (true, CapabilityUnsupported)", ok, p.ShellFilesSupport())
 		}
 	})
 

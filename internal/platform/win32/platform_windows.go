@@ -526,10 +526,10 @@ func (p *plat) Post(fn func()) {
 // also ends a modal loop in progress.
 // Lock order: p.mu -> p.outbound.mu (leaf lock).
 func (p *plat) Quit() {
-	p.quit.Store(true)
 	p.mu.Lock()
 	if !p.dead && !p.outbound.IsShuttingDown() {
 		p.outbound.BeginQuit()
+		p.quit.Store(true)
 		p.wakeLocked()
 	}
 	p.mu.Unlock()

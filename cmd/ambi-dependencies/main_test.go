@@ -3034,6 +3034,229 @@ func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
 			t.Fatalf("hardlinked -from file was altered: err=%v data=%q", err, got)
 		}
 	})
+
+	t.Run("case_insensitive_volume_symlink_ancestors_and_parent_traversal_edges", func(t *testing.T) {
+		parent := t.TempDir()
+		fromDir := filepath.Join(parent, "FromMixedCase")
+		if err := os.MkdirAll(fromDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		// 1. On case-insensitive volumes (e.g. macOS APFS), different-case
+		// CacheDir and outDir referencing the same -from dir must be blocked.
+		lowerFrom := filepath.Join(parent, "frommixedcase")
+		if fi1, err1 := os.Stat(fromDir); err1 == nil {
+			if fi2, err2 := os.Stat(lowerFrom); err2 == nil && os.SameFile(fi1, fi2) {
+				lowerDescendant := filepath.Join(lowerFrom, "nested-cache")
+				cfgCaseInstall := managerConfig{
+					RootDir:    t.TempDir(),
+					CacheDir:   lowerDescendant,
+					FromPath:   fromDir,
+					Stdout:     io.Discard,
+					Stderr:     io.Discard,
+					HTTPClient: client,
+				}
+				if err := cfgCaseInstall.installPackage(context.Background(), pkg); err != nil {
+					t.Fatalf("installPackage with case-aliased CacheDir failed: %v", err)
+				}
+				if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 0 {
+					t.Fatalf("writeVerifiedCache wrote into case-aliased -from dir: %v (err=%v)", entries, err)
+				}
+				cfgCaseDL := managerConfig{
+					CacheDir:   t.TempDir(),
+					FromPath:   fromDir,
+					Stdout:     io.Discard,
+					Stderr:     io.Discard,
+					HTTPClient: client,
+				}
+				if err := cfgCaseDL.downloadPackage(context.Background(), pkg, lowerDescendant); err == nil || !strings.Contains(err.Error(), "-from") {
+					t.Fatalf("downloadPackage to case-aliased -from descendant = %v, want -from refusal", err)
+				}
+			}
+		}
+
+		// 2. Non-existent descendant with trailing ".." ("<from>/new/../../out")
+		// is blocked because its longest existing prefix is <from>, while
+		// "<from>/../out" (where "<from>/.." exists as parent) is NOT falsely blocked.
+		cfgDL := managerConfig{
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		sep := string(filepath.Separator)
+		nonexistentEscape := fromDir + sep + "new" + sep + ".." + sep + ".." + sep + "out"
+		if err := cfgDL.downloadPackage(context.Background(), pkg, nonexistentEscape); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("downloadPackage(%q) = %v, want -from refusal", nonexistentEscape, err)
+		}
+		validSiblingOut := fromDir + sep + ".." + sep + "allowed-out"
+		if err := cfgDL.downloadPackage(context.Background(), pkg, validSiblingOut); err != nil {
+			t.Fatalf("downloadPackage(%q) falsely rejected: %v", validSiblingOut, err)
+		}
+		allowedFile := filepath.Join(parent, "allowed-out", pkg.Component, pkg.Version, "demo.tar.gz")
+		if err := nativedeps.VerifyFileExact(allowedFile, sha256Hex(tarBytes), int64(len(tarBytes))); err != nil {
+			t.Fatalf("allowed sibling download verification failed: %v", err)
+		}
+
+		if runtime.GOOS != "windows" {
+			// 3. Cross-directory symlink into an interior subdir of -from:
+			// /dirA/sub/new where sub -> <from>/inside must still walk up to <from>.
+			insideDir := filepath.Join(fromDir, "inside")
+			if err := os.MkdirAll(insideDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			dirA := filepath.Join(parent, "dirA")
+			if err := os.MkdirAll(dirA, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(insideDir, filepath.Join(dirA, "sub")); err != nil {
+				t.Fatal(err)
+			}
+			crossLinkOut := filepath.Join(dirA, "sub", "new")
+			if err := cfgDL.downloadPackage(context.Background(), pkg, crossLinkOut); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage through cross-dir symlink into -from = %v, want -from refusal", err)
+			}
+
+			// 4. Intermediate 0o000 directory inside -from must not hide the -from ancestor.
+			if os.Geteuid() != 0 {
+				lockedDir := filepath.Join(fromDir, "locked")
+				if err := os.MkdirAll(lockedDir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o755) })
+				if err := os.Chmod(lockedDir, 0o000); err != nil {
+					t.Fatal(err)
+				}
+				belowLocked := filepath.Join(lockedDir, "sub")
+				if !cfgDL.aliasesFromPath(belowLocked, pkg, "demo.tar.gz") {
+					t.Fatalf("aliasesFromPath(%q) = false, want true through intermediate 0o000 dir", belowLocked)
+				}
+				cfgLockedInstall := managerConfig{
+					RootDir:    belowLocked,
+					CacheDir:   t.TempDir(),
+					FromPath:   fromDir,
+					Stdout:     io.Discard,
+					Stderr:     io.Discard,
+					HTTPClient: client,
+				}
+				if err := cfgLockedInstall.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+					t.Fatalf("installPackage below 0o000 dir inside -from = %v, want -from refusal", err)
+				}
+			}
+		}
+	})
+
+	t.Run("install_refuses_bidirectional_overlap_with_from_source", func(t *testing.T) {
+		// 1. Install target falls inside read-only -from directory tree.
+		fromDir := t.TempDir()
+		nestedRoot := filepath.Join(fromDir, "workspace")
+		cfgIntoFrom := managerConfig{
+			RootDir:    nestedRoot,
+			CacheDir:   t.TempDir(),
+			FromPath:   fromDir,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+			HTTPClient: client,
+		}
+		if err := cfgIntoFrom.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage into -from dir = %v, want -from refusal", err)
+		}
+		if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 0 {
+			t.Fatalf("refused install created entries inside -from dir: %v (err=%v)", entries, err)
+		}
+
+		// 2. -from directory or single file lives inside the existing install directory
+		// that publishPackageAtomically would replace.
+		rootDir := t.TempDir()
+		destDir := nativedeps.InstallDir(rootDir, pkg)
+		if err := os.MkdirAll(destDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fromFileInsideDest := filepath.Join(destDir, "demo.tar.gz")
+		if err := os.WriteFile(fromFileInsideDest, tarBytes, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfgFromFileInDest := managerConfig{
+			RootDir:    rootDir,
+			CacheDir:   t.TempDir(),
+			FromPath:   fromFileInsideDest,
+			Force:      true,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgFromFileInDest.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with -from file inside destDir = %v, want -from refusal", err)
+		}
+		if got, err := os.ReadFile(fromFileInsideDest); err != nil || !bytes.Equal(got, tarBytes) {
+			t.Fatalf("-from file inside destDir was removed or altered: err=%v len=%d", err, len(got))
+		}
+
+		cfgFromDirIsDest := managerConfig{
+			RootDir:    rootDir,
+			CacheDir:   t.TempDir(),
+			FromPath:   destDir,
+			Force:      true,
+			DisableNet: true,
+			Stdout:     io.Discard,
+			Stderr:     io.Discard,
+		}
+		if err := cfgFromDirIsDest.installPackage(context.Background(), pkg); err == nil || !strings.Contains(err.Error(), "-from") {
+			t.Fatalf("installPackage with -from dir == destDir = %v, want -from refusal", err)
+		}
+	})
+}
+
+func TestSplitLastRawPathSegment(t *testing.T) {
+	unixSep := func(c byte) bool { return c == '/' }
+	winSep := func(c byte) bool { return c == '\\' || c == '/' }
+
+	for _, tc := range []struct {
+		name       string
+		path       string
+		volLen     int
+		isSep      func(byte) bool
+		wantParent string
+		wantSeg    string
+		wantOK     bool
+	}{
+		{"unix_root", "/", 0, unixSep, "", "", false},
+		{"unix_multi_root", "///", 0, unixSep, "", "", false},
+		{"dot", ".", 0, unixSep, "", "", false},
+		{"bare_relative", "foo", 0, unixSep, ".", "foo", true},
+		{"unix_root_child", "/foo", 0, unixSep, "/", "foo", true},
+		{"unix_preserves_raw_dotdot", "/tmp/link/../a///", 0, unixSep, "/tmp/link/..", "a", true},
+		{"win_vol_root_child", `\foo`, 0, winSep, `\`, "foo", true},
+		{"win_vol_root_stop", `\`, 0, winSep, "", "", false},
+		{"win_drive_relative", `C:foo`, 2, winSep, `C:.`, "foo", true},
+		{"win_drive_dot_stop", `C:.`, 2, winSep, "", "", false},
+		{"win_drive_root_child", `C:\foo`, 2, winSep, `C:\`, "foo", true},
+		{"win_drive_root_stop", `C:\`, 2, winSep, "", "", false},
+		{"win_unc_root_child", `\\srv\share\foo`, 11, winSep, `\\srv\share\`, "foo", true},
+		{"win_unc_root_stop", `\\srv\share\`, 11, winSep, "", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent, seg, ok := splitLastRawPathSegmentWith(tc.path, tc.volLen, tc.isSep)
+			if parent != tc.wantParent || seg != tc.wantSeg || ok != tc.wantOK {
+				t.Fatalf("splitLastRawPathSegmentWith(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tc.path, parent, seg, ok, tc.wantParent, tc.wantSeg, tc.wantOK)
+			}
+			// Verify repeated splitting always terminates strictly monotonically.
+			cur := tc.path
+			for steps := range 16 {
+				next, _, cont := splitLastRawPathSegmentWith(cur, tc.volLen, tc.isSep)
+				if !cont {
+					return
+				}
+				if next == cur {
+					t.Fatalf("non-terminating split loop at %q after %d steps", cur, steps)
+				}
+				cur = next
+			}
+			t.Fatalf("split did not terminate within 16 steps starting from %q (stopped at %q)", tc.path, cur)
+		})
+	}
 }
 
 func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
@@ -3359,33 +3582,44 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 			}
 		})
 
-		t.Run("force_reinstall_replaces_unreadable_top_level_install_dir", func(t *testing.T) {
-			root := t.TempDir()
-			seedCfg := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
-			if err := seedCfg.installPackage(context.Background(), oldPkg); err != nil {
-				t.Fatalf("seed install failed: %v", err)
-			}
-			installDir := nativedeps.InstallDir(root, oldPkg)
-			t.Cleanup(func() { _ = os.Chmod(installDir, 0o755) })
-			if err := os.Chmod(installDir, 0o000); err != nil {
-				t.Fatal(err)
-			}
+		t.Run("force_reinstall_replaces_inaccessible_top_level_install_dir", func(t *testing.T) {
+			for _, tc := range []struct {
+				name string
+				mode os.FileMode
+			}{
+				{name: "zero_mode_top_level_dir", mode: 0o000},
+				{name: "read_only_no_exec_top_level_dir", mode: 0o444},
+				{name: "read_write_no_exec_top_level_dir", mode: 0o600},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					root := t.TempDir()
+					seedCfg := managerConfig{RootDir: root, FromPath: fromOld, DisableNet: true, Stdout: io.Discard, Stderr: io.Discard}
+					if err := seedCfg.installPackage(context.Background(), oldPkg); err != nil {
+						t.Fatalf("seed install failed: %v", err)
+					}
+					installDir := nativedeps.InstallDir(root, oldPkg)
+					t.Cleanup(func() { _ = os.Chmod(installDir, 0o755) })
+					if err := os.Chmod(installDir, tc.mode); err != nil {
+						t.Fatal(err)
+					}
 
-			// Non-force install must still return the permission error.
-			noForceCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: false, Stdout: io.Discard, Stderr: io.Discard}
-			if err := noForceCfg.installPackage(context.Background(), newPkg); !errors.Is(err, os.ErrPermission) {
-				t.Fatalf("non-force install over 0o000 dir = %v, want os.ErrPermission", err)
-			}
+					// Non-force install must still return os.ErrPermission (never masked as changed unexpectedly).
+					noForceCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: false, Stdout: io.Discard, Stderr: io.Discard}
+					if err := noForceCfg.installPackage(context.Background(), newPkg); !errors.Is(err, os.ErrPermission) {
+						t.Fatalf("non-force install over %o dir = %v, want os.ErrPermission", tc.mode, err)
+					}
 
-			// Force reinstall must replace the 0o000 top-level install dir cleanly.
-			forceCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
-			if err := forceCfg.installPackage(context.Background(), newPkg); err != nil {
-				t.Fatalf("force reinstall over 0o000 top-level dir failed: %v", err)
+					// Force reinstall must replace the inaccessible top-level install dir cleanly.
+					forceCfg := managerConfig{RootDir: root, FromPath: fromNew, DisableNet: true, Force: true, Stdout: io.Discard, Stderr: io.Discard}
+					if err := forceCfg.installPackage(context.Background(), newPkg); err != nil {
+						t.Fatalf("force reinstall over %o top-level dir failed: %v", tc.mode, err)
+					}
+					if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
+						t.Fatalf("VerifyInstalled after force reinstall over %o dir failed: %v", tc.mode, err)
+					}
+					assertCleanComponentDir(t, root)
+				})
 			}
-			if err := nativedeps.VerifyInstalled(root, newPkg); err != nil {
-				t.Fatalf("VerifyInstalled after force reinstall over 0o000 dir failed: %v", err)
-			}
-			assertCleanComponentDir(t, root)
 		})
 	}
 

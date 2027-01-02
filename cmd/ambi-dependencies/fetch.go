@@ -400,7 +400,13 @@ func openExistingNoSymlinkSubdir(base *os.Root, relSlash string) (*os.Root, bool
 			return nil, false, oerr
 		}
 		if runtime.GOOS != "js" {
-			if dotFI, serr := next.Stat("."); serr != nil || !os.SameFile(fi, dotFI) {
+			dotFI, serr := next.Stat(".")
+			if serr != nil {
+				_ = next.Close()
+				closeCur()
+				return nil, false, serr
+			}
+			if !os.SameFile(fi, dotFI) {
 				_ = next.Close()
 				closeCur()
 				return nil, false, fmt.Errorf("directory %q changed unexpectedly during open", seg)
@@ -456,7 +462,13 @@ func ensureNoSymlinkRoot(base *os.Root, relSlash string) (*os.Root, error) {
 			return nil, oerr
 		}
 		if runtime.GOOS != "js" {
-			if dotFI, serr := next.Stat("."); serr != nil || !os.SameFile(fi, dotFI) {
+			dotFI, serr := next.Stat(".")
+			if serr != nil {
+				_ = next.Close()
+				closeCur()
+				return nil, serr
+			}
+			if !os.SameFile(fi, dotFI) {
 				_ = next.Close()
 				closeCur()
 				return nil, fmt.Errorf("directory %q changed unexpectedly during open", seg)
@@ -474,6 +486,11 @@ func (c *managerConfig) installPackage(ctx context.Context, pkg nativedeps.Packa
 
 	destDir := nativedeps.InstallDir(c.RootDir, pkg)
 	installSubdir := path.Join("third_party", path.Clean(filepath.ToSlash(pkg.InstallSubdir)))
+	if !c.DryRun {
+		if err := c.checkInstallFromOverlap(destDir); err != nil {
+			return err
+		}
+	}
 
 	// If RootDir already exists, pre-check for symlink tampering along third_party/<component>/<target>
 	// before honoring !Force fast path.
@@ -1060,151 +1077,215 @@ func (c *managerConfig) removeUnusableCacheEntry(cacheSubRoot *os.Root, pkg nati
 	}
 }
 
-func trimTrailingPathSeparators(p string) string {
-	volLen := len(filepath.VolumeName(p))
-	for len(p) > volLen+1 && os.IsPathSeparator(p[len(p)-1]) {
+type protectedEntry struct {
+	fi   os.FileInfo
+	path string
+}
+
+func statProtectedEntry(p string) (protectedEntry, bool) {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return protectedEntry{}, false
+	}
+	resolved := p
+	if eval, eerr := filepath.EvalSymlinks(p); eerr == nil {
+		resolved = eval
+	}
+	if abs, aerr := filepath.Abs(resolved); aerr == nil {
+		resolved = abs
+	}
+	return protectedEntry{fi: fi, path: resolved}, true
+}
+
+func trimTrailingPathSeparatorsWith(p string, volLen int, isSep func(byte) bool) string {
+	for len(p) > volLen+1 && isSep(p[len(p)-1]) {
 		p = p[:len(p)-1]
 	}
 	return p
 }
 
+// splitLastRawPathSegment strips one raw trailing segment from p without
+// calling filepath.Clean (so "symlink/.." is never lexically collapsed) and
+// without manually prepending getwd (preserving Windows drive-relative "C:foo"
+// and volume-root "\foo" semantics).
 func splitLastRawPathSegment(p string) (parent, seg string, ok bool) {
-	volLen := len(filepath.VolumeName(p))
-	p = trimTrailingPathSeparators(p)
+	return splitLastRawPathSegmentWith(p, len(filepath.VolumeName(p)), os.IsPathSeparator)
+}
+
+func splitLastRawPathSegmentWith(p string, volLen int, isSep func(byte) bool) (parent, seg string, ok bool) {
+	p = trimTrailingPathSeparatorsWith(p, volLen, isSep)
 	if len(p) <= volLen {
 		return "", "", false
 	}
-	if len(p) == volLen+1 && os.IsPathSeparator(p[volLen]) {
+	if len(p) == volLen+1 && isSep(p[volLen]) {
 		return "", "", false
 	}
 	for i := len(p) - 1; i >= volLen; i-- {
-		if os.IsPathSeparator(p[i]) {
+		if isSep(p[i]) {
 			if i == volLen {
 				return p[:i+1], p[i+1:], true
 			}
-			return trimTrailingPathSeparators(p[:i]), p[i+1:], true
+			return trimTrailingPathSeparatorsWith(p[:i], volLen, isSep), p[i+1:], true
 		}
 	}
-	return "", "", false
+	rest := p[volLen:]
+	if rest == "." {
+		return "", "", false
+	}
+	if volLen > 0 {
+		return p[:volLen] + ".", rest, true
+	}
+	return ".", rest, true
 }
 
-// resolveCanonicalPath resolves p to an absolute canonical path without first
-// applying lexical Clean/Join (which would collapse "symlink/.." before OS
-// symlink evaluation). It locates the longest existing prefix, evaluates its
-// symlinks and absolute path, and re-attaches any non-existent trailing segments.
-func resolveCanonicalPath(p string) (string, bool) {
-	if p == "" {
-		return "", false
+// resolveExistingPrefix walks rawPath upward until it reaches the longest
+// existing filesystem prefix without first cleaning or prepending getwd.
+// Intermediate EACCES/ENOENT paths continue walking upward so an inaccessible
+// subtree (e.g. 0o000) never hides a protected ancestor.
+func resolveExistingPrefix(rawPath string) (realPrefix string, existingFI os.FileInfo, tail []string, ok bool) {
+	if rawPath == "" {
+		return "", nil, nil, false
 	}
-	cur := p
-	if !filepath.IsAbs(cur) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", false
-		}
-		cur = wd + string(filepath.Separator) + cur
-	}
-	cur = trimTrailingPathSeparators(cur)
-
-	var tail []string
+	cur := rawPath
 	for {
-		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+		fi, err := os.Stat(cur)
+		if err == nil {
+			resolved := cur
+			if eval, eerr := filepath.EvalSymlinks(cur); eerr == nil {
+				resolved = eval
+			}
 			absPrefix, absErr := filepath.Abs(resolved)
 			if absErr != nil {
-				return "", false
+				return "", nil, nil, false
 			}
-			if len(tail) == 0 {
-				return absPrefix, true
-			}
-			parts := make([]string, 0, 1+len(tail))
-			parts = append(parts, absPrefix)
-			for _, seg := range slices.Backward(tail) {
-				parts = append(parts, seg)
-			}
-			return filepath.Join(parts...), true
+			return absPrefix, fi, tail, true
 		}
-		parent, seg, ok := splitLastRawPathSegment(cur)
-		if !ok {
-			return "", false
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, os.ErrPermission) {
+			return "", nil, nil, false
+		}
+		parent, seg, splitOK := splitLastRawPathSegment(cur)
+		if !splitOK {
+			return "", nil, nil, false
 		}
 		tail = append(tail, seg)
 		cur = parent
 	}
 }
 
-func isSameOrWithinDir(candidate, dir string) bool {
-	if candidate == "" || dir == "" {
-		return false
+func joinExistingPrefixAndTail(realPrefix string, tail []string) string {
+	if len(tail) == 0 {
+		return realPrefix
 	}
-	rel, err := filepath.Rel(dir, candidate)
-	if err != nil {
-		return false
+	parts := make([]string, 0, 1+len(tail))
+	parts = append(parts, realPrefix)
+	for _, seg := range slices.Backward(tail) {
+		parts = append(parts, seg)
 	}
-	if rel == "." {
-		return true
-	}
-	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return filepath.Join(parts...)
 }
 
-func resolveExistingCanonicalDir(dirPath string) (string, bool) {
-	info, err := os.Stat(dirPath)
-	if err != nil || !info.IsDir() {
-		return "", false
-	}
-	return resolveCanonicalPath(dirPath)
-}
-
-func matchesAnyProtectedDir(candidates, protectedDirs []string) bool {
-	for _, cand := range candidates {
-		for _, dir := range protectedDirs {
-			if isSameOrWithinDir(cand, dir) {
+func matchesProtectedEntry(candidateFI os.FileInfo, candidatePath string, protected []protectedEntry) bool {
+	for _, p := range protected {
+		if runtime.GOOS == "js" {
+			if candidatePath != "" && p.path != "" && candidatePath == p.path {
 				return true
 			}
+			continue
+		}
+		if os.SameFile(candidateFI, p.fi) {
+			return true
 		}
 	}
 	return false
 }
 
+// pathMatchesOrDescendsFrom reports whether rawPath's longest existing
+// physical prefix or any of its OS-resolved ancestor directories matches an
+// entry in protected via kernel os.SameFile identity (falling back to
+// canonical path equality only on GOOS=js).
+func pathMatchesOrDescendsFrom(rawPath string, protected []protectedEntry) bool {
+	if len(protected) == 0 {
+		return false
+	}
+	realPrefix, fi, _, ok := resolveExistingPrefix(rawPath)
+	if !ok {
+		return false
+	}
+	if matchesProtectedEntry(fi, realPrefix, protected) {
+		return true
+	}
+	cur := realPrefix
+	for {
+		next := filepath.Dir(cur)
+		if next == cur {
+			return false
+		}
+		cur = next
+		if ancFI, err := os.Stat(cur); err == nil && matchesProtectedEntry(ancFI, cur, protected) {
+			return true
+		}
+	}
+}
+
+func (c *managerConfig) checkInstallFromOverlap(destDir string) error {
+	if c.FromPath == "" {
+		return nil
+	}
+	fromEntry, ok := statProtectedEntry(c.FromPath)
+	if !ok {
+		return nil
+	}
+	if fromEntry.fi.IsDir() {
+		locksDir := filepath.Join(c.RootDir, "third_party", ".locks")
+		fromProtected := []protectedEntry{fromEntry}
+		if pathMatchesOrDescendsFrom(destDir, fromProtected) || pathMatchesOrDescendsFrom(locksDir, fromProtected) {
+			return fmt.Errorf("refusing to install into read-only -from source %q", c.FromPath)
+		}
+	}
+	if destEntry, ok := statProtectedEntry(destDir); ok && destEntry.fi.IsDir() {
+		if pathMatchesOrDescendsFrom(c.FromPath, []protectedEntry{destEntry}) {
+			return fmt.Errorf("refusing to replace install directory %q containing read-only -from source %q", destDir, c.FromPath)
+		}
+	}
+	return nil
+}
+
 // aliasesFromPath reports whether writing under baseDir for (pkg, fileName)
 // would create or modify anything inside c.FromPath (including descendant
 // non-existent subtrees, symlinked -from/<comp>/<ver> dirs, raw "symlink/.."
-// paths, or hardlinked target files).
+// paths, case-insensitive/bind-mount aliases, or hardlinked target files).
 func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, fileName string) bool {
 	if c.FromPath == "" || baseDir == "" {
 		return false
 	}
-	fromFI, err := os.Stat(c.FromPath)
-	if err != nil {
-		return false
-	}
-	canonFrom, ok := resolveCanonicalPath(c.FromPath)
+	fromEntry, ok := statProtectedEntry(c.FromPath)
 	if !ok {
 		return false
 	}
-	canonBase, ok := resolveCanonicalPath(baseDir)
+	baseReal, _, baseTail, ok := resolveExistingPrefix(baseDir)
 	if !ok {
 		return false
 	}
-	compPath := filepath.Join(canonBase, pkg.Component)
+	resolvedBase := joinExistingPrefixAndTail(baseReal, baseTail)
+	compPath := filepath.Join(resolvedBase, pkg.Component)
 	verPath := filepath.Join(compPath, pkg.Version)
 	targetPath := filepath.Join(verPath, fileName)
-	canonComp, _ := resolveCanonicalPath(compPath)
-	canonVer, _ := resolveCanonicalPath(verPath)
-	canonTarget, _ := resolveCanonicalPath(targetPath)
 
-	if !fromFI.IsDir() {
-		return (canonTarget != "" && canonTarget == canonFrom) || matchesAnyPathFileInfo(fromFI, targetPath)
+	if !fromEntry.fi.IsDir() {
+		return matchesAnyPathFileInfo(fromEntry.fi, targetPath) || pathMatchesOrDescendsFrom(targetPath, []protectedEntry{fromEntry})
 	}
 
-	protectedDirs := []string{canonFrom}
-	if canonFromComp, exists := resolveExistingCanonicalDir(filepath.Join(canonFrom, pkg.Component)); exists {
-		protectedDirs = append(protectedDirs, canonFromComp)
+	protected := []protectedEntry{fromEntry}
+	if compEntry, exists := statProtectedEntry(filepath.Join(fromEntry.path, pkg.Component)); exists && compEntry.fi.IsDir() {
+		protected = append(protected, compEntry)
 	}
-	if canonFromVer, exists := resolveExistingCanonicalDir(filepath.Join(canonFrom, pkg.Component, pkg.Version)); exists {
-		protectedDirs = append(protectedDirs, canonFromVer)
+	if verEntry, exists := statProtectedEntry(filepath.Join(fromEntry.path, pkg.Component, pkg.Version)); exists && verEntry.fi.IsDir() {
+		protected = append(protected, verEntry)
 	}
-	if matchesAnyProtectedDir([]string{canonBase, canonComp, canonVer, canonTarget}, protectedDirs) {
-		return true
+	for _, candidate := range []string{baseDir, compPath, verPath, targetPath} {
+		if pathMatchesOrDescendsFrom(candidate, protected) {
+			return true
+		}
 	}
 	targetFI, terr := os.Stat(targetPath)
 	if terr != nil {
@@ -1212,12 +1293,15 @@ func (c *managerConfig) aliasesFromPath(baseDir string, pkg nativedeps.Package, 
 	}
 	return matchesAnyPathFileInfo(
 		targetFI,
-		filepath.Join(canonFrom, pkg.Component, pkg.Version, fileName),
-		filepath.Join(canonFrom, fileName),
+		filepath.Join(fromEntry.path, pkg.Component, pkg.Version, fileName),
+		filepath.Join(fromEntry.path, fileName),
 	)
 }
 
 func matchesAnyPathFileInfo(target os.FileInfo, paths ...string) bool {
+	if runtime.GOOS == "js" {
+		return false
+	}
 	for _, p := range paths {
 		if other, err := os.Stat(p); err == nil && os.SameFile(target, other) {
 			return true
@@ -1254,15 +1338,18 @@ func verifySameRegularFileInRoot(root *os.Root, cleanName string, expectedFI os.
 	return curFI, true, nil
 }
 
-func ensureCacheDirWritableInRoot(cacheSubRoot *os.Root) error {
+func ensureCacheDirWritableInRoot(cacheSubRoot *os.Root) (bool, error) {
 	dotFI, err := cacheSubRoot.Stat(".")
 	if err != nil {
-		return err
+		return false, err
 	}
 	if dotFI.Mode().Perm()&0o200 != 0 {
-		return os.ErrPermission
+		return false, nil
 	}
-	return cacheSubRoot.Chmod(".", dotFI.Mode().Perm()|0o700)
+	if err := cacheSubRoot.Chmod(".", dotFI.Mode().Perm()|0o700); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func unlockAndRetryRemoveCacheFile(cacheSubRoot *os.Root, cleanName string, expectedFI os.FileInfo) (done bool, chmodErr, finalErr error) {
@@ -1332,8 +1419,12 @@ func removeCorruptCacheFileInRoot(cacheSubRoot *os.Root, fileName string, expect
 	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
 		return err
 	}
-	if dirChmodErr := ensureCacheDirWritableInRoot(cacheSubRoot); dirChmodErr != nil {
+	unlocked, dirChmodErr := ensureCacheDirWritableInRoot(cacheSubRoot)
+	if dirChmodErr != nil {
 		return errors.Join(rmErr, fileChmodErr, dirChmodErr)
+	}
+	if !unlocked {
+		return errors.Join(rmErr, fileChmodErr)
 	}
 	if _, same, err = verifySameRegularFileInRoot(cacheSubRoot, cleanName, expectedFI); err != nil || !same {
 		return err
@@ -1358,7 +1449,7 @@ func copyOpenFileToVerifiedSnapshot(in *os.File, expectedFI os.FileInfo, srcPath
 	if err != nil {
 		return nil, 0, err
 	}
-	if expectedFI != nil && !os.SameFile(expectedFI, fi) {
+	if expectedFI != nil && runtime.GOOS != "js" && !os.SameFile(expectedFI, fi) {
 		return nil, 0, fmt.Errorf("%q changed unexpectedly during open", srcPath)
 	}
 	if !fi.Mode().IsRegular() {

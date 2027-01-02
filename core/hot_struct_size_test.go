@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"testing"
 	"unsafe"
+
+	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 func typeContainsPointer(t reflect.Type) bool {
@@ -533,5 +535,68 @@ func TestEditableTextHotStructSizes(t *testing.T) {
 	}
 	if got := unsafe.Sizeof(editableClickLayoutIdentity{}); got != 88 {
 		t.Fatalf("sizeof(editableClickLayoutIdentity) = %d, want 88", got)
+	}
+}
+
+func TestGeometryStructSizes(t *testing.T) {
+	t.Parallel()
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("64-bit struct size assertions only")
+	}
+	cases := []struct {
+		name    string
+		typ     reflect.Type
+		size    uintptr
+		ptrData uintptr
+	}{
+		{name: "windowGeometryState", typ: reflect.TypeFor[windowGeometryState](), size: 56, ptrData: 24},
+		{name: "windowMeta", typ: reflect.TypeFor[windowMeta](), size: 128, ptrData: 96},
+		{name: "WindowGeometryDTO", typ: reflect.TypeFor[corebridge.WindowGeometryDTO](), size: 32, ptrData: 8},
+		{name: "WindowOptions", typ: reflect.TypeFor[WindowOptions](), size: 112, ptrData: 112},
+	}
+	for _, tc := range cases {
+		if got := tc.typ.Size(); got != tc.size {
+			t.Errorf("sizeof(%s) = %d, want %d", tc.name, got, tc.size)
+		}
+		if got := typePtrData(tc.typ); got != tc.ptrData {
+			t.Errorf("ptrdata(%s) = %d, want %d", tc.name, got, tc.ptrData)
+		}
+	}
+	t.Logf("sizeof(Window) = %d, ptrdata(Window) = %d",
+		unsafe.Sizeof(Window{}), typePtrData(reflect.TypeFor[Window]()))
+}
+
+func TestGeometrySteadyFrameAllocs(t *testing.T) {
+	if unsafe.Sizeof(threadGuard{}) != 0 {
+		t.Skip("steady-state 0-alloc guard runs under !ambi_dev && !race builds")
+	}
+	hc := newHeadlessCore(corebridge.HeadlessConfig{
+		Width:                400,
+		Height:               300,
+		VerifyIncremental:    false,
+		VerifyIncrementalSet: true,
+		Root:                 Div().Style(NewStyle().Width(100).Height(80).Build()),
+	})
+	defer hc.Close()
+	w := hc.win
+	w.SetSizeLimits(Size{Width: 200, Height: 150}, Size{Width: 800, Height: 600})
+	hc.SettleSync()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		if w.State() != WindowStateNormal {
+			panic("unexpected state")
+		}
+		dto := w.geometryDTO()
+		if dto.NormalWidth != 400 || dto.NormalHeight != 300 {
+			panic("unexpected dto")
+		}
+		next := stepHeadlessState(w.meta.geometry.tuple, headlessReqUnmaximize)
+		if w.commitWindowStateTuple(next) {
+			panic("unexpected tuple change")
+		}
+		hc.Frame()
+	})
+	if allocs != 0 {
+		t.Fatalf("steady geometry read + unchanged frame allocated %v times/run, want 0", allocs)
 	}
 }

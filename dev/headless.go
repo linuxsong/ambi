@@ -121,11 +121,26 @@ func WithWindowInsets(insets core.WindowInsets) HeadlessOption {
 	}
 }
 
-// WithWindowState sets the initial headless window presentation state label
-// before the first frame renders (ADR-066 §4.8).
+// WithWindowState sets the initial headless window presentation state before
+// the first frame renders. WindowStateMinimized and out-of-range values are
+// normalized to WindowStateNormal.
 func WithWindowState(state core.WindowState) HeadlessOption {
 	return func(c *headlessConfig) {
 		c.cfg.State = uint8(state)
+	}
+}
+
+// WithOnGeometryChange registers a callback invoked on the UI thread after the
+// headless window's logical size, scale, state, normal size, or placement
+// changes, at most once per window for each external post batch. Passing nil
+// clears any previously configured callback.
+func WithOnGeometryChange(fn func(*core.Cx)) HeadlessOption {
+	return func(c *headlessConfig) {
+		if fn == nil {
+			c.cfg.OnGeometryChange = nil
+			return
+		}
+		c.cfg.OnGeometryChange = fn
 	}
 }
 
@@ -540,8 +555,11 @@ func (h *Headless) SetWindowInsets(insets core.WindowInsets) {
 	h.handle.SetWindowInsets(toBridgeWindowInsets(insets))
 }
 
-// SetWindowState updates the headless window's presentation state label without
-// altering viewport dimensions or forcing an immediate frame render (ADR-066 §4.8).
+// SetWindowState simulates an external window manager immediately changing the
+// headless window's presentation state, including WindowStateMinimized. It
+// clears any queued headless state requests and does not force an immediate
+// frame render; restoring WindowStateNormal from a non-Normal state clamps an
+// out-of-bounds viewport to [MinSize, MaxSize] (ADR-066 §4.8).
 func (h *Headless) SetWindowState(state core.WindowState) {
 	if h.isNil() {
 		return

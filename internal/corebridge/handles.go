@@ -32,6 +32,7 @@ type HeadlessConfig struct {
 	Insets               WindowInsets
 	State                uint8
 	Identity             AppIdentityDTO
+	OnGeometryChange     any
 }
 
 // HeadlessHandle is the core M1.2 headless window bridge contract backed by

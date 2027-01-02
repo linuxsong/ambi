@@ -27,9 +27,10 @@ var (
 //
 // An axis is tight when Min == Max. Its size is then set from outside: the
 // content box has that size, and larger content overflows it. Otherwise Max is
-// the space left by the limits of the ancestors and by the siblings that cannot
-// flex. It is a soft limit, as an automatic minimum size lets content exceed it.
-// MaxWidth and MaxHeight are +Inf when nothing limits the axis.
+// the space left by the limits of the ancestors, by the siblings that cannot
+// flex, and by the fixed and minimum sizes of other grid tracks. It is a soft
+// limit, as an automatic minimum size lets content exceed it. MaxWidth and
+// MaxHeight are +Inf when nothing limits the axis.
 //
 // When no space is left, Max equals Min, which is zero unless the builder's
 // style sets a minimum. Such an axis counts as tight although content can still

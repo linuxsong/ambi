@@ -442,6 +442,9 @@ func (t *Tree) computeGridLayout(node NodeID, inputs layoutInput) layoutOutput {
 			Left:   left,
 			Right:  right,
 		}
+		if inputs.runMode == runModePerformLayout && t.nodes[it.node].observed&nodeHasObserved != 0 {
+			t.recordGridSpace(it, style, &c, inputs.ctx, columns, rows, gridArea, containerContentBox)
+		}
 		box, base := t.alignAndPositionItem(inputs.runMode, it, uint32(idx), gridArea, &c)
 		if it == baselineItem {
 			baselineY, baseline = box.location.Y, base

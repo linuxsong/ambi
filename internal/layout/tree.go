@@ -508,10 +508,12 @@ type Tree struct {
 	gridItemIdxPool   [][]int
 	gridOOFInfoPool   []*gridOOFInfo
 
-	// Constraint observation: the observed nodes, and how many of them each
-	// subtree contains. Both are empty while nothing is observed.
+	// Constraint observation: the observed nodes, how many of them each
+	// subtree contains, and the space of the grid items that contain them.
+	// All are empty while nothing is observed.
 	observedConstraints map[NodeID]ObservedConstraints
 	observedSubtree     map[NodeID]int
+	gridSpaces          map[NodeID]Size[gridSpace]
 }
 
 // NewTree returns an empty tree.
@@ -545,6 +547,9 @@ func (t *Tree) Reset() {
 	}
 	if len(t.observedSubtree) > 0 {
 		clear(t.observedSubtree)
+	}
+	if len(t.gridSpaces) > 0 {
+		clear(t.gridSpaces)
 	}
 	t.roots = t.roots[:0]
 	t.roundAll = false
@@ -842,6 +847,7 @@ func (t *Tree) Remove(id NodeID) {
 	if len(t.observedConstraints) > 0 {
 		delete(t.observedConstraints, id)
 		delete(t.observedSubtree, id)
+		delete(t.gridSpaces, id)
 	}
 	for _, c := range n.children {
 		t.clearParent(c)
@@ -940,12 +946,14 @@ func (t *Tree) adjustObservedAncestors(id NodeID, delta int) {
 		next := t.observedSubtree[cur] + delta
 		if next <= 0 {
 			delete(t.observedSubtree, cur)
+			delete(t.gridSpaces, cur)
 			t.nodes[cur].observed &^= nodeHasObserved
 		} else {
 			t.observedSubtree[cur] = next
 			t.nodes[cur].observed |= nodeHasObserved
 		}
-		// The ancestors asked their questions with another context.
+		// The ancestors asked their questions with another context, and a
+		// grid among them may not have recorded the space of its item.
 		t.clearCache(cur)
 		if !t.nodes[cur].hasParent {
 			break

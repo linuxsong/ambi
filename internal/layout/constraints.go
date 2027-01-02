@@ -226,6 +226,46 @@ func takesFreeSpace(tracks []gridTrack, i int) bool {
 	return true
 }
 
+// gridSpace is what the tracks of one axis leave to a grid item whatever the
+// item contains: the size of its area, if that is known, and the least size of
+// the tracks and gaps outside the area.
+type gridSpace struct {
+	area    optF64
+	outside float64
+}
+
+// recordGridSpace stores the space of an item in the final layout of a grid
+// with this context and content box.
+func (t *Tree) recordGridSpace(it *gridItem, container *Style, c *gridContainerConstants, ctx layoutCtx, columns, rows []gridTrack, area Rect[float64], content Size[float64]) {
+	effScale := t.effScale()
+	spaceIn := func(axis absoluteAxis, tracks []gridTrack, span line[uint16], align AlignContent, size float64) gridSpace {
+		basis := none
+		if ctx&externalBit(axis) != 0 {
+			basis = some(content.getAbs(axis))
+		}
+		known, outside := hasExternalArea(tracks, span, align, ctx.givesExternal(container, axis)), 0.0
+		for i := range tracks {
+			minFn := tracks[i].minTrackSizingFunction
+			if i > int(span.start) && i < int(span.end) {
+				known = known && minFn.isLengthOrPercent()
+			} else {
+				outside += minFn.definiteValue(basis, effScale).unwrapOr(0)
+			}
+		}
+		if !known {
+			return gridSpace{area: none, outside: outside}
+		}
+		return gridSpace{area: some(size), outside: outside}
+	}
+	if t.gridSpaces == nil {
+		t.gridSpaces = make(map[NodeID]Size[gridSpace])
+	}
+	t.gridSpaces[it.node] = Size[gridSpace]{
+		Width:  spaceIn(absoluteAxisHorizontal, columns, it.columnIndexes, c.justifyContent, area.Right-area.Left),
+		Height: spaceIn(absoluteAxisVertical, rows, it.rowIndexes, c.alignContent, area.Bottom-area.Top),
+	}
+}
+
 // updateObservedConstraints derives the constraints of the observed nodes
 // under root from the final layout that was just computed.
 func (t *Tree) updateObservedConstraints(root NodeID, available Size[availableSpace64]) {
@@ -284,10 +324,11 @@ func (t *Tree) percentBasis(id, root NodeID, available Size[availableSpace64]) S
 		box := sizeSub(sizeSub(u.size, sumAxes(u.border)), u.scrollbarSize)
 		return optSize(Size[float64]{Width: f64Max(box.Width, 0), Height: f64Max(box.Height, 0)})
 	}
-	basis := sizeNone
 	if parent.style.Display == DisplayGrid {
-		return basis // The size of the item's grid area is not stored.
+		space := t.gridSpaces[id]
+		return Size[optF64]{Width: space.Width.area, Height: space.Height.area}
 	}
+	basis := sizeNone
 	content := parent.contentBoxSize()
 	if parent.isExternal(absoluteAxisHorizontal) {
 		basis.Width = some(content.Width)
@@ -366,6 +407,10 @@ func (t *Tree) axisConstraints(id, root NodeID, axis absoluteAxis, available Siz
 			break
 		}
 		parent := &t.nodes[n.parent]
+		if parent.style.Display == DisplayGrid && basis.getAbs(axis).isSome() {
+			limit(cur, basis.getAbs(axis))
+			break
+		}
 		if parent.style.Overflow.getAbs(axis) == OverflowScroll {
 			break
 		}
@@ -385,12 +430,16 @@ func (t *Tree) flexesFromStyleSize(id NodeID, axis absoluteAxis) bool {
 		(style.FlexGrow > 0 || !style.FlexBasis.IsAuto())
 }
 
-// siblingSpace returns the space on a single flex line that the siblings of an
-// item take whatever it contains: the gaps and the items that cannot flex.
-// Percentages of a content-sized line would count the item's own content.
+// siblingSpace returns the space that the siblings of an item take whatever it
+// contains: on a single flex line the gaps and the items that cannot flex, in
+// a grid the least size of the other tracks. Percentages of a content-sized
+// container would count the item's own content.
 func (t *Tree) siblingSpace(id, root NodeID, axis absoluteAxis, available Size[availableSpace64]) float64 {
 	line := t.nodes[id].parent
 	style := &t.nodes[line].style
+	if style.Display == DisplayGrid {
+		return t.gridSpaces[id].getAbs(axis).outside
+	}
 	if style.Display != DisplayFlex || style.FlexDirection.mainAxis() != axis || style.FlexWrap != FlexNoWrap || style.ToolbarOverflow {
 		return 0
 	}

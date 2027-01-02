@@ -384,6 +384,97 @@ func TestConstraintsOfGridItems(t *testing.T) {
 	runConstraintsCases(t, tests)
 }
 
+// An item that does not fill its grid area is offered the area if its content
+// cannot change it, and otherwise what the other tracks leave for certain.
+func TestConstraintsBesideOtherTracks(t *testing.T) {
+	grid := func(mutate func(*Style), tracks ...TrackSizingFunction) func(*Style) {
+		return func(s *Style) {
+			s.Display, s.Size = DisplayGrid, lengthSize(400, 100)
+			components := make([]GridTemplateComponent, len(tracks))
+			for i, track := range tracks {
+				components[i] = GridTemplateSingle(track)
+			}
+			s.GridTemplateColumns = NewGridTemplateTracks(components...)
+			if mutate != nil {
+				mutate(s)
+			}
+		}
+	}
+	in := func(start, end int16, self AlignSelf, mutate func(*Style)) func(*Style) {
+		return func(s *Style) {
+			s.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(start), End: GridPlacementLine(end)}
+			s.JustifySelf = self
+			if mutate != nil {
+				mutate(s)
+			}
+		}
+	}
+	first, second := in(1, 2, AlignSelfStart, nil), in(2, 3, AlignSelfStart, nil)
+	atLeast := func(size float32, maxFn MaxTrackSizingFunction) TrackSizingFunction {
+		return TrackMinMax(MinTrackLengthFunc(size), maxFn)
+	}
+	contentWidth := func(s *Style) { s.Size.Width, s.MaxSize.Width = Auto(), Length(400) }
+	scrollX := func(s *Style) { s.Overflow.X = OverflowScroll }
+	runConstraintsCases(t, []constraintsCase{
+		{"fixed column", grid(nil, TrackLength(240), TrackFlex(1)), second, nil, 0, 160, 100, 100},
+		{"fixed column, centered", grid(nil, TrackLength(240), TrackFlex(1)), in(2, 3, AlignSelfCenter, nil), nil, 0, 160, 100, 100},
+		{"fixed column, at the end", grid(nil, TrackLength(240), TrackFlex(1)), in(2, 3, AlignSelfEnd, nil), nil, 0, 160, 100, 100},
+		{"fixed column and a content-sized one", grid(func(s *Style) { s.JustifyContent = AlignContentStart }, TrackLength(240), TrackAuto()), second, nil, 0, 160, 100, 100},
+		{"gap and margin", grid(func(s *Style) { s.Gap.Width = Length(10) }, TrackLength(240), TrackFlex(1)),
+			in(2, 3, AlignSelfStart, func(s *Style) { s.Margin.Left = Length(5) }), nil, 0, 145, 100, 100},
+		{"column with a minimum", grid(nil, atLeast(240, MaxTrackFlexFunc(1)), TrackFlex(1)), second, nil, 0, 160, 100, 100},
+		{"column sized by content", grid(nil, TrackAuto(), TrackFlex(1)), second, nil, 0, 400, 100, 100},
+		{"another fraction", grid(nil, TrackFlex(1), TrackFlex(1)), second, nil, 0, 400, 100, 100},
+		{"another fraction, both from zero", grid(nil, atLeast(0, MaxTrackFlexFunc(1)), atLeast(0, MaxTrackFlexFunc(1))), second, nil, 0, 200, 100, 100},
+		{"percentage column", grid(nil, TrackPercent(25), TrackFlex(1)), second, nil, 0, 300, 100, 100},
+		{"percentage column of a content-sized grid", grid(contentWidth, TrackPercent(25), TrackAuto()), second, nil, 0, 400, 100, 100},
+		{"fixed column of a content-sized grid", grid(contentWidth, TrackLength(240), TrackAuto()), second, nil, 0, 160, 100, 100},
+		{"column as large as the grid", grid(nil, TrackLength(400), TrackFlex(1)), second, nil, 0, 0, 100, 100},
+		{"column larger than the grid", grid(nil, TrackLength(500), TrackFlex(1)), second, nil, 0, 0, 100, 100},
+		{"inside a fixed column", grid(nil, TrackLength(240), TrackFlex(1)), first, nil, 0, 240, 100, 100},
+		{"inside a fixed column larger than the grid", grid(nil, TrackLength(500), TrackFlex(1)), first, nil, 0, 500, 100, 100},
+		{"inside a fixed column of a scrolled grid", grid(scrollX, TrackLength(240), TrackFlex(1)), first, nil, 0, 240, 100, 100},
+		{"beside a fixed column of a scrolled grid", grid(scrollX, TrackLength(240), TrackFlex(1)), second, nil, 0, unboundedF32, 100, 100},
+		{"half of a fixed column", grid(nil, TrackLength(240), TrackFlex(1)), in(1, 2, AlignSelfStart, func(s *Style) { s.MaxSize.Width = Percent(50) }), nil, 0, 120, 100, 100},
+		{"span over fixed columns and a gap", grid(func(s *Style) { s.Gap.Width = Length(10) }, TrackLength(100), TrackLength(50), TrackFlex(1)),
+			in(1, 3, AlignSelfStart, nil), nil, 0, 160, 100, 100},
+		{"span that leaves a fixed column", grid(nil, TrackLength(100), TrackFlex(1), TrackLength(60)), in(1, 3, AlignSelfStart, nil), nil, 0, 340, 100, 100},
+		{"fixed row", grid(func(s *Style) {
+			s.GridTemplateRows = NewGridTemplateTracks(GridTemplateSingle(TrackLength(40)), GridTemplateSingle(TrackFlex(1)))
+		}, TrackFlex(1)), func(s *Style) {
+			s.GridRow = Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(3)}
+			s.AlignSelf = AlignSelfStart
+		}, nil, 400, 400, 0, 60},
+	})
+}
+
+// The limit reaches boxes inside the item, in logical pixels at any scale, and
+// also if the observed box is added to a grid that is already laid out.
+func TestConstraintsBelowGridItemAddedLater(t *testing.T) {
+	for _, scale := range []float32{0, 1, 2, 1.5} {
+		for _, later := range []bool{false, true} {
+			tree := NewTree()
+			observed, _ := observedBox(tree, fixedLeaf{w: 500, h: 20}, func(s *Style) { s.AlignSelf = AlignSelfStart })
+			item := tree.NewNode(mkStyle(func(s *Style) {
+				s.JustifySelf, s.AlignSelf, s.Padding.Left = AlignSelfStart, AlignSelfStart, Length(20)
+				s.GridColumn = Line[GridPlacement]{Start: GridPlacementLine(2), End: GridPlacementLine(3)}
+			}))
+			grid := tree.NewNode(mkStyle(func(s *Style) {
+				s.Display, s.MaxSize.Width = DisplayGrid, Length(400)
+				s.GridTemplateColumns = NewGridTemplateTracks(GridTemplateSingle(TrackLength(240)), GridTemplateSingle(TrackAuto()))
+			}), item)
+			root := tree.NewNode(mkStyle(func(s *Style) { s.AlignItems = AlignItemsStart }), grid)
+			available := Size[AvailableSpace]{Width: Definite(800), Height: Definite(600)}
+			if later {
+				mustComputeObs(t, tree, root, available, Options{RoundingScale: scale})
+			}
+			tree.SetChildren(item, observed)
+			mustComputeObs(t, tree, root, available, Options{RoundingScale: scale})
+			assertObs(t, fmt.Sprintf("scale %v, later %v", scale, later), tree.ObservedConstraints(observed), 0, 140, 0, 600, true)
+		}
+	}
+}
+
 func TestConstraintsOfAbsoluteItems(t *testing.T) {
 	parent := func(s *Style) { s.Size, s.Padding = lengthSize(500, 300), edges(Length(7)) }
 	absolute := func(mutate func(*Style)) func(*Style) {
@@ -424,7 +515,7 @@ func TestConstraintsOfRatioBoxes(t *testing.T) {
 		{"percentage height in a fixed row", row, ratio(2, func(s *Style) { s.Size.Height, s.FlexShrink = Percent(50), 0 }), nil, 200, 200, 100, 100},
 		{"percentage width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { start(s); s.Size.Width = Percent(50) }), nil, 100, 100, 50, 50},
 		{"stretched width in a fixed column", grid(TrackLength(200), TrackAuto()), ratio(2, func(s *Style) { s.JustifySelf = AlignSelfStretch }), nil, 200, 200, 100, 100},
-		{"percentage minimum", grid(TrackLength(200), TrackLength(100)), ratio(2, func(s *Style) { start(s); s.MinSize.Width = Percent(25) }), nil, 0, 400, 0, 300},
+		{"percentage minimum", grid(TrackLength(200), TrackLength(100)), ratio(2, func(s *Style) { start(s); s.MinSize.Width = Percent(25) }), nil, 50, 200, 0, 100},
 	})
 }
 

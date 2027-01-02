@@ -72,6 +72,44 @@ func lbFeedbackGrid(item Element) Element {
 		GridRows(TrackAuto, TrackFraction(1), TrackFixed(30)).Build()))
 }
 
+// A builder that does not fill its grid area is offered what the fixed column
+// leaves, also after that column or the window changes.
+func TestLayoutBuilderAlignedInGridArea(t *testing.T) {
+	sidebar := NewState(float32(240))
+	var last BoxConstraints
+	root := Column(Func(func(cx *Cx) Element {
+		return Grid(
+			Div().Style(NewStyle().GridColumn(0).Height(20).Build()),
+			LayoutBuilder(func(cx *Cx, c BoxConstraints) Element {
+				if !IsVerifyReadOnly(cx) {
+					last = c
+				}
+				if c.MaxWidth >= 300 {
+					return lbTestBox("wide", 300)
+				}
+				return lbTestBox("narrow", 100)
+			}).Style(NewStyle().GridColumn(1).JustifySelf(Start).Build()),
+		).Style(NewStyle().GridColumns(TrackFixed(sidebar.Get(cx)), TrackFraction(1)).Build())
+	}))
+	hc := newLBHeadless(t, root, 400, 200, true)
+	check := func(step string, maxWidth float32, leaf string, leafWidth float32) {
+		t.Helper()
+		if last.MinWidth != 0 || last.MaxWidth != maxWidth {
+			t.Fatalf("%s: width [%v, %v], want [0, %v]", step, last.MinWidth, last.MaxWidth, maxWidth)
+		}
+		if info, err := hc.Inspect(leaf); err != nil || info.Bounds.Width != leafWidth {
+			t.Fatalf("%s: %s = %+v, err %v, want width %v", step, leaf, info.Bounds, err, leafWidth)
+		}
+	}
+	check("mount", 160, "narrow", 100)
+	runLBFrames(t, hc, func(any) { sidebar.Set(80) })
+	check("narrower sidebar", 320, "wide", 300)
+	runLBFrames(t, hc, func(any) { sidebar.Set(240) })
+	check("wider sidebar", 160, "narrow", 100)
+	mustOracleResize(t, hc, 600, 200)
+	check("wider window", 360, "wide", 300)
+}
+
 type lbStatefulCounter struct {
 	state *State[int]
 	id    string

@@ -195,7 +195,7 @@ func TestPopoverPositionAnchorRectConvenienceAndNilSafety(t *testing.T) {
 		AnchorRef(nil).AnchorNode(0).AnchorRect(core.Rect{}).Position(core.Point{}).
 		Placement(core.OverlayBelow).Below().Above().Beside().Gap(4).MatchWidth(true).
 		DismissOnOutsideClick(true).ConsumeOutsideClick(false).DismissOnEscape(true).
-		DismissOnHidden(false).FocusOnOpen(false).RestoreFocus(false).
+		DismissOnHidden(false).DismissOnDisabled(false).FocusOnOpen(false).RestoreFocus(false).
 		OnDismiss(nil).OnPlaced(nil).Style().Paint(core.PaintBindings{}).
 		Ref(nil).Private().ID("p").ScopeID("s").Key("k").GlobalKey(core.GlobalKey{}).Element() != nil {
 		t.Fatal("nil PopoverElement chain must return nil")
@@ -358,6 +358,7 @@ func TestPopoverLastAnchorWinsSanitizationAndNilOnDismissClamp(t *testing.T) {
 				ConsumeOutsideClick(true).
 				DismissOnEscape(true).
 				DismissOnHidden(true).
+				DismissOnDisabled(true).
 				Content(core.Text("Persistent")).
 				Element(),
 		).Style(core.NewStyle().Width(320).Height(240).Padding(12).Build()),

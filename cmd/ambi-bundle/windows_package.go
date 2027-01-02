@@ -54,13 +54,13 @@ func checkReservedWindowsDeviceName(name string) error {
 
 // buildWindows owns the resource object only between exclusive creation and
 // the return from go build. Register for signals before that interval.
-func buildWindows(s spec, pkg, bin, ldflags string, env []string) (err error) {
+func buildWindows(s spec, pkg, bin, ldflags string, env []string, buildTagsArg string) (err error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if strings.HasSuffix(pkg, ".go") {
 		return errors.New("a Windows bundle needs a main package directory or import path; go build of individual Go files excludes .syso resources")
 	}
-	dir, err := windowsMainDir(ctx, pkg, env, s.buildTags)
+	dir, err := windowsMainDir(ctx, pkg, env, buildTagsArg)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,7 @@ func buildWindows(s spec, pkg, bin, ldflags string, env []string) (err error) {
 	if err := errors.Join(writeErr, f.Close()); err != nil {
 		return err
 	}
-	return goBuild(ctx, pkg, bin, env, s.buildTags, windowsLDFlags(ldflags, s)...)
+	return goBuild(ctx, pkg, bin, env, buildTagsArg, windowsLDFlags(ldflags, s)...)
 }
 
 func windowsLDFlags(base string, s spec) []string {
@@ -106,9 +106,9 @@ type listedPackage struct {
 // any other resource object that the target build links from the package or
 // its dependencies. go list in the target environment applies the same file
 // name constraints as go build.
-func windowsMainDir(ctx context.Context, pkg string, env, buildTags []string) (string, error) {
+func windowsMainDir(ctx context.Context, pkg string, env []string, buildTagsArg string) (string, error) {
 	args := []string{"list", "-deps"}
-	args = appendBuildTagsArg(args, buildTags)
+	args = appendBuildTagsArg(args, buildTagsArg)
 	args = append(args, "-json=ImportPath,Name,Dir,DepOnly,SysoFiles", pkg)
 	list := exec.CommandContext(ctx, "go", args...)
 	list.Env, list.Stderr = env, os.Stderr

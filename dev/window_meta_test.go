@@ -6,6 +6,7 @@ import (
 
 	"github.com/linuxsong/ambi/core"
 	"github.com/linuxsong/ambi/dev"
+	"github.com/linuxsong/ambi/internal/corebridge"
 )
 
 func TestHeadlessOptionsMetaCursorInsetsAndWindowState(t *testing.T) {
@@ -99,14 +100,15 @@ func TestHeadlessOptionsMetaCursorInsetsAndWindowState(t *testing.T) {
 		t.Fatalf("Frame() did not deliver updated insets to Build: %+v", latestInsets)
 	}
 
-	// 4. Strict ADR-066 §4.8: Resize while Maximized, then SetWindowState(Normal) preserves Resize dimensions!
+	// 4. ADR-066 §4.8 (D2575): Resize while Maximized, then SetWindowState(Normal)
+	//    clamps an out-of-bounds viewport to [MinSize, MaxSize] (200x180..500x400).
 	h.Resize(1024, 768, 2)
 	if h.Size() != (core.Size{Width: 1024, Height: 768}) {
 		t.Fatalf("Size() after Maximized Resize = %+v, want {1024 768}", h.Size())
 	}
 	h.SetWindowState(core.WindowStateNormal)
-	if h.Size() != (core.Size{Width: 1024, Height: 768}) {
-		t.Fatalf("SetWindowState(Normal) must NOT revert Resize dimensions: got %+v, want {1024 768}", h.Size())
+	if h.Size() != (core.Size{Width: 500, Height: 400}) {
+		t.Fatalf("SetWindowState(Normal) must clamp out-of-bounds viewport: got %+v, want {500 400}", h.Size())
 	}
 
 	// Verify SetSizeLimits in Normal clamps current viewport immediately without running Frame.
@@ -147,8 +149,9 @@ func TestHeadlessOptionsMetaCursorInsetsAndWindowState(t *testing.T) {
 
 func TestHeadlessWindowStateOptionAndSetterAffectViewportPolicy(t *testing.T) {
 	// 1. WithWindowState(Maximized) freezes viewport against SetSizeLimits clamping,
-	//    while still recording normalized limits; SetWindowState(Normal) keeps the
-	//    current viewport intact (ADR-066 §4.8) and restores clamping on subsequent calls.
+	//    while still recording normalized limits; SetWindowState(Normal) clamps an
+	//    out-of-bounds viewport immediately to [MinSize, MaxSize] (ADR-066 §4.8, D2575)
+	//    and restores clamping on subsequent Normal limit tightenings.
 	hMax := dev.NewHeadless(
 		core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
 		dev.WithSize(400, 300),
@@ -164,12 +167,17 @@ func TestHeadlessWindowStateOptionAndSetterAffectViewportPolicy(t *testing.T) {
 		t.Fatalf("Maximized SetSizeLimits did not record limits: min=%+v max=%+v", hMax.MinSize(), hMax.MaxSize())
 	}
 	hMax.SetWindowState(core.WindowStateNormal)
-	if hMax.Size() != (core.Size{Width: 400, Height: 300}) {
-		t.Fatalf("SetWindowState(Normal) must not alter viewport directly: got %+v, want {400 300}", hMax.Size())
+	if hMax.Size() != (core.Size{Width: 250, Height: 200}) {
+		t.Fatalf("SetWindowState(Normal) must clamp out-of-bounds viewport: got %+v, want {250 200}", hMax.Size())
 	}
 	hMax.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 260, Height: 210})
-	if hMax.Size() != (core.Size{Width: 260, Height: 210}) {
-		t.Fatalf("after restoring Normal, SetSizeLimits must clamp viewport: got %+v, want {260 210}", hMax.Size())
+	if hMax.Size() != (core.Size{Width: 250, Height: 200}) {
+		t.Fatalf("relaxing max in Normal must keep in-bounds viewport: got %+v, want {250 200}", hMax.Size())
+	}
+	// Tightening limits in Normal clamps the viewport immediately.
+	hMax.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 220, Height: 180})
+	if hMax.Size() != (core.Size{Width: 220, Height: 180}) {
+		t.Fatalf("tightening limits in Normal must clamp viewport: got %+v, want {220 180}", hMax.Size())
 	}
 
 	// 2. Out-of-range WithWindowState(99) normalizes to WindowStateNormal so
@@ -187,8 +195,8 @@ func TestHeadlessWindowStateOptionAndSetterAffectViewportPolicy(t *testing.T) {
 	}
 
 	// 3. Out-of-range SetWindowState(99) is ignored without clearing Maximized freeze;
-	//    Resize while Maximized + SetWindowState(Normal) preserves Resize dimensions
-	//    and resumes Normal clamping on subsequent SetSizeLimits.
+	//    Resize while Maximized + SetWindowState(Normal) clamps the out-of-bounds
+	//    viewport to [MinSize, MaxSize] (ADR-066 §4.8, D2575) and resumes Normal clamping.
 	hOOB.SetWindowState(core.WindowStateMaximized)
 	hOOB.SetWindowState(core.WindowState(99))
 	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 180, Height: 140})
@@ -197,11 +205,88 @@ func TestHeadlessWindowStateOptionAndSetterAffectViewportPolicy(t *testing.T) {
 	}
 	hOOB.Resize(640, 480, 2)
 	hOOB.SetWindowState(core.WindowStateNormal)
-	if hOOB.Size() != (core.Size{Width: 640, Height: 480}) {
-		t.Fatalf("SetWindowState(Normal) altered Maximized Resize viewport: got %+v, want {640 480}", hOOB.Size())
+	if hOOB.Size() != (core.Size{Width: 180, Height: 140}) {
+		t.Fatalf("SetWindowState(Normal) must clamp out-of-bounds Maximized Resize viewport: got %+v, want {180 140}", hOOB.Size())
 	}
 	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 320, Height: 240})
-	if hOOB.Size() != (core.Size{Width: 320, Height: 240}) {
-		t.Fatalf("restored Normal SetSizeLimits clamp = %+v, want {320 240}", hOOB.Size())
+	if hOOB.Size() != (core.Size{Width: 180, Height: 140}) {
+		t.Fatalf("relaxing max after restoring Normal must keep in-bounds viewport: got %+v, want {180 140}", hOOB.Size())
 	}
+	hOOB.SetSizeLimits(core.Size{Width: 100, Height: 100}, core.Size{Width: 160, Height: 120})
+	if hOOB.Size() != (core.Size{Width: 160, Height: 120}) {
+		t.Fatalf("tightening limits in Normal clamp = %+v, want {160 120}", hOOB.Size())
+	}
+}
+
+func TestHeadlessOnGeometryChangeOption(t *testing.T) {
+	t.Run("callback_invoked_and_untyped_nil_clears_previous_option", func(t *testing.T) {
+		var calls int
+		h := dev.NewHeadless(
+			core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
+			dev.WithSize(400, 300),
+			dev.WithOnGeometryChange(func(cx *core.Cx) {
+				if cx == nil {
+					t.Error("expected non-nil Cx in OnGeometryChange")
+				}
+				calls++
+			}),
+		)
+		defer h.Close()
+		if calls != 0 {
+			t.Fatalf("initial frame should not invoke OnGeometryChange, got %d", calls)
+		}
+		h.Resize(500, 350, 1)
+		if calls != 1 {
+			t.Fatalf("Resize should invoke OnGeometryChange once, got %d", calls)
+		}
+
+		// Passing nil overrides a previously set callback and must not store typed-nil.
+		var clearedCalls int
+		hCleared := dev.NewHeadless(
+			core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
+			dev.WithSize(400, 300),
+			dev.WithOnGeometryChange(func(*core.Cx) { clearedCalls++ }),
+			dev.WithOnGeometryChange(nil),
+		)
+		defer hCleared.Close()
+		hCleared.Resize(520, 360, 1)
+		hCleared.SetWindowState(core.WindowStateMaximized)
+		hCleared.Frame()
+		if clearedCalls != 0 {
+			t.Fatalf("cleared callback must not fire, got %d", clearedCalls)
+		}
+	})
+
+	t.Run("direct_corebridge_typed_nil_treated_as_no_callback", func(t *testing.T) {
+		var typedNil func(*core.Cx)
+		hh := corebridge.NewHeadless(corebridge.HeadlessConfig{
+			Width:            400,
+			Height:           300,
+			Root:             core.Div().Style(core.NewStyle().Width(50).Height(50).Build()),
+			OnGeometryChange: typedNil,
+		})
+		defer hh.Close()
+		hh.Resize(480, 320, 1)
+		hh.SetWindowState(uint8(core.WindowStateMaximized))
+		hh.Frame()
+	})
+
+	t.Run("wrong_type_panics_before_app_creation_or_app_validation", func(t *testing.T) {
+		// Pass an invalid App too: OnGeometryChange type assertion MUST run before
+		// App creation or App type validation, guaranteeing zero side effects.
+		for _, bad := range []any{func() {}, "bad-fn", 123, (func())(nil)} {
+			var pv any
+			func() {
+				defer func() { pv = recover() }()
+				_ = corebridge.NewHeadless(corebridge.HeadlessConfig{
+					App:              "invalid-app-must-not-be-checked-first",
+					OnGeometryChange: bad,
+				})
+			}()
+			const want = "core: HeadlessConfig.OnGeometryChange must be func(*core.Cx)"
+			if pv != want {
+				t.Fatalf("OnGeometryChange=%T panic = %#v, want %q", bad, pv, want)
+			}
+		}
+	})
 }

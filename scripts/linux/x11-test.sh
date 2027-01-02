@@ -121,14 +121,32 @@ if [[ ${AMBI_X11_ONLY_WM:-0} != 1 ]]; then
     exit 0
   fi
   if [[ ${AMBI_X11_GPU:-0} == 1 && ${AMBI_GUI_TESTS:-0} == 1 ]]; then
-    onf_log="$work/x11-on-next-frame.log"
-    if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
-      exit 1
+    if [[ -f e2e/hello_window_test.go ]]; then
+      hello_log="$work/x11-hello.log"
+      if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestHelloInWindow$' ./e2e/ 2>&1 | tee "$hello_log"; then
+        exit 1
+      fi
+      if grep -qE '^[[:space:]]*--- SKIP:|warning: no tests to run|\[no tests to run\]' "$hello_log"; then
+        echo "x11-test: TestHelloInWindow reported SKIP or no tests" >&2
+        exit 1
+      fi
+      for req_sub in agent default-cold-start; do
+        if ! grep -qE "^[[:space:]]*--- PASS: TestHelloInWindow/$req_sub([[:space:]]|\\(|$)" "$hello_log"; then
+          echo "x11-test: TestHelloInWindow/$req_sub did not report PASS" >&2
+          exit 1
+        fi
+      done
     fi
-    if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
-      ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
-      echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
-      exit 1
+    if [[ -f e2e/on_next_frame_test.go ]]; then
+      onf_log="$work/x11-on-next-frame.log"
+      if ! AMBI_WINDOW_BACKEND=x11 AMBI_E2E_STRICT_IDLE=1 go test -p 1 -count=1 ${tags[@]+"${tags[@]}"} -v -run '^TestOnNextFrameInWindow$' ./e2e/ 2>&1 | tee "$onf_log"; then
+        exit 1
+      fi
+      if grep -qE '^--- SKIP|^    --- SKIP|warning: no tests to run|\[no tests to run\]' "$onf_log" ||
+        ! grep -qE '^--- PASS: TestOnNextFrameInWindow \(' "$onf_log"; then
+        echo "x11-test: TestOnNextFrameInWindow did not report non-skipped PASS" >&2
+        exit 1
+      fi
     fi
   fi
   if grep -qE 'warning: no tests to run|\[no tests to run\]' "$pass1_log"; then

@@ -422,6 +422,10 @@ func composeIMEText(base string, sel TextSelection, preedit string) string {
 	return base[:rng.Start] + preedit + base[rng.End:]
 }
 
+// hasPendingFocusLeaving reports whether the pending focus intent will move
+// focus away from id. Intents that resolve through a focusDelegate chain back
+// to id do not leave it. A node that carries its own delegate never takes the
+// same-ID shortcut because it may have just stopped being focusable.
 func (w *Window) hasPendingFocusLeaving(id NodeID) bool {
 	if w == nil || !id.Valid() {
 		return true
@@ -436,12 +440,37 @@ func (w *Window) hasPendingFocusLeaving(id NodeID) bool {
 	case focusIntentBlur:
 		return true
 	case focusIntentNode:
-		return p.nodeID != id
+		if w.pipeline == nil || w.pipeline.tree == nil {
+			return p.nodeID != id
+		}
+		t := w.pipeline.tree
+		if p.nodeID == id && nodeFocusDelegate(t.arena.resolve(id)) == nil {
+			return false
+		}
+		var resolveRef func(*Ref) NodeID
+		if w.pipeline.handleIndex.open {
+			resolveRef = w.pipeline.frameRefID
+		}
+		target := resolveFocusTarget(t, t.arena.resolve(p.nodeID), resolveRef)
+		return target == nil || target.id != id
 	case focusIntentRef:
 		if w.pipeline == nil || w.pipeline.tree == nil || p.ref == nil {
 			return true
 		}
-		return w.pipeline.tree.refs[p.ref] != id
+		t := w.pipeline.tree
+		var resolveRef func(*Ref) NodeID
+		if w.pipeline.handleIndex.open {
+			resolveRef = w.pipeline.frameRefID
+		}
+		rawID := lookupTreeRef(t, p.ref, resolveRef)
+		if rawID == id && nodeFocusDelegate(t.arena.resolve(id)) == nil {
+			return false
+		}
+		if !rawID.Valid() {
+			return true
+		}
+		target := resolveFocusTarget(t, t.arena.resolve(rawID), resolveRef)
+		return target == nil || target.id != id
 	default:
 		return false
 	}

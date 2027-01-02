@@ -94,9 +94,10 @@ type Platform struct {
 	wakeup         chan struct{}
 
 	// Single-window state and latest host geometry (UI thread only).
-	win        *Window
-	winCreated bool
-	latestGeom geomState
+	win           *Window
+	winCreated    bool
+	latestGeom    geomState
+	recoveryEpoch uint32
 
 	// Preferences, locale, clipboard, file dialogs, agent sessions, and application handler.
 	prefs             webPrefsState
@@ -739,14 +740,20 @@ func (p *Platform) applyResize(msg ControlMessage) {
 }
 
 func (p *Platform) applyPageLifecycle(msg ControlMessage) {
+	if msg.RecoveryEpoch > p.recoveryEpoch {
+		p.recoveryEpoch = msg.RecoveryEpoch
+	}
 	switch msg.Phase {
 	case LifecycleSuspend:
 		p.setDocVisible(false)
 	case LifecycleResume:
 		prevVisible := p.latestGeom.docVisible
 		p.setDocVisible(msg.DocVisible)
-		if msg.DocVisible && prevVisible {
-			if w := p.win; w != nil && !w.closed {
+		if w := p.win; w != nil && !w.closed {
+			// Always sync host window visibility with the new recoveryEpoch so
+			// prev==visible and hidden windows emit a lightweight epoch update.
+			w.syncHostsWindowVisibility()
+			if msg.DocVisible && prevVisible {
 				if w.ax.active {
 					w.ax.stageReset()
 					w.flushAXResetIfPresentable()

@@ -602,6 +602,226 @@ func TestEffectCommitBarrierBatchMountOrderingAndPanicReturn(t *testing.T) {
 			t.Fatalf("bare commitMount ran=%d, want 1 synchronous run", ran)
 		}
 	})
+
+	t.Run("post_events_run_before_commit_effects_preserving_frame_causality", func(t *testing.T) {
+		t.Parallel()
+		propVal := NewState(1)
+		widthVal := NewState(float32(60))
+		focusRef := NewRef()
+		var events []string
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  200,
+			Height: 120,
+			Root: Func(func(cx *Cx) Element {
+				p := propVal.Get(cx)
+				w := widthVal.Get(cx)
+				return Column(
+					MountWith(p, func(ic *InitContext, props ReadSource[int]) *barrierProbeComp {
+						Effect(ic, func(ecx *Cx) func() {
+							v := props.Get(ecx)
+							events = append(events, "eff:"+strconv.Itoa(v))
+							return nil
+						})
+						return &barrierProbeComp{
+							build: func(bcx *Cx) Element {
+								return Text(strconv.Itoa(props.Get(bcx)))
+							},
+						}
+					}),
+					Div().
+						Ref(focusRef).
+						Focusable(true).
+						Style(NewStyle().Width(w).Height(30).Build()).
+						OnSizeChange(func(_ *Cx, sz Size) {
+							events = append(events, "size:"+strconv.Itoa(int(sz.Width)))
+						}).
+						OnFocus(func(*Cx) {
+							events = append(events, "focus")
+						}),
+				)
+			}),
+		})
+		defer hc.Close()
+		hc.Settle()
+		events = nil
+
+		// Trigger props update (Effect), size change (OnSizeChange), and focus (OnFocus) in the same frame.
+		propVal.Set(2)
+		widthVal.Set(120)
+		hc.Focus(uint64(focusRef.NodeID()))
+		hc.Frame()
+
+		// Both Frame N DOM post-events (OnSizeChange, OnFocus) MUST run before Frame N's Effect.
+		want := []string{"size:120", "focus", "eff:2"}
+		if !slices.Equal(events, want) {
+			t.Fatalf("postEvents vs commit Effect order = %v, want %v", events, want)
+		}
+	})
+
+	t.Run("post_events_ui_state_write_defers_mounted_effect_to_next_commit", func(t *testing.T) {
+		t.Parallel()
+		uiVal := NewState(0)
+		otherTrigger := NewState(0)
+		focusRef := NewRef()
+		var effSeen []int
+		var buildSeen []int
+		writeOnFocus := false
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  180,
+			Height: 100,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						_ = otherTrigger.Get(cx)
+						effSeen = append(effSeen, uiVal.Get(cx))
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(cx *Cx) Element {
+							_ = otherTrigger.Get(cx)
+							v := uiVal.Get(cx)
+							if !cx.app.isVerifyReadOnly() {
+								buildSeen = append(buildSeen, v)
+							}
+							return Text(strconv.Itoa(v))
+						},
+					}
+				}),
+				Div().
+					Ref(focusRef).
+					Focusable(true).
+					Style(NewStyle().Width(60).Height(30).Build()).
+					OnFocus(func(*Cx) {
+						if writeOnFocus {
+							uiVal.Set(2)
+						}
+					}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+		effSeen = nil
+		buildSeen = nil
+
+		// Path A (drainCommitLifecycle): Effect is already in drain.batch (via otherTrigger),
+		// and OnFocus mutates uiVal=2 before runCommitEffectBatch runs -> deferToNextCommit must
+		// park the Effect so it does NOT observe unpublished uiVal=2 in Frame 1.
+		writeOnFocus = true
+		otherTrigger.Set(1)
+		hc.Focus(uint64(focusRef.NodeID()))
+		hc.Frame()
+		if len(effSeen) != 0 {
+			t.Fatalf("mounted Effect tore on OnFocus UI state write in Frame 1: effSeen=%v", effSeen)
+		}
+		if !slices.Equal(buildSeen, []int{0}) {
+			t.Fatalf("Frame 1 buildSeen = %v, want [0]", buildSeen)
+		}
+		if !hc.win.pipeline.tree.hasPendingCommitEffects() {
+			t.Fatal("deferred mounted Effect was lost after OnFocus UI write")
+		}
+
+		// Frame 2 commits uiVal=2 and then drains the deferred Effect observing 2.
+		buildSeen = nil
+		hc.Frame()
+		if !slices.Equal(buildSeen, []int{2}) || !slices.Equal(effSeen, []int{2}) {
+			t.Fatalf("Frame 2 after OnFocus defer mismatch: buildSeen=%v effSeen=%v", buildSeen, effSeen)
+		}
+
+		// Path B (Check->Clean runBatchedFrameWork): a pending postEvent dirties UI before
+		// hasDrainableCommitEffects is checked, blocking a parked Effect until the next frame commits.
+		effSeen = nil
+		buildSeen = nil
+		tree := hc.win.pipeline.tree
+		eff := tree.rootNode().children[0].cold.comp.effects[0]
+		eff.state = computedDirty
+		tree.parkCommitEffect(eff)
+		hc.win.pipeline.enqueuePostEvent(func() { uiVal.Set(3) })
+
+		hc.win.pipeline.runBatchedFrameWork(hc.app, false)
+		if len(effSeen) != 0 {
+			t.Fatalf("Check->Clean path failed to block parked Effect after postEvent UI write: effSeen=%v", effSeen)
+		}
+		hc.Frame()
+		if !slices.Equal(buildSeen, []int{3}) || !slices.Equal(effSeen, []int{3}) {
+			t.Fatalf("next frame after Check->Clean postEvent block mismatch: buildSeen=%v effSeen=%v", buildSeen, effSeen)
+		}
+	})
+
+	t.Run("post_events_panic_preserves_full_commit_effect_batch_in_order", func(t *testing.T) {
+		t.Parallel()
+		focusRef := NewRef()
+		trigger := NewState(0)
+		var order []string
+		panicOnFocus := false
+
+		hc := newTestHeadless(t, corebridge.HeadlessConfig{
+			Width:  180,
+			Height: 100,
+			Root: Column(
+				Mount(func(ic *InitContext) *barrierProbeComp {
+					Effect(ic, func(cx *Cx) func() {
+						if trigger.Get(cx) > 0 {
+							order = append(order, "E1")
+						}
+						return nil
+					})
+					Effect(ic, func(cx *Cx) func() {
+						if trigger.Get(cx) > 0 {
+							order = append(order, "E2")
+						}
+						return nil
+					})
+					return &barrierProbeComp{
+						build: func(cx *Cx) Element {
+							return Text(strconv.Itoa(trigger.Get(cx)))
+						},
+					}
+				}),
+				Div().
+					Ref(focusRef).
+					Focusable(true).
+					Style(NewStyle().Width(60).Height(30).Build()).
+					OnFocus(func(*Cx) {
+						if panicOnFocus {
+							panic("post-event-focus-boom")
+						}
+					}),
+			),
+		})
+		defer hc.Close()
+		hc.Settle()
+		order = nil
+
+		// Both E1 and E2 are in the commit batch when OnFocus panics during drainPostEvents.
+		panicOnFocus = true
+		trigger.Set(1)
+		hc.Focus(uint64(focusRef.NodeID()))
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			hc.Frame()
+		}()
+		panicOnFocus = false
+		if caught != "post-event-focus-boom" {
+			t.Fatalf("caught = %v, want post-event-focus-boom", caught)
+		}
+		if len(order) != 0 {
+			t.Fatalf("commit Effects ran despite earlier postEvent panic: order=%v", order)
+		}
+
+		// All Effects in the batch must be returned in strict [E1, E2] order and run on recovery.
+		tree := hc.win.pipeline.tree
+		effs := tree.rootNode().children[0].cold.comp.effects
+		if len(tree.pendingCommitEffects) != 2 || tree.pendingCommitEffects[0] != effs[0] || tree.pendingCommitEffects[1] != effs[1] {
+			t.Fatalf("pendingCommitEffects after postEvent panic = %v, want [E1, E2]", tree.pendingCommitEffects)
+		}
+		hc.Settle()
+		if !slices.Equal(order, []string{"E1", "E2"}) {
+			t.Fatalf("recovered commit Effect order after postEvent panic = %v, want [E1 E2]", order)
+		}
+	})
 }
 
 // Covers pure props-only frames (no mount/unmount), barrier-free re-enqueue reset before run,

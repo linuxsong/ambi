@@ -456,13 +456,13 @@ func (p *framePipeline) runBatchedFrameWork(app *App, needFrame bool) {
 		defer func() {
 			phaseTok.leave(drainDone)
 		}()
+		if p.win == nil || p.win.input.dispatchDepth == 0 {
+			p.drainPostEvents()
+		}
 		if p.hasDrainableCommitEffects() {
 			baseCx := p.tree.baseCx()
 			baseCx.now = p.now
 			p.tree.drainTreeCommitEffects(baseCx)
-		}
-		if p.win == nil || p.win.input.dispatchDepth == 0 {
-			p.drainPostEvents()
 		}
 		drainDone = true
 		completed = true
@@ -924,10 +924,10 @@ func (p *framePipeline) drainCommitLifecycle(
 			cb.fn(cb.err)
 		}
 	}
-	p.tree.runCommitEffectBatch(drain, baseCx)
 	if canDrainPost {
 		p.drainPostEvents()
 	}
+	p.tree.runCommitEffectBatch(drain, baseCx)
 	completed = true
 }
 

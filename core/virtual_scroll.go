@@ -382,7 +382,6 @@ type virtualRowEntry struct {
 	lastPlacedX       float32
 	lastPlacedY       float32
 	builtScrollOffset Point
-	lbLimitEpoch      uint64
 }
 
 type pendingPostLayoutDiag struct {

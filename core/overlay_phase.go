@@ -59,7 +59,6 @@ type overlayCold struct {
 	hasDeliveredPlaced  bool
 	lastDiagSig         overlayDiagSig
 	hasDiagSig          bool
-	lbLimitEpoch        uint64
 }
 
 // overlayPriorityKey snapshots the single strict weak ordering shared across

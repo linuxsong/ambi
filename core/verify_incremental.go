@@ -1368,7 +1368,6 @@ func cloneVirtualMountedRows(refTree *treeStore, sv *virtualScrollCold, dst *Ren
 			lastPlacedX:       entry.lastPlacedX,
 			lastPlacedY:       entry.lastPlacedY,
 			builtScrollOffset: entry.builtScrollOffset,
-			lbLimitEpoch:      entry.lbLimitEpoch,
 		})
 	}
 }
@@ -1687,7 +1686,6 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				fallback:             sc.boundary.fallback,
 				onError:              sc.boundary.onError,
 				fallbackLayoutPaused: sc.boundary.fallbackLayoutPaused,
-				lbLimitEpoch:         sc.boundary.lbLimitEpoch,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -1716,7 +1714,6 @@ func clonePreFrameCold(refTree *treeStore, src, dst *RenderNode) {
 				hiddenDismiss:                  sc.overlay.hiddenDismiss,
 				hiddenDismissKey:               sc.overlay.hiddenDismissKey,
 				dismissTicket:                  cloneOverlayDismissTicket(sc.overlay.dismissTicket),
-				lbLimitEpoch:                   sc.overlay.lbLimitEpoch,
 			}
 			dc.buildSub = &nodeSubscriber{
 				tree:   refTree,
@@ -2346,6 +2343,11 @@ func compareTreesAndScenesFull(
 	if mainTree.layoutBuilderCount != refTree.layoutBuilderCount {
 		return mismatchf("layoutBuilderCount mismatch: main=%d ref=%d", mainTree.layoutBuilderCount, refTree.layoutBuilderCount)
 	}
+	if !idleVerify {
+		if err := compareLBLimitedScopes(mainPipe, refPipe, mainToRef); err != nil {
+			return err
+		}
+	}
 	if mainTree.nextOverlayOpenSeq != refTree.nextOverlayOpenSeq {
 		return mismatchf("nextOverlayOpenSeq mismatch: main=%d ref=%d", mainTree.nextOverlayOpenSeq, refTree.nextOverlayOpenSeq)
 	}
@@ -2873,6 +2875,39 @@ func boxConstraintsBitEqual(a, b BoxConstraints) bool {
 		float32Equal(a.MaxWidth, b.MaxWidth) &&
 		float32Equal(a.MinHeight, b.MinHeight) &&
 		float32Equal(a.MaxHeight, b.MaxHeight)
+}
+
+// compareLBLimitedScopes requires both trees to have hit the scope iteration limit in
+// the same live scopes this frame. An idle verification replays no wave, so its caller
+// skips this.
+func compareLBLimitedScopes(mainPipe, refPipe *framePipeline, mainToRef map[NodeID]NodeID) error {
+	limited := make(map[NodeID]NodeID)
+	for mainID, epoch := range mainPipe.lb.limitEpochs {
+		if epoch != mainPipe.lb.frameEpoch {
+			continue
+		}
+		if mainID == 0 {
+			limited[0] = 0
+		} else if refID, live := mainToRef[mainID]; live {
+			limited[refID] = mainID
+		}
+	}
+	for refID, epoch := range refPipe.lb.limitEpochs {
+		if epoch != refPipe.lb.frameEpoch {
+			continue
+		}
+		if _, both := limited[refID]; both {
+			delete(limited, refID)
+			continue
+		}
+		if refID == 0 || refPipe.tree.arena.resolve(refID) != nil {
+			return mismatchf("LayoutBuilder scope ref=%d hit the iteration limit only in the reference tree", refID)
+		}
+	}
+	for refID, mainID := range limited {
+		return mismatchf("LayoutBuilder scope main=%d ref=%d hit the iteration limit only in the main tree", mainID, refID)
+	}
+	return nil
 }
 
 func compareNodeLayoutBuilder(path string, mn, rn *RenderNode) error {

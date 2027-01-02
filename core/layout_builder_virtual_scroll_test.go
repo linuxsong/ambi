@@ -106,38 +106,70 @@ func TestVirtualRowLBPendingPrecheckAndHiddenState(t *testing.T) {
 	}
 }
 
-func TestVirtualRowLBIndependentLimitEpochs(t *testing.T) {
+func TestLBScopeLimitDiagnosticDedupePerScope(t *testing.T) {
 	app := NewApp()
 	t.Cleanup(app.closeApp)
 	pipe := newFramePipeline(newTreeStore(app), nil)
-	pipe.lb.frameEpoch = 7
 	reports := 0
 	app.OnError(func(err error) {
 		if errors.Is(err, errLayoutBuilderIterationLimit) {
 			reports++
 		}
 	})
-	var first, second virtualRowEntry
-	pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{kind: lbScopeVirtualRow, scopeID: 1, limitEpoch: &first.lbLimitEpoch})
-	pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{kind: lbScopeVirtualRow, scopeID: 2, limitEpoch: &second.lbLimitEpoch})
-	pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{kind: lbScopeVirtualRow, scopeID: 1, limitEpoch: &first.lbLimitEpoch})
-	var ov overlayCold
-	var bn errorBoundaryCold
-	pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{kind: lbScopeOverlay, scopeID: 3, limitEpoch: &ov.lbLimitEpoch})
-	pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{kind: lbScopeFallback, scopeID: 4, limitEpoch: &bn.lbLimitEpoch})
-	if reports != 4 || first.lbLimitEpoch != 7 || second.lbLimitEpoch != 7 {
-		t.Fatalf("independent row epochs: reports=%d first=%d second=%d", reports, first.lbLimitEpoch, second.lbLimitEpoch)
+	hitLimit := func(ids ...NodeID) {
+		pipe.lb.advanceFrameEpoch()
+		for _, id := range ids {
+			pipe.reportLBScopeLimitDiagnostic(lbScopeSpec{scopeID: id})
+		}
+	}
+	for _, step := range []struct {
+		name        string
+		ids         []NodeID
+		wantReports int
+		wantRecords int
+	}{
+		{name: "every scope reports once per frame", ids: []NodeID{0, 1, 2, 1, 0}, wantReports: 3, wantRecords: 3},
+		{name: "a consecutive frame stays silent", ids: []NodeID{0, 1}, wantReports: 3, wantRecords: 3},
+		{name: "a frame below the limit prunes the scope that recovered first", wantReports: 3, wantRecords: 2},
+		{name: "a scope reports again after one clean frame", ids: []NodeID{1}, wantReports: 4, wantRecords: 1},
+	} {
+		hitLimit(step.ids...)
+		if reports != step.wantReports || len(pipe.lb.limitEpochs) != step.wantRecords {
+			t.Fatalf("%s: reports=%d records=%v, want %d reports and %d records", step.name, reports, pipe.lb.limitEpochs, step.wantReports, step.wantRecords)
+		}
 	}
 }
 
-func TestVirtualRowEntryLBLimitEpochLifecycle(t *testing.T) {
-	prev := &virtualRowEntry{lbLimitEpoch: 11}
-	rowNode := &RenderNode{id: 5}
-	newEntry := buildNextVirtualRowEntry(&virtualRowPlanItem{action: vBuildNew}, prev, Point{}, rowNode, nil)
-	rebuiltEntry := buildNextVirtualRowEntry(&virtualRowPlanItem{action: vBuildRebuild}, prev, Point{}, rowNode, nil)
-	reusedEntry := buildNextVirtualRowEntry(&virtualRowPlanItem{action: vBuildReuse}, prev, Point{}, rowNode, nil)
-	if newEntry.lbLimitEpoch != 0 || rebuiltEntry.lbLimitEpoch != 0 || reusedEntry.lbLimitEpoch != 11 {
-		t.Fatalf("row epoch lifecycle: new=%d rebuilt=%d reused=%d", newEntry.lbLimitEpoch, rebuiltEntry.lbLimitEpoch, reusedEntry.lbLimitEpoch)
+func TestOracleComparesLBLimitedScopes(t *testing.T) {
+	app := NewApp()
+	t.Cleanup(app.closeApp)
+	mainPipe := newFramePipeline(newTreeStore(app), nil)
+	refPipe := newFramePipeline(newTreeStore(app), nil)
+	refLive := refPipe.tree.arena.alloc().id
+	const mainLive, mainDead NodeID = 101, 102
+	mainToRef := map[NodeID]NodeID{mainLive: refLive}
+	mainPipe.lb.frameEpoch, refPipe.lb.frameEpoch = 5, 5
+	for _, tc := range []struct {
+		name      string
+		main, ref map[NodeID]uint64
+		wantErr   bool
+	}{
+		{name: "no limited scope"},
+		{name: "same scopes", main: map[NodeID]uint64{0: 5, mainLive: 5}, ref: map[NodeID]uint64{0: 5, refLive: 5}},
+		{name: "record from an earlier frame", main: map[NodeID]uint64{0: 4, mainLive: 4}},
+		{name: "main scope that died", main: map[NodeID]uint64{mainDead: 5}},
+		{name: "reference scope that died", ref: map[NodeID]uint64{refLive + 1000: 5}},
+		{name: "main tree only", main: map[NodeID]uint64{0: 5}, wantErr: true},
+		{name: "main scope only", main: map[NodeID]uint64{mainLive: 5}, wantErr: true},
+		{name: "reference tree only", ref: map[NodeID]uint64{0: 5}, wantErr: true},
+		{name: "reference scope only", ref: map[NodeID]uint64{refLive: 5}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mainPipe.lb.limitEpochs, refPipe.lb.limitEpochs = tc.main, tc.ref
+			if err := compareLBLimitedScopes(mainPipe, refPipe, mainToRef); (err != nil) != tc.wantErr {
+				t.Fatalf("compareLBLimitedScopes = %v, want error %v", err, tc.wantErr)
+			}
+		})
 	}
 }
 

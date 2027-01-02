@@ -300,12 +300,25 @@ type lbWaveItem struct {
 }
 
 type lbPipelineState struct {
-	wave                   []lbWaveItem
-	styleSkip              map[NodeID]struct{}
+	wave      []lbWaveItem
+	styleSkip map[NodeID]struct{}
+	// limitEpochs records the latest frame in which each scope hit
+	// maxLayoutBuilderScopeIters, keyed by lbScopeSpec.scopeID (0 is the main tree).
+	limitEpochs            map[NodeID]uint64
 	syncedPausedBoundaries []*RenderNode
 	frameEpoch             uint64
-	mainLBLimitEpoch       uint64
 	pausedSyncDepth        int32
+}
+
+// advanceFrameEpoch starts a frame and drops limit records too old to silence a
+// repeated diagnostic.
+func (s *lbPipelineState) advanceFrameEpoch() {
+	s.frameEpoch++
+	for id, epoch := range s.limitEpochs {
+		if epoch+1 < s.frameEpoch {
+			delete(s.limitEpochs, id)
+		}
+	}
 }
 
 func (s *lbPipelineState) resetWave() {
@@ -596,11 +609,11 @@ func (p *framePipeline) reportLBNodeDiagnostic(lb *layoutBuilderCold, code lbDia
 }
 
 func (p *framePipeline) reportLBScopeLimitDiagnostic(scope lbScopeSpec) {
-	if scope.limitEpoch == nil {
-		return
+	prev := p.lb.limitEpochs[scope.scopeID]
+	if p.lb.limitEpochs == nil {
+		p.lb.limitEpochs = make(map[NodeID]uint64)
 	}
-	prev := *scope.limitEpoch
-	*scope.limitEpoch = p.lb.frameEpoch
+	p.lb.limitEpochs[scope.scopeID] = p.lb.frameEpoch
 	if p.verifyOnly {
 		return
 	}
@@ -1251,10 +1264,9 @@ func (p *framePipeline) runMainLayoutWithBuildersTx(root *RenderNode, width, hei
 	}
 	p.layoutScale = scale
 	scope := lbScopeSpec{
-		kind:       lbScopeMain,
-		scopeID:    0,
-		root:       root,
-		limitEpoch: &p.lb.mainLBLimitEpoch,
+		kind:    lbScopeMain,
+		scopeID: 0,
+		root:    root,
 	}
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
 		p.tree.nodeErrors = p.tree.nodeErrors[:0]
@@ -1315,10 +1327,9 @@ func (p *framePipeline) computeFallbackLayoutWithBuilders(
 		}
 	}()
 	scope := lbScopeSpec{
-		kind:       lbScopeFallback,
-		scopeID:    bn.id,
-		root:       bn,
-		limitEpoch: &bn.boundaryCold().lbLimitEpoch,
+		kind:    lbScopeFallback,
+		scopeID: bn.id,
+		root:    bn,
 	}
 	var fatalErr error
 	res := p.runLayoutBuilderScopeLoop(scope, tx, func() lbComputeOutcome {
@@ -1486,11 +1497,10 @@ func (p *framePipeline) layoutAndPlaceOverlayWithBuilders(
 	trigger, inheritBesideFlip := p.overlayTriggerAndFlip(ov, anchor)
 	safeBox := overlaySafeBoxForCtx(&ctx, ov.spec.viewportInset)
 	scope := lbScopeSpec{
-		kind:       lbScopeOverlay,
-		scopeID:    ovNode.id,
-		root:       ovNode,
-		ovCtx:      ctx,
-		limitEpoch: &ov.lbLimitEpoch,
+		kind:    lbScopeOverlay,
+		scopeID: ovNode.id,
+		root:    ovNode,
+		ovCtx:   ctx,
 	}
 	var lastVisRoot *RenderNode
 	var lastRawStyle layout.Style

@@ -17,12 +17,11 @@ const (
 )
 
 type lbScopeSpec struct {
-	kind       lbScopeKind
-	scopeID    NodeID
-	root       *RenderNode
-	ovCtx      overlayRunCtx
-	limitEpoch *uint64
-	failure    **virtualRowStep2Failure
+	kind    lbScopeKind
+	scopeID NodeID
+	root    *RenderNode
+	ovCtx   overlayRunCtx
+	failure **virtualRowStep2Failure
 	// noLayout mirrors lbComputeOutcome.noLayout for the current round. layoutFailed
 	// tells a layout error apart from hidden content.
 	noLayout     bool

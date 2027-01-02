@@ -453,7 +453,7 @@ func TestLBVirtualRowScopeLimitEpochMatchesOracle(t *testing.T) {
 		t.Fatalf("warm-up: verify=%v errors=%v", pipe.lastVerifyErr, hc.Errors())
 	}
 	vc := findFirstKind(pipe.tree.rootNode(), kindVirtualScroll).virtualCold()
-	if len(vc.mountedRows) != 1 || vc.mountedRows[0].lbLimitEpoch != 0 {
+	if len(vc.mountedRows) != 1 || len(pipe.lb.limitEpochs) != 0 {
 		t.Fatalf("warm-up rows = %+v, want one row below the scope limit", vc.mountedRows)
 	}
 	rowID := vc.mountedRows[0].nodeID
@@ -474,8 +474,8 @@ func TestLBVirtualRowScopeLimitEpochMatchesOracle(t *testing.T) {
 	if len(vc.mountedRows) != 1 || len(refRows) != 1 || vc.mountedRows[0].nodeID != rowID {
 		t.Fatalf("rows: main=%+v ref=%+v, want the reused row %v", vc.mountedRows, refRows, rowID)
 	}
-	if got, ref := vc.mountedRows[0].lbLimitEpoch, refRows[0].lbLimitEpoch; got == 0 || got != ref {
-		t.Fatalf("mountedRows[0].lbLimitEpoch main=%d ref=%d, want equal and > 0", got, ref)
+	if got := pipe.lb.limitEpochs[rowID]; got == 0 || got != pipe.lb.frameEpoch {
+		t.Fatalf("limitEpochs[row] = %d, want the current frame %d", got, pipe.lb.frameEpoch)
 	}
 }
 
@@ -514,8 +514,8 @@ func TestLBVirtualRowReusedAfterScopeLimitMatchesOracle(t *testing.T) {
 		if rowBuilds != wantRowBuilds || len(vc.mountedRows) != 2 {
 			t.Fatalf("%s: row builds = %d rows = %d, want %d and 2", stage, rowBuilds, len(vc.mountedRows), wantRowBuilds)
 		}
-		if got := vc.mountedRows[0].lbLimitEpoch; got == 0 || got != wantLimitEpoch {
-			t.Fatalf("%s: lbLimitEpoch = %d, want %d", stage, got, wantLimitEpoch)
+		if got := pipe.lb.limitEpochs[vc.mountedRows[0].nodeID]; got == 0 || got != wantLimitEpoch {
+			t.Fatalf("%s: limitEpochs[row] = %d, want %d", stage, got, wantLimitEpoch)
 		}
 	}
 

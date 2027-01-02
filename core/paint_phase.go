@@ -272,7 +272,7 @@ func (p *framePipeline) runSyncFrameBody(rootEl Element, width, height, scale fl
 	} else {
 		p.checkWritablePhase("runSyncFrame")
 	}
-	p.lb.frameEpoch++
+	p.lb.advanceFrameEpoch()
 	p.prepareFrameRecoveryState()
 	if !p.verifyOnly && p.win != nil {
 		p.win.drainPendingInsets()

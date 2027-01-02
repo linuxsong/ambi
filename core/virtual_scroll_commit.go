@@ -122,6 +122,9 @@ func (p *framePipeline) executeStep1RowsProtected(
 			if rowChanged {
 				*contentChanged = true
 			}
+			if item.action == vBuildRebuild || item.action == vBuildNew {
+				delete(p.lb.limitEpochs, rowNode.id) // a rebuilt row can keep its root node
+			}
 			*nextRows = append(*nextRows, buildNextVirtualRowEntry(item, prevEntry, plan.proj.projOffset, rowNode, activeSub))
 		}
 	}
@@ -162,7 +165,6 @@ func buildNextVirtualRowEntry(
 		entry.lastLayoutH = prevEntry.lastLayoutH
 		entry.lastPlacedX = prevEntry.lastPlacedX
 		entry.lastPlacedY = prevEntry.lastPlacedY
-		entry.lbLimitEpoch = prevEntry.lbLimitEpoch
 	}
 	return entry
 }
@@ -657,7 +659,7 @@ func (p *framePipeline) styleLayoutPlaceVirtualRow(
 	if needLayout {
 		if rowSubtreeHasLB(rowNode) {
 			var compErr error
-			rowLID, unsettled, failure, compErr = p.runVirtualRowLayoutWithBuilders(st, ctx, item, rowNode, dstEntry)
+			rowLID, unsettled, failure, compErr = p.runVirtualRowLayoutWithBuilders(st, ctx, item, rowNode)
 			if failure != nil {
 				return false, false, false, failure
 			}
@@ -699,20 +701,13 @@ func (p *framePipeline) runVirtualRowLayoutWithBuilders(
 	ctx *virtualStep2Context,
 	item *virtualRowPlanItem,
 	rowNode *RenderNode,
-	dstEntry *virtualRowEntry,
 ) (layout.NodeID, bool, *virtualRowStep2Failure, error) {
 	var failure *virtualRowStep2Failure
-	var epoch uint64
-	limitEpoch := &epoch
-	if dstEntry != nil {
-		limitEpoch = &dstEntry.lbLimitEpoch
-	}
 	scope := lbScopeSpec{
-		kind:       lbScopeVirtualRow,
-		scopeID:    rowNode.id,
-		root:       rowNode,
-		limitEpoch: limitEpoch,
-		failure:    &failure,
+		kind:    lbScopeVirtualRow,
+		scopeID: rowNode.id,
+		root:    rowNode,
+		failure: &failure,
 	}
 	res := p.runLayoutBuilderScopeLoop(scope, st, func() lbComputeOutcome {
 		// A boundary that recovered in the last wave leaves an unstyled fallback. A panic

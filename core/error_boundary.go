@@ -113,7 +113,6 @@ type errorBoundaryCold struct {
 	onError              func(error)
 	retryFn              func()
 	fallbackLayoutPaused bool
-	lbLimitEpoch         uint64
 }
 
 type boundaryDoubleError struct {

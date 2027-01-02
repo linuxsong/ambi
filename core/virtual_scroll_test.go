@@ -2287,7 +2287,6 @@ func TestVirtualScrollColdOracleFieldCoverage(t *testing.T) {
 		"virtualRowEntry.lastPlacedX":       clsCompared,
 		"virtualRowEntry.lastPlacedY":       clsCompared,
 		"virtualRowEntry.builtScrollOffset": clsCompared,
-		"virtualRowEntry.lbLimitEpoch":      clsDiagDedupe,
 
 		// virtualScrollPlacedSnapshot fields
 		"virtualScrollPlacedSnapshot.hostBounds":   clsCompared,

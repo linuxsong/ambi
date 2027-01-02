@@ -562,7 +562,7 @@ func (p *framePipeline) runFrameWithTimerBudget(budgets *timerBudgets, suppressT
 }
 
 func (p *framePipeline) executeFramePipeline(app *App, skipPaint bool) {
-	p.lb.frameEpoch++
+	p.lb.advanceFrameEpoch()
 	p.prepareFrameRecoveryState()
 	if !p.verifyOnly && !p.manualClock {
 		p.now = time.Now()

@@ -99,6 +99,7 @@ func appendLoadedSet(dst []violation, set *loadedSet) []violation {
 func (c *ruleChecker) checkPackage(p *pkgInfo) {
 	c.checkGeneralRules(p)
 	c.checkLowLevelInternalRules(p)
+	c.checkIdleprobeRules(p)
 	c.checkCorebridgeAndAgentserver(p)
 	c.checkCoreRules(p)
 	c.checkPublicLayerRules(p)
@@ -107,6 +108,32 @@ func (c *ruleChecker) checkPackage(p *pkgInfo) {
 	c.checkMobileAndInputRules(p)
 	c.checkChartRules(p)
 	c.checkSHA256AndWebCryptoRules(p)
+}
+
+func (c *ruleChecker) checkIdleprobeRules(p *pkgInfo) {
+	ip := p.ImportPath
+	idleprobePkg := modPrefix + "/internal/idleprobe"
+	if matchesTree(ip, idleprobePkg) {
+		c.onlyAllowedWithXTest(
+			p,
+			isStdlib,
+			func(imp string) bool {
+				return isStdlib(imp) || matchesTree(imp, idleprobePkg)
+			},
+			"internal/idleprobe uses the standard library only",
+		)
+		return
+	}
+	if hasBuildTag(c.spec.tags, "ambi_metrics") && isIdleprobeAllowedPkg(ip) {
+		return
+	}
+	rule := "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe"
+	c.forbidImports(p, func(imp string) bool {
+		return matchesTree(imp, idleprobePkg)
+	}, rule)
+	c.forbidTestImports(p, func(imp string) bool {
+		return matchesTree(imp, idleprobePkg)
+	}, rule+" from tests")
 }
 
 func (c *ruleChecker) checkGeneralRules(p *pkgInfo) {
@@ -1195,6 +1222,28 @@ func upperInternalAllowlist(top string) []string {
 	default:
 		return nil
 	}
+}
+
+func isIdleprobeAllowedPkg(ip string) bool {
+	switch ip {
+	case modPrefix + "/core",
+		modPrefix + "/e2e/testdata/idleprobe",
+		modPrefix + "/internal/cmd/idlecheck":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasBuildTag(tags, want string) bool {
+	for tok := range strings.FieldsFuncSeq(tags, func(r rune) bool {
+		return r == ',' || r == ' ' || r == '\t'
+	}) {
+		if tok == want {
+			return true
+		}
+	}
+	return false
 }
 
 func isDesktopBackendOrPurego(dep string) bool {

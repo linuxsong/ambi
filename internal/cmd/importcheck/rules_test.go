@@ -3158,3 +3158,136 @@ func TestWebGlyphRules(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleprobeImportRules(t *testing.T) {
+	darwin := target{goos: "darwin", goarch: "arm64"}
+	linux := target{goos: "linux", goarch: "amd64"}
+	win := target{goos: "windows", goarch: "amd64"}
+	idlePkg := modPrefix + "/internal/idleprobe"
+
+	cases := []struct {
+		name     string
+		spec     loadSpec
+		pkg      pkgInfo
+		wantFail bool
+		wantSub  string
+	}{
+		{
+			name: "idleprobe_stdlib_and_self_xtest_allowed",
+			spec: loadSpec{target: linux, cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:   idlePkg,
+				Imports:      []string{"errors", "runtime", "sync", "sync/atomic"},
+				TestImports:  []string{"testing"},
+				XTestImports: []string{"testing", idlePkg},
+			},
+		},
+		{
+			name:     "idleprobe_rejects_ambi_internal_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: idlePkg, Imports: []string{modPrefix + "/internal/platform"}},
+			wantFail: true,
+			wantSub:  "internal/idleprobe uses the standard library only",
+		},
+		{
+			name:     "idleprobe_rejects_third_party_import",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: idlePkg, Imports: []string{"golang.org/x/sys/unix"}},
+			wantFail: true,
+			wantSub:  "internal/idleprobe uses the standard library only",
+		},
+		{
+			name:     "idleprobe_xtest_rejects_non_self",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: idlePkg, XTestImports: []string{modPrefix + "/core"}},
+			wantFail: true,
+			wantSub:  "internal/idleprobe uses the standard library only",
+		},
+		{
+			name: "core_allows_idleprobe_under_ambi_metrics",
+			spec: loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath:  modPrefix + "/core",
+				Imports:     []string{idlePkg},
+				TestImports: []string{idlePkg},
+			},
+		},
+		{
+			name: "core_allows_idleprobe_under_compound_metal_metrics_tags",
+			spec: loadSpec{target: darwin, tags: "ambi_metrics,ambi_metal_native", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/core",
+				Imports:    []string{idlePkg},
+			},
+		},
+		{
+			name: "core_allows_idleprobe_under_compound_d3d11_metrics_tags",
+			spec: loadSpec{target: win, tags: "ambi_metrics,ambi_d3d11_native", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/core",
+				Imports:    []string{idlePkg},
+			},
+		},
+		{
+			name: "idleprobe_fixture_allows_idleprobe_under_ambi_metrics",
+			spec: loadSpec{target: darwin, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/e2e/testdata/idleprobe",
+				Imports:    []string{modPrefix + "/core", idlePkg},
+			},
+		},
+		{
+			name: "idlecheck_allows_idleprobe_under_ambi_metrics",
+			spec: loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg: pkgInfo{
+				ImportPath: modPrefix + "/internal/cmd/idlecheck",
+				Imports:    []string{idlePkg},
+			},
+		},
+		{
+			name:     "core_default_build_rejects_idleprobe",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", Imports: []string{idlePkg}},
+			wantFail: true,
+			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+		},
+		{
+			name:     "core_default_build_test_rejects_idleprobe",
+			spec:     loadSpec{target: linux, cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/core", TestImports: []string{idlePkg}},
+			wantFail: true,
+			wantSub:  "from tests",
+		},
+		{
+			name:     "dev_under_ambi_metrics_rejects_idleprobe",
+			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/dev", Imports: []string{idlePkg}},
+			wantFail: true,
+			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+		},
+		{
+			name:     "platform_under_ambi_metrics_rejects_idleprobe",
+			spec:     loadSpec{target: linux, tags: "ambi_metrics", cgoEnabled: "0"},
+			pkg:      pkgInfo{ImportPath: modPrefix + "/internal/platform/darwin", Imports: []string{idlePkg}},
+			wantFail: true,
+			wantSub:  "only core, e2e/testdata/idleprobe and internal/cmd/idlecheck under ambi_metrics may import internal/idleprobe",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := checkLoadedSet(loadedSet{spec: tc.spec, pkgs: []pkgInfo{tc.pkg}})
+			if tc.wantFail {
+				for _, v := range got {
+					if strings.Contains(v.rule, tc.wantSub) {
+						return
+					}
+				}
+				t.Fatalf("violations %+v did not contain %q", got, tc.wantSub)
+			}
+			if len(got) > 0 {
+				t.Fatalf("expected no violations, got %+v", got)
+			}
+		})
+	}
+}

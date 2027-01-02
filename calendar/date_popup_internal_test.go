@@ -40,13 +40,6 @@ func TestDateFieldPopupDomainInternal(t *testing.T) {
 	}
 	comp.engine = newSegmentEngine(comp.adapter(), cfg)
 
-	// Unbound / zero / external NodeIDs must never be owned.
-	if comp.fieldOwnsNode(cfg, 0) {
-		t.Fatal("fieldOwnsNode(0) must be false")
-	}
-	if comp.fieldOwnsNode(cfg, core.NodeID(9999)) {
-		t.Fatal("fieldOwnsNode(external) must be false")
-	}
 	// anchorRefFor prefers user Ref when provided, else internal fieldAnchorRef.
 	if got := comp.anchorRefFor(dateFieldProps{}); got != comp.fieldAnchorRef {
 		t.Fatal("anchorRefFor without user Ref did not return fieldAnchorRef")

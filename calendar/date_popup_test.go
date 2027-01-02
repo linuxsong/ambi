@@ -8,7 +8,6 @@ import (
 
 	"github.com/linuxsong/ambi/calendar"
 	"github.com/linuxsong/ambi/core"
-	"github.com/linuxsong/ambi/dev"
 	"github.com/linuxsong/ambi/widgets"
 )
 
@@ -24,7 +23,7 @@ func TestDateFieldPopupOpenSettlesDraft(t *testing.T) {
 
 		val := core.NewState(calendar.DateOf(2026, time.May, 10))
 		var changes []calendar.Date
-		h := dev.NewHeadless(
+		h := newFieldTestHost(t,
 			core.Func(func(cx *core.Cx) core.Element {
 				return calendar.DateField(val.Get(cx)).
 					ID("df").
@@ -35,10 +34,8 @@ func TestDateFieldPopupOpenSettlesDraft(t *testing.T) {
 					}).
 					Element()
 			}),
-			dev.WithSize(460, 460),
-			dev.WithManualClock(),
+			460, 460,
 		)
-		defer h.Close()
 
 		h.Settle()
 		// Enter single-digit valid pending day "2" (not auto-committed yet).
@@ -71,7 +68,7 @@ func TestDateFieldPopupOpenSettlesDraft(t *testing.T) {
 
 		fixedNow := func() time.Time { return time.Date(2026, time.July, 18, 10, 0, 0, 0, time.UTC) }
 		val := core.NewState(calendar.DateOf(2026, time.May, 10))
-		h := dev.NewHeadless(
+		h := newFieldTestHost(t,
 			calendar.WithClock(fixedNow, core.Func(func(cx *core.Cx) core.Element {
 				return calendar.DateField(val.Get(cx)).
 					ID("df").
@@ -79,10 +76,8 @@ func TestDateFieldPopupOpenSettlesDraft(t *testing.T) {
 					OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
 					Element()
 			})),
-			dev.WithSize(460, 460),
-			dev.WithManualClock(),
+			460, 460,
 		)
-		defer h.Close()
 
 		h.Settle()
 		focusByID(t, h, "df/year")
@@ -120,14 +115,16 @@ func TestDateFieldPopupOpenSettlesDraft(t *testing.T) {
 func TestDateFieldPopupOpenReentrantEdit(t *testing.T) {
 	t.Parallel()
 
-	t.Run("reentrant_dispatch_making_field_readonly_prevents_popup_mount", func(t *testing.T) {
+	// Synchronous OnChange Cx.Dispatch changing controlled editability prevents Popover mount;
+	// same-stack ordinary edit reentering openPopup is separately verified in TestDateFieldInternalPopupLatch.
+	t.Run("sync_dispatch_making_field_readonly_prevents_popup_mount", func(t *testing.T) {
 		t.Parallel()
 
 		val := core.NewState(calendar.DateOf(2026, time.May, 10))
 		ro := core.NewState(false)
 		reenter := core.NewAction("calendar.test.popup.reenter.ro", core.Mutate)
 		fired := false
-		h := dev.NewHeadless(
+		h := newFieldTestHost(t,
 			core.Func(func(cx *core.Cx) core.Element {
 				return core.OnAction(reenter.Handle(func(*core.Cx) error {
 					ro.Set(true)
@@ -147,10 +144,8 @@ func TestDateFieldPopupOpenReentrantEdit(t *testing.T) {
 						Element(),
 				)
 			}),
-			dev.WithSize(460, 460),
-			dev.WithManualClock(),
+			460, 460,
 		)
-		defer h.Close()
 
 		h.Settle()
 		focusByID(t, h, "df/day")
@@ -162,7 +157,7 @@ func TestDateFieldPopupOpenReentrantEdit(t *testing.T) {
 			t.Fatalf("opener settle did not commit 2026-05-02: fired=%v val=%v", fired, val.Peek())
 		}
 		if _, ok := h.Find("df/popup"); ok {
-			t.Fatal("popup must not mount when OnChange reentrant dispatch sets ReadOnly")
+			t.Fatal("popup must not mount when OnChange sync dispatch sets ReadOnly")
 		}
 		// Clearing ReadOnly later must not resurrect the closed popup.
 		ro.Set(false)
@@ -172,36 +167,22 @@ func TestDateFieldPopupOpenReentrantEdit(t *testing.T) {
 		}
 	})
 
-	t.Run("reentrant_dispatch_edit_dismisses_popup_and_never_reopens", func(t *testing.T) {
+	// External semantic action queued after popup mounts passes through Core overlay gating
+	// (first dismisses + blocks without mutating value, second executes).
+	t.Run("queued_external_semantic_action_follows_overlay_gating", func(t *testing.T) {
 		t.Parallel()
 
 		val := core.NewState(calendar.DateOf(2026, time.May, 10))
-		reenterEdit := core.NewAction("calendar.test.popup.reenter.edit", core.Mutate)
-		var h *dev.Headless
-		fired := false
-		h = dev.NewHeadless(
+		h := newFieldTestHost(t,
 			core.Func(func(cx *core.Cx) core.Element {
-				return core.OnAction(reenterEdit.Handle(func(*core.Cx) error {
-					h.PerformAction("df/day", "increment", "")
-					return nil
-				}),
-					calendar.DateField(val.Get(cx)).
-						ID("df").
-						Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
-						OnChange(func(ocx *core.Cx, next calendar.Date) {
-							val.Set(next)
-							if !fired {
-								fired = true
-								_ = ocx.Dispatch(reenterEdit)
-							}
-						}).
-						Element(),
-				)
+				return calendar.DateField(val.Get(cx)).
+					ID("df").
+					Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
+					OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
+					Element()
 			}),
-			dev.WithSize(460, 460),
-			dev.WithManualClock(),
+			460, 460,
 		)
-		defer h.Close()
 
 		h.Settle()
 		focusByID(t, h, "df/day")
@@ -209,11 +190,25 @@ func TestDateFieldPopupOpenReentrantEdit(t *testing.T) {
 		h.Settle()
 		h.Press(core.KeyDown, core.ModifierAlt)
 		h.Settle()
+		if _, ok := h.Find("df/popup"); !ok {
+			t.Fatal("popup should be mounted after opener settle")
+		}
+		if h.PerformAction("df/day", "increment", "") {
+			t.Fatal("first external semantic action while popup open must be blocked by overlay")
+		}
+		h.Settle()
 		if _, ok := h.Find("df/popup"); ok {
-			t.Fatal("popup must stay closed after OnChange reentrant dispatch")
+			t.Fatal("first external semantic action did not dismiss popup")
 		}
 		if val.Peek() != calendar.DateOf(2026, time.May, 2) {
-			t.Fatalf("committed value = %v, want 2026-05-02", val.Peek())
+			t.Fatalf("blocked action mutated committed date to %v, want 2026-05-02", val.Peek())
+		}
+		if !h.PerformAction("df/day", "increment", "") {
+			t.Fatal("second semantic action after dismiss must succeed")
+		}
+		h.Settle()
+		if val.Peek() != calendar.DateOf(2026, time.May, 3) {
+			t.Fatalf("second semantic action got %v, want 2026-05-03", val.Peek())
 		}
 	})
 }
@@ -223,7 +218,7 @@ func TestDateFieldPopupFocusDomain(t *testing.T) {
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
 	changes := 0
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
 				calendar.DateField(val.Get(cx)).
@@ -237,10 +232,8 @@ func TestDateFieldPopupFocusDomain(t *testing.T) {
 				core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(24).Height(24).Build()),
 			)
 		}),
-		dev.WithSize(420, 200),
-		dev.WithManualClock(),
+		420, 200,
 	)
-	defer h.Close()
 
 	h.Settle()
 	// Typing single digit "2" on Day, moving focus to calendar button must NOT prematurely commit.
@@ -284,7 +277,7 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	t.Parallel()
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
 				calendar.DateField(val.Get(cx)).
@@ -295,10 +288,8 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 				core.Div().ID("outside").Focusable(true).Style(core.NewStyle().Width(24).Height(24).Build()),
 			)
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 	if err := h.ClickPath("df/calendar"); err != nil {
@@ -308,7 +299,25 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	if _, ok := h.Find("df/popup"); !ok {
 		t.Fatal("popup did not open")
 	}
-	// Focus field segment while popup stays open, then Delete closes popup first without exposing Incomplete yet.
+
+	// Same-value single-key completion on Month ("5" over existing "5") while popup is open:
+	// accepted edit closes popup first and advances focus to Day consistently.
+	focusByID(t, h, "df/month")
+	dayNode, _ := h.Find("df/day")
+	h.Type("5")
+	h.Settle()
+	if _, ok := h.Find("df/popup"); ok {
+		t.Fatal("same-value completed digit must close popup before advancing focus")
+	}
+	if h.FocusedNode() != dayNode.NodeID() {
+		t.Fatalf("same-value completed digit focus = %v, want df/day %v", h.FocusedNode(), dayNode.NodeID())
+	}
+
+	// Reopen popup, focus Year segment, Delete closes popup first without exposing Incomplete yet.
+	if err := h.ClickPath("df/calendar"); err != nil {
+		t.Fatalf("reopen popup: %v", err)
+	}
+	h.Settle()
 	focusByID(t, h, "df/year")
 	if _, ok := h.Find("df/popup"); !ok {
 		t.Fatal("focusing segment while popup open should not prematurely close popup")
@@ -321,6 +330,22 @@ func TestDateFieldPopupEditClosesAndSettles(t *testing.T) {
 	if root, _ := h.Find("df"); root.Invalid() {
 		t.Fatal("Delete alone while staying on field must not yet expose Incomplete")
 	}
+
+	// Reopen popup while Year is empty, focus empty Year, and press Delete:
+	// zero-change rejection must keep popup open!
+	if err := h.ClickPath("df/calendar"); err != nil {
+		t.Fatalf("reopen popup with empty year: %v", err)
+	}
+	h.Settle()
+	focusByID(t, h, "df/year")
+	h.Press(core.KeyDelete)
+	h.Settle()
+	if _, ok := h.Find("df/popup"); !ok {
+		t.Fatal("Delete on already-empty segment is a zero-change rejection and must not close popup")
+	}
+	h.Press(core.KeyEscape)
+	h.Settle()
+
 	// Subsequent blur outside triggers unique settle exposing Incomplete date.
 	focusByID(t, h, "outside")
 	root, _ := h.Find("df")
@@ -333,7 +358,7 @@ func TestDateFieldPopupBackspaceFocusFromButton(t *testing.T) {
 	t.Parallel()
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 15))
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.DateField(val.Get(cx)).
 				ID("df").
@@ -341,10 +366,8 @@ func TestDateFieldPopupBackspaceFocusFromButton(t *testing.T) {
 				OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
 				Element()
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 	// Open from calendar button.
@@ -376,7 +399,7 @@ func TestDateFieldPopupBackspaceFocusFromAltDown(t *testing.T) {
 	t.Parallel()
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 15))
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.DateField(val.Get(cx)).
 				ID("df").
@@ -384,10 +407,8 @@ func TestDateFieldPopupBackspaceFocusFromAltDown(t *testing.T) {
 				OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
 				Element()
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 	// Open via Alt+Down from Month segment.
@@ -419,7 +440,7 @@ func TestDateFieldPopupTriggerFocus(t *testing.T) {
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
 	minDate := core.NewState(calendar.Date{})
 	maxDate := core.NewState(calendar.Date{})
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.DateField(val.Get(cx)).
 				ID("df").
@@ -430,10 +451,8 @@ func TestDateFieldPopupTriggerFocus(t *testing.T) {
 				OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
 				Element()
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 	root, _ := h.Find("df")
@@ -491,7 +510,7 @@ func TestDateFieldPopupConsumeOutsideClick(t *testing.T) {
 
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
 	outsideClicks := 0
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return core.Column(
 				calendar.DateField(val.Get(cx)).
@@ -506,10 +525,8 @@ func TestDateFieldPopupConsumeOutsideClick(t *testing.T) {
 					Style(core.NewStyle().Width(120).Height(32).MarginTop(340).Build()),
 			).Style(core.NewStyle().Padding(12).Build())
 		}),
-		dev.WithSize(460, 480),
-		dev.WithManualClock(),
+		460, 480,
 	)
-	defer h.Close()
 
 	h.Settle()
 	// Open popup, click outside: ConsumeOutsideClick dismisses popup without clicking/focusing outside target.
@@ -527,7 +544,7 @@ func TestDateFieldPopupConsumeOutsideClick(t *testing.T) {
 		t.Fatalf("ConsumeOutsideClick leaked to outside target: clicks=%d focused=%v outside=%v", outsideClicks, h.FocusedNode(), outside.NodeID())
 	}
 
-	// External semantic action while popup is open:
+	// Valid external semantic action while popup is open:
 	// First call dismisses popup and returns blocked (false); second call executes.
 	if err := h.ClickPath("df/calendar"); err != nil {
 		t.Fatalf("reopen popup: %v", err)
@@ -550,6 +567,34 @@ func TestDateFieldPopupConsumeOutsideClick(t *testing.T) {
 	if val.Peek() != calendar.DateOf(2026, time.May, 11) {
 		t.Fatalf("second semantic action committed %v, want 2026-05-11", val.Peek())
 	}
+
+	// Illegal external semantic actions while popup is open are ALSO gated by Core overlay:
+	// first call dismisses popup and returns false without mutating value or invalid state.
+	for _, action := range []struct {
+		target string
+		val    string
+	}{
+		{"df", "2026-02-30"},
+		{"df/day", "99"},
+	} {
+		if err := h.ClickPath("df/calendar"); err != nil {
+			t.Fatalf("reopen popup for illegal action %s=%s: %v", action.target, action.val, err)
+		}
+		h.Settle()
+		if h.PerformAction(action.target, "set_value", action.val) {
+			t.Fatalf("illegal external action %s=%s returned true while popup open", action.target, action.val)
+		}
+		h.Settle()
+		if _, ok := h.Find("df/popup"); ok {
+			t.Fatalf("illegal external action %s=%s did not dismiss popup via Core gating", action.target, action.val)
+		}
+		if val.Peek() != calendar.DateOf(2026, time.May, 11) {
+			t.Fatalf("illegal external action mutated value to %v", val.Peek())
+		}
+		if root, _ := h.Find("df"); root.Invalid() {
+			t.Fatalf("gated illegal external action marked field invalid: vt=%q", root.ValueText())
+		}
+	}
 }
 
 func TestDateFieldPopupSameDateAccept(t *testing.T) {
@@ -558,7 +603,7 @@ func TestDateFieldPopupSameDateAccept(t *testing.T) {
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
 	changes := 0
 	var drafts []bool
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.DateField(val.Get(cx)).
 				ID("df").
@@ -572,21 +617,17 @@ func TestDateFieldPopupSameDateAccept(t *testing.T) {
 				}).
 				Element()
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
-	// Make invalid draft (Feb 30) so committed stays 2026-05-10 while draft is dirty (drafts=[true]).
+	// Move to February (commits 2026-02-10), then enter invalid day 30 so committed stays 2026-02-10 with dirty draft.
 	focusByID(t, h, "df/month")
 	h.Type("02")
 	h.Settle()
 	focusByID(t, h, "df/day")
 	h.Type("30")
 	h.Settle()
-	// Change back to original committed date by opening popup (shows 2026-02-10? Wait: month 02 committed 2026-02-10!).
-	// Let's check committed: after typing 02 in Month, 2026-02-10 committed! Then Day 30 stayed invalid draft on committed 2026-02-10.
 	changesBefore := changes
 	drafts = nil
 	if err := h.ClickPath("df/calendar"); err != nil {
@@ -618,7 +659,7 @@ func TestDateFieldPopupSelection(t *testing.T) {
 	val := core.NewState(calendar.DateOf(2026, time.May, 10))
 	blocked := calendar.DateOf(2026, time.May, 12)
 	var trace []string
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return calendar.DateField(val.Get(cx)).
 				ID("df").
@@ -639,10 +680,8 @@ func TestDateFieldPopupSelection(t *testing.T) {
 				}).
 				Element()
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 	// Enter incomplete draft first so selecting a date from popup produces OnChange -> OnDraftChange(false) -> close.
@@ -706,8 +745,10 @@ func TestDateFieldPopupLifecycle(t *testing.T) {
 	selfReadOnly := core.NewState(false)
 	fieldDisabled := core.NewState(false)
 	fieldReadOnly := core.NewState(false)
+	fieldInvalid := core.NewState(true)
+	changes := 0
 
-	h := dev.NewHeadless(
+	h := newFieldTestHost(t,
 		core.Func(func(cx *core.Cx) core.Element {
 			return core.Div(
 				widgets.Field("Birth date",
@@ -716,21 +757,22 @@ func TestDateFieldPopupLifecycle(t *testing.T) {
 						Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
 						Disabled(selfDisabled.Get(cx)).
 						ReadOnly(selfReadOnly.Get(cx)).
-						OnChange(func(_ *core.Cx, next calendar.Date) { val.Set(next) }).
+						OnChange(func(_ *core.Cx, next calendar.Date) {
+							changes++
+							val.Set(next)
+						}).
 						Element(),
 				).
 					Note("Must be valid").
 					Required(true).
-					Invalid(true).
+					Invalid(fieldInvalid.Get(cx)).
 					Disabled(fieldDisabled.Get(cx)).
 					ReadOnly(fieldReadOnly.Get(cx)).
 					Element(),
 			).Style(core.NewStyle().Hidden(hidden.Get(cx)).Build())
 		}),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer h.Close()
 
 	h.Settle()
 
@@ -774,8 +816,29 @@ func TestDateFieldPopupLifecycle(t *testing.T) {
 		t.Fatal("unhiding anchor resurrected popup")
 	}
 
-	// 3. Ancestor widgets.Field.Disabled(true) closes popup via DismissOnDisabled(true)
-	// and re-enabling does not resurrect it.
+	// 3. Ancestor widgets.Field.Disabled(true) closes popup via DismissOnDisabled(true),
+	// preserves un-settled pending/incomplete draft without committing or exposing Incomplete,
+	// and re-enabling does not resurrect popup.
+	fieldInvalid.Set(false)
+	h.Settle()
+	focusByID(t, h, "df/year")
+	h.Type("202")
+	h.Settle()
+	changesBeforeDis := changes
+	fieldDisabled.Set(true)
+	h.Settle()
+	assertSegRawValueText(t, h, "df/year", "202")
+	if root, _ := h.Find("df"); root.Invalid() || changes != changesBeforeDis {
+		t.Fatalf("ancestor Field.Disabled settled pending incomplete draft: invalid=%v vt=%q changes=%d",
+			root.Invalid(), root.ValueText(), changes-changesBeforeDis)
+	}
+	fieldDisabled.Set(false)
+	h.Settle()
+	assertSegRawValueText(t, h, "df/year", "202")
+	// Restore clean year and verify ancestor Field.Disabled closes an open popup without resurrecting.
+	focusByID(t, h, "df/year")
+	h.Type("6")
+	h.Settle()
 	openAndCheck("ancestor_field_disabled")
 	fieldDisabled.Set(true)
 	h.Settle()
@@ -848,21 +911,16 @@ func TestDateFieldPopupLifecycle(t *testing.T) {
 	if _, ok := h.Find("df/popup"); ok {
 		t.Fatal("clearing self ReadOnly resurrected popup")
 	}
-	if errs := h.Errors(); len(errs) != 0 {
-		t.Fatalf("popup lifecycle produced unexpected errors: %v", errs)
-	}
 
 	// 7. Private DateField popup propagates Private() to Popover and Calendar and leaks zero dates when Redacted.
-	privHost := dev.NewHeadless(
+	privHost := newFieldTestHost(t,
 		calendar.DateField(calendar.DateOf(2026, time.May, 10)).
 			ID("pdf").
 			Private().
 			Locale(core.Locale{RegionalFormat: "en-US", Languages: []string{"en-US"}}).
 			Element(),
-		dev.WithSize(460, 460),
-		dev.WithManualClock(),
+		460, 460,
 	)
-	defer privHost.Close()
 	privHost.Settle()
 	if err := privHost.ClickPath("pdf/calendar"); err != nil {
 		t.Fatalf("open private popup: %v", err)

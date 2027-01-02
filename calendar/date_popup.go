@@ -13,13 +13,6 @@ func (c *dateFieldComp) anchorRefFor(p dateFieldProps) *core.Ref {
 	return c.fieldAnchorRef
 }
 
-func (c *dateFieldComp) fieldOwnsNode(cfg segmentConfig, id core.NodeID) bool {
-	if id == 0 {
-		return false
-	}
-	return c.engine.containsNode(cfg, id) || id == c.calendarButtonRef.NodeID()
-}
-
 func (c *dateFieldComp) closePopup(*core.Cx) {
 	if c.open.Peek() {
 		c.open.Set(false)

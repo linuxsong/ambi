@@ -76,6 +76,10 @@ func (s segmentFieldState) hasSelectedPeriodBuffer() bool {
 	return s.activeBuf.part == cldr.Period && s.draft[cldr.Period].set && s.activeBuf.text != ""
 }
 
+func (s segmentFieldState) hasActiveNumericPrefix() bool {
+	return s.activeBuf.text != "" && s.activeBuf.part != cldr.Period && s.draft[s.activeBuf.part].set
+}
+
 func (s segmentFieldState) activeTextFor(part cldr.DateField) string {
 	if s.activeBuf.part == part {
 		return s.activeBuf.text
@@ -244,9 +248,6 @@ func segmentDisplayText(
 	if raw := segmentUnresolvedText(state, token.Part, lo, digits); raw != "" {
 		return raw
 	}
-	if token.Part != cldr.Period && state.activeBuf.part == token.Part && isAllZeros(state.activeBuf.text) {
-		return state.activeBuf.text
-	}
 	return segmentDisplayValue(dates, token, state.draft[token.Part])
 }
 
@@ -314,6 +315,31 @@ func (e *segmentEngine) isPending(state segmentFieldState, cfg segmentConfig) bo
 	return false
 }
 
+func (e *segmentEngine) isPendingForMode(state segmentFieldState, mode segmentAppliedMode) bool {
+	base := e.adapter.fromISO(state.committed, mode)
+	for part := cldr.Year; part <= cldr.Period; part++ {
+		if part == cldr.Second && !mode.showSeconds {
+			continue
+		}
+		if part == cldr.Period && !mode.twelve {
+			continue
+		}
+		lo, _, digits := e.adapter.partBounds(part, mode)
+		if digits == 0 {
+			continue
+		}
+		if segmentUnresolvedText(state, part, lo, digits) != "" {
+			return true
+		}
+		cur := state.draft[part]
+		ref := base[part]
+		if cur.set != ref.set || (cur.set && cur.number != ref.number) {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *segmentEngine) hasUnresolvedInput(state segmentFieldState, cfg segmentConfig) bool {
 	for _, tok := range cfg.tokens {
 		if tok.Width == 0 {
@@ -325,6 +351,10 @@ func (e *segmentEngine) hasUnresolvedInput(state segmentFieldState, cfg segmentC
 		}
 	}
 	return false
+}
+
+func (e *segmentEngine) hasActiveInput(state segmentFieldState, cfg segmentConfig) bool {
+	return e.hasUnresolvedInput(state, cfg) || (state.activeBuf.text != "" && !state.hasSelectedPeriodBuffer())
 }
 
 func (e *segmentEngine) isStructurallyIncomplete(state segmentFieldState, cfg segmentConfig) bool {
@@ -360,6 +390,7 @@ func (e *segmentEngine) reconcileConfig(state segmentFieldState, cfg segmentConf
 	beforeDraft := state.draft
 	beforeBuf := state.activeBuf
 	beforeMode := state.appliedMode
+	wasPending := state.invalidReason != invalidNone && e.isPendingForMode(state, beforeMode)
 
 	// Stage 2: HourCycle change (12h <-> 24h).
 	if state.appliedMode.twelve != cfg.mode.twelve && e.adapter.convertHourCycle != nil {
@@ -381,11 +412,12 @@ func (e *segmentEngine) reconcileConfig(state segmentFieldState, cfg segmentConf
 		state.activeBuf = activeBuffer{}
 	}
 
-	// Stage 6: Persist appliedMode and clear invalidReason when normalization made it stale.
+	// Stage 6: Persist appliedMode and clear invalidReason only when normalization
+	// genuinely discarded a dirty draft or resolved an Incomplete structure.
 	state.appliedMode = cfg.mode
 	normalized := state.draft != beforeDraft || state.activeBuf != beforeBuf || state.appliedMode != beforeMode
 	if normalized && state.invalidReason != invalidNone {
-		if !e.isPending(state, cfg) {
+		if wasPending && !e.isPending(state, cfg) {
 			state.invalidReason = invalidNone
 		} else if state.invalidReason == invalidIncomplete && !e.isStructurallyIncomplete(state, cfg) {
 			state.invalidReason = invalidNone
@@ -428,7 +460,11 @@ func (e *segmentEngine) reconcileEffect(cx *core.Cx, cfg segmentConfig) {
 	raw := e.state.Peek()
 	externalReplaced := raw.external != cfg.external && raw.committed != cfg.external
 	next := e.reconcileConfig(raw, cfg)
-	if e.isPending(next, cfg) || next.invalidReason != invalidNone {
+	pending := e.isPending(next, cfg)
+	needsEval := (pending && !next.hasActiveNumericPrefix()) ||
+		next.invalidReason != invalidNone ||
+		(!externalReplaced && pending && raw.invalidReason != invalidNone)
+	if needsEval {
 		ev := e.adapter.evaluate(cfg, next, next.invalidReason == invalidIncomplete)
 		next.invalidReason = ev.invalidReason
 	}
@@ -480,7 +516,7 @@ func (e *segmentEngine) commitEvaluated(
 	ev evaluation,
 	closePopup bool,
 	invalidateEnter bool,
-) {
+) bool {
 	next.invalidReason = ev.invalidReason
 	committedChanged := false
 	switch ev.outcome {
@@ -503,7 +539,7 @@ func (e *segmentEngine) commitEvaluated(
 		// Retain draft and prior committed value.
 	}
 	if next == cur {
-		return
+		return false
 	}
 	if invalidateEnter {
 		e.invalidateEnterRepeat()
@@ -514,6 +550,7 @@ func (e *segmentEngine) commitEvaluated(
 		e.adapter.onCommit(cx, next.committed)
 	}
 	e.publishPending(cx)
+	return true
 }
 
 func (e *segmentEngine) saveDraftOnly(
@@ -699,7 +736,10 @@ func (e *segmentEngine) typeText(cx *core.Cx, cfg segmentConfig, part cldr.DateF
 	next.draft.set(part, number)
 	next.activeBuf = activeBuffer{}
 	ev := e.adapter.evaluate(cfg, next, false)
-	e.commitEvaluated(cx, cfg, cur, next, ev, true, true)
+	if !e.commitEvaluated(cx, cfg, cur, next, ev, true, true) {
+		e.invalidateEnterRepeat()
+		e.notifyBeforeAcceptEdit(cx, true)
+	}
 	e.move(cx, cfg, part, 1)
 }
 
@@ -801,6 +841,10 @@ func (e *segmentEngine) keyDown(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 	if ev.Modifiers != core.ModifierNone {
 		return false
 	}
+	if ev.Key == core.KeyEnter {
+		return e.handleEnter(cx, cfg, ev)
+	}
+	e.invalidateEnterRepeat()
 	key := logicalHorizontalKey(cx.LayoutDirection(), ev.Key)
 	if key == core.KeyLeft || key == core.KeyRight {
 		delta := 1
@@ -809,9 +853,6 @@ func (e *segmentEngine) keyDown(cx *core.Cx, cfg segmentConfig, part cldr.DateFi
 		}
 		e.move(cx, cfg, part, delta)
 		return true
-	}
-	if ev.Key == core.KeyEnter {
-		return e.handleEnter(cx, cfg, ev)
 	}
 	if !e.editable(cfg) {
 		return false
@@ -840,7 +881,7 @@ func (e *segmentEngine) handleEnter(cx *core.Cx, cfg segmentConfig, ev core.KeyE
 		return e.enterRepeat.valid && e.enterRepeat.key == ks && e.enterRepeat.consumed
 	}
 	cur := e.currentState(cfg)
-	dirty := e.isPending(cur, cfg) || e.hasUnresolvedInput(cur, cfg)
+	dirty := e.isPending(cur, cfg) || e.hasActiveInput(cur, cfg)
 	e.enterRepeat = enterRepeatState{
 		key:      ks,
 		consumed: dirty,
@@ -898,8 +939,10 @@ func (e *segmentEngine) erase(cx *core.Cx, cfg segmentConfig, part cldr.DateFiel
 	cur := e.currentState(cfg)
 	value := cur.draft[part]
 	hasActive := cur.activeTextFor(part) != ""
-	if !clearAll && !value.set && value.raw == "" && !hasActive {
-		e.move(cx, cfg, part, -1)
+	if !value.set && value.raw == "" && !hasActive {
+		if !clearAll {
+			e.move(cx, cfg, part, -1)
+		}
 		return
 	}
 	text := eraseSourceText(cur, part, value, clearAll)
@@ -909,6 +952,9 @@ func (e *segmentEngine) erase(cx *core.Cx, cfg segmentConfig, part cldr.DateFiel
 	}
 
 	next := cur
+	if next.activeBuf.text != "" && next.activeBuf.part != part {
+		next = e.flushActiveBuffer(next, cfg, false)
+	}
 	next.invalidReason = invalidNone
 	if next.activeBuf.part == part {
 		next.activeBuf = activeBuffer{}
@@ -1065,7 +1111,7 @@ func (e *segmentEngine) blurToSegment(cx *core.Cx, cfg segmentConfig) {
 	if next == cur && !e.isPending(cur, cfg) && cur.invalidReason == invalidNone {
 		return
 	}
-	ev := e.adapter.evaluate(cfg, next, cur.invalidReason == invalidIncomplete)
+	ev := e.adapter.evaluate(cfg, next, false)
 	e.commitEvaluated(cx, cfg, cur, next, ev, false, false)
 }
 

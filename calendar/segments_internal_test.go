@@ -60,10 +60,23 @@ func TestSegmentDisplayTextAllZeroYearEcho(t *testing.T) {
 	if got := segmentDisplayText(dates, yearTok, state, 1, 4); got != "0000" {
 		t.Fatalf("segmentDisplayText(0000 year) = %q, want 0000", got)
 	}
-	// Even with a previously set numeric value, all-zero pending input stays echoed verbatim.
-	state.draft.set(cldr.Year, 2026)
-	if got := segmentDisplayText(dates, yearTok, state, 1, 4); got != "0000" {
-		t.Fatalf("segmentDisplayText(0000 year over set draft) = %q, want 0000", got)
+	// 24h Hour "0" (lo=0, set=true) formats canonically as "00" so visual/AX/root agree.
+	hour24Tok := dateformat.SegmentToken{Part: cldr.Hour, Width: 2}
+	h24State := segmentFieldState{
+		draft:     segmentDraft{cldr.Hour: {number: 0, set: true}},
+		activeBuf: activeBuffer{part: cldr.Hour, text: "0"},
+	}
+	if got := segmentDisplayText(dates, hour24Tok, h24State, 0, 2); got != "00" {
+		t.Fatalf("segmentDisplayText(24h hour 0) = %q, want 00", got)
+	}
+	// 12h Hour leading-zero fallback copy (lo=1, digits=2, set=true) echoes unresolved "0".
+	hour12Tok := dateformat.SegmentToken{Part: cldr.Hour, Width: 1}
+	h12State := segmentFieldState{
+		draft:     segmentDraft{cldr.Hour: {number: 5, set: true}},
+		activeBuf: activeBuffer{part: cldr.Hour, text: "0"},
+	}
+	if got := segmentDisplayText(dates, hour12Tok, h12State, 1, 2); got != "0" {
+		t.Fatalf("segmentDisplayText(12h leading-zero fallback) = %q, want 0", got)
 	}
 }
 
@@ -377,6 +390,60 @@ func TestSegmentEngineReentrantSaveAndEnterRepeat(t *testing.T) {
 	}
 	if len(drafts) != 1 || !drafts[0] || !eng.lastNotifiedPending {
 		t.Fatalf("same-stack reentrant dirty edit emitted stale false: drafts=%v cursor=%v", drafts, eng.lastNotifiedPending)
+	}
+
+	// Same-stack reentrant test for Date adapter as well: OnChange step making draft dirty
+	// suppresses stale false and clears enterRepeat.
+	dateCfg := segmentConfig{
+		dates:    en,
+		tokens:   dateformat.ParseSegmentPattern(en.Pattern(cldr.NumericDate)),
+		external: "2026-05-10",
+	}
+	var dateEng segmentEngine
+	var dateDrafts []bool
+	dateReentered := false
+	dateEng = newSegmentEngine(segmentAdapter{
+		fromISO:    dateFromISO,
+		partBounds: datePartBounds,
+		resolveConfig: func(*core.Cx) segmentConfig {
+			return dateCfg
+		},
+		evaluate: func(c segmentConfig, s segmentFieldState, expose bool) evaluation {
+			return evaluateDateDraft(c, s, Date{}, Date{}, nil, expose)
+		},
+		onCommit: func(cx *core.Cx, _ string) {
+			if !dateReentered {
+				dateReentered = true
+				dateEng.erase(cx, dateCfg, cldr.Year, true)
+			}
+		},
+		onDraftChange: func(_ *core.Cx, pending bool) {
+			dateDrafts = append(dateDrafts, pending)
+		},
+	}, dateCfg)
+	dateEng.typeText(dummyCx, dateCfg, cldr.Day, "2")
+	if !dateEng.handleEnter(dummyCx, dateCfg, enterEv) {
+		t.Fatal("Date plain Enter on dirty draft must consume")
+	}
+	if dateEng.enterRepeat.valid {
+		t.Fatalf("Date reentrant erase inside Enter onCommit did not clear enterRepeat: %+v", dateEng.enterRepeat)
+	}
+	if len(dateDrafts) != 1 || !dateDrafts[0] || !dateEng.lastNotifiedPending {
+		t.Fatalf("Date same-stack reentrant dirty edit emitted stale false: drafts=%v cursor=%v", dateDrafts, dateEng.lastNotifiedPending)
+	}
+
+	// Cross-segment activeBuf flush inside erase preserves other segment's unresolved raw.
+	crossEng := newSegmentEngine(segmentAdapter{
+		fromISO:    dateFromISO,
+		partBounds: datePartBounds,
+		evaluate: func(c segmentConfig, s segmentFieldState, expose bool) evaluation {
+			return evaluateDateDraft(c, s, Date{}, Date{}, nil, expose)
+		},
+	}, dateCfg)
+	crossEng.typeText(nil, dateCfg, cldr.Year, "202")
+	crossEng.erase(nil, dateCfg, cldr.Day, true)
+	if got := crossEng.state.Peek(); got.draft[cldr.Year].raw != "202" || got.draft[cldr.Day].set {
+		t.Fatalf("cross-segment erase state = %+v, want year raw='202' and day cleared", got)
 	}
 
 	// Cover remaining engine helper branches: exact PM match, raw period flush/erase,

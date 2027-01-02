@@ -193,12 +193,19 @@ func TestTextFieldExternalStateAndStateSwap(t *testing.T) {
 	h.Settle()
 	requireTextInputValue(t, h, "swap/input", "internal")
 	h.Type("?")
+	requireTextInputValue(t, h, "swap/input", "internal?")
 	useExternal.Set(true)
 	h.Settle()
 	requireTextInputValue(t, h, "swap/input", "internal?")
+	h.SelectText(len("internal?"), len("internal?"))
+	h.Type("$")
+	requireTextInputValue(t, h, "swap/input", "internal?$")
 	useExternal.Set(false)
 	h.Settle()
 	requireTextInputValue(t, h, "swap/input", "internal?")
+	// Undo must restore the pre-swap edit recorded on the original mount-owned state.
+	sendTextInputKey(t, h, "mod-z")
+	requireTextInputValue(t, h, "swap/input", "internal")
 	requireTextInputHealthy(t, h)
 }
 
@@ -206,6 +213,8 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 	t.Parallel()
 	value := core.NewState("abc")
 	showLeading := core.NewState(false)
+	readOnly := core.NewState(false)
+	disabled := core.NewState(false)
 	trailingRef := core.NewRef()
 	var changes []string
 	var outerDowns int
@@ -216,6 +225,7 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 			leading = core.Text("L")
 		}
 		return core.Div(widgets.TextField(value.Get(cx)).ID("field").Clearable(true).
+			ReadOnly(readOnly.Get(cx)).Disabled(disabled.Get(cx)).
 			Leading(leading).Trailing(core.Div().Ref(trailingRef).Focusable(true)).
 			OnEditEnd(func(*core.Cx, core.EditEndEvent) { editEnds++ }).
 			OnChange(func(_ *core.Cx, next string) {
@@ -233,10 +243,15 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 	}
 	input := mustInspectTextInput(t, h, "field/input")
 	clearButton := mustInspectTextInput(t, h, "field/clear")
+	assertClearButtonSemantics(t, h, "field/clear", "Clear")
 	originalNode := input.NodeID
 	originalTrailing := trailingRef.NodeID()
 	if h.FocusedNode() != originalNode || h.FocusVisible() {
 		t.Fatalf("mouse input focus = %d visible %v, want %d/false", h.FocusedNode(), h.FocusVisible(), originalNode)
+	}
+	imeBefore, imeOK := h.IMEState()
+	if !imeOK || imeBefore.Active || imeBefore.Session == 0 {
+		t.Fatalf("non-composing IME before clear = %+v ok=%v", imeBefore, imeOK)
 	}
 	_, caret, anchor, _ := h.FieldTextPath("field/input")
 	changes = nil
@@ -258,19 +273,41 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 	})
 	h.Settle()
 	requireTextInputValue(t, h, "field/input", "")
-	if !slices.Equal(changes, []string{""}) {
-		t.Fatalf("PointerUp duplicated clear: %v", changes)
+	if !slices.Equal(changes, []string{""}) || editEnds != 0 {
+		t.Fatalf("PointerUp duplicated clear or ended edit: changes=%v editEnds=%d", changes, editEnds)
+	}
+	assertNoClearButton(t, h, "field/clear")
+	if imeAfter, ok := h.IMEState(); !ok || imeAfter.Session != imeBefore.Session {
+		t.Fatalf("non-composing clear rotated IME session: before=%+v after=%+v ok=%v", imeBefore, imeAfter, ok)
 	}
 	sendTextInputKey(t, h, "mod-z")
 	requireTextInputValue(t, h, "field/input", "abc")
+	mustInspectTextInput(t, h, "field/clear")
 	_, undoCaret, undoAnchor, _ := h.FieldTextPath("field/input")
 	if undoCaret != caret || undoAnchor != anchor {
 		t.Fatalf("undo selection = %d/%d, want %d/%d", undoCaret, undoAnchor, caret, anchor)
 	}
 	sendTextInputKey(t, h, "mod-shift-z")
 	requireTextInputValue(t, h, "field/input", "")
+	assertNoClearButton(t, h, "field/clear")
 	sendTextInputKey(t, h, "mod-z")
 	h.Settle()
+	mustInspectTextInput(t, h, "field/clear")
+
+	readOnly.Set(true)
+	h.Settle()
+	assertNoClearButton(t, h, "field/clear")
+	readOnly.Set(false)
+	h.Settle()
+	mustInspectTextInput(t, h, "field/clear")
+
+	disabled.Set(true)
+	h.Settle()
+	assertNoClearButton(t, h, "field/clear")
+	disabled.Set(false)
+	h.Settle()
+	mustInspectTextInput(t, h, "field/clear")
+	focusTextInput(t, h, "field/input")
 
 	for _, show := range []bool{true, false, true} {
 		showLeading.Set(show)
@@ -284,6 +321,7 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 	}
 
 	clearButton = mustInspectTextInput(t, h, "field/clear")
+	assertClearButtonSemantics(t, h, "field/clear", "Clear")
 	changes = nil
 	h.SendPointer(core.PointerEvent{
 		Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
@@ -312,6 +350,7 @@ func TestTextFieldStableSlotsAndClearPointerProtocol(t *testing.T) {
 		t.Fatalf("semantic clear changes=%v focus=%d/%d visible=%v/%v", changes,
 			h.FocusedNode(), focusBeforeSemantic, h.FocusVisible(), visibleBeforeSemantic)
 	}
+	assertNoClearButton(t, h, "field/clear")
 	requireTextInputHealthy(t, h)
 }
 
@@ -376,26 +415,171 @@ func TestTextFieldClearRejectsSecondaryTouch(t *testing.T) {
 	requireTextInputHealthy(t, h)
 }
 
-func TestTextFieldOuterWhitespaceFallbackFocus(t *testing.T) {
+func TestTextFieldFocusDelegateAndAccessories(t *testing.T) {
 	t.Parallel()
-	h := newTextInputHeadless(t, widgets.TextField("abc").ID("field").
-		Style(core.NewStyle().Width(180).Build()).
-		Trailing(core.Div().ID("accessory").Style(core.NewStyle().Width(24).Height(20).Build())).Element())
-	h.Settle()
-	if err := h.ClickPath("field/accessory"); err != nil {
-		t.Fatalf("ClickPath(field/accessory): %v", err)
+	t.Run("delegate_and_static_accessory", func(t *testing.T) {
+		t.Parallel()
+		fieldRef := core.NewRef()
+		h := newTextInputHeadless(t, core.Column(
+			widgets.TextField("abc").ID("field").Ref(fieldRef).
+				Style(core.NewStyle().Width(220).Build()).
+				Leading(core.Div().ID("lead-decor").Style(core.NewStyle().Width(20).Height(18).Build())).
+				Trailing(core.Div().ID("trail-decor").Style(core.NewStyle().Width(24).Height(18).Build())).
+				Element(),
+			widgets.Button("Focus Field").ID("focus-btn").OnClick(func(cx *core.Cx) {
+				fieldRef.Focus(cx)
+			}).Element(),
+		))
+		root := mustInspectTextInputRoot(t, h, "field")
+		input := mustInspectTextInput(t, h, "field/input")
+		if slices.Contains(h.FocusOrder(), root.NodeID) {
+			t.Fatalf("delegate host root %d must not be a Tab stop: %v", root.NodeID, h.FocusOrder())
+		}
+		if err := h.ClickPath("focus-btn"); err != nil {
+			t.Fatalf("ClickPath(focus-btn): %v", err)
+		}
+		if h.FocusedNode() != input.NodeID || !h.FocusVisible() {
+			t.Fatalf("Ref.Focus focus=%d visible=%v, want %d/true", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+
+		h.Blur()
+		h.Settle()
+		if err := h.ClickPath("field/trail-decor"); err != nil {
+			t.Fatalf("ClickPath(field/trail-decor): %v", err)
+		}
+		if h.FocusedNode() != input.NodeID || h.FocusVisible() {
+			t.Fatalf("static trailing focus=%d visible=%v, want %d/false", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+
+		h.Blur()
+		h.Settle()
+		if err := h.ClickPath("field/lead-decor"); err != nil {
+			t.Fatalf("ClickPath(field/lead-decor): %v", err)
+		}
+		if h.FocusedNode() != input.NodeID || h.FocusVisible() {
+			t.Fatalf("static leading focus=%d visible=%v, want %d/false", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+
+		h.Blur()
+		h.Settle()
+		if err := h.ClickPath("field/input"); err != nil {
+			t.Fatal(err)
+		}
+		if h.FocusedNode() != input.NodeID || h.FocusVisible() {
+			t.Fatalf("inner padding click focus=%d visible=%v, want %d/false", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+		requireTextInputHealthy(t, h)
+	})
+
+	t.Run("interactive_leading_and_trailing_buttons", func(t *testing.T) {
+		t.Parallel()
+		leadClicks := 0
+		copyClicks := 0
+		h := newTextInputHeadless(t, widgets.TextField("x").ID("field").
+			Style(core.NewStyle().Width(280).Build()).
+			Leading(widgets.Button("Prefix").ID("lead-btn").OnClick(func(*core.Cx) { leadClicks++ }).Element()).
+			Trailing(widgets.Button("Copy").ID("copy-btn").OnClick(func(*core.Cx) { copyClicks++ }).Element()).
+			Element())
+		input := focusTextInput(t, h, "field/input")
+		copyBtn := mustInspectTextInput(t, h, "field/copy-btn")
+		leadBtn := mustInspectTextInput(t, h, "field/lead-btn")
+
+		if err := h.ClickPath("field/copy-btn"); err != nil {
+			t.Fatalf("ClickPath(field/copy-btn): %v", err)
+		}
+		if copyClicks != 1 || h.FocusedNode() != copyBtn.NodeID || h.FocusedNode() == input {
+			t.Fatalf("trailing button click=%d focus=%d want 1/%d (not input %d)",
+				copyClicks, h.FocusedNode(), copyBtn.NodeID, input)
+		}
+
+		focusTextInput(t, h, "field/input")
+		if err := h.ClickPath("field/lead-btn"); err != nil {
+			t.Fatalf("ClickPath(field/lead-btn): %v", err)
+		}
+		if leadClicks != 1 || h.FocusedNode() != leadBtn.NodeID || h.FocusedNode() == input {
+			t.Fatalf("leading button click=%d focus=%d want 1/%d (not input %d)",
+				leadClicks, h.FocusedNode(), leadBtn.NodeID, input)
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestTextFieldControlSizesAndAccessorySpacing(t *testing.T) {
+	t.Parallel()
+	h := newTextInputHeadless(t, core.Column(
+		core.WithControlSize(core.ControlSizeCompact, core.Row(
+			widgets.Button("Ref").ID("btn-c").Element(),
+			widgets.TextField("plain").ID("tf-c").Element(),
+			widgets.TextField("clear").ID("tf-clear-c").Clearable(true).Element(),
+			widgets.SearchField("query").ID("sf-c").Element(),
+		)),
+		core.WithControlSize(core.ControlSizeRegular, core.Row(
+			widgets.Button("Ref").ID("btn-r").Element(),
+			widgets.TextField("plain").ID("tf-r").Element(),
+			widgets.TextField("clear").ID("tf-clear-r").Clearable(true).Element(),
+			widgets.SearchField("query").ID("sf-r").Element(),
+		)),
+		core.WithControlSize(core.ControlSizeLarge, core.Row(
+			widgets.Button("Ref").ID("btn-l").Element(),
+			widgets.TextField("plain").ID("tf-l").Element(),
+			widgets.TextField("clear").ID("tf-clear-l").Clearable(true).Element(),
+			widgets.SearchField("query").ID("sf-l").Element(),
+		)),
+		widgets.TextField("spaced").ID("spaced").Clearable(true).
+			Style(core.NewStyle().Width(240).Build()).
+			Leading(core.Div().ID("lead").Style(core.NewStyle().Width(14).Height(14).Build())).
+			Trailing(core.Div().ID("trail").Style(core.NewStyle().Width(14).Height(14).Build())).
+			Element(),
+	))
+
+	for _, tc := range []struct {
+		id    string
+		wantH float32
+	}{
+		{"btn-c", 24},
+		{"tf-c", 24},
+		{"tf-clear-c", 24},
+		{"sf-c", 24},
+		{"btn-r", 30},
+		{"tf-r", 30},
+		{"tf-clear-r", 30},
+		{"sf-r", 30},
+		{"btn-l", 38},
+		{"tf-l", 38},
+		{"tf-clear-l", 38},
+		{"sf-l", 38},
+	} {
+		info := mustInspectTextInputRoot(t, h, tc.id)
+		if info.Bounds.Height != tc.wantH {
+			t.Fatalf("%s height = %v, want %v", tc.id, info.Bounds.Height, tc.wantH)
+		}
 	}
-	input := mustInspectTextInput(t, h, "field/input")
-	if h.FocusedNode() != input.NodeID || !h.FocusVisible() {
-		t.Fatalf("outer accessory fallback focus=%d visible=%v, want %d/true", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+
+	spacedRoot := mustInspectTextInputRoot(t, h, "spaced")
+	lead := mustInspectTextInput(t, h, "spaced/lead")
+	trail := mustInspectTextInput(t, h, "spaced/trail")
+	if spacedRoot.Style.GapX <= 0 {
+		t.Fatalf("root GapX = %v, want > 0", spacedRoot.Style.GapX)
 	}
-	h.Blur()
-	h.Settle()
-	if err := h.ClickPath("field/input"); err != nil {
-		t.Fatal(err)
+	if lead.Bounds.X <= spacedRoot.Bounds.X+1 {
+		t.Fatalf("leading X=%v touches 1px left border at %v", lead.Bounds.X, spacedRoot.Bounds.X+1)
 	}
-	if h.FocusedNode() != input.NodeID || h.FocusVisible() {
-		t.Fatalf("inner padding click focus=%d visible=%v, want %d/false", h.FocusedNode(), h.FocusVisible(), input.NodeID)
+	if trail.Bounds.X+trail.Bounds.Width >= spacedRoot.Bounds.X+spacedRoot.Bounds.Width-1 {
+		t.Fatalf("trailing right=%v touches 1px right border at %v",
+			trail.Bounds.X+trail.Bounds.Width, spacedRoot.Bounds.X+spacedRoot.Bounds.Width-1)
+	}
+
+	searchRoot := mustInspectTextInputRoot(t, h, "sf-r")
+	searchClear := mustInspectTextInput(t, h, "sf-r/clear")
+	if searchClear.Bounds.X+searchClear.Bounds.Width >= searchRoot.Bounds.X+searchRoot.Bounds.Width-1 {
+		t.Fatalf("search clear right=%v touches 1px right border at %v",
+			searchClear.Bounds.X+searchClear.Bounds.Width, searchRoot.Bounds.X+searchRoot.Bounds.Width-1)
+	}
+
+	plainRoot := mustInspectTextInputRoot(t, h, "tf-r")
+	plainInput := mustInspectTextInput(t, h, "tf-r/input")
+	if plainInput.Bounds.X != plainRoot.Bounds.X+1 || plainInput.Bounds.Width != plainRoot.Bounds.Width-2 {
+		t.Fatalf("plain input did not retain inner horizontal padding: root=%+v input=%+v", plainRoot.Bounds, plainInput.Bounds)
 	}
 	requireTextInputHealthy(t, h)
 }
@@ -454,10 +638,30 @@ func TestTextFieldSelectionPasteSubmitScrollAndEditEndCallbacks(t *testing.T) {
 	if !slices.Equal(order, []string{"submit", "action"}) {
 		t.Fatalf("TextField submit order = %v", order)
 	}
-	value.Set("a very long single-line value that overflows")
+	longText := "a very long single-line value that overflows horizontally"
+	value.Set(longText)
 	h.Settle()
 	if !controller.Attached() {
 		t.Fatal("TextField ScrollController was not attached")
+	}
+	h.SelectText(0, 0)
+	h.Settle()
+	startRect, okStart := h.QueryTextRect(0, 0)
+	if !okStart {
+		t.Fatal("QueryTextRect(0, 0) unavailable")
+	}
+	h.SelectText(len(longText), len(longText))
+	h.Settle()
+	scrolledStartRect, okAfter := h.QueryTextRect(0, 0)
+	endRect, okEnd := h.QueryTextRect(len(longText), len(longText))
+	input := mustInspectTextInput(t, h, "callbacks/input")
+	if !okAfter || !okEnd || scrolledStartRect.X >= startRect.X || endRect.X < input.Bounds.X || endRect.X > input.Bounds.X+input.Bounds.Width {
+		t.Fatalf("single-line trailing caret reveal failed: start=%+v after=%+v end=%+v input=%+v",
+			startRect, scrolledStartRect, endRect, input.Bounds)
+	}
+	// Single-line EditableText tracks horizontal caret reveal via committedScrollX rather than vertical scrollCold callbacks.
+	if scrolls != 0 {
+		t.Fatalf("single-line TextField unexpectedly fired vertical OnScroll %d times", scrolls)
 	}
 	next := mustInspectTextInput(t, h, "callback-next")
 	h.Focus(next.NodeID)
@@ -470,29 +674,33 @@ func TestTextFieldSelectionPasteSubmitScrollAndEditEndCallbacks(t *testing.T) {
 
 func TestTextFieldIMEPreeditAndCommit(t *testing.T) {
 	t.Parallel()
-	value := core.NewState("a")
-	var changes []string
-	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
-		return widgets.TextField(value.Get(cx)).ID("field").OnChange(func(_ *core.Cx, next string) {
-			changes = append(changes, next)
-			value.Set(next)
-		}).Element()
-	}))
-	focusTextInput(t, h, "field/input")
-	h.SendPreedit("ni", 2)
-	h.Settle()
-	if len(changes) != 0 {
-		t.Fatalf("TextField preedit emitted OnChange: %v", changes)
-	}
-	ime, ok := h.IMEState()
-	if !ok {
-		t.Fatal("TextField IME session unavailable")
-	}
-	h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
-	h.Settle()
-	requireTextInputValue(t, h, "field/input", "a好")
-	if !slices.Equal(changes, []string{"a好"}) {
-		t.Fatalf("TextField IME changes=%v", changes)
-	}
-	requireTextInputHealthy(t, h)
+	t.Run("commit_accept", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("a")
+		var changes []string
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextField(value.Get(cx)).ID("field").OnChange(func(_ *core.Cx, next string) {
+				changes = append(changes, next)
+				value.Set(next)
+			}).Element()
+		}))
+		focusTextInput(t, h, "field/input")
+		h.SendPreedit("ni", 2)
+		h.Settle()
+		if len(changes) != 0 {
+			t.Fatalf("TextField preedit emitted OnChange: %v", changes)
+		}
+		ime, ok := h.IMEState()
+		if !ok {
+			t.Fatal("TextField IME session unavailable")
+		}
+		h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
+		h.Settle()
+		requireTextInputValue(t, h, "field/input", "a好")
+		if !slices.Equal(changes, []string{"a好"}) {
+			t.Fatalf("TextField IME changes=%v", changes)
+		}
+		requireTextInputHealthy(t, h)
+	})
+	runTextInputIMELifecycleMatrix(t, "field")
 }

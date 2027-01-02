@@ -181,14 +181,15 @@ func textInputLineLimits(p *textInputProps) core.LineLimits {
 	return core.MultiLine(rows, p.maxRows)
 }
 
-func textInputRootStyle(cx *core.Cx, p *textInputProps) core.Style {
+func textInputRootStyle(cx *core.Cx, p *textInputProps, hasLeading, hasTrailingSlot bool) core.Style {
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 	borderColor := core.ColorBorder
 	if p.invalid {
 		borderColor = core.ColorDanger
 	}
-	return core.NewStyle().
+	style := core.NewStyle().
 		Row().AlignItems(core.Center).
+		Gap(metrics.gap).
 		MinHeight(metrics.minHeight).MinWidth(60).
 		Radius(metrics.radius).
 		Border(1, borderColor).
@@ -196,23 +197,50 @@ func textInputRootStyle(cx *core.Cx, p *textInputProps) core.Style {
 		TextColor(core.ColorText).
 		FontSize(metrics.fontSize).
 		FocusRing(core.FocusRingWithin).
-		DisabledFunc(func(style *core.StyleBuilder) {
-			style.Opacity(0.5).Cursor(core.CursorDefault)
-		}).
-		Build()
+		DisabledFunc(func(s *core.StyleBuilder) {
+			s.Opacity(0.5).Cursor(core.CursorDefault)
+		})
+	if hasLeading {
+		style.PaddingStart(metrics.subtlePadX)
+	}
+	if hasTrailingSlot {
+		style.PaddingEnd(metrics.subtlePadX)
+	}
+	return style.Build()
 }
 
-func textInputEditableStyle(cx *core.Cx) core.Style {
-	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
+func textInputVerticalPadding(size core.ControlSize) float32 {
+	switch size {
+	case core.ControlSizeCompact:
+		return 2
+	case core.ControlSizeLarge:
+		return 6
+	default:
+		return 4
+	}
+}
+
+func textInputEditableStyle(cx *core.Cx, hasLeading, hasTrailingSlot bool) core.Style {
+	size := cx.ControlSize()
+	metrics := resolveControlMetrics(cx.Theme(), size, cx.TextScale())
+	padStart := metrics.buttonPadX
+	if hasLeading {
+		padStart = 0
+	}
+	padEnd := metrics.buttonPadX
+	if hasTrailingSlot {
+		padEnd = 0
+	}
 	style := core.NewStyle().
 		Grow(1).MinWidth(0).
-		PaddingX(metrics.buttonPadX).PaddingY(6).
+		PaddingStart(padStart).PaddingEnd(padEnd).
+		PaddingY(textInputVerticalPadding(size)).
 		FocusRing(core.FocusRingNone).
 		ScrollbarVisibility(core.ScrollbarVisibilityAutomatic)
 	return style.Build()
 }
 
-func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state *core.TextFieldState, controlled core.ControlledText) core.Element {
+func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state *core.TextFieldState, controlled core.ControlledText, hasLeading, hasTrailingSlot bool) core.Element {
 	spec := core.EditableTextSpec{
 		State:            state,
 		LineLimits:       textInputLineLimits(p),
@@ -245,7 +273,7 @@ func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state
 	input := core.EditableText(spec).
 		Ref(c.inputRef).
 		Disabled(p.disabled).
-		Style(textInputEditableStyle(cx))
+		Style(textInputEditableStyle(cx, hasLeading, hasTrailingSlot))
 	if p.common.ident.id != "" {
 		input.ID("input")
 	}
@@ -269,15 +297,16 @@ func (c *textInputComponent) buildEditable(cx *core.Cx, p *textInputProps, state
 	return core.Keyed("input", core.WithSemantics(semantics.Build(), input))
 }
 
-func (c *textInputComponent) buildClearButton(cx *core.Cx, p *textInputProps, iconSize float32) core.Element {
+func (c *textInputComponent) buildClearButton(cx *core.Cx, p *textInputProps, metrics controlMetrics) core.Element {
 	label := readStrings(cx).clear
 	if p.kind == textInputKindSearch {
 		label = readStrings(cx).clearSearch
 	}
-	button := core.Div(clearIconCanvas(iconSize)).
+	buttonSize := min(float32(24), max(float32(16), metrics.minHeight-4))
+	button := core.Div(clearIconCanvas(metrics.fontSize)).
 		Focusable(false).
 		Style(core.NewStyle().
-			Width(24).Height(24).Shrink(0).
+			Width(buttonSize).Height(buttonSize).Shrink(0).
 			AlignItems(core.Center).JustifyContent(core.Center).
 			Radius(4).Cursor(core.CursorPointer).
 			HoverFunc(func(style *core.StyleBuilder) { style.Background(core.ColorSurfaceHover) }).
@@ -303,38 +332,32 @@ func (c *textInputComponent) Build(cx *core.Cx) core.Element {
 	}
 	metrics := resolveControlMetrics(cx.Theme(), cx.ControlSize(), cx.TextScale())
 
-	children := make([]core.Element, 0, 4)
 	leading := p.leading
 	hasLeading := p.hasLeading
 	if p.kind == textInputKindSearch {
 		leading = searchIconCanvas(metrics.fontSize)
 		hasLeading = true
 	}
+	hasClear := p.clearable && !p.disabled && !p.readOnly && currentText != ""
+	hasTrailingSlot := hasClear || p.hasTrailing
+
+	children := make([]core.Element, 0, 4)
 	if hasLeading {
-		children = append(children, core.Keyed("leading", core.IgnorePointer(leading)))
+		children = append(children, core.Keyed("leading", leading))
 	}
-	children = append(children, c.buildEditable(cx, &p, state, controlled))
-	if p.clearable && !p.disabled && !p.readOnly && currentText != "" {
-		children = append(children, c.buildClearButton(cx, &p, metrics.fontSize))
+	children = append(children, c.buildEditable(cx, &p, state, controlled, hasLeading, hasTrailingSlot))
+	if hasClear {
+		children = append(children, c.buildClearButton(cx, &p, metrics))
 	}
 	if p.hasTrailing {
-		children = append(children, core.Keyed("trailing", core.IgnorePointer(p.trailing)))
+		children = append(children, core.Keyed("trailing", p.trailing))
 	}
 
 	root := core.Div(children...).Disabled(p.disabled)
 	if !p.disabled {
-		root.OnPointer(func(ecx *core.Cx, event core.PointerEvent) bool {
-			if event.Phase != core.PointerDown || !event.Primary || event.Button != core.PointerButtonPrimary {
-				return false
-			}
-			if bounds, ok := ecx.NodeBounds(c.inputRef.NodeID()); ok && bounds.Contains(event.Position) {
-				return false
-			}
-			c.inputRef.Focus(ecx)
-			return false
-		})
+		root.FocusDelegate(c.inputRef)
 	}
-	applyRootVisual(root, textInputRootStyle(cx, &p), p.common)
+	applyRootVisual(root, textInputRootStyle(cx, &p, hasLeading, hasTrailingSlot), p.common)
 	if p.common.ident.id != "" {
 		return core.WithScopeID(p.common.ident.id, root)
 	}

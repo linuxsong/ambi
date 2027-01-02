@@ -342,6 +342,377 @@ func TestWidgetsIntegrationTextInputDynamicStateAndIdentity(t *testing.T) {
 	requireTextInputHealthy(t, h)
 }
 
+func TestWidgetsIntegrationTextInputFocusDelegateAndStaleRef(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"field", "search", "area"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			mounted := core.NewState(true)
+			disabled := core.NewState(false)
+			value := core.NewState("abc")
+			rootRef := core.NewRef()
+			var changes []string
+			h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+				onChange := func(_ *core.Cx, next string) {
+					changes = append(changes, next)
+					value.Set(next)
+				}
+				var input core.Element
+				if mounted.Get(cx) {
+					switch kind {
+					case "field":
+						input = widgets.TextField(value.Get(cx)).ID("host").Ref(rootRef).
+							Clearable(true).Disabled(disabled.Get(cx)).OnChange(onChange).Element()
+					case "search":
+						input = widgets.SearchField(value.Get(cx)).ID("host").Ref(rootRef).
+							Disabled(disabled.Get(cx)).OnChange(onChange).Element()
+					default:
+						input = widgets.TextArea(value.Get(cx)).ID("host").Ref(rootRef).
+							Disabled(disabled.Get(cx)).OnChange(onChange).Element()
+					}
+				}
+				return core.Column(
+					input,
+					widgets.Button("Focus Host").ID("trigger").OnClick(func(ecx *core.Cx) {
+						rootRef.Focus(ecx)
+					}).Element(),
+				)
+			}))
+
+			root := mustInspectTextInputRoot(t, h, "host")
+			inputNode := mustInspectTextInput(t, h, "host/input")
+			if slices.Contains(h.FocusOrder(), root.NodeID) {
+				t.Fatalf("%s root %d must not be a Tab stop", kind, root.NodeID)
+			}
+			if err := h.ClickPath("trigger"); err != nil {
+				t.Fatalf("ClickPath(trigger): %v", err)
+			}
+			if h.FocusedNode() != inputNode.NodeID || !h.FocusVisible() {
+				t.Fatalf("%s Ref.Focus focus=%d visible=%v, want %d/true",
+					kind, h.FocusedNode(), h.FocusVisible(), inputNode.NodeID)
+			}
+			requireTextInputHealthy(t, h)
+
+			// Disabled host does not delegate focus; current focus stays on trigger.
+			disabled.Set(true)
+			h.Settle()
+			trigger := mustInspectTextInput(t, h, "trigger")
+			h.Focus(trigger.NodeID)
+			h.Settle()
+			if err := h.ClickPath("trigger"); err != nil {
+				t.Fatalf("ClickPath(trigger) disabled: %v", err)
+			}
+			if h.FocusedNode() != trigger.NodeID {
+				t.Fatalf("%s disabled Ref.Focus moved focus to %d, want %d", kind, h.FocusedNode(), trigger.NodeID)
+			}
+
+			// Unmounted host: stale Ref.Focus and stale semantic actions have zero side effects.
+			disabled.Set(false)
+			mounted.Set(false)
+			h.Settle()
+			h.Focus(trigger.NodeID)
+			h.Settle()
+			if err := h.ClickPath("trigger"); err != nil {
+				t.Fatalf("ClickPath(trigger) unmounted: %v", err)
+			}
+			if h.FocusedNode() != trigger.NodeID {
+				t.Fatalf("%s stale Ref.Focus moved focus to %d, want %d", kind, h.FocusedNode(), trigger.NodeID)
+			}
+			if h.PerformAction("host/input", "set_value", "stale") {
+				t.Fatalf("%s stale set_value unexpectedly succeeded", kind)
+			}
+			if h.PerformAction("host/clear", "activate", "") {
+				t.Fatalf("%s stale clear activate unexpectedly succeeded", kind)
+			}
+			if len(changes) != 0 {
+				t.Fatalf("%s stale interactions emitted OnChange: %v", kind, changes)
+			}
+			for _, err := range h.Errors() {
+				if !strings.Contains(err.Error(), "invalid focus target") {
+					t.Fatalf("%s unexpected error after stale Ref.Focus: %v", kind, err)
+				}
+			}
+			if err := h.VerifyIncremental(); err != nil {
+				t.Fatalf("%s VerifyIncremental: %v", kind, err)
+			}
+		})
+	}
+}
+
+func TestWidgetsIntegrationTextInputGlobalKeyMigrationAndExternalRemount(t *testing.T) {
+	t.Parallel()
+	t.Run("global_key_migration", func(t *testing.T) {
+		t.Parallel()
+		for _, kind := range []string{"field", "search", "area"} {
+			t.Run(kind, func(t *testing.T) {
+				t.Parallel()
+				inFirst := core.NewState(true)
+				value := core.NewState("init")
+				globalKey := core.NewGlobalKey()
+				h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+					onChange := func(_ *core.Cx, next string) { value.Set(next) }
+					var field core.Element
+					switch kind {
+					case "field":
+						field = widgets.TextField(value.Get(cx)).ID("migrated").GlobalKey(globalKey).OnChange(onChange).Element()
+					case "search":
+						field = widgets.SearchField(value.Get(cx)).ID("migrated").GlobalKey(globalKey).OnChange(onChange).Element()
+					default:
+						field = widgets.TextArea(value.Get(cx)).ID("migrated").GlobalKey(globalKey).OnChange(onChange).Element()
+					}
+					if inFirst.Get(cx) {
+						return core.Row(core.Column(field).ID("left"), core.Column().ID("right"))
+					}
+					return core.Row(core.Column().ID("left"), core.Column(field).ID("right"))
+				}))
+
+				originalInput := focusTextInput(t, h, "migrated/input")
+				h.Type("!")
+				requireTextInputValue(t, h, "migrated/input", "init!")
+
+				inFirst.Set(false)
+				h.Settle()
+				migratedInput := mustInspectTextInput(t, h, "migrated/input")
+				if migratedInput.NodeID != originalInput || h.FocusedNode() != originalInput {
+					t.Fatalf("%s GlobalKey migration lost node/focus: orig=%d cur=%d focused=%d",
+						kind, originalInput, migratedInput.NodeID, h.FocusedNode())
+				}
+				requireTextInputValue(t, h, "migrated/input", "init!")
+				sendTextInputKey(t, h, "mod-z")
+				requireTextInputValue(t, h, "migrated/input", "init")
+				requireTextInputHealthy(t, h)
+			})
+		}
+	})
+
+	t.Run("external_state_unmount_remount", func(t *testing.T) {
+		t.Parallel()
+		external := core.NewTextFieldState("seed")
+		mounted := core.NewState(true)
+		declared := core.NewState("v1")
+		var changes []string
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			if !mounted.Get(cx) {
+				return core.Div()
+			}
+			return widgets.TextField(declared.Get(cx)).ID("remount").State(external).
+				OnChange(func(_ *core.Cx, next string) { changes = append(changes, next) }).Element()
+		}))
+		requireTextInputValue(t, h, "remount/input", "v1")
+		focusTextInput(t, h, "remount/input")
+		h.Type("!")
+		if external.PeekText() != "v1!" {
+			t.Fatalf("external text before unmount = %q, want v1!", external.PeekText())
+		}
+
+		mounted.Set(false)
+		h.Settle()
+		if external.PeekText() != "v1!" {
+			t.Fatalf("unmount cleared external state text: %q", external.PeekText())
+		}
+
+		declared.Set("v2")
+		mounted.Set(true)
+		h.Settle()
+		requireTextInputValue(t, h, "remount/input", "v2")
+		focusTextInput(t, h, "remount/input")
+		h.Type("?")
+		requireTextInputValue(t, h, "remount/input", "v2?")
+		if !slices.Equal(changes, []string{"v1!", "v2?"}) {
+			t.Fatalf("external remount changes = %v, want [v1! v2?]", changes)
+		}
+		requireTextInputHealthy(t, h)
+	})
+}
+
+func TestWidgetsIntegrationTextInputFocusRingOwnership(t *testing.T) {
+	t.Parallel()
+	th := *core.LightTheme()
+	th.Focus = core.RGB(0xff00aa)
+	th.Background = core.White
+	th.Surface = core.White
+	th.Border = core.RGB(0xcccccc)
+
+	fieldRef := core.NewRef()
+	searchRef := core.NewRef()
+	areaRef := core.NewRef()
+	h := dev.NewHeadless(
+		core.WithTheme(&th, core.Column(
+			core.Div(
+				widgets.TextField("focus").ID("ring-field").Ref(fieldRef).
+					Style(core.NewStyle().Width(240).Build()).
+					Leading(core.Div().ID("lead").Style(core.NewStyle().Width(36).Height(18).Build())).
+					Trailing(core.Div().ID("trail").Style(core.NewStyle().Width(36).Height(18).Build())).
+					Element(),
+				widgets.SearchField("query").ID("ring-search").Ref(searchRef).
+					Style(core.NewStyle().Width(240).Build()).Element(),
+				widgets.TextArea("line one\nline two").ID("ring-area").Ref(areaRef).
+					Style(core.NewStyle().Width(240).Padding(10).Build()).Element(),
+			).Style(core.NewStyle().Column().Gap(16).Padding(12).Background(core.White).Build()),
+		)),
+		dev.WithSize(320, 280),
+		dev.WithScale(1),
+		dev.WithManualClock(),
+		dev.WithVerifyIncremental(true),
+	)
+	t.Cleanup(h.Close)
+
+	assertSingleRootRing := func(id string) {
+		t.Helper()
+		root := mustInspectTextInputRoot(t, h, id)
+		input := mustInspectTextInput(t, h, id+"/input")
+		h.Focus(root.NodeID)
+		h.Settle()
+		if h.FocusedNode() != input.NodeID || !h.FocusVisible() {
+			t.Fatalf("%s focus=%d visible=%v, want %d/true", id, h.FocusedNode(), h.FocusVisible(), input.NodeID)
+		}
+		img, err := h.Screenshot()
+		if err != nil {
+			t.Fatalf("%s Screenshot: %v", id, err)
+		}
+		rx0, ry0 := int(root.Bounds.X), int(root.Bounds.Y)
+		rx1, ry1 := int(root.Bounds.X+root.Bounds.Width), int(root.Bounds.Y+root.Bounds.Height)
+		midY := (ry0 + ry1) / 2
+		if !focusRingPixelPresent(img, rx0-4, midY-2, rx0+3, midY+3) {
+			t.Fatalf("%s missing left FocusRingWithin edge on root", id)
+		}
+		if !focusRingPixelPresent(img, rx1-3, midY-2, rx1+4, midY+3) {
+			t.Fatalf("%s missing right FocusRingWithin edge on root", id)
+		}
+		ix0 := int(input.Bounds.X)
+		ix1 := int(input.Bounds.X + input.Bounds.Width)
+		if focusRingPixelPresent(img, ix0-2, midY-2, ix0+3, midY+3) {
+			t.Fatalf("%s painted a duplicate inner focus ring on input left boundary", id)
+		}
+		if focusRingPixelPresent(img, ix1-3, midY-2, ix1+2, midY+3) {
+			t.Fatalf("%s painted a duplicate inner focus ring on input right boundary", id)
+		}
+	}
+
+	assertSingleRootRing("ring-field")
+	assertSingleRootRing("ring-search")
+	assertSingleRootRing("ring-area")
+	requireTextInputHealthy(t, h)
+}
+
+func TestWidgetsIntegrationTextInputReadOnlyBehavior(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"field", "search", "area"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			initial := "alpha beta gamma delta epsilon zeta eta theta iota"
+			if kind == "area" {
+				initial = strings.Repeat("alpha line\n", 10)
+			}
+			controller := core.NewScrollController()
+			var changes []string
+			scrollCallbacks := 0
+			outerEscapes := 0
+			h := newTextInputHeadless(t, core.Div(core.Func(func(*core.Cx) core.Element {
+				onChange := func(_ *core.Cx, next string) { changes = append(changes, next) }
+				onScroll := func(*core.Cx, core.ScrollInfo) { scrollCallbacks++ }
+				switch kind {
+				case "field":
+					return widgets.TextField(initial).ID("ro").ReadOnly(true).Clearable(true).
+						Style(core.NewStyle().Width(120).Build()).
+						ScrollController(controller).OnScroll(onScroll).OnChange(onChange).Element()
+				case "search":
+					return widgets.SearchField(initial).ID("ro").ReadOnly(true).
+						Style(core.NewStyle().Width(120).Build()).
+						ScrollController(controller).OnScroll(onScroll).OnChange(onChange).Element()
+				default:
+					return widgets.TextArea(initial).ID("ro").ReadOnly(true).Rows(2).MaxRows(2).
+						Style(core.NewStyle().Width(180).Build()).
+						ScrollController(controller).OnScroll(onScroll).OnChange(onChange).Element()
+				}
+			})).OnKeyDown(func(_ *core.Cx, event core.KeyEvent) bool {
+				if event.Key == core.KeyEscape {
+					outerEscapes++
+				}
+				return false
+			}))
+
+			assertNoClearButton(t, h, "ro/clear")
+			inputID := focusTextInput(t, h, "ro/input")
+			if h.FocusedNode() != inputID {
+				t.Fatalf("%s read-only failed to receive focus", kind)
+			}
+
+			// Selection and copy remain active in ReadOnly mode via keyboard navigation.
+			sendTextInputKey(t, h, "mod-a")
+			h.Press(core.KeyLeft)
+			for range 5 {
+				h.Press(core.KeyRight, core.ModifierShift)
+			}
+			_, caret, anchor, ok := h.FieldTextPath("ro/input")
+			if !ok || min(caret, anchor) != 0 || max(caret, anchor) != 5 {
+				t.Fatalf("%s read-only selection = (%d,%d) ok=%v, want (0,5)", kind, anchor, caret, ok)
+			}
+			sendTextInputKey(t, h, "mod-c")
+			if got := h.ClipboardData().Text; got != "alpha" {
+				t.Fatalf("%s read-only copy = %q, want alpha", kind, got)
+			}
+
+			// Scrolling remains active in ReadOnly mode.
+			if kind == "area" {
+				area := mustInspectTextInput(t, h, "ro/input")
+				h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, -1000)
+				h.Settle()
+				before := scrollCallbacks
+				h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, 40)
+				h.Settle()
+				if controller.Offset().Y <= 0 || scrollCallbacks <= before {
+					t.Fatalf("area read-only scroll failed: offset=%+v callbacks=%d/%d", controller.Offset(), before, scrollCallbacks)
+				}
+			} else {
+				input := mustInspectTextInput(t, h, "ro/input")
+				sendTextInputKey(t, h, "mod-a")
+				h.Press(core.KeyLeft)
+				imgStart, err := h.Screenshot()
+				if err != nil {
+					t.Fatalf("%s read-only start screenshot: %v", kind, err)
+				}
+				sendTextInputKey(t, h, "mod-a")
+				h.Press(core.KeyRight)
+				_, endCaret, _, _ := h.FieldTextPath("ro/input")
+				imgEnd, err := h.Screenshot()
+				if err != nil {
+					t.Fatalf("%s read-only end screenshot: %v", kind, err)
+				}
+				midX0 := int(input.Bounds.X) + 16
+				midX1 := int(input.Bounds.X+input.Bounds.Width) - 16
+				midY0 := int(input.Bounds.Y) + 2
+				midY1 := int(input.Bounds.Y+input.Bounds.Height) - 2
+				if endCaret != len(initial) || regionPixelsEqual(imgStart, imgEnd, midX0, midY0, midX1, midY1) {
+					t.Fatalf("%s read-only horizontal scroll did not move visible text: caret=%d want %d", kind, endCaret, len(initial))
+				}
+			}
+
+			// Edits, paste, semantic set_value, and Search Escape clear are all rejected.
+			if err := h.SetClipboardText("paste"); err != nil {
+				t.Fatal(err)
+			}
+			h.Type("Z")
+			h.Press(core.KeyBackspace)
+			sendTextInputKey(t, h, "mod-v")
+			if h.PerformAction("ro/input", "set_value", "mutated") {
+				t.Fatalf("%s read-only set_value returned true", kind)
+			}
+			if kind == "search" {
+				h.Press(core.KeyEscape)
+				if outerEscapes != 1 {
+					t.Fatalf("read-only search Escape did not bubble: %d", outerEscapes)
+				}
+			}
+			requireTextInputValue(t, h, "ro/input", initial)
+			if len(changes) != 0 {
+				t.Fatalf("%s read-only emitted OnChange: %v", kind, changes)
+			}
+			requireTextInputHealthy(t, h)
+		})
+	}
+}
+
 func TestWidgetsIntegrationTextInputCommonBuilderChains(t *testing.T) {
 	t.Parallel()
 	newRef := core.NewRef

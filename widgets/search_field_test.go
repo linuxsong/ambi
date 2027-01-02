@@ -40,9 +40,27 @@ func TestSearchFieldNilReceiverAndSemantics(t *testing.T) {
 				t.Fatalf("search semantics = ok %v role %q label %q value %q", ok, semantic.Role(), semantic.Label(), semantic.Value())
 			}
 			mustInspectTextInput(t, h, "search/clear")
+			assertClearButtonSemantics(t, h, "search/clear", "Clear search")
 			requireTextInputHealthy(t, h)
 		})
 	}
+
+	t.Run("builder_freeze", func(t *testing.T) {
+		t.Parallel()
+		builder := widgets.SearchField("initial").ID("frozen-search").Placeholder("Find").Disabled(false)
+		frozen := builder.Element()
+		builder.ID("mutated-search").Placeholder("Changed").Disabled(true).ReadOnly(true)
+		h := newTextInputHeadless(t, frozen)
+		semantic, ok := h.Find("frozen-search/input")
+		if !ok || semantic.Role() != core.RoleSearchBox || semantic.Label() != "Find" || semantic.Disabled() || semantic.ReadOnly() {
+			t.Fatalf("frozen search semantics = ok=%v role=%q label=%q disabled=%v readOnly=%v",
+				ok, semantic.Role(), semantic.Label(), semantic.Disabled(), semantic.ReadOnly())
+		}
+		if _, err := dev.InspectPath(h, "mutated-search"); err == nil {
+			t.Fatal("builder mutation after Element changed frozen SearchField ID")
+		}
+		requireTextInputHealthy(t, h)
+	})
 }
 
 func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
@@ -92,6 +110,7 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	}
 	h.Press(core.KeyEscape)
 	requireTextInputValue(t, h, "search/input", "")
+	assertNoClearButton(t, h, "search/clear")
 	if !slices.Equal(changes, []string{""}) || outerEscapes != 0 {
 		t.Fatalf("nonempty Escape changes=%v outer=%d", changes, outerEscapes)
 	}
@@ -109,8 +128,11 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 		t.Fatalf("empty Escape did not bubble: %d", outerEscapes)
 	}
 	query.Set("read-only")
+	h.Settle()
+	mustInspectTextInput(t, h, "search/clear")
 	readOnly.Set(true)
 	h.Settle()
+	assertNoClearButton(t, h, "search/clear")
 	focusTextInput(t, h, "search/input")
 	events = nil
 	h.Press(core.KeyEscape)
@@ -122,11 +144,10 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	if !slices.Equal(events, []string{"submit", "action"}) {
 		t.Fatalf("read-only Enter order = %v", events)
 	}
-	if _, err := dev.InspectPath(h, "search/clear"); err == nil {
-		t.Fatal("read-only SearchField still exposes clear")
-	}
+	readOnly.Set(false)
 	disabled.Set(true)
 	h.Settle()
+	assertNoClearButton(t, h, "search/clear")
 	events = nil
 	h.SendKey(core.KeyEvent{Key: core.KeyEnter})
 	h.SendKey(core.KeyEvent{Key: core.KeyEscape})
@@ -134,6 +155,9 @@ func TestSearchFieldEscapeSubmitAndActionOrder(t *testing.T) {
 	if len(events) != 0 {
 		t.Fatalf("disabled SearchField submitted: %v", events)
 	}
+	disabled.Set(false)
+	h.Settle()
+	mustInspectTextInput(t, h, "search/clear")
 	requireTextInputHealthy(t, h)
 }
 
@@ -144,8 +168,10 @@ func TestSearchFieldClearPointerAndExternalHistory(t *testing.T) {
 		query := core.NewState("abc")
 		var changes []string
 		outerDowns := 0
+		editEnds := 0
 		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
 			return core.Div(widgets.SearchField(query.Get(cx)).ID("search").
+				OnEditEnd(func(*core.Cx, core.EditEndEvent) { editEnds++ }).
 				OnChange(func(_ *core.Cx, next string) {
 					changes = append(changes, next)
 					query.Set(next)
@@ -161,6 +187,11 @@ func TestSearchFieldClearPointerAndExternalHistory(t *testing.T) {
 		}
 		input := mustInspectTextInput(t, h, "search/input")
 		clearButton := mustInspectTextInput(t, h, "search/clear")
+		assertClearButtonSemantics(t, h, "search/clear", "Clear search")
+		imeBefore, imeOK := h.IMEState()
+		if !imeOK || imeBefore.Active || imeBefore.Session == 0 {
+			t.Fatalf("search IME before clear = %+v ok=%v", imeBefore, imeOK)
+		}
 		changes = nil
 		outerDowns = 0
 		h.SendPointer(core.PointerEvent{
@@ -168,8 +199,9 @@ func TestSearchFieldClearPointerAndExternalHistory(t *testing.T) {
 			Primary: true, Button: core.PointerButtonPrimary, Buttons: core.PointerButtonsPrimary,
 			Position: clearButton.Bounds.Center(),
 		})
-		if !slices.Equal(changes, []string{""}) || outerDowns != 0 || h.FocusVisible() || h.FocusedNode() != input.NodeID {
-			t.Fatalf("search clear changes=%v outer=%d focus=%d visible=%v", changes, outerDowns, h.FocusedNode(), h.FocusVisible())
+		if !slices.Equal(changes, []string{""}) || outerDowns != 0 || editEnds != 0 || h.FocusVisible() || h.FocusedNode() != input.NodeID {
+			t.Fatalf("search clear down changes=%v outer=%d editEnds=%d focus=%d visible=%v",
+				changes, outerDowns, editEnds, h.FocusedNode(), h.FocusVisible())
 		}
 		h.SendPointer(core.PointerEvent{
 			Phase: core.PointerUp, Type: core.PointerMouse, PointerID: core.MousePointerID,
@@ -177,6 +209,45 @@ func TestSearchFieldClearPointerAndExternalHistory(t *testing.T) {
 		})
 		h.Settle()
 		requireTextInputValue(t, h, "search/input", "")
+		if !slices.Equal(changes, []string{""}) || editEnds != 0 || h.FocusVisible() || h.FocusedNode() != input.NodeID {
+			t.Fatalf("search clear up changes=%v editEnds=%d focus=%d visible=%v",
+				changes, editEnds, h.FocusedNode(), h.FocusVisible())
+		}
+		assertNoClearButton(t, h, "search/clear")
+		if imeAfter, ok := h.IMEState(); !ok || imeAfter.Session != imeBefore.Session {
+			t.Fatalf("search non-composing clear rotated IME session: before=%+v after=%+v ok=%v", imeBefore, imeAfter, ok)
+		}
+
+		// Restore query and confirm secondary touch and non-primary button do not clear or move focus.
+		query.Set("xyz")
+		h.Settle()
+		clearButton = mustInspectTextInput(t, h, "search/clear")
+		changes = nil
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, PointerID: 1,
+			Button: core.PointerButtonPrimary, Position: core.Point{X: 500, Y: 400},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerTouch, PointerID: 2,
+			Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerTouch, PointerID: 2,
+			Button: core.PointerButtonPrimary, Position: clearButton.Bounds.Center(),
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerUp, Type: core.PointerTouch, PointerID: 1,
+			Button: core.PointerButtonPrimary, Position: core.Point{X: 500, Y: 400},
+		})
+		h.SendPointer(core.PointerEvent{
+			Phase: core.PointerDown, Type: core.PointerMouse, PointerID: core.MousePointerID,
+			Primary: true, Button: core.PointerButtonSecondary, Buttons: core.PointerButtonsSecondary,
+			Position: clearButton.Bounds.Center(),
+		})
+		h.Settle()
+		if len(changes) != 0 || query.Peek() != "xyz" {
+			t.Fatalf("non-primary pointer cleared search: changes=%v query=%q", changes, query.Peek())
+		}
 		requireTextInputHealthy(t, h)
 	})
 
@@ -187,6 +258,7 @@ func TestSearchFieldClearPointerAndExternalHistory(t *testing.T) {
 		h := newTextInputHeadless(t, widgets.SearchField("abc").ID("search").State(external).
 			OnChange(func(_ *core.Cx, next string) { changes = append(changes, next) }).Element())
 		requireTextInputValue(t, h, "search/input", "abc")
+		assertClearButtonSemantics(t, h, "search/clear", "Clear search")
 		input := focusTextInput(t, h, "search/input")
 		focusVisible := h.FocusVisible()
 		if !h.PerformAction("search/clear", "activate", "") {
@@ -227,18 +299,19 @@ func TestSearchFieldIMEEscapeAndClearPolicies(t *testing.T) {
 		focusTextInput(t, h, "search/input")
 		h.SendPreedit("ni", 2)
 		h.Settle()
-		ime, ok := h.IMEState()
-		if !ok || !ime.Active || ime.Preedit != "ni" || len(changes) != 0 {
-			t.Fatalf("preedit state=%+v ok=%v changes=%v", ime, ok, changes)
+		beforeIME, ok := h.IMEState()
+		if !ok || !beforeIME.Active || beforeIME.Session == 0 || beforeIME.Preedit != "ni" || len(changes) != 0 {
+			t.Fatalf("preedit state=%+v ok=%v changes=%v", beforeIME, ok, changes)
 		}
 		h.Press(core.KeyEscape)
 		requireTextInputValue(t, h, "search/input", "abc")
-		ime, ok = h.IMEState()
-		if !ok || len(changes) != 0 {
-			t.Fatalf("Escape composition state=%+v ok=%v changes=%v", ime, ok, changes)
+		afterIME, ok := h.IMEState()
+		if !ok || !afterIME.Active || afterIME.Session != beforeIME.Session || afterIME.Preedit != beforeIME.Preedit || len(changes) != 0 {
+			t.Fatalf("Escape altered IME composition: before=%+v after=%+v ok=%v changes=%v", beforeIME, afterIME, ok, changes)
 		}
 		requireTextInputHealthy(t, h)
 	})
+	runTextInputIMELifecycleMatrix(t, "search")
 
 	for _, commitOnBlur := range []bool{true, false} {
 		t.Run(map[bool]string{true: "pointer_commit", false: "pointer_discard"}[commitOnBlur], func(t *testing.T) {

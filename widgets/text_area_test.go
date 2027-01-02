@@ -21,11 +21,12 @@ func TestTextAreaNilReceiverRowsAndGrowth(t *testing.T) {
 		t.Fatal("nil TextAreaElement chain must return nil")
 	}
 
+	fixedValue := core.NewState("two\nrows")
 	growingValue := core.NewState("two\nrows")
 	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
 		return core.Column(
 			widgets.TextArea("").ID("one").Rows(0).MaxRows(-1).Element(),
-			widgets.TextArea("two\nrows").ID("fixed").Rows(2).MaxRows(2).Element(),
+			widgets.TextArea(fixedValue.Get(cx)).ID("fixed").Rows(2).MaxRows(2).Element(),
 			widgets.TextArea(growingValue.Get(cx)).ID("growing").Rows(2).MaxRows(4).Element(),
 			widgets.TextArea("").ID("default").Element(),
 		)
@@ -42,12 +43,17 @@ func TestTextAreaNilReceiverRowsAndGrowth(t *testing.T) {
 	}
 	fixedBefore := fixed.Bounds.Height
 	growingBefore := growing.Bounds.Height
+	fixedValue.Set("one\ntwo\nthree\nfour\nfive")
 	growingValue.Set("one\ntwo\nthree\nfour")
 	h.Settle()
 	fixed = mustInspectTextInput(t, h, "fixed/input")
 	growing = mustInspectTextInput(t, h, "growing/input")
-	if fixed.Bounds.Height != fixedBefore || growing.Bounds.Height <= growingBefore {
-		t.Fatalf("growth fixed=%v/%v growing=%v/%v", fixed.Bounds.Height, fixedBefore, growing.Bounds.Height, growingBefore)
+	if fixed.Bounds.Height != fixedBefore || fixed.Scroll == nil || fixed.Scroll.Max.Y <= 0 {
+		t.Fatalf("fixed-height TextArea must stay clamped and scrollable: height=%v/%v scroll=%+v",
+			fixed.Bounds.Height, fixedBefore, fixed.Scroll)
+	}
+	if growing.Bounds.Height <= growingBefore {
+		t.Fatalf("growing TextArea did not expand: %v -> %v", growingBefore, growing.Bounds.Height)
 	}
 
 	h.SetSystemPreferences(core.SystemPreferences{TextScale: 2})
@@ -57,6 +63,30 @@ func TestTextAreaNilReceiverRowsAndGrowth(t *testing.T) {
 		t.Fatalf("TextScale did not grow TextArea: %v -> %v", growing.Bounds.Height, scaled.Bounds.Height)
 	}
 	requireTextInputHealthy(t, h)
+
+	t.Run("builder_freeze", func(t *testing.T) {
+		t.Parallel()
+		builder := widgets.TextArea("one\ntwo\nthree\nfour").ID("frozen-area").Rows(2).MaxRows(2).AcceptsTab(false)
+		frozen := builder.Element()
+		builder.ID("mutated-area").Rows(5).MaxRows(6).AcceptsTab(true).Disabled(true)
+		hFrozen := newTextInputHeadless(t, core.Column(
+			frozen,
+			widgets.Button("Next").ID("after-frozen").Element(),
+		))
+		frozenInput := mustInspectTextInput(t, hFrozen, "frozen-area/input")
+		if frozenInput.Scroll == nil || frozenInput.Scroll.Max.Y <= 0 {
+			t.Fatalf("frozen TextArea lost fixed 2-row clamp: %+v", frozenInput.Scroll)
+		}
+		if _, err := dev.InspectPath(hFrozen, "mutated-area"); err == nil {
+			t.Fatal("builder mutation after Element changed frozen TextArea ID")
+		}
+		focusTextInput(t, hFrozen, "frozen-area/input")
+		hFrozen.Press(core.KeyTab)
+		if hFrozen.FocusedNode() == frozenInput.NodeID {
+			t.Fatal("builder mutation after Element enabled AcceptsTab on frozen TextArea")
+		}
+		requireTextInputHealthy(t, hFrozen)
+	})
 }
 
 func TestTextAreaEnterSubmitTabAndScroll(t *testing.T) {
@@ -111,64 +141,89 @@ func TestTextAreaEnterSubmitTabAndScroll(t *testing.T) {
 	value.Set(strings.Repeat("line\n", 12))
 	h.Settle()
 	focusTextInput(t, h, "area/input")
+	area := mustInspectTextInput(t, h, "area/input")
+	h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, -1000)
+	h.Settle()
+	area = mustInspectTextInput(t, h, "area/input")
+	if area.Scroll == nil || area.Scroll.Max.Y <= 0 || !controller.Attached() || controller.Offset().Y != 0 {
+		t.Fatalf("TextArea top scroll setup = %+v attached=%v offset=%+v", area.Scroll, controller.Attached(), controller.Offset())
+	}
+	beforeWheel := scrollCallbacks
+	h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, 40)
+	h.Settle()
+	if controller.Offset().Y <= 0 {
+		t.Fatalf("TextArea wheel did not advance Offset.Y: %+v", controller.Offset())
+	}
+	if scrollCallbacks <= beforeWheel {
+		t.Fatalf("TextArea wheel did not invoke OnScroll: before=%d after=%d", beforeWheel, scrollCallbacks)
+	}
+
+	// Scroll back to top, then move caret to tail to verify trailing caret reveal + OnScroll.
+	h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, -1000)
+	h.Settle()
+	if controller.Offset().Y != 0 {
+		t.Fatalf("TextArea wheel to top failed: %+v", controller.Offset())
+	}
+	beforeReveal := scrollCallbacks
 	h.SelectText(len(value.Peek()), len(value.Peek()))
 	h.Settle()
-	area := mustInspectTextInput(t, h, "area/input")
-	if area.Scroll == nil || area.Scroll.Max.Y <= 0 || !controller.Attached() {
-		t.Fatalf("TextArea scroll = %+v attached=%v", area.Scroll, controller.Attached())
+	if controller.Offset().Y <= 0 {
+		t.Fatalf("TextArea trailing caret reveal did not scroll: %+v", controller.Offset())
 	}
-	before := scrollCallbacks
-	h.Scroll(area.Bounds.Center().X, area.Bounds.Center().Y, 0, 40)
-	if controller.Offset().Y == 0 && scrollCallbacks == before {
-		t.Fatalf("TextArea wheel neither scrolled nor notified: offset=%+v callbacks=%d", controller.Offset(), scrollCallbacks)
+	if scrollCallbacks <= beforeReveal {
+		t.Fatalf("TextArea trailing caret reveal did not invoke OnScroll: before=%d after=%d", beforeReveal, scrollCallbacks)
 	}
 	requireTextInputHealthy(t, h)
 }
 
 func TestTextAreaSoftWrapTrailingNewlineAndIME(t *testing.T) {
 	t.Parallel()
-	value := core.NewState("a")
-	var changes []string
-	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
-		return widgets.TextArea(value.Get(cx)).ID("area").Rows(1).MaxRows(6).
-			Style(core.NewStyle().Width(120).Build()).
-			OnChange(func(_ *core.Cx, next string) {
-				changes = append(changes, next)
-				value.Set(next)
-			}).Element()
-	}))
-	before := mustInspectTextInput(t, h, "area/input").Bounds.Height
-	value.Set("soft wrap words " + strings.Repeat("long ", 12))
-	h.Settle()
-	wrapped := mustInspectTextInput(t, h, "area/input")
-	if wrapped.Bounds.Height <= before || wrapped.Text == nil || wrapped.Text.Lines < 2 {
-		t.Fatalf("soft wrap bounds=%v text=%+v, previous height=%v", wrapped.Bounds, wrapped.Text, before)
-	}
-	value.Set("hard\n")
-	h.Settle()
-	trailing := mustInspectTextInput(t, h, "area/input")
-	if trailing.Bounds.Height <= before || trailing.Text == nil {
-		t.Fatalf("trailing hard newline not measured: bounds=%v text=%+v", trailing.Bounds, trailing.Text)
-	}
+	t.Run("wrap_newline_and_commit", func(t *testing.T) {
+		t.Parallel()
+		value := core.NewState("a")
+		var changes []string
+		h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+			return widgets.TextArea(value.Get(cx)).ID("area").Rows(1).MaxRows(6).
+				Style(core.NewStyle().Width(120).Build()).
+				OnChange(func(_ *core.Cx, next string) {
+					changes = append(changes, next)
+					value.Set(next)
+				}).Element()
+		}))
+		before := mustInspectTextInput(t, h, "area/input").Bounds.Height
+		value.Set("soft wrap words " + strings.Repeat("long ", 12))
+		h.Settle()
+		wrapped := mustInspectTextInput(t, h, "area/input")
+		if wrapped.Bounds.Height <= before || wrapped.Text == nil || wrapped.Text.Lines < 2 {
+			t.Fatalf("soft wrap bounds=%v text=%+v, previous height=%v", wrapped.Bounds, wrapped.Text, before)
+		}
+		value.Set("hard\n")
+		h.Settle()
+		trailing := mustInspectTextInput(t, h, "area/input")
+		if trailing.Bounds.Height <= before || trailing.Text == nil {
+			t.Fatalf("trailing hard newline not measured: bounds=%v text=%+v", trailing.Bounds, trailing.Text)
+		}
 
-	value.Set("a")
-	h.Settle()
-	focusTextInput(t, h, "area/input")
-	changes = nil
-	h.SendPreedit("ni", 2)
-	h.Settle()
-	if len(changes) != 0 {
-		t.Fatalf("TextArea preedit emitted OnChange: %v", changes)
-	}
-	ime, ok := h.IMEState()
-	if !ok {
-		t.Fatal("TextArea IME session unavailable")
-	}
-	h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
-	h.Settle()
-	requireTextInputValue(t, h, "area/input", "a好")
-	if len(changes) != 1 || changes[0] != "a好" {
-		t.Fatalf("TextArea IME commit changes=%v", changes)
-	}
-	requireTextInputHealthy(t, h)
+		value.Set("a")
+		h.Settle()
+		focusTextInput(t, h, "area/input")
+		changes = nil
+		h.SendPreedit("ni", 2)
+		h.Settle()
+		if len(changes) != 0 {
+			t.Fatalf("TextArea preedit emitted OnChange: %v", changes)
+		}
+		ime, ok := h.IMEState()
+		if !ok {
+			t.Fatal("TextArea IME session unavailable")
+		}
+		h.SendIMECommit(dev.IMECommit{Session: ime.Session, FromComposition: true, Text: "好"})
+		h.Settle()
+		requireTextInputValue(t, h, "area/input", "a好")
+		if len(changes) != 1 || changes[0] != "a好" {
+			t.Fatalf("TextArea IME commit changes=%v", changes)
+		}
+		requireTextInputHealthy(t, h)
+	})
+	runTextInputIMELifecycleMatrix(t, "area")
 }

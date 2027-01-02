@@ -39,6 +39,7 @@ var (
 var (
 	_                                                                                  = core.ControlledText{Mode: core.ControlledTextStrict}
 	_                                                                                  = core.ControlledText{Mode: core.ControlledTextExternal}
+	_ func(*core.DivElement, *core.Ref) *core.DivElement                               = (*core.DivElement).FocusDelegate
 	_ func(*core.SemanticsBuilder, bool) *core.SemanticsBuilder                        = (*core.SemanticsBuilder).Disabled
 	_ func(*core.SemanticsBuilder, func(*core.Cx, string) bool) *core.SemanticsBuilder = (*core.SemanticsBuilder).OnSetValue
 )

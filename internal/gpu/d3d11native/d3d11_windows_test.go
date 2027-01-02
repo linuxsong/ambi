@@ -2577,6 +2577,459 @@ func TestCopyTextureToTextureValidationAndCopy(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("same_texture_two_hop_formats", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			format   webgpu.TextureFormat
+			dxgiFmt  uint32
+			bpp      uint32
+			optional bool
+		}{
+			{"rgba8_unorm", webgpu.TextureFormatRGBA8Unorm, dxgiFormatR8G8B8A8Unorm, 4, false},
+			{"r8_unorm", webgpu.TextureFormatR8Unorm, dxgiFormatR8Unorm, 1, false},
+			{"rgba32_float", webgpu.TextureFormatRGBA32Float, dxgiFormatR32G32B32A32Float, 16, false},
+			{"rgba16_float", webgpu.TextureFormatRGBA16Float, dxgiFormatR16G16B16A16Float, 8, true},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var (
+					tracking      bool
+					tempDescs     []d3d11Texture2DDesc
+					tempPtrs      []uintptr
+					releasedCount int
+				)
+				fDev, _ := openTestDevice(t, &testRuntimeHooks{
+					createTexture2D: func(d3dDev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32 {
+						hr := devCreateTexture2D(d3dDev, desc, initData, out)
+						if tracking && desc.Usage == d3d11UsageDefault && int32(hr) >= 0 && *out != 0 {
+							tempDescs = append(tempDescs, *desc)
+							tempPtrs = append(tempPtrs, *out)
+						}
+						return hr
+					},
+					releaseCOM: func(ptr uintptr) {
+						if tracking && slices.Contains(tempPtrs, ptr) {
+							releasedCount++
+						}
+						comRelease(ptr)
+					},
+				})
+				if tc.optional && !fDev.supportsRGBA16Float {
+					t.Skipf("device does not support %s", tc.name)
+				}
+
+				const (
+					texW, texH = uint32(8), uint32(4)
+					srcX, srcY = uint32(1), uint32(1)
+					dstX, dstY = uint32(4), uint32(2)
+					cpW, cpH   = uint32(3), uint32(2)
+				)
+				tex := fDev.CreateTexture(webgpu.TextureDescriptor{
+					Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+					Size:   webgpu.Extent3D{Width: texW, Height: texH, DepthOrArrayLayers: 1},
+					Format: tc.format,
+				})
+				if tex == 0 {
+					t.Fatalf("CreateTexture(%s) failed: %v", tc.name, fDev.Fault())
+				}
+				defer fDev.ReleaseTexture(tex)
+
+				rowBytes := texW * tc.bpp
+				initPx := make([]byte, texH*rowBytes)
+				for y := range texH {
+					for x := range texW {
+						base := y*rowBytes + x*tc.bpp
+						for b := range tc.bpp {
+							// Keep byte values in [0x10..0x70] so float16/float32 bit patterns stay normal finite non-NaN.
+							initPx[base+b] = byte(0x10 + (int(y)*37+int(x)*13+int(b)*5)%0x61)
+						}
+					}
+				}
+				fDev.WriteTexture(
+					webgpu.TextureCopy{Texture: tex},
+					initPx,
+					webgpu.TextureDataLayout{BytesPerRow: rowBytes, RowsPerImage: texH},
+					webgpu.Extent3D{Width: texW, Height: texH, DepthOrArrayLayers: 1},
+				)
+
+				enc := fDev.CreateCommandEncoder()
+				fDev.CopyTextureToTexture(
+					enc,
+					webgpu.TextureCopy{Texture: tex, Origin: webgpu.Origin3D{X: srcX, Y: srcY}},
+					webgpu.TextureCopy{Texture: tex, Origin: webgpu.Origin3D{X: dstX, Y: dstY}},
+					webgpu.Extent3D{Width: cpW, Height: cpH, DepthOrArrayLayers: 1},
+				)
+				cmd := fDev.Finish(enc)
+				if cmd == 0 {
+					t.Fatalf("Finish(%s) failed: %v", tc.name, fDev.Fault())
+				}
+				defer fDev.ReleaseCommandBuffer(cmd)
+
+				tracking = true
+				fDev.Submit(cmd)
+				tracking = false
+				if fDev.Fault() != nil {
+					t.Fatalf("Submit(%s) fault: %v", tc.name, fDev.Fault())
+				}
+
+				wantDesc := d3d11Texture2DDesc{
+					Width:      cpW,
+					Height:     cpH,
+					MipLevels:  1,
+					ArraySize:  1,
+					Format:     tc.dxgiFmt,
+					SampleDesc: dxgiSampleDesc{Count: 1},
+					Usage:      d3d11UsageDefault,
+				}
+				if len(tempDescs) != 1 || tempDescs[0] != wantDesc {
+					t.Fatalf("temp copy desc = %+v, want single %+v", tempDescs, wantDesc)
+				}
+				if releasedCount != 1 {
+					t.Fatalf("temp copy COM release count = %d, want 1", releasedCount)
+				}
+				fDev.mu.Lock()
+				deferredLen := len(fDev.inFlight.deferred)
+				fDev.mu.Unlock()
+				if deferredLen != 0 {
+					t.Fatalf("inFlight.deferred len = %d after two-hop copy, want 0", deferredLen)
+				}
+
+				wantPx := append([]byte(nil), initPx...)
+				for y := range cpH {
+					srcOff := (srcY+y)*rowBytes + srcX*tc.bpp
+					dstOff := (dstY+y)*rowBytes + dstX*tc.bpp
+					copy(wantPx[dstOff:dstOff+cpW*tc.bpp], initPx[srcOff:srcOff+cpW*tc.bpp])
+				}
+
+				const bpr = uint32(256)
+				got := readTexBytesSync(t, fDev, tex, 0, 0, texW, texH, bpr)
+				for y := range texH {
+					gotRow := got[y*bpr : y*bpr+rowBytes]
+					wantRow := wantPx[y*rowBytes : (y+1)*rowBytes]
+					if !bytes.Equal(gotRow, wantRow) {
+						t.Fatalf("format %s row %d mismatch:\n got=%x\nwant=%x", tc.name, y, gotRow, wantRow)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("same_texture_aliased_d3d_handle_uses_two_hop", func(t *testing.T) {
+		var (
+			tracking      bool
+			tempPtrs      []uintptr
+			releasedCount int
+		)
+		aDev, _ := openTestDevice(t, &testRuntimeHooks{
+			createTexture2D: func(d3dDev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32 {
+				hr := devCreateTexture2D(d3dDev, desc, initData, out)
+				if tracking && desc.Usage == d3d11UsageDefault && int32(hr) >= 0 && *out != 0 {
+					tempPtrs = append(tempPtrs, *out)
+				}
+				return hr
+			},
+			releaseCOM: func(ptr uintptr) {
+				if tracking && slices.Contains(tempPtrs, ptr) {
+					releasedCount++
+				}
+				comRelease(ptr)
+			},
+		})
+		tex := aDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+			Size:   webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer aDev.ReleaseTexture(tex)
+
+		initPx := make([]byte, 8*4*4)
+		for i := range initPx {
+			initPx[i] = byte(1 + i%200)
+		}
+		aDev.WriteTexture(webgpu.TextureCopy{Texture: tex}, initPx, webgpu.TextureDataLayout{BytesPerRow: 32, RowsPerImage: 4}, webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1})
+
+		aDev.mu.Lock()
+		realTex, _ := aDev.lookupTextureLocked(tex)
+		aliasSrc := *realTex
+		aliasDst := *realTex
+		cp := copyTexToTexCmd{
+			srcTex:    &aliasSrc,
+			dstTex:    &aliasDst,
+			srcOrigin: webgpu.Origin3D{X: 0, Y: 0},
+			dstOrigin: webgpu.Origin3D{X: 4, Y: 2},
+			extent:    webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1},
+		}
+		tracking = true
+		err := aDev.replayCopyTexToTexLocked(&cp)
+		tracking = false
+		aDev.mu.Unlock()
+		if err != nil {
+			t.Fatalf("aliased replayCopyTexToTexLocked failed: %v", err)
+		}
+		if len(tempPtrs) != 1 || releasedCount != 1 {
+			t.Fatalf("aliased same-d3dTex copy created=%d released=%d, want 1/1", len(tempPtrs), releasedCount)
+		}
+
+		got := readTexBytesSync(t, aDev, tex, 0, 0, 8, 4, 256)
+		for y := range uint32(2) {
+			wantRow := initPx[y*32 : y*32+16]
+			gotSrc := got[y*256 : y*256+16]
+			gotDst := got[(2+y)*256+16 : (2+y)*256+32]
+			if !bytes.Equal(gotSrc, wantRow) || !bytes.Equal(gotDst, wantRow) {
+				t.Fatalf("aliased copy row %d mismatch: src=%x dst=%x want=%x", y, gotSrc, gotDst, wantRow)
+			}
+		}
+	})
+
+	t.Run("same_texture_temp_create_faults", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			priorPass   bool
+			injectHR    uint32
+			removedCode uint32
+			wantLost    bool
+			wantStage   webgpu.Stage
+		}{
+			{"oom_at_first_cmd", false, hrOutOfMemory, 0, false, webgpu.StageDevice},
+			{"oom_after_render_pass", true, hrOutOfMemory, 0, false, webgpu.StageDevice},
+			{"device_removed_after_render_pass", true, dxgiErrorDeviceRemoved, dxgiErrorDeviceHung, true, webgpu.StageDeviceLost},
+			{"null_texture_at_first_cmd", false, 0, 0, false, webgpu.StageDevice},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var createCalls, releaseCalls int
+				releasedPtrs := make(map[uintptr]int)
+				hooks := &testRuntimeHooks{
+					createTexture2D: func(_ uintptr, desc *d3d11Texture2DDesc, _ *d3d11SubresourceData, out *uintptr) uint32 {
+						if desc.Usage == d3d11UsageDefault {
+							createCalls++
+							*out = 0
+							return tc.injectHR
+						}
+						return hrOutOfMemory
+					},
+					releaseCOM: func(ptr uintptr) {
+						releaseCalls++
+						releasedPtrs[ptr]++
+						comRelease(ptr)
+					},
+				}
+				if tc.removedCode != 0 {
+					hooks.getRemovedReason = func(_ uintptr) uint32 { return tc.removedCode }
+				}
+				fDev, _ := openTestDevice(t, hooks)
+
+				rt := fDev.CreateTexture(webgpu.TextureDescriptor{
+					Usage:  webgpu.TextureUsageRenderAttachment | webgpu.TextureUsageCopySource,
+					Size:   webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+					Format: webgpu.TextureFormatBGRA8Unorm,
+				})
+				rtView := fDev.CreateTextureView(rt)
+				copyTex := fDev.CreateTexture(webgpu.TextureDescriptor{
+					Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+					Size:   webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1},
+					Format: webgpu.TextureFormatRGBA8Unorm,
+				})
+				defer fDev.ReleaseTexture(copyTex)
+				defer fDev.ReleaseTextureView(rtView)
+				defer fDev.ReleaseTexture(rt)
+
+				enc := fDev.CreateCommandEncoder()
+				if tc.priorPass {
+					pass := fDev.BeginRenderPass(enc, webgpu.RenderPassDescriptor{
+						ColorAttachment: webgpu.RenderPassColorAttachment{
+							View:           rtView,
+							LoadOperation:  webgpu.LoadOperationClear,
+							StoreOperation: webgpu.StoreOperationStore,
+						},
+					})
+					fDev.EndRenderPass(pass)
+				}
+				fDev.CopyTextureToTexture(
+					enc,
+					webgpu.TextureCopy{Texture: copyTex, Origin: webgpu.Origin3D{X: 0, Y: 0}},
+					webgpu.TextureCopy{Texture: copyTex, Origin: webgpu.Origin3D{X: 4, Y: 0}},
+					webgpu.Extent3D{Width: 4, Height: 4, DepthOrArrayLayers: 1},
+				)
+				cmd := fDev.Finish(enc)
+				if cmd == 0 {
+					t.Fatalf("Finish failed: %v", fDev.Fault())
+				}
+				defer fDev.ReleaseCommandBuffer(cmd)
+
+				releaseBefore := releaseCalls
+				fDev.Submit(cmd)
+
+				if createCalls != 1 {
+					t.Fatalf("temp CreateTexture2D calls = %d, want 1", createCalls)
+				}
+				if releaseCalls != releaseBefore {
+					t.Fatalf("unexpected COM release during failed temp creation: %d -> %d", releaseBefore, releaseCalls)
+				}
+				fault := fDev.Fault()
+				if fault == nil || !strings.Contains(fault.Error(), "CreateTexture2D(copyTemp)") {
+					t.Fatalf("Fault() = %v, want CreateTexture2D(copyTemp)", fault)
+				}
+				if st, ok := webgpu.StageOf(fault); !ok || st != tc.wantStage {
+					t.Fatalf("StageOf(Fault()) = (%v, %v), want (%v, true)", st, ok, tc.wantStage)
+				}
+				if fDev.DeviceLost() != tc.wantLost {
+					t.Fatalf("DeviceLost() = %v, want %v", fDev.DeviceLost(), tc.wantLost)
+				}
+
+				fDev.mu.Lock()
+				cbObj, cbOK := fDev.lookupCmdBufLocked(cmd)
+				rtObj, _ := fDev.lookupTextureLocked(rt)
+				rtViewObj, _ := fDev.lookupTextureViewLocked(rtView)
+				copyObj, _ := fDev.lookupTextureLocked(copyTex)
+				pending := fDev.immediatePending
+				inFlightCount := fDev.inFlight.count
+				submitted := cbOK && cbObj.submitted
+				rtSeq := rtObj.lastSubmitSeq
+				rtViewSeq := rtViewObj.lastSubmitSeq
+				copySeq := copyObj.lastSubmitSeq
+				rtCOM := rtObj.d3dTex
+				rtViewRTV := rtViewObj.rtv
+				copyTexCOM := copyObj.d3dTex
+				fDev.mu.Unlock()
+
+				if pending != tc.priorPass {
+					t.Fatalf("immediatePending = %v, want %v", pending, tc.priorPass)
+				}
+				if submitted || inFlightCount != 0 {
+					t.Fatalf("failed Submit advanced state: submitted=%v inFlight=%d", submitted, inFlightCount)
+				}
+				wantPriorSeq := uint64(0)
+				if tc.priorPass {
+					wantPriorSeq = 1
+				}
+				if rtSeq != wantPriorSeq || rtViewSeq != wantPriorSeq || copySeq != 0 {
+					t.Fatalf("resource seqs rt=%d rtView=%d copyTex=%d, want %d/%d/0",
+						rtSeq, rtViewSeq, copySeq, wantPriorSeq, wantPriorSeq)
+				}
+
+				if tc.priorPass && !tc.wantLost {
+					// Release handles before WaitIdle: copyTex (seq 0) releases immediately while
+					// prior-pass rt/rtView (seq 1) stay deferred until WaitIdle drains the GPU.
+					fDev.ReleaseCommandBuffer(cmd)
+					fDev.ReleaseTexture(copyTex)
+					fDev.ReleaseTextureView(rtView)
+					fDev.ReleaseTexture(rt)
+					if releasedPtrs[copyTexCOM] != 1 {
+						t.Fatalf("copyTex COM release count = %d, want 1", releasedPtrs[copyTexCOM])
+					}
+					if releasedPtrs[rtCOM] != 0 || releasedPtrs[rtViewRTV] != 0 {
+						t.Fatalf("prior-pass COM released prematurely before WaitIdle: rt=%d rtv=%d",
+							releasedPtrs[rtCOM], releasedPtrs[rtViewRTV])
+					}
+					fDev.WaitIdle()
+					fDev.mu.Lock()
+					deferredAfter := len(fDev.inFlight.deferred)
+					fDev.mu.Unlock()
+					if fDev.immediatePending || fDev.CompletedSeq() != 1 || deferredAfter != 0 {
+						t.Fatalf("WaitIdle failed to drain prior pass after OOM: pending=%v completed=%d deferred=%d",
+							fDev.immediatePending, fDev.CompletedSeq(), deferredAfter)
+					}
+					if releasedPtrs[rtCOM] != 1 || releasedPtrs[rtViewRTV] != 1 {
+						t.Fatalf("prior-pass COM release counts after WaitIdle: rt=%d rtv=%d, want 1/1",
+							releasedPtrs[rtCOM], releasedPtrs[rtViewRTV])
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("same_texture_temp_invalid_extents", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			w, h uint32
+		}{
+			{"zero_width", 0, 4},
+			{"zero_height", 4, 0},
+			{"width_over_limit", d3d11MaxTextureDim2D + 1, 4},
+			{"height_over_limit", 4, d3d11MaxTextureDim2D + 1},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				var createCalls int
+				eDev, _ := openTestDevice(t, &testRuntimeHooks{
+					createTexture2D: func(_ uintptr, _ *d3d11Texture2DDesc, _ *d3d11SubresourceData, _ *uintptr) uint32 {
+						createCalls++
+						return 0
+					},
+				})
+				eDev.mu.Lock()
+				tmp, err := eDev.createTempCopyTexLocked(tc.w, tc.h, dxgiFormatR8G8B8A8Unorm)
+				eDev.mu.Unlock()
+				if tmp != 0 || err == nil || eDev.Fault() == nil || eDev.DeviceLost() {
+					t.Fatalf("createTempCopyTexLocked(%d,%d) = (%#x, %v) fault=%v lost=%v",
+						tc.w, tc.h, tmp, err, eDev.Fault(), eDev.DeviceLost())
+				}
+				if createCalls != 0 {
+					t.Fatalf("invalid extent %dx%d unexpectedly invoked CreateTexture2D (%d calls)", tc.w, tc.h, createCalls)
+				}
+			})
+		}
+	})
+
+	t.Run("cross_texture_single_hop_no_temp_alloc", func(t *testing.T) {
+		var tempCreateCalls int
+		cDev, _ := openTestDevice(t, &testRuntimeHooks{
+			createTexture2D: func(d3dDev uintptr, desc *d3d11Texture2DDesc, initData *d3d11SubresourceData, out *uintptr) uint32 {
+				if desc.Usage == d3d11UsageDefault {
+					tempCreateCalls++
+				}
+				return devCreateTexture2D(d3dDev, desc, initData, out)
+			},
+		})
+		srcTex := cDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+			Size:   webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		dstTex := cDev.CreateTexture(webgpu.TextureDescriptor{
+			Usage:  webgpu.TextureUsageCopySource | webgpu.TextureUsageCopyDestination,
+			Size:   webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1},
+			Format: webgpu.TextureFormatRGBA8Unorm,
+		})
+		defer cDev.ReleaseTexture(dstTex)
+		defer cDev.ReleaseTexture(srcTex)
+
+		srcPx := make([]byte, 8*4*4)
+		for i := range srcPx {
+			srcPx[i] = byte(3 + i%211)
+		}
+		cDev.WriteTexture(webgpu.TextureCopy{Texture: srcTex}, srcPx, webgpu.TextureDataLayout{BytesPerRow: 32, RowsPerImage: 4}, webgpu.Extent3D{Width: 8, Height: 4, DepthOrArrayLayers: 1})
+
+		enc := cDev.CreateCommandEncoder()
+		cDev.CopyTextureToTexture(
+			enc,
+			webgpu.TextureCopy{Texture: srcTex, Origin: webgpu.Origin3D{X: 1, Y: 1}},
+			webgpu.TextureCopy{Texture: dstTex, Origin: webgpu.Origin3D{X: 3, Y: 2}},
+			webgpu.Extent3D{Width: 4, Height: 2, DepthOrArrayLayers: 1},
+		)
+		cmd := cDev.Finish(enc)
+		if cmd == 0 {
+			t.Fatalf("cross-texture Finish failed: %v", cDev.Fault())
+		}
+		defer cDev.ReleaseCommandBuffer(cmd)
+		cDev.Submit(cmd)
+		if cDev.Fault() != nil {
+			t.Fatalf("cross-texture Submit fault: %v", cDev.Fault())
+		}
+		if tempCreateCalls != 0 {
+			t.Fatalf("cross-texture copy invoked CreateTexture2D %d times, want 0", tempCreateCalls)
+		}
+
+		got := readTexBytesSync(t, cDev, dstTex, 0, 0, 8, 4, 256)
+		for y := range uint32(2) {
+			wantRow := srcPx[(1+y)*32+1*4 : (1+y)*32+5*4]
+			gotRow := got[(2+y)*256+3*4 : (2+y)*256+7*4]
+			if !bytes.Equal(gotRow, wantRow) {
+				t.Fatalf("cross-texture row %d mismatch: got=%x want=%x", y, gotRow, wantRow)
+			}
+		}
+	})
 }
 
 func TestPipelineValidationFixesAndUnusedSlot(t *testing.T) {

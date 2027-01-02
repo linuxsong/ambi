@@ -448,6 +448,7 @@ const (
 	_ = uint(0 - (unsafe.Offsetof(dxgiAdapterDesc1{}.AdapterLuid) ^ 296))
 	_ = uint(0 - (unsafe.Offsetof(dxgiAdapterDesc1{}.Flags) ^ 304))
 	_ = uint(0 - (unsafe.Sizeof(d3d11FeatureDataOptions{}) ^ 56))
+	_ = uint(0 - (unsafe.Offsetof(d3d11FeatureDataOptions{}.CopyWithOverlap) ^ 20))
 	_ = uint(0 - (unsafe.Offsetof(d3d11FeatureDataOptions{}.ConstantBufferPartialUpdate) ^ 24))
 	_ = uint(0 - (unsafe.Offsetof(d3d11FeatureDataOptions{}.ConstantBufferOffsetting) ^ 28))
 	_ = uint(0 - (unsafe.Sizeof(dxgiSampleDesc{}) ^ 8))

@@ -775,7 +775,13 @@ func (d *Device) Submit(handle webgpu.CommandBuffer) {
 				return
 			}
 		case cmdCopyTexToTex:
-			d.replayCopyTexToTexLocked(&cmd.texCopy)
+			if err := d.replayCopyTexToTexLocked(&cmd.texCopy); err != nil {
+				if i > 0 {
+					d.immediatePending = true
+					markCmdBufResourcesSeqLocked(cb.cmds[:i], targetSeq)
+				}
+				return
+			}
 		case cmdCopyTexToBuf:
 			if err := d.replayCopyTexToBufLocked(&cmd.copy, targetSeq); err != nil {
 				if i > 0 {
@@ -972,12 +978,52 @@ func (d *Device) flushDrawState(state *passReplayState, pipe *renderPipelineRes,
 	return true
 }
 
-func (d *Device) replayCopyTexToTexLocked(cp *copyTexToTexCmd) {
-	box := d3d11Box{
+func (d *Device) replayCopyTexToTexLocked(cp *copyTexToTexCmd) error {
+	srcBox := d3d11Box{
 		Left: cp.srcOrigin.X, Top: cp.srcOrigin.Y,
 		Right: cp.srcOrigin.X + cp.extent.Width, Bottom: cp.srcOrigin.Y + cp.extent.Height, Back: 1,
 	}
-	ctxCopySubresourceRegion(d.d3dCtx, cp.dstTex.d3dTex, 0, cp.dstOrigin.X, cp.dstOrigin.Y, 0, cp.srcTex.d3dTex, 0, &box)
+	if cp.srcTex.d3dTex != cp.dstTex.d3dTex {
+		ctxCopySubresourceRegion(d.d3dCtx, cp.dstTex.d3dTex, 0, cp.dstOrigin.X, cp.dstOrigin.Y, 0, cp.srcTex.d3dTex, 0, &srcBox)
+		return nil
+	}
+	tmp, err := d.createTempCopyTexLocked(cp.extent.Width, cp.extent.Height, cp.srcTex.dxgiFormat)
+	if err != nil {
+		return err
+	}
+	// D3D11 deferred destruction keeps tmp alive for the queued copies after our COM ref is released.
+	defer d.releaseCOMObj(tmp)
+	ctxCopySubresourceRegion(d.d3dCtx, tmp, 0, 0, 0, 0, cp.srcTex.d3dTex, 0, &srcBox)
+	tmpBox := d3d11Box{
+		Right: cp.extent.Width, Bottom: cp.extent.Height, Back: 1,
+	}
+	ctxCopySubresourceRegion(d.d3dCtx, cp.dstTex.d3dTex, 0, cp.dstOrigin.X, cp.dstOrigin.Y, 0, tmp, 0, &tmpBox)
+	return nil
+}
+
+func (d *Device) createTempCopyTexLocked(w, h, dxgiFmt uint32) (uintptr, error) {
+	if w == 0 || h == 0 || w > d3d11MaxTextureDim2D || h > d3d11MaxTextureDim2D {
+		d.recordFault(fmt.Errorf("d3d11native: invalid temporary copy texture extent %dx%d", w, h))
+		return 0, d.Fault()
+	}
+	td := d3d11Texture2DDesc{
+		Width: w, Height: h,
+		MipLevels: 1, ArraySize: 1, Format: dxgiFmt,
+		SampleDesc: dxgiSampleDesc{Count: 1}, Usage: d3d11UsageDefault,
+		BindFlags: 0, CPUAccessFlags: 0, MiscFlags: 0,
+	}
+	var tmp uintptr
+	var hr uint32
+	if d.hooks != nil && d.hooks.createTexture2D != nil {
+		hr = d.hooks.createTexture2D(d.d3dDev, &td, nil, &tmp)
+	} else {
+		hr = devCreateTexture2D(d.d3dDev, &td, nil, &tmp)
+	}
+	if int32(hr) < 0 || tmp == 0 {
+		d.recordHRFault("CreateTexture2D(copyTemp)", hr)
+		return 0, d.Fault()
+	}
+	return tmp, nil
 }
 
 func sameStagingLayout(old stagingMeta, cp *copyTexToBufCmd, dxgiFmt uint32) bool {

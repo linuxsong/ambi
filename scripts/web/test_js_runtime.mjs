@@ -225,8 +225,15 @@ function encodeAppearance(dark, reduced) {
   return new Uint8Array([7, dark ? 1 : 0, reduced ? 1 : 0]).buffer;
 }
 
-function encodeLifecycle(phase, docVisible) {
-  return new Uint8Array([8, phase, docVisible ? 1 : 0]).buffer;
+function encodeLifecycle(phase, docVisible, recoveryEpoch = 0) {
+  const buf = new ArrayBuffer(8);
+  const dv = new DataView(buf);
+  dv.setUint8(0, 8);
+  dv.setUint8(1, phase);
+  dv.setUint8(2, docVisible ? 1 : 0);
+  dv.setUint8(3, 0);
+  dv.setUint32(4, recoveryEpoch >>> 0, true);
+  return buf;
 }
 
 async function flushMicrotasks(n = 4) {
@@ -506,8 +513,8 @@ async function testHostModule(mod) {
     [6, 0],                // visibility false
     [11, 0, 0, 0, 128, 63], // system prefs dark=false reduced=false scale=1.0
     [11, 2, 0, 0, 128, 63], // system prefs dark=false reduced=true scale=1.0
-    [8, 1, 0],             // pagehide persisted=true -> suspend
-    [8, 2, 1],             // pageshow persisted=true -> resume visible=true
+    [8, 1, 0, 0, 0, 0, 0, 0], // pagehide persisted=true -> suspend (epoch 0)
+    [8, 2, 1, 0, 1, 0, 0, 0], // pageshow persisted=true -> resume visible=true (epoch 1)
     [5, 1],                // pageshow focusedNow changed false -> true
   ]);
 
@@ -699,7 +706,7 @@ async function testHostModule(mod) {
   winTarget.emit("pageshow", { persisted: true });
   assert.deepEqual(
     posted.slice(beforeBfUnfocused).map((b) => Array.from(new Uint8Array(b))),
-    [[8, 1, 0], [8, 2, 1], [5, 0]],
+    [[8, 1, 0, 0, 1, 0, 0, 0], [8, 2, 1, 0, 2, 0, 0, 0], [5, 0]],
   );
   docFocused = true;
   winTarget.emit("focus");
@@ -730,7 +737,7 @@ async function testHostModule(mod) {
   // Non-persisted pagehide emits LIFECYCLE_UNLOAD, tears down ARIA sentinel, and blocks focus commands.
   const beforeUnload = posted.length;
   winTarget.emit("pagehide", { persisted: false });
-  assert.deepEqual(Array.from(new Uint8Array(posted[beforeUnload])), [8, 3, 0]);
+  assert.deepEqual(Array.from(new Uint8Array(posted[beforeUnload])), [8, 3, 0, 0, 2, 0, 0, 0]);
   createdCanvas.focused = false;
   workerRef.onmessage({ data: { type: "focus" } });
   assert.equal(createdCanvas.focused, false);
@@ -879,7 +886,10 @@ async function testWorkerModule(mod) {
   badUtf8Key[4] = 1;
   badUtf8Key[24] = 0xff;
   rtBad.enqueueMessage(badUtf8Key.buffer);
-  rtBad.enqueueMessage(new Uint8Array([5, 1, 8, 1, 0]).buffer); // mixed MsgPageLifecycle batch
+  rtBad.enqueueMessage(new Uint8Array([5, 1, 8, 1, 0, 0, 0, 0, 0, 0]).buffer); // mixed MsgPageLifecycle batch
+  rtBad.enqueueMessage(new Uint8Array([8, 1, 0]).buffer); // legacy 3-byte MsgPageLifecycle rejected
+  rtBad.enqueueMessage(new Uint8Array([8, 1, 0, 1, 0, 0, 0, 0]).buffer); // non-zero reserved byte rejected
+  rtBad.enqueueMessage(new Uint8Array([8, 2, 1, 0, 0, 0, 0, 0]).buffer); // LIFECYCLE_RESUME epoch=0 rejected
   rtBad.enqueueMessage(new Uint8Array([5, 1, 99]).buffer); // valid Focus(true) + invalid op 99 -> atomic reject
   // Valid flags/mods/location/UTF-8 MsgKey with non-zero keySeq without bridge flag must be rejected.
   const badReservedKey = new Uint8Array(24 + 4 + 1);
@@ -1005,11 +1015,13 @@ async function testWorkerModule(mod) {
     assert.equal(termPosts[0].error, "input queue overflow", `${label} overflow message`);
   }
 
-  // Malformed stickyUnload [8,3,2] must not clear queue.
+  // Malformed stickyUnload (legacy 3B, bad bool, non-zero reserved) must not clear queue.
   const unloadReceived = [];
   rt.host.attach((u8) => unloadReceived.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
-  rt.enqueueMessage(new Uint8Array([8, 3, 2]).buffer);
+  rt.enqueueMessage(new Uint8Array([8, 3, 0]).buffer);
+  rt.enqueueMessage(new Uint8Array([8, 3, 2, 0, 0, 0, 0, 0]).buffer);
+  rt.enqueueMessage(new Uint8Array([8, 3, 0, 1, 0, 0, 0, 0]).buffer);
   await flushMicrotasks();
   assert.equal(unloadReceived.length, 1);
   assert.equal(unloadReceived[0][0], 1);
@@ -1019,11 +1031,11 @@ async function testWorkerModule(mod) {
   rt.host.attach((u8) => unloadReceived2.push(new Uint8Array(u8)), () => {});
   rt.enqueueMessage(encodeResize(500, 500, 1, 500, 500));
   rt.enqueueMessage(encodeFocus(false));
-  rt.enqueueMessage(encodeLifecycle(3, false));
-  rt.enqueueMessage(new Uint8Array([8, 3, 2]).buffer);
+  rt.enqueueMessage(encodeLifecycle(3, false, 0));
+  rt.enqueueMessage(new Uint8Array([8, 3, 2, 0, 0, 0, 0, 0]).buffer);
   await flushMicrotasks();
   assert.equal(unloadReceived2.length, 1);
-  assert.deepEqual(Array.from(unloadReceived2[0]), [8, 3, 0]);
+  assert.deepEqual(Array.from(unloadReceived2[0]), [8, 3, 0, 0, 0, 0, 0, 0]);
 
   // Coalescing variable-length MsgTextPreedit tracks exact edgeQueueBytes,
   // never swallows Preedit(""), never crosses sessionGen, and refuses growth past 256 KiB.
@@ -3304,7 +3316,7 @@ async function testFilesAndVisibility2A2b(hostMod, workerMod) {
         assert.equal(rt.host.fileWriteChunk(9, 1, view), true);
         assert.equal(wasmBuf.byteLength, 64);
         // Trigger stickyUnload -> single fileAbortAll.
-        rt.enqueueMessage(new Uint8Array([8, 3, 0]));
+        rt.enqueueMessage(new Uint8Array([8, 3, 0, 0, 0, 0, 0, 0]));
         await Promise.resolve();
         // Verify workerFilesBeforeStop samples before clearing.
         assert.equal(rt.getState().workerFilesCount, 64);
@@ -6990,6 +7002,7 @@ async function testHostFocusResetR3(hostMod, workerMod) {
   // R4 cases moved into testHostFocusResetR4(makeR3Harness) to keep functions concise.
   await testHostFocusResetR4(makeR3Harness);
   await testHostFocusResetR6(makeR3Harness, workerMod);
+  await testBFCacheRecoveryEpochAndP2(makeR3Harness, workerMod);
 }
 
 async function testHostFocusResetR4(makeR3Harness) {
@@ -7511,7 +7524,7 @@ async function testHostFocusResetR6(makeR3Harness, workerMod) {
     // BFCache cycle followed by windowVisible:true from worker restores LIVE_HOST.
     h.winTarget.emit("pagehide", { persisted: true });
     h.winTarget.emit("pageshow", { persisted: true });
-    rt.host.syncHosts({ syncSeq: 6, windowVisible: true, upserts: [], removes: [] });
+    rt.host.syncHosts({ syncSeq: 6, windowVisible: true, recoveryEpoch: 1, upserts: [], removes: [] });
     assert.equal(f1.style.visibility, "visible");
     assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
     assert.equal(h.doc.activeElement, f1);
@@ -7568,7 +7581,7 @@ async function testHostFocusResetR6(makeR3Harness, workerMod) {
     h.emit({ type: "setVisible", visible: true });
     assert.equal(f1.style.visibility, "hidden", "setVisible(true) before windowVisible:true must remain hidden");
     assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
-    h.emit({ type: "syncHosts", syncSeq: 3, windowVisible: true, upserts: [], removes: [] });
+    h.emit({ type: "syncHosts", syncSeq: 3, windowVisible: true, recoveryEpoch: 1, upserts: [], removes: [] });
     assert.equal(f1.style.visibility, "visible");
     assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
     assert.equal(h.doc.activeElement, f1);
@@ -7817,6 +7830,214 @@ async function testHostFocusResetR6(makeR3Harness, workerMod) {
     assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
     assert.equal(h.doc.activeElement, f2);
     h.ctrl.finalize(0, "");
+  }
+}
+
+async function testBFCacheRecoveryEpochAndP2(makeR3Harness, workerMod) {
+  const { createWorkerRuntime } = workerMod;
+
+  // (1) Stale-epoch late syncHosts(windowVisible:false, recoveryEpoch:0) and implicit-0 (undefined)
+  // after pageshow(persisted=true) must NOT re-hide iframe or run focus txn, while advancing appliedSyncSeq;
+  // current-epoch syncHosts(windowVisible:false, recoveryEpoch:1) still takes effect (11-step drift fix).
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, recoveryEpoch: 0, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    const f1 = h.iframes[0];
+    assert.equal(h.ctrl.getState().recoveryEpoch, 0);
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.doc.activeElement = h.body;
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(h.ctrl.getState().recoveryEpoch, 1);
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+
+    let hasFocusCalls = 0;
+    const origHasFocus = h.doc.hasFocus;
+    h.doc.hasFocus = () => { hasFocusCalls += 1; return origHasFocus(); };
+    const focusBefore = h.getFocusCounts().total;
+    const hostEvBefore = h.hostEvents().length;
+
+    // Late stale-epoch (0) and omitted-epoch (treated as 0) pure visibility patches must early-return cleanly.
+    h.emit({ type: "syncHosts", syncSeq: 2, windowVisible: false, recoveryEpoch: 0, upserts: [], removes: [] });
+    h.emit({ type: "syncHosts", syncSeq: 3, windowVisible: false, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "visible");
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+    assert.equal(hasFocusCalls, 0, "pure stale-epoch patch must exit before refreshOSWindowFocus/runFocusTxn");
+    assert.equal(h.getFocusCounts().total, focusBefore);
+    assert.equal(h.hostEvents().length, hostEvBefore);
+
+    // appliedSyncSeq advanced to 3, so replaying syncSeq=2 even with epoch=1 is ignored.
+    h.emit({ type: "syncHosts", syncSeq: 2, windowVisible: false, recoveryEpoch: 1, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "visible");
+
+    // Current-epoch (1) windowVisible:false patch (e.g. Go Hide reconciliation) takes effect immediately.
+    h.emit({ type: "syncHosts", syncSeq: 4, windowVisible: false, recoveryEpoch: 1, upserts: [], removes: [] });
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(h.ctrl.getState().focusClaimState, "STALE_HOST");
+    assert.ok(hasFocusCalls > 0);
+    h.ctrl.finalize(0, "");
+  }
+
+  // (2) Mixed stale-epoch patch (Q3=80%): must apply upserts/removes/clearAll normally while ignoring stale windowVisible.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, recoveryEpoch: 0, upserts: [h.hostSpec("wv1", 1, { focus: true })], removes: [] });
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.doc.activeElement = h.body;
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(h.ctrl.getState().recoveryEpoch, 1);
+
+    h.emit({
+      type: "syncHosts",
+      syncSeq: 2,
+      windowVisible: false,
+      recoveryEpoch: 0,
+      upserts: [h.hostSpec("wv2", 2, { focus: false })],
+      removes: ["wv1"],
+    });
+    assert.equal(h.ctrl.getState().hostWebViewCount, 1);
+    const f2 = h.iframes[1];
+    assert.equal(f2.style.visibility, "visible", "stale windowVisible:false must not hide upserted host");
+
+    // Stale clearAll still clears entries without corrupting hostWindowVisible.
+    h.emit({ type: "syncHosts", syncSeq: 3, clearAll: true, windowVisible: false, recoveryEpoch: 0, upserts: [], removes: [] });
+    assert.equal(h.ctrl.getState().hostWebViewCount, 0);
+    h.emit({ type: "syncHosts", syncSeq: 4, recoveryEpoch: 1, upserts: [h.hostSpec("wv3", 3, { focus: true })], removes: [] });
+    assert.equal(h.iframes[2].style.visibility, "visible");
+    h.ctrl.finalize(0, "");
+  }
+
+  // (3) Invalid recoveryEpoch rejected by both worker.mjs and host.mjs without advancing appliedSyncSeq.
+  {
+    const forwarded = [];
+    const rt = createWorkerRuntime({ post: (m) => forwarded.push(m) });
+    rt.host.attach(() => {}, () => {});
+    for (const bad of [-1, 1.5, Number.NaN, 0x100000000, "1", null]) {
+      rt.host.syncHosts({ syncSeq: 1, windowVisible: true, recoveryEpoch: bad, upserts: [], removes: [] });
+    }
+    assert.equal(forwarded.filter((m) => m.type === "syncHosts").length, 0);
+    rt.host.syncHosts({ syncSeq: 1, windowVisible: true, recoveryEpoch: 0, upserts: [], removes: [] });
+    rt.host.syncHosts({ syncSeq: 2, windowVisible: false, recoveryEpoch: 0xffffffff, upserts: [], removes: [] });
+    const sent = forwarded.filter((m) => m.type === "syncHosts");
+    assert.equal(sent.length, 2);
+    assert.equal(sent[0].recoveryEpoch, 0);
+    assert.equal(sent[1].recoveryEpoch, 0xffffffff);
+    rt.localStop();
+
+    const h = makeR3Harness();
+    for (const bad of [-1, 1.5, Number.NaN, 0x100000000, "1", null]) {
+      h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, recoveryEpoch: bad, upserts: [h.hostSpec("wv1", 1)], removes: [] });
+    }
+    assert.equal(h.ctrl.getState().hostWebViewCount, 0);
+    // Because invalid patches were rejected before advancing appliedSyncSeq, syncSeq=1 still succeeds.
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, recoveryEpoch: 0, upserts: [h.hostSpec("wv1", 1)], removes: [] });
+    assert.equal(h.ctrl.getState().hostWebViewCount, 1);
+    h.ctrl.finalize(0, "");
+  }
+
+  // (4) recoveryEpoch progression across repeated BFCache cycles, max uint32 lifecycle packet validation, and detachInputs reset.
+  {
+    const h = makeR3Harness();
+    const lcPackets = () => h.posted.filter((m) => m instanceof ArrayBuffer && new Uint8Array(m)[0] === 8).map((m) => Array.from(new Uint8Array(m)));
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(h.ctrl.getState().recoveryEpoch, 1);
+    h.winTarget.emit("pagehide", { persisted: true });
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(h.ctrl.getState().recoveryEpoch, 2);
+    assert.deepEqual(lcPackets(), [
+      [8, 1, 0, 0, 0, 0, 0, 0],
+      [8, 2, 1, 0, 1, 0, 0, 0],
+      [8, 1, 0, 0, 1, 0, 0, 0],
+      [8, 2, 1, 0, 2, 0, 0, 0],
+    ]);
+    h.ctrl.finalize(0, "");
+    assert.equal(h.ctrl.getState().recoveryEpoch, 0, "detachInputs must reset recoveryEpoch to 0");
+
+    // Verify worker.mjs accepts max uint32 LIFECYCLE_RESUME packet.
+    const recv = [];
+    const rt = createWorkerRuntime({ post: () => {} });
+    rt.host.attach((u8) => recv.push(Array.from(u8)), () => {});
+    rt.enqueueMessage(encodeLifecycle(2, true, 0xffffffff));
+    await flushMicrotasks();
+    assert.deepEqual(recv, [[8, 2, 1, 0, 0xff, 0xff, 0xff, 0xff]]);
+    rt.localStop();
+  }
+
+  // (5) Item 3 P2-A: pagehide(persisted=true) sets pageSuspended=true before runFocusTxn("pagehideSuspend")
+  // so synchronous f1.blur() -> f2 never enters LIVE_HOST(f2), while f1.blur() -> extInput still becomes EXTERNAL.
+  {
+    const h = makeR3Harness();
+    h.emit({ type: "syncHosts", syncSeq: 1, windowVisible: true, upserts: [h.hostSpec("wv1", 1, { focus: true }), h.hostSpec("wv2", 2)], removes: [] });
+    const [f1, f2] = h.iframes;
+    let suspendedDuringBlur = false;
+    let f2VisDuringBlur = "";
+    f1.blur = () => {
+      suspendedDuringBlur = h.ctrl.getState().pageSuspended;
+      f2VisDuringBlur = f2.style.visibility;
+      h.doc.activeElement = f2;
+    };
+    h.winTarget.emit("pagehide", { persisted: true });
+    assert.equal(suspendedDuringBlur, true, "pageSuspended must already be true when f1.blur() runs");
+    assert.equal(f2VisDuringBlur, "visible", "DOM hide must still run after blur()");
+    assert.equal(h.getAriaHiddenViolations(), 0);
+    assert.equal(f1.style.visibility, "hidden");
+    assert.equal(f2.style.visibility, "hidden");
+    // pageshow on neutral body restores original wv1 (f1), proving focusClaim was never hijacked to wv2 (f2).
+    h.doc.activeElement = h.body;
+    h.winTarget.emit("pageshow", { persisted: true });
+    assert.equal(h.ctrl.getState().focusClaimState, "LIVE_HOST");
+    assert.equal(h.doc.activeElement, f1);
+    assert.equal(h.ctrl.getState().hostFocusedID, "wv1");
+
+    // Contrast: synchronous blur onto externalInput during pagehide(persisted=true) still reconciles EXTERNAL.
+    f1.blur = () => { h.doc.activeElement = h.extInput; };
+    h.winTarget.emit("pagehide", { persisted: true });
+    assert.equal(h.ctrl.getState().focusClaimState, "EXTERNAL");
+    h.ctrl.finalize(0, "");
+  }
+
+  // (6) Item 3 P2-B: flushDeferred(txn) drains tasks enqueued reentrantly by nested runFocusTxn inside afterBarrier.
+  {
+    const wrappedSource = `${hostSource}\nexport { createFocusArbiter as __w114CreateFocusArbiter };`;
+    const wrappedMod = await import(`data:text/javascript;base64,${Buffer.from(wrappedSource, "utf8").toString("base64")}`);
+    const body = makeRichEl("body", null);
+    const canvas = makeRichEl("canvas", null);
+    const doc = { visibilityState: "visible", body, documentElement: body, activeElement: canvas, hasFocus: () => true };
+    body.ownerDocument = doc;
+    canvas.ownerDocument = doc;
+    body.appendChild(canvas);
+    const win = { innerWidth: 640, innerHeight: 480, devicePixelRatio: 1 };
+    const arbiter = wrappedMod.__w114CreateFocusArbiter({
+      doc, win, getCanvas: () => canvas, getTextBridge: () => null,
+      getAriaBridge: () => null, getHostBridge: () => null,
+      isStopped: () => false, isCanvasVisible: () => true,
+      isPageSuspended: () => false, isPageUnloading: () => false,
+      isOSWindowFocused: () => true, setOSWindowFocused() {},
+      withInternalFocusTransfer: (fn) => fn(),
+    });
+    const order = [];
+    arbiter.runFocusTxn("outer", (txn) => {
+      txn.afterBarrier(() => {
+        order.push("first");
+        arbiter.runFocusTxn("nested1", (inner1) => {
+          inner1.afterBarrier(() => {
+            order.push("nested1");
+            arbiter.runFocusTxn("nested2", (inner2) => {
+              inner2.afterBarrier(() => {
+                order.push("nested2");
+              });
+            });
+          });
+        });
+      });
+    });
+    assert.deepEqual(order, ["first", "nested1", "nested2"]);
   }
 }
 
@@ -8669,6 +8890,16 @@ async function main() {
     ["worker:3c1_enqueue_host_cap_drop", workerCov, workerSource, "if (hostEventQueueCount >= MAX_HOST_QUEUE_LEN || bytes > MAX_HOST_QUEUE_BYTES - hostEventQueueBytes) {\n      return;\n    }", "function enqueueHostEvent(data) {", "return;"],
     ["worker:3c1_host_sync_post", workerCov, workerSource, 'type: "syncHosts",', "syncHosts(patch) {"],
     ["worker:r6_sync_window_visible", workerCov, workerSource, '...(typeof patch.windowVisible === "boolean" ? { windowVisible: patch.windowVisible } : {}),', "syncHosts(patch) {"],
+    // Wave 11 W11-4 checks (FOLLOWUPS #147 Item 2 & 3: BFCache recoveryEpoch + P2-A/P2-B).
+    ["worker:w11_4_lifecycle_bad_reserved", workerCov, workerSource, "if (!isValidBoolByte(u8[pos + 2]) || u8[pos + 3] !== 0) return false;", "function isValidLifecyclePacket(u8, pos) {", "return false;"],
+    ["worker:w11_4_lifecycle_resume_zero_epoch", workerCov, workerSource, "if (dv.getUint32(4, true) < 1) return false;", "function isValidLifecyclePacket(u8, pos) {", "return false;"],
+    ["worker:w11_4_sync_invalid_epoch_reject", workerCov, workerSource, "if (patch.recoveryEpoch !== undefined && !isValidRecoveryEpoch(patch.recoveryEpoch)) return;", "syncHosts(patch) {", "return;"],
+    ["worker:w11_4_sync_forward_epoch", workerCov, workerSource, "...(patch.recoveryEpoch !== undefined ? { recoveryEpoch: patch.recoveryEpoch } : {}),", "syncHosts(patch) {"],
+    ["host:w11_4_apply_sync_invalid_epoch_reject", hostCov, hostSource, "if (patch.recoveryEpoch !== undefined && !isValidRecoveryEpoch(patch.recoveryEpoch)) return;", "function applySync(patch) {", "return;"],
+    ["host:w11_4_apply_sync_stale_noop_return", hostCov, hostSource, "if (!patch.clearAll && removes.length === 0 && upserts.length === 0 && prevHostWinVis === hostWindowVisible) {\n      return;\n    }", "function applySync(patch) {", "return;"],
+    ["host:w11_4_pageshow_epoch_inc", hostCov, hostSource, "if (recoveryEpoch < 0xffffffff) {\n          recoveryEpoch += 1;\n        }", "function bindWindowInputs(signal) {", "recoveryEpoch += 1;"],
+    ["host:w11_4_pagehide_suspend_before_txn", hostCov, hostSource, "if (persisted) {\n          pageSuspended = true;", "function bindWindowInputs(signal) {", "pageSuspended = true;"],
+    ["host:w11_4_flush_deferred_loop", hostCov, hostSource, "while (txn.afterBarrier.length > 0) {\n      const tasks = txn.afterBarrier.splice(0, txn.afterBarrier.length);", "function flushDeferred(txn) {", "txn.afterBarrier.splice(0, txn.afterBarrier.length);"],
     ["worker:3c1_host_cmd_post", workerCov, workerSource, 'type: "hostCommand",', "hostCommand(cmd) {"],
     ["worker:glyph_css_generic", workerCov, workerSource, "if (canonical) return canonical;", "function glyphCSSFamily(family) {"],
     ["worker:glyph_css_nul", workerCov, workerSource, 'escaped += "\\ufffd";', "function glyphCSSFamily(family) {"],

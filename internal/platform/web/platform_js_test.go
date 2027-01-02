@@ -607,8 +607,8 @@ func TestWindowFrameStateAndOrthogonalOcclusion(t *testing.T) {
 		visBefore := len(h.visibles)
 		mh.sendBytes(EncodeVisibility(false))
 		mh.sendBytes(EncodeVisibility(true))
-		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
-		mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
+		mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 		mh.sendBytes(EncodeFocus(false))
 		mh.sendBytes(EncodeFocus(true))
 		p.Post(func() {
@@ -907,7 +907,7 @@ func TestAppearanceLifecycleUnloadAndDialogs(t *testing.T) {
 			mh.sendBytes(EncodeAppearance(true, false))
 			mh.sendBytes(EncodeAppearance(true, false)) // duplicate ignored
 			p.Post(func() {
-				mh.sendBytes(EncodePageLifecycle(LifecycleUnload, false))
+				mh.sendBytes(EncodePageLifecycle(LifecycleUnload, false, 0))
 			})
 		})
 	}()
@@ -2176,7 +2176,7 @@ func TestWindowAXLifecycleAndAnnounce(t *testing.T) {
 				w.Activate()
 				// Visibility(true) before LifecycleResume(true) must still force fullReset=true (no short-circuit).
 				mh.sendBytes(EncodeVisibility(true))
-				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 				p.Post(func() {
 					w.Close()
 					p.Quit()
@@ -2763,7 +2763,7 @@ func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
 				ww.text.composing = true
 				ww.text.preedit = "n"
 
-				mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+				mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
 				p.Post(func() {
 					genAfterSuspend = ww.text.sessionGen
 					preeditsOnSuspend = len(h.preedits)
@@ -2772,7 +2772,7 @@ func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
 						genAfterVis = ww.text.sessionGen
 						linkAfterVis = uint64(mh.axPatches[len(mh.axPatches)-1].Get("textBridgeLinkSeq").Float())
 						orderBefore := len(wireOrder)
-						mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+						mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 						p.Post(func() {
 							genAfterResume = ww.text.sessionGen
 							resumeWireOrder = append([]string(nil), wireOrder[orderBefore:]...)
@@ -2834,11 +2834,11 @@ func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
 			ww := w.(*Window)
 			w.SetTextInput(&platform.TextInput{Session: 1, ID: "tf", X: 4, Y: 6, W: 80, H: 20})
 			genBefore = ww.text.sessionGen
-			mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+			mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
 			mh.sendBytes(EncodeVisibility(true))
 			p.Post(func() {
 				tiCountBeforeResume = len(mh.textInputs)
-				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+				mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 				p.Post(func() {
 					tiCountAfterResume = len(mh.textInputs)
 					resumeTI = mh.textInputs[len(mh.textInputs)-1]
@@ -2885,9 +2885,9 @@ func TestWindowBFCacheEarlyVisibilityRepush(t *testing.T) {
 					} else if tc.unfocused {
 						w.SetTextInput(&platform.TextInput{Session: 1, ID: "tf", X: 1, Y: 2, W: 50, H: 20})
 					}
-					mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false))
+					mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
 					mh.sendBytes(EncodeVisibility(true))
-					mh.sendBytes(EncodePageLifecycle(LifecycleResume, true))
+					mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
 					p.Post(func() {
 						w.Close()
 						p.Quit()

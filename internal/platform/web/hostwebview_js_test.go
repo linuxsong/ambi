@@ -304,3 +304,123 @@ func TestPlatformHostWebViewWasm(t *testing.T) {
 		t.Fatalf("closed HostCommand err = %v, want ErrCanceled", err)
 	}
 }
+
+func TestPlatformHostWebViewBFCacheRecoveryEpochWasm(t *testing.T) {
+	mh := newMockHostWebView()
+	defer mh.release()
+
+	p := newWithHost(mh.obj)
+	h := &navPolicyHandler{}
+
+	assertPatch := func(idx int, wantVis bool, wantEpoch uint32, wantClearAll bool) {
+		t.Helper()
+		sp := mh.syncPatches[idx]
+		if gotVis := sp.Get("windowVisible").Bool(); gotVis != wantVis {
+			t.Fatalf("patch[%d].windowVisible = %t, want %t", idx, gotVis, wantVis)
+		}
+		if gotEpoch := uint32(sp.Get("recoveryEpoch").Float()); gotEpoch != wantEpoch {
+			t.Fatalf("patch[%d].recoveryEpoch = %d, want %d", idx, gotEpoch, wantEpoch)
+		}
+		if gotClear := sp.Get("clearAll").Bool(); gotClear != wantClearAll {
+			t.Fatalf("patch[%d].clearAll = %t, want %t", idx, gotClear, wantClearAll)
+		}
+	}
+
+	err := p.Run(func() {
+		w, err := p.NewWindow(platform.WindowOptions{Title: "BFCacheEpoch"}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		win := w.(*Window)
+
+		// Initial sync carries recoveryEpoch=0.
+		win.SyncHosts([]platform.HostSpec{
+			{ID: "wv", Kind: platform.HostWebView, Rect: platform.Rect{W: 120, H: 80}, Clip: platform.Rect{W: 120, H: 80}, Mode: platform.HostLive, Focus: true},
+		})
+		if len(mh.syncPatches) != 1 {
+			t.Fatalf("syncPatches = %d, want 1", len(mh.syncPatches))
+		}
+		assertPatch(0, true, 0, false)
+
+		// Normal BFCache cycle: suspend(0) emits (false, 0); resume(true, 1) emits exactly one (true, 1).
+		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 2 {
+			t.Fatalf("after suspend syncPatches = %d, want 2", len(mh.syncPatches))
+		}
+		assertPatch(1, false, 0, false)
+
+		mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 3 {
+			t.Fatalf("after resume(1) syncPatches = %d, want 3 (deduplicated)", len(mh.syncPatches))
+		}
+		assertPatch(2, true, 1, false)
+
+		// Out-of-order stale suspend(0) must never regress p.recoveryEpoch below 1.
+		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
+		drainPlatform(p)
+		if p.recoveryEpoch != 1 || len(mh.syncPatches) != 4 {
+			t.Fatalf("stale suspend regressed epoch=%d patches=%d", p.recoveryEpoch, len(mh.syncPatches))
+		}
+		assertPatch(3, false, 1, false)
+
+		// 11-step drift / prev==visible: MsgVisibility(true) flips docVisible first, then
+		// LifecycleResume(true, 2) must still emit a lightweight patch carrying recoveryEpoch=2.
+		mh.sendBytes(EncodeVisibility(true))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 5 {
+			t.Fatalf("after visibility(true) syncPatches = %d, want 5", len(mh.syncPatches))
+		}
+		assertPatch(4, true, 1, false)
+
+		mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 2))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 6 {
+			t.Fatalf("prev==visible resume(2) must emit epoch patch, got patches=%d", len(mh.syncPatches))
+		}
+		assertPatch(5, true, 2, false)
+
+		// Hidden window (Hide): LifecycleResume must still emit (false, 3) and (false, 4) even though
+		// w.acceptsInput() stays false across suspend/resume.
+		win.Hide()
+		if len(mh.syncPatches) != 7 {
+			t.Fatalf("after Hide syncPatches = %d, want 7", len(mh.syncPatches))
+		}
+		assertPatch(6, false, 2, false)
+
+		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 2))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 7 {
+			t.Fatalf("hidden suspend with unchanged (false, 2) should deduplicate, got %d", len(mh.syncPatches))
+		}
+
+		mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 3))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 8 {
+			t.Fatalf("hidden resume(true, 3) must emit (false, 3), got %d", len(mh.syncPatches))
+		}
+		assertPatch(7, false, 3, false)
+
+		// Even when docVisible stays false (prev==visible==false) and window is hidden, resume(false, 4) emits (false, 4).
+		mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 3))
+		drainPlatform(p)
+		mh.sendBytes(EncodePageLifecycle(LifecycleResume, false, 4))
+		drainPlatform(p)
+		if len(mh.syncPatches) != 9 {
+			t.Fatalf("hidden resume(false, 4) must emit (false, 4), got %d", len(mh.syncPatches))
+		}
+		assertPatch(8, false, 4, false)
+
+		// Window.Close emits clearAll with recoveryEpoch=4.
+		win.Close()
+		if len(mh.syncPatches) != 10 {
+			t.Fatalf("after Close syncPatches = %d, want 10", len(mh.syncPatches))
+		}
+		assertPatch(9, false, 4, true)
+		p.Quit()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}

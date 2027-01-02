@@ -210,12 +210,34 @@ func shellFileOpMeta(kind shellFileOpKind) (opName, headlessKind string, allowEa
 	}
 }
 
+func resolveNativeOpenFile(plat platform.Platform) (platform.Launcher, bool) {
+	l, ok := plat.(platform.Launcher)
+	if !ok {
+		return nil, false
+	}
+	if probe, ok := plat.(platform.LauncherFileSupport); ok {
+		return l, probe.OpenFileSupport() == platform.CapabilitySupported
+	}
+	return l, true
+}
+
+func resolveNativeShellFiles(plat platform.Platform) (platform.ShellFiles, bool) {
+	sf, ok := plat.(platform.ShellFiles)
+	if !ok {
+		return nil, false
+	}
+	if probe, ok := plat.(platform.ShellFileSupport); ok {
+		return sf, probe.ShellFilesSupport() == platform.CapabilitySupported
+	}
+	return sf, true
+}
+
 func supportsNativeShellFile(plat platform.Platform, kind shellFileOpKind) bool {
 	if kind == shellOpOpen {
-		_, ok := plat.(platform.Launcher)
+		_, ok := resolveNativeOpenFile(plat)
 		return ok
 	}
-	_, ok := plat.(platform.ShellFiles)
+	_, ok := resolveNativeShellFiles(plat)
 	return ok
 }
 
@@ -227,29 +249,24 @@ func invokeNativeShellFile(
 	from platform.Window,
 	done func(error),
 ) bool {
-	switch kind {
-	case shellOpReveal:
-		sf, ok := plat.(platform.ShellFiles)
-		if !ok {
-			return false
-		}
-		sf.RevealFile(ctx, path, from, done)
-		return true
-	case shellOpTrash:
-		sf, ok := plat.(platform.ShellFiles)
-		if !ok {
-			return false
-		}
-		sf.TrashFile(ctx, path, from, done)
-		return true
-	default:
-		l, ok := plat.(platform.Launcher)
+	if kind == shellOpOpen {
+		l, ok := resolveNativeOpenFile(plat)
 		if !ok {
 			return false
 		}
 		l.OpenFile(ctx, path, from, done)
 		return true
 	}
+	sf, ok := resolveNativeShellFiles(plat)
+	if !ok {
+		return false
+	}
+	if kind == shellOpReveal {
+		sf.RevealFile(ctx, path, from, done)
+	} else {
+		sf.TrashFile(ctx, path, from, done)
+	}
+	return true
 }
 
 // OpenFile opens a local file with the host operating system's default handler.

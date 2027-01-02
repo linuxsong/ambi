@@ -67,8 +67,9 @@ type inboundItem struct {
 // platform.DisplayManager, platform.SystemPreferencesSource,
 // platform.LocaleSource, platform.LocaleWatcher,
 // platform.LocaleDatePreferences, platform.LocaleNumberPreferences,
-// platform.Clipboard, platform.StreamFileDialogs, platform.Launcher, and
-// platform.ShellFiles on top of the Worker-side frozen
+// platform.Clipboard, platform.StreamFileDialogs, platform.Launcher,
+// platform.LauncherFileSupport, platform.ShellFiles, and
+// platform.ShellFileSupport on top of the Worker-side frozen
 // globalThis.__ambiPlatformHost bridge.
 type Platform struct {
 	// Lifecycle state (SSOT row 1).
@@ -125,7 +126,9 @@ var (
 	_ platform.AsyncClipboard          = (*Platform)(nil)
 	_ platform.StreamFileDialogs       = (*Platform)(nil)
 	_ platform.Launcher                = (*Platform)(nil)
+	_ platform.LauncherFileSupport     = (*Platform)(nil)
 	_ platform.ShellFiles              = (*Platform)(nil)
+	_ platform.ShellFileSupport        = (*Platform)(nil)
 )
 
 // New constructs a Web Platform bound to globalThis.__ambiPlatformHost.
@@ -987,6 +990,12 @@ func (p *Platform) OpenURL(ctx context.Context, _ string, _ platform.Window, don
 	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
 }
 
+// OpenFileSupport implements platform.LauncherFileSupport. Browser workers
+// cannot launch local filesystem paths, so core short-circuits before os.Stat.
+func (p *Platform) OpenFileSupport() platform.CapabilitySupport {
+	return platform.CapabilityUnsupported
+}
+
 // OpenFile implements platform.Launcher. Browser workers cannot launch local
 // filesystem paths; this settles asynchronously via OutboundBarrier.
 func (p *Platform) OpenFile(ctx context.Context, _ string, _ platform.Window, done func(error)) {
@@ -994,6 +1003,13 @@ func (p *Platform) OpenFile(ctx context.Context, _ string, _ platform.Window, do
 		return
 	}
 	p.outbound.SettleImmediate(ctx, p.Post, done, platform.ErrUnsupported)
+}
+
+// ShellFilesSupport implements platform.ShellFileSupport. Browser workers
+// expose neither file-manager reveal nor recoverable OS trash, so core
+// short-circuits before os.Lstat.
+func (p *Platform) ShellFilesSupport() platform.CapabilitySupport {
+	return platform.CapabilityUnsupported
 }
 
 // RevealFile implements platform.ShellFiles. Browser workers have no host

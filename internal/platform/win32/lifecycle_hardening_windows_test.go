@@ -1570,22 +1570,21 @@ func TestWin32OutboundBarrierLifecycle(t *testing.T) {
 				p.quit.Load(), p.outbound.IsQuitting(), p.outbound.IsShuttingDown(), wakeCalls.Load())
 		}
 
-		// Calling Quit after BeginShutdown must short-circuit without waking.
-		p.mu.Lock()
-		p.wakePending = false
-		p.outbound.BeginShutdown()
-		p.mu.Unlock()
-		p.Quit()
-		if wakeCalls.Load() != 1 {
-			t.Fatalf("Quit during ShuttingDown woke helper: wakes=%d", wakeCalls.Load())
+		// Calling Quit after BeginShutdown must short-circuit without setting quit or waking.
+		pShut := &plat{windows: make(map[uintptr]*window), helper: 0x150}
+		pShut.outbound.BeginShutdown()
+		pShut.Quit()
+		if pShut.quit.Load() || wakeCalls.Load() != 1 {
+			t.Fatalf("Quit during ShuttingDown mutated quit or woke helper: quit=%v wakes=%d",
+				pShut.quit.Load(), wakeCalls.Load())
 		}
 
-		// Calling Quit on a dead platform must short-circuit without BeginQuit or wake.
+		// Calling Quit on a dead platform must short-circuit without BeginQuit, quit, or wake.
 		pDead := &plat{windows: make(map[uintptr]*window), helper: 0x200, dead: true}
 		pDead.Quit()
-		if pDead.outbound.IsQuitting() || wakeCalls.Load() != 1 {
-			t.Fatalf("Quit while dead mutated barrier or woke helper: quitting=%v wakes=%d",
-				pDead.outbound.IsQuitting(), wakeCalls.Load())
+		if pDead.quit.Load() || pDead.outbound.IsQuitting() || wakeCalls.Load() != 1 {
+			t.Fatalf("Quit while dead mutated state or woke helper: quit=%v quitting=%v wakes=%d",
+				pDead.quit.Load(), pDead.outbound.IsQuitting(), wakeCalls.Load())
 		}
 	})
 
@@ -1953,10 +1952,10 @@ func TestWin32OutboundBarrierLifecycle(t *testing.T) {
 		}
 
 		// Each call cancels deterministically on the worker's ShellCanceled(opCtx) check,
-		// skipping shellFilePath for RevealFile/TrashFile and exec for OpenURL/OpenFile.
+		// ahead of empty/NUL validation for OpenURL/OpenFile and shellFilePath for RevealFile/TrashFile.
 		var cancelErrs [4]error
-		p.OpenURL(newCancelOnWorkerContext(), "https://example.com/cancel", nil, func(err error) { cancelErrs[0] = err })
-		p.OpenFile(newCancelOnWorkerContext(), existing, nil, func(err error) { cancelErrs[1] = err })
+		p.OpenURL(newCancelOnWorkerContext(), "   ", nil, func(err error) { cancelErrs[0] = err })
+		p.OpenFile(newCancelOnWorkerContext(), "bad\x00path", nil, func(err error) { cancelErrs[1] = err })
 		p.RevealFile(newCancelOnWorkerContext(), missing, nil, func(err error) { cancelErrs[2] = err })
 		p.TrashFile(newCancelOnWorkerContext(), missing, nil, func(err error) { cancelErrs[3] = err })
 		waitWin32QueueLen(t, p, 4)

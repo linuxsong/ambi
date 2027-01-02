@@ -2088,7 +2088,9 @@ type PermissionPlatform interface {
 //     OutboundBarrier.RunOperation, capturing the owner HWND on the UI thread
 //     and rechecking IsWindow immediately before the Win32 call.
 //   - Linux (X11 / Wayland): xdg-desktop-portal OpenURI (OpenURI / OpenFile)
-//     with xdg-open fallback under OutboundBarrier.RunOperation.
+//     with xdg-open fallback; X11 uses OutboundBarrier.RunOperation, while
+//     Wayland requests an xdg_activation_token_v1 via
+//     OutboundBarrier.Begin + OperationContext + Settle.
 //   - Android: Intent.ACTION_VIEW (with FileProvider content URIs and read
 //     URI permission grants for local files) under OutboundBarrier once the
 //     Android backend exists.

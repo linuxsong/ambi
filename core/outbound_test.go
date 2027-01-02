@@ -177,6 +177,20 @@ type shareTestPlatformWindow struct {
 
 func (*shareTestPlatformWindow) SetCursor(platform.Cursor) {}
 
+type probedShellFilePlatform struct {
+	asyncTestPlatform
+	openFileSupport   platform.CapabilitySupport
+	shellFilesSupport platform.CapabilitySupport
+}
+
+func (p *probedShellFilePlatform) OpenFileSupport() platform.CapabilitySupport {
+	return p.openFileSupport
+}
+
+func (p *probedShellFilePlatform) ShellFilesSupport() platform.CapabilitySupport {
+	return p.shellFilesSupport
+}
+
 func makeShareTestRGBA() *image.RGBA {
 	img := image.NewRGBA(image.Rect(0, 0, 4, 4))
 	img.SetRGBA(0, 0, color.RGBA{R: 255, G: 10, B: 20, A: 255})
@@ -1437,6 +1451,203 @@ func TestOutboundOpenURLOffUIShellFileAndF03CancelRecheck(t *testing.T) {
 		hc.Settle()
 		if !errors.Is(eRebindOpen, ErrUnsupported) || !errors.Is(eRebindReveal, ErrUnsupported) || !errors.Is(eRebindTrash, ErrUnsupported) {
 			t.Fatalf("rebind unsupported shell files = (%v, %v, %v)", eRebindOpen, eRebindReveal, eRebindTrash)
+		}
+	})
+
+	t.Run("shell_file_capability_probe_short_circuit", func(t *testing.T) {
+		dir := t.TempDir()
+		sample := filepath.Join(dir, "probe-sample.txt")
+		if err := os.WriteFile(sample, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origStat, origLstat := shellStatFn, shellLstatFn
+		var statCalls, lstatCalls atomic.Int32
+		shellStatFn = func(p string) (os.FileInfo, error) {
+			statCalls.Add(1)
+			return origStat(p)
+		}
+		shellLstatFn = func(p string) (os.FileInfo, error) {
+			lstatCalls.Add(1)
+			return origLstat(p)
+		}
+		t.Cleanup(func() {
+			shellStatFn = origStat
+			shellLstatFn = origLstat
+		})
+
+		hc := newAsyncTestHeadless(t, Div().ID("shell-probe"), nil)
+
+		// Platforms implementing Launcher + ShellFiles whose optional capability probe
+		// returns any non-Supported value must short-circuit to ErrUnsupported without
+		// spawning off-UI os.Stat/os.Lstat or invoking platform file methods.
+		for _, support := range []platform.CapabilitySupport{
+			platform.CapabilityUnsupported,
+			platform.CapabilityRequiresPackage,
+			platform.CapabilitySupport(99),
+		} {
+			statCalls.Store(0)
+			lstatCalls.Store(0)
+			var urlCalls, platFileCalls atomic.Int32
+			plat := &probedShellFilePlatform{
+				openFileSupport:   support,
+				shellFilesSupport: support,
+			}
+			plat.onOpenURL = func(_ context.Context, _ string, _ platform.Window, done func(error)) {
+				urlCalls.Add(1)
+				done(nil)
+			}
+			plat.onOpenFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) {
+				platFileCalls.Add(1)
+				done(nil)
+			}
+			plat.onRevealFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) {
+				platFileCalls.Add(1)
+				done(nil)
+			}
+			plat.onTrashFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) {
+				platFileCalls.Add(1)
+				done(nil)
+			}
+			hc.app.attachPlatform(plat)
+
+			var openErr, revealErr, trashErr, urlErr error
+			hc.app.OpenFile(t.Context(), LocalFile("/tmp/a"), func(err error) { openErr = err })
+			hc.app.RevealFile(t.Context(), LocalFile("/tmp/a"), func(err error) { revealErr = err })
+			hc.app.TrashFile(t.Context(), LocalFile("/tmp/a"), func(err error) { trashErr = err })
+			hc.app.OpenURL(t.Context(), "https://example.com/probe", func(err error) { urlErr = err })
+			hc.Settle()
+
+			if !errors.Is(openErr, ErrUnsupported) || !errors.Is(revealErr, ErrUnsupported) || !errors.Is(trashErr, ErrUnsupported) {
+				t.Fatalf("support=%v errs = (open=%v reveal=%v trash=%v), want ErrUnsupported",
+					support, openErr, revealErr, trashErr)
+			}
+			if statCalls.Load() != 0 || lstatCalls.Load() != 0 || platFileCalls.Load() != 0 {
+				t.Fatalf("support=%v bypassed short-circuit: stat=%d lstat=%d platFile=%d",
+					support, statCalls.Load(), lstatCalls.Load(), platFileCalls.Load())
+			}
+			if urlErr != nil || urlCalls.Load() != 1 {
+				t.Fatalf("support=%v OpenURL affected: err=%v calls=%d", support, urlErr, urlCalls.Load())
+			}
+		}
+
+		// Independent probe matrix: OpenFileSupport and ShellFilesSupport control their
+		// respective operations orthogonally, and default (no probe) stays supported.
+		for _, tc := range []struct {
+			name             string
+			plat             platform.Platform
+			wantOpenUnsup    bool
+			wantShellUnsup   bool
+			wantStatCalls    int32
+			wantLstatCalls   int32
+			wantPlatFileHits int32
+		}{
+			{
+				name: "open_unsupported_shell_supported",
+				plat: &probedShellFilePlatform{
+					openFileSupport:   platform.CapabilityUnsupported,
+					shellFilesSupport: platform.CapabilitySupported,
+				},
+				wantOpenUnsup:    true,
+				wantShellUnsup:   false,
+				wantStatCalls:    0,
+				wantLstatCalls:   2,
+				wantPlatFileHits: 2,
+			},
+			{
+				name: "open_supported_shell_unsupported",
+				plat: &probedShellFilePlatform{
+					openFileSupport:   platform.CapabilitySupported,
+					shellFilesSupport: platform.CapabilityUnsupported,
+				},
+				wantOpenUnsup:    false,
+				wantShellUnsup:   true,
+				wantStatCalls:    1,
+				wantLstatCalls:   0,
+				wantPlatFileHits: 1,
+			},
+			{
+				name: "both_explicitly_supported",
+				plat: &probedShellFilePlatform{
+					openFileSupport:   platform.CapabilitySupported,
+					shellFilesSupport: platform.CapabilitySupported,
+				},
+				wantStatCalls:    1,
+				wantLstatCalls:   2,
+				wantPlatFileHits: 3,
+			},
+			{
+				name:             "default_without_probe_supported",
+				plat:             &asyncTestPlatform{},
+				wantStatCalls:    1,
+				wantLstatCalls:   2,
+				wantPlatFileHits: 3,
+			},
+			{
+				name:             "missing_interfaces_short_circuit",
+				plat:             &bareNoCapPlatform{},
+				wantOpenUnsup:    true,
+				wantShellUnsup:   true,
+				wantStatCalls:    0,
+				wantLstatCalls:   0,
+				wantPlatFileHits: 0,
+			},
+		} {
+			statCalls.Store(0)
+			lstatCalls.Store(0)
+			var hits atomic.Int32
+			attachHooks := func(a *asyncTestPlatform) {
+				a.onOpenFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { hits.Add(1); done(nil) }
+				a.onRevealFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { hits.Add(1); done(nil) }
+				a.onTrashFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { hits.Add(1); done(nil) }
+			}
+			switch p := tc.plat.(type) {
+			case *probedShellFilePlatform:
+				attachHooks(&p.asyncTestPlatform)
+			case *asyncTestPlatform:
+				attachHooks(p)
+			}
+			hc.app.attachPlatform(tc.plat)
+
+			var openErr, revealErr, trashErr error
+			hc.app.OpenFile(t.Context(), LocalFile(sample), func(err error) { openErr = err })
+			hc.app.RevealFile(t.Context(), LocalFile(sample), func(err error) { revealErr = err })
+			hc.app.TrashFile(t.Context(), LocalFile(sample), func(err error) { trashErr = err })
+			hc.Settle()
+
+			if tc.wantOpenUnsup != errors.Is(openErr, ErrUnsupported) {
+				t.Fatalf("%s OpenFile err = %v, wantUnsup=%v", tc.name, openErr, tc.wantOpenUnsup)
+			}
+			if tc.wantShellUnsup != errors.Is(revealErr, ErrUnsupported) || tc.wantShellUnsup != errors.Is(trashErr, ErrUnsupported) {
+				t.Fatalf("%s ShellFiles errs = (reveal=%v trash=%v), wantUnsup=%v", tc.name, revealErr, trashErr, tc.wantShellUnsup)
+			}
+			if statCalls.Load() != tc.wantStatCalls || lstatCalls.Load() != tc.wantLstatCalls || hits.Load() != tc.wantPlatFileHits {
+				t.Fatalf("%s counts = (stat=%d lstat=%d hits=%d), want (%d,%d,%d)",
+					tc.name, statCalls.Load(), lstatCalls.Load(), hits.Load(),
+					tc.wantStatCalls, tc.wantLstatCalls, tc.wantPlatFileHits)
+			}
+		}
+
+		// Headless -> native rebind to probed-unsupported platform settles ErrUnsupported
+		// in commitShellFileOnUI without invoking platform file methods.
+		hc.app.attachPlatform(nil)
+		var rebindHits atomic.Int32
+		var rebindOpen, rebindReveal, rebindTrash error
+		hc.app.OpenFile(t.Context(), LocalFile(sample), func(err error) { rebindOpen = err })
+		hc.app.RevealFile(t.Context(), LocalFile(sample), func(err error) { rebindReveal = err })
+		hc.app.TrashFile(t.Context(), LocalFile(sample), func(err error) { rebindTrash = err })
+		rebindPlat := &probedShellFilePlatform{
+			openFileSupport:   platform.CapabilityUnsupported,
+			shellFilesSupport: platform.CapabilityUnsupported,
+		}
+		rebindPlat.onOpenFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { rebindHits.Add(1); done(nil) }
+		rebindPlat.onRevealFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { rebindHits.Add(1); done(nil) }
+		rebindPlat.onTrashFile = func(_ context.Context, _ string, _ platform.Window, done func(error)) { rebindHits.Add(1); done(nil) }
+		hc.app.attachPlatform(rebindPlat)
+		hc.Settle()
+		if !errors.Is(rebindOpen, ErrUnsupported) || !errors.Is(rebindReveal, ErrUnsupported) || !errors.Is(rebindTrash, ErrUnsupported) || rebindHits.Load() != 0 {
+			t.Fatalf("rebind probed-unsupported = (open=%v reveal=%v trash=%v hits=%d)",
+				rebindOpen, rebindReveal, rebindTrash, rebindHits.Load())
 		}
 	})
 

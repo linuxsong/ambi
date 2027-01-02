@@ -28,8 +28,10 @@ const (
 //   - Linux (X11 / Wayland): xdg-desktop-portal OpenURI.OpenDirectory (>= v3),
 //     then org.freedesktop.FileManager1.ShowItems, then xdg-open on the parent
 //     directory for RevealFile; Portal Trash.TrashFile, then gio trash, then a
-//     FreeDesktop Trash 1.0 same-filesystem rename for TrashFile, under
-//     OutboundBarrier.RunOperation.
+//     FreeDesktop Trash 1.0 same-filesystem rename for TrashFile. X11 and
+//     Wayland TrashFile use OutboundBarrier.RunOperation, while Wayland
+//     RevealFile requests an xdg_activation_token_v1 under
+//     OutboundBarrier.Begin + OperationContext + Settle.
 //   - Windows: SHOpenFolderAndSelectItems and IFileOperation with
 //     FOFX_RECYCLEONDELETE on an STA worker thread under
 //     OutboundBarrier.RunOperation, capturing the owner HWND on the UI thread
@@ -56,6 +58,27 @@ const (
 type ShellFiles interface {
 	RevealFile(ctx context.Context, path string, from Window, done func(error))
 	TrashFile(ctx context.Context, path string, from Window, done func(error))
+}
+
+// LauncherFileSupport is optionally implemented by Launcher platforms whose
+// local OpenFile availability differs from URL launching (such as Web workers
+// or mobile sandboxes like iOS). Platforms implementing Launcher without
+// implementing LauncherFileSupport are treated as CapabilitySupported; when
+// implemented, any value other than CapabilitySupported fails closed and
+// short-circuits core local-file routing before os.Stat.
+type LauncherFileSupport interface {
+	OpenFileSupport() CapabilitySupport
+}
+
+// ShellFileSupport is optionally implemented by ShellFiles platforms to report
+// whether host file-manager reveal and recoverable OS trash operations are
+// supported in the active runtime environment (such as Web workers or mobile
+// sandboxes). Platforms implementing ShellFiles without implementing
+// ShellFileSupport are treated as CapabilitySupported; when implemented, any
+// value other than CapabilitySupported fails closed and short-circuits core
+// local-file routing before os.Lstat.
+type ShellFileSupport interface {
+	ShellFilesSupport() CapabilitySupport
 }
 
 // ShellCanceled returns ErrCanceled when ctx has been canceled or its deadline

@@ -93,11 +93,11 @@ func (p *plat) launchShellTarget(ctx context.Context, target, kind string, from 
 		exec = execShellTarget
 	}
 	p.outbound.RunOperation(ctx, p.Post, done, func(opCtx context.Context) error {
-		if strings.TrimSpace(target) == "" || strings.ContainsRune(target, '\x00') {
-			return fmt.Errorf("win32: invalid %s", kind)
-		}
 		if err := platform.ShellCanceled(opCtx); err != nil {
 			return err
+		}
+		if strings.TrimSpace(target) == "" || strings.ContainsRune(target, '\x00') {
+			return fmt.Errorf("win32: invalid %s", kind)
 		}
 		return exec(hwnd, target)
 	})

@@ -164,17 +164,38 @@ func (w *Window) windowAgentPresentedTree() (*treeStore, *corebridge.AgentError)
 	return w.pipeline.tree, nil
 }
 
-func (w *Window) checkAgentAppModalBlocker() *corebridge.AgentError {
+func (w *Window) checkAgentWindowModalBlocker() *corebridge.AgentError {
 	if w == nil || w.app == nil {
 		return nil
 	}
-	if blockerID, blocked := (&appBridgeHandle{app: w.app}).AgentAppModalBlocker(); blocked {
+	st := w.modalBlock()
+	if !st.blocked() {
+		return nil
+	}
+	if st.blocker != nil {
 		return &corebridge.AgentError{
 			Code:    corebridge.AgentErrDisabled,
-			Message: "window is blocked by modal window " + blockerID,
+			Message: "window is blocked by modal window " + windowAgentID(st.blocker.id),
 		}
 	}
-	return nil
+	return &corebridge.AgentError{
+		Code:    corebridge.AgentErrDisabled,
+		Message: "window is blocked by modal file panel",
+	}
+}
+
+func (w *Window) checkAgentActModalBlocker(req corebridge.AgentActRequest, effCap uint8) *corebridge.AgentError {
+	modalErr := w.checkAgentWindowModalBlocker()
+	if modalErr == nil {
+		return nil
+	}
+	if needCap := w.busyActRequiredCap(req.Rev, req.Target, req.Op); needCap > effCap {
+		return &corebridge.AgentError{
+			Code:    corebridge.AgentErrDenied,
+			Message: "requires capability " + agentCapName(needCap),
+		}
+	}
+	return modalErr
 }
 
 func (w *Window) resolveAgentTarget(tree *treeStore, targetID string) (*RenderNode, *corebridge.AgentError) {
@@ -334,7 +355,7 @@ func (w *Window) preflightAgentAct(req corebridge.AgentActRequest, op agentActOp
 			Message: "requires capability interact",
 		}
 	}
-	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+	if modalErr := w.checkAgentActModalBlocker(req, effCap); modalErr != nil {
 		return nil, modalErr
 	}
 	curRev := tree.sem.tree.Rev()
@@ -509,7 +530,7 @@ func (w *Window) actForAgent(req corebridge.AgentActRequest) corebridge.AgentExe
 			Message: "requires capability interact",
 		}}
 	}
-	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+	if modalErr := w.checkAgentActModalBlocker(req, effCap); modalErr != nil {
 		return corebridge.AgentExecResult{Err: modalErr}
 	}
 	if w.isBusyForAgent() {
@@ -648,7 +669,7 @@ func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMi
 	meta := w.app.activeActionMeta(req.Action)
 	if meta == nil {
 		if allowMissing {
-			if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+			if modalErr := w.checkAgentWindowModalBlocker(); modalErr != nil {
 				return nil, modalErr
 			}
 			return nil, nil
@@ -666,7 +687,7 @@ func (w *Window) preflightAgentInvoke(req corebridge.AgentInvokeRequest, allowMi
 			Message: "requires capability " + agentCapName(needCap),
 		}
 	}
-	if modalErr := w.checkAgentAppModalBlocker(); modalErr != nil {
+	if modalErr := w.checkAgentWindowModalBlocker(); modalErr != nil {
 		return nil, modalErr
 	}
 	return meta, nil

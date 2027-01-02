@@ -2,8 +2,11 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"image"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/linuxsong/ambi/internal/corebridge"
@@ -1960,4 +1963,165 @@ func TestRealHostSetModalBlockedOrderAndFilePanelUnion(t *testing.T) {
 		}
 		hM.Close()
 	})
+}
+
+func TestAgentModalWindowInfoAndBlocking(t *testing.T) {
+	app := newInitializedApp()
+	defer app.closeApp()
+	app.SetAgentCapability(Sensitive)
+	appMutateAct := NewAction("app.mutate", Mutate)
+	appSensitiveAct := NewAction("app.sensitive", Sensitive)
+	winMutateAct := NewAction("win.mutate", Mutate)
+	app.On(appMutateAct.Handle(func(*Cx) error { return nil }))
+	app.On(appSensitiveAct.Handle(func(*Cx) error { return nil }))
+	app.On(winMutateAct.Handle(func(*Cx) error { return nil }))
+
+	secState := NewTextFieldState("secret")
+	disSecState := NewTextFieldState("disabled-secret")
+	root := newHeadlessCore(corebridge.HeadlessConfig{
+		App:    app,
+		Title:  "Root",
+		Width:  240,
+		Height: 160,
+		Root: Column(
+			Div().ID("btn").Style(NewStyle().Width(80).Height(30).Build()).OnClick(func(*Cx) {}),
+			EditableText(EditableTextSpec{State: secState, Secure: true}).ID("sec").Style(NewStyle().Width(80).Height(30).Build()),
+			EditableText(EditableTextSpec{State: disSecState, Secure: true}).ID("dis_sec").Disabled(true).Style(NewStyle().Width(80).Height(30).Build()),
+		),
+	})
+	defer root.Close()
+	util := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app, Title: "Util", Parent: root.win, Kind: uint8(WindowKindUtility), Root: Div(),
+	})
+	defer util.Close()
+	dlg := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app, Title: "Dlg", Parent: root.win, Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow), Root: Div(),
+	})
+	defer dlg.Close()
+
+	rt := &appBridgeHandle{app: app}
+	wins := rt.AgentWindows()
+	byTitle := make(map[string]corebridge.AgentWindowInfo, len(wins))
+	for _, info := range wins {
+		byTitle[info.Title] = info
+	}
+	if got := byTitle["Root"]; got.Kind != "" || got.Modal != "" || got.Parent != "" {
+		t.Fatalf("Root AgentWindowInfo = %+v, want empty Kind/Modal/Parent", got)
+	}
+	if got := byTitle["Util"]; got.Kind != "utility" || got.Modal != "" || got.Parent != windowAgentID(root.win.id) {
+		t.Fatalf("Util AgentWindowInfo = %+v, want kind=utility modal=\"\" parent=%s", got, windowAgentID(root.win.id))
+	}
+	if got := byTitle["Dlg"]; got.Kind != "dialog" || got.Modal != "window" || got.Parent != windowAgentID(root.win.id) {
+		t.Fatalf("Dlg AgentWindowInfo = %+v, want kind=dialog modal=window parent=%s", got, windowAgentID(root.win.id))
+	}
+	if blockerID, blocked := rt.AgentAppModalBlocker(); blocked || blockerID != "" {
+		t.Fatalf("AgentAppModalBlocker without AppModal = (%q, %v), want (\"\", false)", blockerID, blocked)
+	}
+
+	// Read-only Observe and Screenshot remain available on modal-blocked root.
+	rootAW := root.win.agentWindow()
+	obs, obsErr := rootAW.Observe(true, corebridge.AgentCapRead)
+	if obsErr != nil || obs.Rev == 0 {
+		t.Fatalf("Observe on modal-blocked root failed: err=%v rev=%d", obsErr, obs.Rev)
+	}
+	var ssCalled bool
+	var ssErr *corebridge.AgentError
+	rootAW.Screenshot(true, func(_ *image.RGBA, aerr *corebridge.AgentError) {
+		ssCalled = true
+		ssErr = aerr
+	})
+	if !ssCalled || (ssErr != nil && ssErr.Code == corebridge.AgentErrDisabled) {
+		t.Fatalf("Screenshot on modal-blocked root rejected as disabled: called=%v err=%+v", ssCalled, ssErr)
+	}
+
+	// ErrDenied takes strict precedence over modal ErrDisabled for OnClick (Mutate) and Secure (Sensitive).
+	resBtnDenied := root.win.actForAgent(corebridge.AgentActRequest{
+		Rev: obs.Rev, Target: "btn", Op: "activate",
+		GrantedCap: corebridge.AgentCapInteract, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resBtnDenied.Err == nil || resBtnDenied.Err.Code != corebridge.AgentErrDenied || !strings.Contains(resBtnDenied.Err.Message, "mutate") {
+		t.Fatalf("OnClick act with CapInteract = %+v, want AgentErrDenied(mutate)", resBtnDenied.Err)
+	}
+	resSecDenied := root.win.actForAgent(corebridge.AgentActRequest{
+		Rev: obs.Rev, Target: "sec", Op: "set_value", Value: []byte(`"x"`),
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resSecDenied.Err == nil || resSecDenied.Err.Code != corebridge.AgentErrDenied || !strings.Contains(resSecDenied.Err.Message, "sensitive") {
+		t.Fatalf("Secure set_value with CapMutate = %+v, want AgentErrDenied(sensitive)", resSecDenied.Err)
+	}
+	// Disabled Secure field must NOT leak Sensitive requirement (returns modal ErrDisabled at CapMutate).
+	resDisSec := root.win.actForAgent(corebridge.AgentActRequest{
+		Rev: obs.Rev, Target: "dis_sec", Op: "set_value", Value: []byte(`"x"`),
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resDisSec.Err == nil || resDisSec.Err.Code != corebridge.AgentErrDisabled || strings.Contains(resDisSec.Err.Message, "sensitive") {
+		t.Fatalf("disabled Secure set_value with CapMutate = %+v, want AgentErrDisabled without sensitive leak", resDisSec.Err)
+	}
+	// With sufficient capability, Act and Invoke return AgentErrDisabled naming dlg's agent ID.
+	wantBlockerMsg := "window is blocked by modal window " + windowAgentID(dlg.win.id)
+	resActBlocked := root.win.actForAgent(corebridge.AgentActRequest{
+		Rev: obs.Rev, Target: "btn", Op: "activate",
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resActBlocked.Err == nil || resActBlocked.Err.Code != corebridge.AgentErrDisabled || resActBlocked.Err.Message != wantBlockerMsg {
+		t.Fatalf("Act on modal-blocked root = %+v, want ErrDisabled(%q)", resActBlocked.Err, wantBlockerMsg)
+	}
+	resInvDenied := root.win.invokeForAgent(corebridge.AgentInvokeRequest{
+		Action: "win.mutate", GrantedCap: corebridge.AgentCapInteract, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resInvDenied.Err == nil || resInvDenied.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("Invoke with insufficient cap = %+v, want AgentErrDenied", resInvDenied.Err)
+	}
+	resInvBlocked := root.win.invokeForAgent(corebridge.AgentInvokeRequest{
+		Action: "win.mutate", GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resInvBlocked.Err == nil || resInvBlocked.Err.Code != corebridge.AgentErrDisabled || resInvBlocked.Err.Message != wantBlockerMsg {
+		t.Fatalf("Invoke on modal-blocked root = %+v, want ErrDisabled(%q)", resInvBlocked.Err, wantBlockerMsg)
+	}
+
+	// Pure file-panel-only blocking returns fixed message "window is blocked by modal file panel".
+	dlg.Close()
+	root.HoldFileDialogs(true)
+	app.OpenFiles(context.Background(), OpenFileOptions{Parent: root.win}, func([]FileHandle, error) {})
+	resFPBlocked := root.win.actForAgent(corebridge.AgentActRequest{
+		Rev: obs.Rev, Target: "btn", Op: "activate",
+		GrantedCap: corebridge.AgentCapMutate, HiddenMaxCap: corebridge.AgentCapSensitive,
+	})
+	if resFPBlocked.Err == nil || resFPBlocked.Err.Code != corebridge.AgentErrDisabled || resFPBlocked.Err.Message != "window is blocked by modal file panel" {
+		t.Fatalf("Act on file-panel-blocked root = %+v, want fixed file panel message", resFPBlocked.Err)
+	}
+	root.PendingFileDialogs()[0].CompleteNativeClose()
+	root.Settle()
+
+	// Unowned file panel blocks AgentInvokeApp after ErrDenied.
+	app.OpenFiles(context.Background(), OpenFileOptions{}, func([]FileHandle, error) {})
+	app.SetAgentCapability(Mutate)
+	if res := rt.AgentInvokeApp("app.sensitive", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrDenied {
+		t.Fatalf("AgentInvokeApp ErrDenied-first = %+v, want AgentErrDenied", res.Err)
+	}
+	if res := rt.AgentInvokeApp("app.mutate", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Err.Message != "application is blocked by modal file panel" {
+		t.Fatalf("AgentInvokeApp under unowned file panel = %+v, want file panel disabled", res.Err)
+	}
+	root.PendingFileDialogs()[0].CompleteNativeClose()
+	root.Settle()
+
+	// Application-modal window (with nested leaf window modal) reports leaf ID in AgentAppModalBlocker and blocks AgentInvokeApp.
+	appModal := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app, Title: "AppModal", Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityApplication), Root: Div(),
+	})
+	defer appModal.Close()
+	leafModal := newHeadlessCore(corebridge.HeadlessConfig{
+		App: app, Title: "LeafModal", Parent: appModal.win, Kind: uint8(WindowKindDialog), Modal: uint8(WindowModalityWindow), Root: Div(),
+	})
+	defer leafModal.Close()
+	if info := appModal.win.agentWindowInfo(); info.Modal != "application" {
+		t.Fatalf("AppModal info.Modal = %q, want application", info.Modal)
+	}
+	wantLeafID := windowAgentID(leafModal.win.id)
+	if gotID, blocked := rt.AgentAppModalBlocker(); !blocked || gotID != wantLeafID {
+		t.Fatalf("AgentAppModalBlocker = (%q, %v), want (%q, true)", gotID, blocked, wantLeafID)
+	}
+	if res := rt.AgentInvokeApp("app.mutate", nil, json.Unmarshal); res.Err == nil || res.Err.Code != corebridge.AgentErrDisabled || res.Err.Message != "application is blocked by modal window "+wantLeafID {
+		t.Fatalf("AgentInvokeApp under AppModal = %+v, want disabled naming %s", res.Err, wantLeafID)
+	}
 }

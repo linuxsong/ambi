@@ -187,6 +187,12 @@ func (h *appBridgeHandle) AgentWindow(id string) corebridge.AgentWindow {
 }
 
 func (h *appBridgeHandle) AgentAppModalBlocker() (blockerID string, blocked bool) {
+	if h == nil || h.app == nil {
+		return "", false
+	}
+	if mApp := h.app.activeAppModal(); mApp != nil {
+		return windowAgentID(h.app.topmostModalTarget(mApp).id), true
+	}
 	return "", false
 }
 
@@ -227,6 +233,18 @@ func (h *appBridgeHandle) AgentInvokeApp(
 		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
 			Code:    corebridge.AgentErrDenied,
 			Message: "requires capability " + agentCapName(needCap),
+		}}
+	}
+	if blockerID, blocked := h.AgentAppModalBlocker(); blocked {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "application is blocked by modal window " + blockerID,
+		}}
+	}
+	if app.hasUnownedModalFilePanel() {
+		return corebridge.AgentExecResult{Err: &corebridge.AgentError{
+			Code:    corebridge.AgentErrDisabled,
+			Message: "application is blocked by modal file panel",
 		}}
 	}
 	handler, ok := app.actionHandlers[meta.name]
@@ -280,11 +298,34 @@ func (w *Window) agentWindowInfo() corebridge.AgentWindowInfo {
 	if w == nil {
 		return corebridge.AgentWindowInfo{Closed: true}
 	}
+	var kind string
+	switch w.meta.kind {
+	case WindowKindDialog:
+		kind = "dialog"
+	case WindowKindUtility:
+		kind = "utility"
+	case WindowKindRegular:
+	}
+	var modal string
+	switch w.meta.modality {
+	case WindowModalityWindow:
+		modal = "window"
+	case WindowModalityApplication:
+		modal = "application"
+	case WindowModalityNone:
+	}
+	var parent string
+	if !w.closed && w.meta.parent != nil && !w.meta.parent.closed {
+		parent = windowAgentID(w.meta.parent.id)
+	}
 	return corebridge.AgentWindowInfo{
 		InstanceID:   w.id,
 		ID:           windowAgentID(w.id),
 		Title:        w.meta.title,
+		Kind:         kind,
 		Hidden:       w.hidden,
+		Parent:       parent,
+		Modal:        modal,
 		Closed:       w.closed,
 		HasPresented: w.hasPresentedFrame(),
 	}

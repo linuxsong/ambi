@@ -1246,6 +1246,7 @@ func (hc *headlessCore) RequestClose() {
 		return
 	}
 	checkWindowStateWriteAllowed(hc.app, hc.pipeline(), "Window.RequestClose")
+	hc.app.resetModalSafepointPanicBudget()
 	if !hc.win.requestCloseTree() {
 		return
 	}

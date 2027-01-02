@@ -1074,8 +1074,7 @@ func (hc *headlessCore) closeForCloseRequest() {
 	if win == nil || win.closed || win.meta.modalFlags&winModalClosingTree != 0 {
 		return
 	}
-	win.ime.pendingActivate = false
-	win.meta.modalFlags &^= winModalHideCascadePending
+	win.prepareCloseLifecycleState()
 	committed := false
 	win.meta.modalFlags |= winModalClosingTree
 	defer func() {

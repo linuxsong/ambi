@@ -97,7 +97,7 @@ const (
 	winModalRollbackClose                                      // bit 7: failed-open rollback propagating to subtree children
 	winModalDeferredClose                                      // bit 8: parent window itself awaits closing children before closing
 	winModalDeferredCloseOwnedApp                              // bit 9: deferred headless root close also owns and closes App
-	winModalHideCascadePending                                 // bit 10: Window.Hide() cascade has not yet finished hiding children
+	winModalPendingParentHide                                  // bit 10: descendant awaiting parent-initiated hide cascade
 
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
@@ -608,21 +608,35 @@ func (a *App) scheduleModalSyncSafepoint() {
 	}
 }
 
+func (w *Window) prepareCloseLifecycleState() {
+	if w == nil {
+		return
+	}
+	w.ime.pendingActivate = false
+	w.meta.modalFlags &^= winModalPendingParentHide
+	w.app.resetModalSafepointPanicBudget()
+}
+
 func (w *Window) syncNativeVisibilityUnderBarrier() bool {
 	if !w.needsNativeVisibilitySync() {
 		return false
 	}
 	w.ime.nativeVisDirty = false
 	w.ime.pendingActivate = false
+	completed := false
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
+		if !completed {
+			w.onConvergencePanic()
+		}
 	}()
 	if w.effectiveHidden() {
 		w.dispatchNativeHide()
 	} else {
 		w.dispatchNativeShowWithoutActivating()
 	}
+	completed = true
 	return true
 }
 
@@ -644,18 +658,20 @@ func (a *App) reconcileWindowsAtSafepoint() {
 			return
 		}
 		changed := false
-		for _, w := range slices.Clone(a.windows) {
+		for _, w := range a.postOrderWindows(a.windows) {
 			if w == nil || w.closed {
 				continue
 			}
 			if !w.effectiveHidden() && w.hasReachableChildHiddenByParent() {
 				w.convergeHiddenByParentSubtree()
 				changed = true
-			} else if w.needsParentHideCascade() {
-				w.hideSubtreeByParent()
-				changed = true
-			} else if w.effectiveHidden() && w.meta.modalFlags&winModalHideCascadePending != 0 {
-				w.meta.modalFlags &^= winModalHideCascadePending
+			} else if w.meta.modalFlags&winModalPendingParentHide != 0 {
+				if w.effectiveHidden() || !w.hasHiddenAncestor() {
+					w.meta.modalFlags &^= winModalPendingParentHide
+				} else {
+					w.hidePendingChildAtSafepoint()
+					changed = true
+				}
 			}
 		}
 		a.syncModalState()
@@ -1485,22 +1501,52 @@ func (w *Window) collectVisibleSubtreePostOrder() []*Window {
 	return out
 }
 
-func (w *Window) hasVisibleChildForParentHide() bool {
-	if w == nil || w.closed || !w.effectiveHidden() || w.app == nil {
+func (w *Window) hasHiddenAncestor() bool {
+	if w == nil || w.closed {
+		return false
+	}
+	slow, fast := w.meta.parent, w.meta.parent
+	for slow != nil {
+		if slow.closed {
+			return false
+		}
+		if slow.effectiveHidden() {
+			return true
+		}
+		slow = slow.meta.parent
+		if fast = advanceModalParentFast(fast); fast != nil && fast == slow {
+			break
+		}
+	}
+	return false
+}
+
+func (w *Window) hasPendingParentHideSubtree() bool {
+	if w == nil || w.closed || w.app == nil {
+		return false
+	}
+	if w.meta.modalFlags&winModalPendingParentHide != 0 {
+		return true
+	}
+	if !w.effectiveHidden() {
 		return false
 	}
 	for _, c := range w.app.windows {
-		if c != nil && !c.closed && c.meta.parent == w && !c.effectiveHidden() {
+		if c != nil && !c.closed && !c.effectiveHidden() &&
+			c.meta.modalFlags&winModalPendingParentHide != 0 &&
+			c.isDescendantOf(w) {
 			return true
 		}
 	}
 	return false
 }
 
-func (w *Window) needsParentHideCascade() bool {
-	return w != nil && !w.closed && w.effectiveHidden() &&
-		w.meta.modalFlags&winModalHideCascadePending != 0 &&
-		w.hasVisibleChildForParentHide()
+func (w *Window) markVisibleSubtreePendingParentHide() []*Window {
+	snap := w.collectVisibleSubtreePostOrder()
+	for _, c := range snap {
+		c.meta.modalFlags |= winModalPendingParentHide
+	}
+	return snap
 }
 
 func (c *Window) hideChildByParent() {
@@ -1510,6 +1556,11 @@ func (c *Window) hideChildByParent() {
 	c.ime.convergeDepth++
 	defer func() {
 		c.ime.convergeDepth--
+		if c.closed || c.effectiveHidden() {
+			c.meta.modalFlags &^= winModalPendingParentHide
+		} else {
+			c.meta.modalFlags &^= winModalHiddenByParent
+		}
 		if completed {
 			c.flushNativeLifecycle()
 		} else {
@@ -1524,38 +1575,80 @@ func (c *Window) hideChildByParent() {
 	completed = true
 }
 
-func (w *Window) hideSubtreeByParent() {
-	snap := w.collectVisibleSubtreePostOrder()
-	if len(snap) == 0 {
-		if w != nil && !w.closed {
-			w.meta.modalFlags &^= winModalHideCascadePending
+func hidePendingDescendantTreeWithGuard(stillHidden func() bool, root *Window) {
+	for range maxIMELifecycleConvergeItr {
+		if !stillHidden() {
+			return
 		}
+		if root.closed || root.effectiveHidden() || root.meta.modalFlags&winModalPendingParentHide == 0 {
+			return
+		}
+		added := root.collectVisibleSubtreePostOrder()
+		if len(added) == 0 {
+			root.meta.modalFlags |= winModalHiddenByParent
+			root.hideChildByParent()
+			return
+		}
+		for _, d := range added {
+			d.meta.modalFlags |= winModalPendingParentHide
+		}
+		for _, d := range added {
+			if !stillHidden() {
+				return
+			}
+			if d.closed || d.effectiveHidden() || d.meta.modalFlags&winModalPendingParentHide == 0 {
+				continue
+			}
+			hidePendingDescendantTreeWithGuard(stillHidden, d)
+		}
+	}
+}
+
+func (w *Window) hidePendingChildAtSafepoint() {
+	hidePendingDescendantTreeWithGuard(w.hasHiddenAncestor, w)
+}
+
+func (w *Window) drainPendingParentHideSubtree() {
+	if !w.hasLiveModalApp() || !w.effectiveHidden() {
 		return
 	}
-	for _, c := range snap {
-		c.meta.modalFlags |= winModalHiddenByParent
+	stillHidden := func() bool { return !w.closed && w.effectiveHidden() }
+	for _, c := range w.app.postOrderWindows(w.app.windows) {
+		if !stillHidden() {
+			return
+		}
+		if c == nil || c.closed || c.effectiveHidden() ||
+			c.meta.modalFlags&winModalPendingParentHide == 0 ||
+			!c.isDescendantOf(w) {
+			continue
+		}
+		hidePendingDescendantTreeWithGuard(stillHidden, c)
+	}
+}
+
+func (w *Window) hideSubtreeByParent() {
+	snap := w.markVisibleSubtreePendingParentHide()
+	if len(snap) == 0 {
+		return
 	}
 	defer func() {
-		for _, c := range snap {
-			if !c.closed && !c.effectiveHidden() {
-				c.meta.modalFlags &^= winModalHiddenByParent
+		if w.closed || !w.effectiveHidden() {
+			for _, rem := range snap {
+				if !rem.closed && !rem.effectiveHidden() {
+					rem.meta.modalFlags &^= winModalPendingParentHide
+				}
 			}
 		}
 	}()
+	stillHidden := func() bool { return !w.closed && w.effectiveHidden() }
 	for _, c := range snap {
-		if w.closed || !w.effectiveHidden() {
-			if !w.closed {
-				w.meta.modalFlags &^= winModalHideCascadePending
-			}
+		if !stillHidden() {
 			return
 		}
-		if c.closed || c.effectiveHidden() || c.meta.modalFlags&winModalHiddenByParent == 0 {
+		if c.closed || c.effectiveHidden() || c.meta.modalFlags&winModalPendingParentHide == 0 {
 			continue
 		}
-		c.hideChildByParent()
-	}
-	if !w.closed {
-		w.meta.modalFlags &^= winModalHideCascadePending
+		hidePendingDescendantTreeWithGuard(stillHidden, c)
 	}
 }
 

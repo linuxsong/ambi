@@ -1180,7 +1180,7 @@ func (w *Window) Activate() {
 		}
 	}()
 	wasHidden := w.effectiveHidden() || w.isHiddenTarget()
-	w.meta.modalFlags &^= winModalHiddenByParent | winModalHideCascadePending
+	w.meta.modalFlags &^= winModalHiddenByParent | winModalPendingParentHide
 	if wasHidden {
 		w.ime.nativeVisDirty = true
 		w.show()
@@ -1219,18 +1219,23 @@ func (w *Window) Hide() {
 	w.ime.nativeVisDirty = true
 	w.ime.pendingActivate = false
 	completed := false
+	cascadeStarted := false
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
 		if completed {
 			w.flushNativeLifecycle()
-		} else {
-			w.onConvergencePanic()
+			return
 		}
+		if !cascadeStarted && !w.closed && w.effectiveHidden() {
+			w.markVisibleSubtreePendingParentHide()
+		}
+		w.onConvergencePanic()
 	}()
-	w.meta.modalFlags = (w.meta.modalFlags &^ winModalHiddenByParent) | winModalHideCascadePending
+	w.meta.modalFlags &^= winModalHiddenByParent | winModalPendingParentHide
 	w.hide()
 	if !w.closed && w.effectiveHidden() {
+		cascadeStarted = true
 		w.hideSubtreeByParent()
 		if !w.closed && w.effectiveHidden() && w.app != nil {
 			w.app.syncModalState()
@@ -1249,9 +1254,7 @@ func (w *Window) Close() {
 		return
 	}
 	checkWindowStateWriteAllowed(w.app, w.pipeline, "Window.Close")
-	w.ime.pendingActivate = false
-	w.meta.modalFlags &^= winModalHideCascadePending
-	w.app.resetModalSafepointPanicBudget()
+	w.prepareCloseLifecycleState()
 	if w.host != nil {
 		w.closeRealWindowTree()
 		return

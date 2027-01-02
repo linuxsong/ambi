@@ -246,6 +246,7 @@ type windowIMEState struct {
 	nativeVisUnknown     bool
 	nativeVisDirty       bool
 	pendingActivate      bool
+	nativeVisInFlight    bool
 }
 
 type imeInputOp uint8
@@ -1707,7 +1708,7 @@ func (w *Window) setDesiredVisibility(hidden bool) {
 	if hidden {
 		w.ime.pendingActivate = false
 	} else {
-		w.meta.modalFlags &^= winModalHideCascadePending
+		w.meta.modalFlags &^= winModalPendingParentHide
 	}
 	if w.ime.lifeDepth == 0 {
 		if w.hidden == hidden {
@@ -1841,21 +1842,30 @@ func (w *Window) needsNativeVisibilitySync() bool {
 }
 
 // runNativeVisibilityOutbound is the single Core->Platform visibility outbound
-// primitive. It updates the nativeHidden mirror optimistically, holds
-// w.ime.convergeDepth so synchronous platform callbacks cannot interleave
-// nested native visibility calls, marks nativeVisUnknown on panic without
-// guessing a rollback (e.g. Win32 Hide() may complete SW_HIDE before rethrowing),
-// and flushes any deferred lifecycle work once the outermost barrier exits.
+// primitive. It enforces per-window single-flight native visibility dispatch via
+// nativeVisInFlight, updates nativeHidden optimistically, holds convergeDepth
+// so synchronous platform callbacks cannot interleave nested native calls, marks
+// nativeVisUnknown on panic without guessing a rollback (e.g. Win32 Hide() may
+// complete SW_HIDE before rethrowing), and flushes deferred lifecycle work once
+// the outermost barrier exits cleanly.
 func (w *Window) runNativeVisibilityOutbound(targetHidden bool, call func(platform.Window)) {
 	pw, permit := w.admitWindowOutbound()
 	if permit != outboundNative || w.closed || w.isRealHostUnavailable() {
 		return
 	}
+	if w.ime.nativeVisInFlight {
+		if targetHidden != w.ime.nativeHidden || w.needsNativeVisibilitySync() {
+			w.ime.nativeVisDirty = true
+		}
+		return
+	}
+	w.ime.nativeVisInFlight = true
 	w.ime.nativeHidden = targetHidden
 	done := false
 	w.ime.convergeDepth++
 	defer func() {
 		w.ime.convergeDepth--
+		w.ime.nativeVisInFlight = false
 		if !done {
 			w.ime.nativeVisUnknown = true
 			if w.ime.convergeDepth == 0 && w.ime.lifeDepth == 0 {
@@ -1867,6 +1877,9 @@ func (w *Window) runNativeVisibilityOutbound(targetHidden bool, call func(platfo
 			return
 		}
 		if w.ime.convergeDepth == 0 && w.ime.lifeDepth == 0 && w.hasPendingNativeLifecycleWork() {
+			if w.needsNativeVisibilitySync() {
+				w.ime.nativeVisDirty = true
+			}
 			w.flushNativeLifecycle()
 		}
 	}()
@@ -1933,7 +1946,7 @@ func (w *Window) onConvergencePanic() {
 	needReconcile := hadVis ||
 		w.needsNativeVisibilitySync() ||
 		(!w.effectiveHidden() && w.hasReachableChildHiddenByParent()) ||
-		w.needsParentHideCascade()
+		w.hasPendingParentHideSubtree()
 	if needReconcile {
 		w.app.modal.setReconcileDirty()
 		w.app.modal.setSyncDirty()
@@ -1948,7 +1961,7 @@ func (w *Window) hasPendingNativeLifecycleWork() bool {
 		w.ime.pendingActivate ||
 		w.needsNativeVisibilitySync() ||
 		(!w.effectiveHidden() && w.hasReachableChildHiddenByParent()) ||
-		w.needsParentHideCascade()
+		w.hasPendingParentHideSubtree()
 }
 
 func (w *Window) presentVisibleLifecycle(wantAct bool, restored []*Window) {
@@ -1973,13 +1986,12 @@ func (w *Window) presentVisibleLifecycle(wantAct bool, restored []*Window) {
 
 func (w *Window) flushNativeLifecycleStep(visDirty, wantAct bool) {
 	if w.effectiveHidden() {
-		if w.needsParentHideCascade() {
-			w.hideSubtreeByParent()
+		w.meta.modalFlags &^= winModalPendingParentHide
+		if w.hasPendingParentHideSubtree() {
+			w.drainPendingParentHideSubtree()
 			if w.closed || !w.effectiveHidden() {
 				return
 			}
-		} else if w.meta.modalFlags&winModalHideCascadePending != 0 {
-			w.meta.modalFlags &^= winModalHideCascadePending
 		}
 		if w.app != nil && (visDirty || w.app.modal.syncDirty()) {
 			w.app.syncModalState()
@@ -2014,7 +2026,7 @@ func (w *Window) flushNativeLifecycleStep(visDirty, wantAct bool) {
 // core visibility, hiddenByParent subtrees, modal state, and native visibility
 // all agree.
 func (w *Window) flushNativeLifecycle() {
-	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 {
+	if w.ime.lifeDepth > 0 || w.ime.convergeDepth > 0 || w.ime.nativeVisInFlight {
 		return
 	}
 	if w.closed || w.isRealHostUnavailable() {
@@ -2023,7 +2035,8 @@ func (w *Window) flushNativeLifecycle() {
 		return
 	}
 	if !w.ime.nativeVisDirty && !w.ime.pendingActivate &&
-		(w.effectiveHidden() || !w.hasReachableChildHiddenByParent()) {
+		(w.effectiveHidden() || !w.hasReachableChildHiddenByParent()) &&
+		!w.hasPendingParentHideSubtree() {
 		return
 	}
 	completed := false

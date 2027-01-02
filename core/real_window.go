@@ -333,7 +333,7 @@ func (h *realAppHost) openWindowBody(opts WindowOptions, root Element) (*Window,
 		committed = true
 		return nil, errWindowClosedDuringOpen
 	}
-	if needPostCommitHide && !w.closed && wh.state == realWinOpen && w.effectiveHidden() {
+	if needPostCommitHide && !w.closed && wh.state == realWinOpen && w.effectiveHidden() && w.needsNativeVisibilitySync() {
 		w.dispatchNativeHide()
 		if w.closed || wh.state >= realWinClosing {
 			committed = true
@@ -556,11 +556,11 @@ func (wh *realWindowHost) handleCloseRequested() bool {
 	if w.meta.modalFlags&(winModalClosingTree|winModalRequestingClose) != 0 {
 		return false
 	}
+	w.app.resetModalSafepointPanicBudget()
 	if !w.requestCloseTree() {
 		return false
 	}
-	w.ime.pendingActivate = false
-	w.meta.modalFlags &^= winModalHideCascadePending
+	w.prepareCloseLifecycleState()
 	committed := false
 	w.meta.modalFlags |= winModalClosingTree
 	defer func() {
@@ -602,6 +602,7 @@ func (wh *realWindowHost) handleClosed() {
 	h := wh.appHost
 	w := wh.win
 	a := w.app
+	w.prepareCloseLifecycleState()
 
 	h.enterAgentBusy()
 	completed := false

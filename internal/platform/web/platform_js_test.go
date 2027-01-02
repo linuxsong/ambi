@@ -291,6 +291,7 @@ type recordingHandler struct {
 	onKey          func(platform.KeyEvent) bool
 	onPreedit      func(string, int)
 	onTextFocused  func(string) bool
+	onClosed       func()
 }
 
 func (h *recordingHandler) Paste(d platform.PasteData) {
@@ -379,6 +380,9 @@ func (h *recordingHandler) CloseRequested() bool {
 }
 func (h *recordingHandler) Closed() {
 	h.closedCnt++
+	if h.onClosed != nil {
+		h.onClosed()
+	}
 	if h.closePanicMsg != "" {
 		panic(h.closePanicMsg)
 	}
@@ -387,13 +391,17 @@ func (h *recordingHandler) AXAction(string, string) {}
 func (h *recordingHandler) HostEvent(string, any)   {}
 
 type recordingAppHandler struct {
-	terminated int
-	panicMsg   string
+	terminated  int
+	panicMsg    string
+	onTerminate func()
 }
 
 func (a *recordingAppHandler) QuitRequested() {}
 func (a *recordingAppHandler) Terminate() {
 	a.terminated++
+	if a.onTerminate != nil {
+		a.onTerminate()
+	}
 	if a.panicMsg != "" {
 		panic(a.panicMsg)
 	}
@@ -3159,4 +3167,340 @@ func TestPlatformDisplayManagerAndWindowDisplay(t *testing.T) {
 	if pFatal.display.displayWatch != nil {
 		t.Fatal("minimalTeardownOnFatal did not clear displayWatch")
 	}
+}
+
+func TestWebOutboundBarrierLifecycleAndBFCacheOrthogonality(t *testing.T) {
+	t.Run("nil-receiver-and-interface-contract", func(t *testing.T) {
+		var nilPlat *Platform
+		var called int
+		cb := func(error) { called++ }
+		nilPlat.Quit()
+		nilPlat.ShowFatalMessage("t", "m")
+		nilPlat.OpenURL(context.Background(), "https://example.com", nil, cb)
+		nilPlat.OpenFile(context.Background(), "/tmp/a", nil, cb)
+		nilPlat.RevealFile(context.Background(), "/tmp/a", nil, cb)
+		nilPlat.TrashFile(context.Background(), "/tmp/a", nil, cb)
+		if called != 0 {
+			t.Fatalf("nil Platform invoked outbound callback %d times", called)
+		}
+
+		p := newWithHost(js.Undefined())
+		if _, ok := platform.Platform(p).(platform.Launcher); !ok {
+			t.Fatal("Platform does not implement platform.Launcher")
+		}
+		if _, ok := platform.Platform(p).(platform.ShellFiles); !ok {
+			t.Fatal("Platform does not implement platform.ShellFiles")
+		}
+	})
+
+	t.Run("open-canceled-done-nil-and-bfcache-suspend-resume", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 320, "height": 240, "scale": 1, "physWidth": 320, "physHeight": 240,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+
+		p := newWithHost(mh.obj)
+		h := &recordingHandler{}
+		var openErrs, cancelErrs, suspendErrs, resumeErrs [4]error
+		var openSyncCalls int
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		if err := p.Run(func() {
+			w, err := p.NewWindow(platform.WindowOptions{Title: "outbound"}, h)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// done == nil must not enqueue any pending handle or post callback.
+			p.OpenURL(context.Background(), "https://example.com/nil", w, nil)
+			p.OpenFile(context.Background(), "/tmp/nil", w, nil)
+			p.RevealFile(context.Background(), "/tmp/nil", w, nil)
+			p.TrashFile(context.Background(), "/tmp/nil", w, nil)
+			if p.outbound.PendingCount() != 0 {
+				t.Fatalf("done==nil entered pending: %d", p.outbound.PendingCount())
+			}
+
+			// Open phase: async ErrUnsupported on live ctx, async ErrCanceled on canceled ctx.
+			p.OpenURL(context.Background(), "https://example.com/a", w, func(err error) { openSyncCalls++; openErrs[0] = err })
+			p.OpenFile(context.Background(), "/tmp/a", w, func(err error) { openSyncCalls++; openErrs[1] = err })
+			p.RevealFile(context.Background(), "/tmp/a", w, func(err error) { openSyncCalls++; openErrs[2] = err })
+			p.TrashFile(context.Background(), "/tmp/a", w, func(err error) { openSyncCalls++; openErrs[3] = err })
+			if openSyncCalls != 0 {
+				t.Fatalf("outbound callbacks ran synchronously: %d", openSyncCalls)
+			}
+
+			p.OpenURL(canceledCtx, "https://example.com/c", w, func(err error) { cancelErrs[0] = err })
+			p.OpenFile(canceledCtx, "/tmp/c", w, func(err error) { cancelErrs[1] = err })
+			p.RevealFile(canceledCtx, "/tmp/c", w, func(err error) { cancelErrs[2] = err })
+			p.TrashFile(canceledCtx, "/tmp/c", w, func(err error) { cancelErrs[3] = err })
+
+			// BFCache suspend must NOT advance outbound phase or quitRequested.
+			p.Post(func() {
+				mh.sendBytes(EncodePageLifecycle(LifecycleSuspend, false, 0))
+				p.Post(func() {
+					if p.outbound.IsQuitting() || p.outbound.IsShuttingDown() || p.quitRequested.Load() {
+						t.Errorf("LifecycleSuspend advanced exit barrier: quitting=%v shutting=%v quit=%v",
+							p.outbound.IsQuitting(), p.outbound.IsShuttingDown(), p.quitRequested.Load())
+					}
+					p.OpenURL(context.Background(), "https://example.com/s", w, func(err error) { suspendErrs[0] = err })
+					p.OpenFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[1] = err })
+					p.RevealFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[2] = err })
+					p.TrashFile(context.Background(), "/tmp/s", w, func(err error) { suspendErrs[3] = err })
+
+					// BFCache resume with recoveryEpoch=1 keeps outbound Open and orthogonal.
+					mh.sendBytes(EncodePageLifecycle(LifecycleResume, true, 1))
+					p.Post(func() {
+						if p.recoveryEpoch != 1 || p.outbound.IsQuitting() || p.outbound.IsShuttingDown() {
+							t.Errorf("LifecycleResume corrupted state: epoch=%d quitting=%v shutting=%v",
+								p.recoveryEpoch, p.outbound.IsQuitting(), p.outbound.IsShuttingDown())
+						}
+						p.OpenURL(context.Background(), "https://example.com/r", w, func(err error) { resumeErrs[0] = err })
+						p.OpenFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[1] = err })
+						p.RevealFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[2] = err })
+						p.TrashFile(context.Background(), "/tmp/r", w, func(err error) { resumeErrs[3] = err })
+						p.Post(func() {
+							p.Quit()
+						})
+					})
+				})
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		for i := range 4 {
+			if !errors.Is(openErrs[i], platform.ErrUnsupported) {
+				t.Fatalf("openErrs[%d] = %v, want ErrUnsupported", i, openErrs[i])
+			}
+			if !errors.Is(cancelErrs[i], platform.ErrCanceled) {
+				t.Fatalf("cancelErrs[%d] = %v, want ErrCanceled", i, cancelErrs[i])
+			}
+			if !errors.Is(suspendErrs[i], platform.ErrUnsupported) {
+				t.Fatalf("suspendErrs[%d] = %v, want ErrUnsupported", i, suspendErrs[i])
+			}
+			if !errors.Is(resumeErrs[i], platform.ErrUnsupported) {
+				t.Fatalf("resumeErrs[%d] = %v, want ErrUnsupported", i, resumeErrs[i])
+			}
+		}
+	})
+
+	t.Run("quit-fatal-and-unload-begin-quit-paths", func(t *testing.T) {
+		// 1. Quit() path.
+		pQuit := newWithHost(js.Undefined())
+		pQuit.Quit()
+		if !pQuit.outbound.IsQuitting() || !pQuit.quitRequested.Load() {
+			t.Fatalf("Quit did not call beginQuit: quitting=%v quit=%v", pQuit.outbound.IsQuitting(), pQuit.quitRequested.Load())
+		}
+		var qErrs [4]error
+		pQuit.OpenURL(context.Background(), "https://example.com/q", nil, func(err error) { qErrs[0] = err })
+		pQuit.OpenFile(context.Background(), "/tmp/q", nil, func(err error) { qErrs[1] = err })
+		pQuit.RevealFile(context.Background(), "/tmp/q", nil, func(err error) { qErrs[2] = err })
+		pQuit.TrashFile(context.Background(), "/tmp/q", nil, func(err error) { qErrs[3] = err })
+		pQuit.OpenURL(context.Background(), "https://example.com/q-nil", nil, nil)
+		for pQuit.dispatchOnce() {
+		}
+		for i, err := range qErrs {
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("Quit path err[%d] = %v, want ErrCanceled", i, err)
+			}
+		}
+
+		// 2. ShowFatalMessage() path.
+		mhFatal := newMockHost(map[string]any{
+			"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+		})
+		defer mhFatal.release()
+		pFatal := newWithHost(mhFatal.obj)
+		pFatal.ShowFatalMessage("Fatal", "Stopped")
+		if !pFatal.outbound.IsQuitting() || !pFatal.fatalShown.Load() || !pFatal.quitRequested.Load() {
+			t.Fatalf("ShowFatalMessage did not call beginQuit: quitting=%v fatal=%v quit=%v",
+				pFatal.outbound.IsQuitting(), pFatal.fatalShown.Load(), pFatal.quitRequested.Load())
+		}
+		var fErrs [4]error
+		pFatal.OpenURL(context.Background(), "https://example.com/f", nil, func(err error) { fErrs[0] = err })
+		pFatal.OpenFile(context.Background(), "/tmp/f", nil, func(err error) { fErrs[1] = err })
+		pFatal.RevealFile(context.Background(), "/tmp/f", nil, func(err error) { fErrs[2] = err })
+		pFatal.TrashFile(context.Background(), "/tmp/f", nil, func(err error) { fErrs[3] = err })
+		if err := pFatal.Run(func() { t.Error("ready ran after ShowFatalMessage") }); err != nil {
+			t.Fatal(err)
+		}
+		for i, err := range fErrs {
+			if !errors.Is(err, platform.ErrCanceled) {
+				t.Fatalf("ShowFatalMessage path err[%d] = %v, want ErrCanceled", i, err)
+			}
+		}
+
+		// 3. handleUnload() with appHandler == nil calls Quit() -> beginQuit().
+		pUnloadNil := newWithHost(js.Undefined())
+		pUnloadNil.handleUnload()
+		if !pUnloadNil.outbound.IsQuitting() || !pUnloadNil.quitRequested.Load() {
+			t.Fatalf("handleUnload(nil handler) did not advance barrier: quitting=%v quit=%v",
+				pUnloadNil.outbound.IsQuitting(), pUnloadNil.quitRequested.Load())
+		}
+
+		// 4. handleUnload() with appHandler != nil runs defer beginQuit() even when
+		// Terminate() does not call Quit() itself.
+		mhUnload := newMockHost(map[string]any{
+			"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+		})
+		defer mhUnload.release()
+		pUnload := newWithHost(mhUnload.obj)
+		var duringTerminateErr error
+		var sawOpenInTerminate bool
+		ah := &recordingAppHandler{
+			onTerminate: func() {
+				sawOpenInTerminate = !pUnload.outbound.IsQuitting()
+				pUnload.OpenURL(context.Background(), "https://example.com/in-term", nil, func(err error) {
+					duringTerminateErr = err
+				})
+			},
+		}
+		pUnload.SetAppHandler(ah)
+		if err := pUnload.Run(func() {
+			mhUnload.sendBytes(EncodePageLifecycle(LifecycleUnload, false, 0))
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if ah.terminated != 1 || !sawOpenInTerminate || !errors.Is(duringTerminateErr, platform.ErrUnsupported) ||
+			!pUnload.outbound.IsShuttingDown() || pUnload.outbound.PendingCount() != 0 {
+			t.Fatalf("handleUnload(appHandler) state: term=%d openInTerm=%v err=%v shutting=%v pending=%d",
+				ah.terminated, sawOpenInTerminate, duringTerminateErr,
+				pUnload.outbound.IsShuttingDown(), pUnload.outbound.PendingCount())
+		}
+
+		// Verify the defer beginQuit() directly before teardown runs.
+		pUnloadDirect := newWithHost(js.Undefined())
+		pUnloadDirect.SetAppHandler(&recordingAppHandler{})
+		pUnloadDirect.handleUnload()
+		if !pUnloadDirect.outbound.IsQuitting() || pUnloadDirect.outbound.IsShuttingDown() {
+			t.Fatalf("handleUnload defer did not transition to Quitting: quitting=%v shutting=%v",
+				pUnloadDirect.outbound.IsQuitting(), pUnloadDirect.outbound.IsShuttingDown())
+		}
+		var afterUnloadErr error
+		pUnloadDirect.TrashFile(context.Background(), "/tmp/after-unload", nil, func(err error) {
+			afterUnloadErr = err
+		})
+		for pUnloadDirect.dispatchOnce() {
+		}
+		if !errors.Is(afterUnloadErr, platform.ErrCanceled) {
+			t.Fatalf("TrashFile after handleUnload defer = %v, want ErrCanceled", afterUnloadErr)
+		}
+	})
+
+	t.Run("teardown-blocks-closed-drains-fifo-and-marks-dead", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 200, "height": 150, "scale": 1, "physWidth": 200, "physHeight": 150,
+			"focused": true, "docVisible": true,
+		})
+		defer mh.release()
+
+		p := newWithHost(mh.obj)
+		var closedCalls, reentrantCalls, deadCalls int
+		var order []int
+		var results [5]error
+
+		h := &recordingHandler{
+			onClosed: func() {
+				// BeginShutdown must already be active before Handler.Closed().
+				p.OpenURL(context.Background(), "https://example.com/closed", nil, func(error) { closedCalls++ })
+				p.OpenFile(context.Background(), "/tmp/closed", nil, func(error) { closedCalls++ })
+				p.RevealFile(context.Background(), "/tmp/closed", nil, func(error) { closedCalls++ })
+				p.TrashFile(context.Background(), "/tmp/closed", nil, func(error) { closedCalls++ })
+			},
+		}
+
+		if err := p.Run(func() {
+			if _, err := p.NewWindow(platform.WindowOptions{Title: "td"}, h); err != nil {
+				t.Fatal(err)
+			}
+			// Enqueue 4 Open calls, then Quit() immediately without draining postQueue,
+			// then enqueue 1 Quitting call. teardown() must drain all 5 in FIFO order.
+			p.OpenURL(context.Background(), "https://example.com/1", nil, func(err error) {
+				order = append(order, 0)
+				results[0] = err
+				// Reentrant calls during DrainOnShutdown must be ignored silently.
+				p.OpenURL(context.Background(), "https://example.com/reenter", nil, func(error) { reentrantCalls++ })
+			})
+			p.OpenFile(context.Background(), "/tmp/2", nil, func(err error) {
+				order = append(order, 1)
+				results[1] = err
+			})
+			p.RevealFile(context.Background(), "/tmp/3", nil, func(err error) {
+				order = append(order, 2)
+				results[2] = err
+			})
+			p.TrashFile(context.Background(), "/tmp/4", nil, func(err error) {
+				order = append(order, 3)
+				results[3] = err
+			})
+			p.Quit()
+			p.OpenURL(context.Background(), "https://example.com/5", nil, func(err error) {
+				order = append(order, 4)
+				results[4] = err
+			})
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// After teardown MarkDead(), all 4 methods are silent no-ops with zero queue writes.
+		p.OpenURL(context.Background(), "https://example.com/dead", nil, func(error) { deadCalls++ })
+		p.OpenFile(context.Background(), "/tmp/dead", nil, func(error) { deadCalls++ })
+		p.RevealFile(context.Background(), "/tmp/dead", nil, func(error) { deadCalls++ })
+		p.TrashFile(context.Background(), "/tmp/dead", nil, func(error) { deadCalls++ })
+
+		if h.closedCnt != 1 || closedCalls != 0 || reentrantCalls != 0 || deadCalls != 0 {
+			t.Fatalf("teardown suppression mismatch: closedCnt=%d closedCalls=%d reentrant=%d dead=%d",
+				h.closedCnt, closedCalls, reentrantCalls, deadCalls)
+		}
+		if !slices.Equal(order, []int{0, 1, 2, 3, 4}) {
+			t.Fatalf("DrainOnShutdown order = %v, want [0 1 2 3 4]", order)
+		}
+		for i := range 4 {
+			if !errors.Is(results[i], platform.ErrUnsupported) {
+				t.Fatalf("drained open result[%d] = %v, want ErrUnsupported", i, results[i])
+			}
+		}
+		if !errors.Is(results[4], platform.ErrCanceled) {
+			t.Fatalf("drained quitting result[4] = %v, want ErrCanceled", results[4])
+		}
+		if p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
+			t.Fatalf("post-teardown state: pending=%d shutting=%v postQueue=%d",
+				p.outbound.PendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
+		}
+	})
+
+	t.Run("minimal-teardown-on-fatal-drops-pending-with-zero-callbacks", func(t *testing.T) {
+		mh := newMockHost(map[string]any{
+			"width": 100, "height": 100, "scale": 1, "physWidth": 100, "physHeight": 100, "docVisible": true,
+		})
+		defer mh.release()
+
+		p := newWithHost(mh.obj)
+		var callbacks int
+		var recovered any
+		func() {
+			defer func() { recovered = recover() }()
+			_ = p.Run(func() {
+				p.OpenURL(context.Background(), "https://example.com/abort", nil, func(error) { callbacks++ })
+				p.OpenFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
+				p.RevealFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
+				p.TrashFile(context.Background(), "/tmp/abort", nil, func(error) { callbacks++ })
+				panic("fatal-abort-outbound")
+			})
+		}()
+
+		if recovered != "fatal-abort-outbound" {
+			t.Fatalf("recovered = %v, want fatal-abort-outbound", recovered)
+		}
+		// Post-abort calls remain silent.
+		p.OpenURL(context.Background(), "https://example.com/after-abort", nil, func(error) { callbacks++ })
+		p.TrashFile(context.Background(), "/tmp/after-abort", nil, func(error) { callbacks++ })
+		if callbacks != 0 || p.outbound.PendingCount() != 0 || !p.outbound.IsShuttingDown() || len(p.postQueue) != 0 {
+			t.Fatalf("minimalTeardownOnFatal leaked: callbacks=%d pending=%d shutting=%v postQueue=%d",
+				callbacks, p.outbound.PendingCount(), p.outbound.IsShuttingDown(), len(p.postQueue))
+		}
+	})
 }

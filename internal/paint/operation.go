@@ -275,44 +275,47 @@ func (st *StrokeStyle) Outset() (d float64, ok bool) {
 }
 
 // Shape flattens the path and returns the area to rasterize: the fill
-// area, or the stroke outline. ok is false when a coordinate is not
-// finite.
+// area, or the stroke outline. When ClipPolys is set, oversized arcs may be
+// clipped against the intersection of the clip polygon bounds. ok is false
+// when a coordinate is not finite.
 func (o *Operation) Shape() (*Shape, bool) {
+	return o.shape(image.Rectangle{})
+}
+
+// ShapeClipped is like Shape, additionally clipping oversized arcs against an
+// inflated view of r (in physical pixels) so rasterization inside r preserves
+// chord tolerance, fill winding, and dash phase even for multi-million-pixel
+// circles and ellipses.
+func (o *Operation) ShapeClipped(r image.Rectangle) (*Shape, bool) {
+	return o.shape(r)
+}
+
+func (o *Operation) shape(clipRect image.Rectangle) (*Shape, bool) {
 	if o.Stroke != nil && o.StrokeInUserSpace {
-		if !o.Transform.Finite() {
-			return nil, false
-		}
-		tol := o.Tolerance
-		if !(tol > 0) {
-			tol = 0.25
-		}
-		maxScale := o.Transform.MaxScale()
-		userTol := tol
-		if maxScale > 0 {
-			// Keep the pixel tolerance even at high zoom. Flatten limits
-			// work per curve, and a zero tolerance would reset it to 0.25.
-			userTol = max(math.SmallestNonzeroFloat64, tol/maxScale)
-		}
-		cs, ok := flatten(o.Path, Transform{Scale: 1}, userTol, o.Stroke.Width/2, o.Stroke.Join != JoinRound)
-		if !ok {
-			return nil, false
-		}
-		s := strokePath(cs, *o.Stroke, userTol, o.strokeEps(maxScale))
-		for i := range s.Pts {
-			s.Pts[i] = o.Transform.Apply(s.Pts[i].X, s.Pts[i].Y)
-			if !finite(s.Pts[i].X) || !finite(s.Pts[i].Y) {
-				return nil, false
-			}
-		}
-		return s, true
+		return o.shapeUserStroke(clipRect)
+	}
+	if o.Stroke != nil && !hasValidDash(o.Stroke.Dash) && isExactAxisAlignedRectPath(o.Path) {
+		return o.strokeExactAxisAlignedRect()
 	}
 	var hw float64
 	trackSmooth := false
+	hasDash := false
 	if o.Stroke != nil {
 		hw = o.Stroke.Width / 2
 		trackSmooth = o.Stroke.Join != JoinRound
+		hasDash = hasValidDash(o.Stroke.Dash)
 	}
-	cs, ok := flatten(o.Path, o.Transform, o.Tolerance, hw, trackSmooth)
+	var clipPtr *box
+	if clipBox, ok := o.computeFlattenClip(clipRect, false); ok {
+		clipPtr = &clipBox
+	}
+	cs, ok := flattenClipped(o.Path, o.Transform, flattenOptions{
+		tol:         o.Tolerance,
+		hw:          hw,
+		trackSmooth: trackSmooth,
+		stroke:      o.Stroke != nil,
+		trackDash:   hasDash,
+	}, clipPtr)
 	if !ok {
 		return nil, false
 	}
@@ -320,6 +323,159 @@ func (o *Operation) Shape() (*Shape, bool) {
 		return strokePath(cs, *o.Stroke, o.Tolerance, o.strokeEps(1)), true
 	}
 	return FillShapeWithRule(cs, o.FillRule), true
+}
+
+func (o *Operation) shapeUserStroke(clipRect image.Rectangle) (*Shape, bool) {
+	if !o.Transform.Finite() {
+		return nil, false
+	}
+	tol := o.Tolerance
+	if !(tol > 0) {
+		tol = 0.25
+	}
+	maxScale := o.Transform.MaxScale()
+	userTol := tol
+	if maxScale > 0 {
+		// Keep the pixel tolerance even at high zoom. Flatten limits
+		// work per curve, and a zero tolerance would reset it to 0.25.
+		userTol = max(math.SmallestNonzeroFloat64, tol/maxScale)
+	}
+	var clipPtr *box
+	if clipBox, ok := o.computeFlattenClip(clipRect, true); ok {
+		clipPtr = &clipBox
+	}
+	cs, ok := flattenClipped(o.Path, Transform{Scale: 1}, flattenOptions{
+		tol:         userTol,
+		hw:          o.Stroke.Width / 2,
+		trackSmooth: o.Stroke.Join != JoinRound,
+		stroke:      true,
+		trackDash:   hasValidDash(o.Stroke.Dash),
+	}, clipPtr)
+	if !ok {
+		return nil, false
+	}
+	s := strokePath(cs, *o.Stroke, userTol, o.strokeEps(maxScale))
+	for i := range s.Pts {
+		s.Pts[i] = o.Transform.Apply(s.Pts[i].X, s.Pts[i].Y)
+		if !finite(s.Pts[i].X) || !finite(s.Pts[i].Y) {
+			return nil, false
+		}
+	}
+	return s, true
+}
+
+// strokeExactAxisAlignedRect strokes a solid device-space axis-aligned
+// rectangle in translation-free local coordinates anchored at Transform(x0, y0),
+// then shifts the outline back so sub-ULP sides (e.g., 2^-48 px) are not
+// swallowed by large translations before corner directions are computed.
+func (o *Operation) strokeExactAxisAlignedRect() (*Shape, bool) {
+	if !o.Transform.Finite() {
+		return nil, false
+	}
+	x0, y0 := float64(o.Path.args[0]), float64(o.Path.args[1])
+	anchor := o.Transform.Apply(x0, y0)
+	if !finite(anchor.X) || !finite(anchor.Y) {
+		return nil, false
+	}
+	lin := o.Transform
+	lin.DX, lin.DY = 0, 0
+	var pts [4]Pt
+	pts[0] = Pt{0, 0}
+	for i := 1; i < 4; i++ {
+		q := lin.Apply(float64(o.Path.args[2*i])-x0, float64(o.Path.args[2*i+1])-y0)
+		if !finite(q.X) || !finite(q.Y) {
+			return nil, false
+		}
+		pts[i] = q
+	}
+	cs := [1]Contour{{Pts: pts[:], Closed: true}}
+	s := strokeWithEps(cs[:], *o.Stroke, o.Tolerance, math.SmallestNonzeroFloat64)
+	for i := range s.Pts {
+		s.Pts[i].X += anchor.X
+		s.Pts[i].Y += anchor.Y
+		if !finite(s.Pts[i].X) || !finite(s.Pts[i].Y) {
+			return nil, false
+		}
+	}
+	return s, true
+}
+
+func baseClipBox(r image.Rectangle, clipPolys [][]Pt) (box, bool) {
+	if !r.Empty() {
+		lo := Pt{float64(r.Min.X), float64(r.Min.Y)}
+		hi := Pt{float64(r.Max.X), float64(r.Max.Y)}
+		if len(clipPolys) > 0 {
+			if cLo, cHi, ok := ClipBounds(clipPolys, lo, hi); ok {
+				lo, hi = cLo, cHi
+			}
+		}
+		b := box{lo.X, lo.Y, hi.X, hi.Y}
+		return b, boxValid(b)
+	}
+	if len(clipPolys) == 0 {
+		return box{}, false
+	}
+	lo, hi, ok := ClipBounds(clipPolys, Pt{-math.MaxFloat64, -math.MaxFloat64}, Pt{math.MaxFloat64, math.MaxFloat64})
+	if !ok {
+		return box{}, false
+	}
+	b := box{lo.X, lo.Y, hi.X, hi.Y}
+	return b, boxValid(b)
+}
+
+func inverseTransformBox(t Transform, phys box) (box, bool) {
+	a, b, c, d, tx, ty := t.Matrix()
+	ux, uy, vx, vy, s1, s2, detUV, ok := normalizeMatrix2x2(a, b, c, d)
+	if !ok {
+		return box{}, false
+	}
+	corners := [4]Pt{
+		{phys.x0, phys.y0},
+		{phys.x1, phys.y0},
+		{phys.x1, phys.y1},
+		{phys.x0, phys.y1},
+	}
+	out := box{math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)}
+	for _, pt := range corners {
+		dx, dy := pt.X-tx, pt.Y-ty
+		qx := ((vy*dx - vx*dy) / detUV) / s1
+		qy := ((-uy*dx + ux*dy) / detUV) / s2
+		if !finite(qx) || !finite(qy) {
+			return box{}, false
+		}
+		out.x0, out.y0 = min(out.x0, qx), min(out.y0, qy)
+		out.x1, out.y1 = max(out.x1, qx), max(out.y1, qy)
+	}
+	return out, boxValid(out)
+}
+
+func (o *Operation) computeFlattenClip(r image.Rectangle, userSpace bool) (box, bool) {
+	b, ok := baseClipBox(r, o.ClipPolys)
+	if !ok {
+		return box{}, false
+	}
+	const aaPad = 2.0
+	var outset float64
+	if o.Stroke != nil {
+		if d, okOut := o.Stroke.Outset(); okOut {
+			outset = d
+		}
+	}
+	if !userSpace {
+		pad := outset + aaPad
+		b = box{b.x0 - pad, b.y0 - pad, b.x1 + pad, b.y1 + pad}
+		return b, boxValid(b)
+	}
+	phys := box{b.x0 - aaPad, b.y0 - aaPad, b.x1 + aaPad, b.y1 + aaPad}
+	if !boxValid(phys) {
+		return box{}, false
+	}
+	ub, ok := inverseTransformBox(o.Transform, phys)
+	if !ok {
+		return box{}, false
+	}
+	ub = box{ub.x0 - outset, ub.y0 - outset, ub.x1 + outset, ub.y1 + outset}
+	return ub, boxValid(ub)
 }
 
 func isExactAxisAlignedRectPath(p *Path) bool {
@@ -340,7 +496,7 @@ func isExactAxisAlignedRectPath(p *Path) bool {
 }
 
 func (o *Operation) strokeEps(maxScale float64) float64 {
-	if dashPattern(o.Stroke.Dash) == nil && isExactAxisAlignedRectPath(o.Path) {
+	if !hasValidDash(o.Stroke.Dash) && isExactAxisAlignedRectPath(o.Path) {
 		return math.SmallestNonzeroFloat64
 	}
 	if o.StrokeInUserSpace {
@@ -355,7 +511,8 @@ func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 	if len(cs) < 2 || len(st.Dash) == 0 {
 		return strokeWithEps(cs, st, tol, eps)
 	}
-	st.Dash = dashPattern(st.Dash)
+	var dashInline [inlineDashEntries]float64
+	st.Dash = dashPattern(st.Dash, &dashInline)
 	if st.Dash == nil {
 		return strokeWithEps(cs, st, tol, eps)
 	}
@@ -378,6 +535,9 @@ func strokePath(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 			continue
 		}
 		idx, remain := first, initial
+		if c.dashSkip != 0 {
+			idx, remain, _ = dashStartWithSkip(st.Dash, period, st.DashOffset, c.dashSkip)
+		}
 		left--
 		for j := 1; j < len(pts) || c.Closed && j == len(pts); j++ {
 			length := segmentLength(pts[j-1], pts[j%len(pts)])
@@ -430,10 +590,7 @@ func (o *Operation) key(r image.Rectangle, withPaint bool) uint64 {
 		h.word(uint64(st.Cap)<<8 | uint64(st.Join))
 		h.word(math.Float64bits(normZero(st.DashOffset)))
 		h.word(math.Float64bits(normZero(st.MiterLimit)))
-		h.word(uint64(len(st.Dash)))
-		for _, d := range st.Dash {
-			h.word(math.Float64bits(normZero(d)))
-		}
+		h.dash(st.Dash)
 	} else {
 		h.word(2 | uint64(o.FillRule)<<8)
 	}

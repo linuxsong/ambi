@@ -79,7 +79,8 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 	}
 	o := outliners.Get().(*outliner)
 	o.init(dst, st, tol, eps)
-	dash := dashPattern(st.Dash)
+	var dashInline [inlineDashEntries]float64
+	dash := dashPattern(st.Dash, &dashInline)
 	budget := maxDashes
 	for _, c := range cs {
 		var cSmooth []bool
@@ -89,7 +90,7 @@ func strokeOutline(dst *Shape, cs []Contour, st StrokeStyle, tol, eps float64) {
 		pts, smooth := o.dedup(c.Pts, cSmooth, c.Closed)
 		if dash != nil && budget > 0 && len(pts) > 0 {
 			np, ne := len(dst.Pts), len(dst.Ends)
-			budget = o.dashed(pts, smooth, c.Closed, dash, st.DashOffset, budget)
+			budget = o.dashed(pts, smooth, c.Closed, dash, st.DashOffset, c.dashSkip, budget)
 			if budget >= 0 {
 				continue
 			}
@@ -421,7 +422,7 @@ func (o *outliner) dot(p, tangent Pt) {
 
 // dashed restarts the pattern and returns the stroke's remaining budget
 // of dashes and gaps, or -1 if this contour must be drawn solid.
-func (o *outliner) dashed(pts []Pt, smooth []bool, closed bool, pat []float64, offset float64, budget int) int {
+func (o *outliner) dashed(pts []Pt, smooth []bool, closed bool, pat []float64, offset, dashSkip float64, budget int) int {
 	track := len(smooth) == len(pts) && len(pts) > 0
 	walk := pts
 	walkSmooth := smooth
@@ -445,7 +446,7 @@ func (o *outliner) dashed(pts []Pt, smooth []bool, closed bool, pat []float64, o
 	if budget == 0 || !finite(total) || (finite(period) && total/period > math.Ceil(float64(budget)/float64(len(pat)))) {
 		return -1
 	}
-	idx, remain, on := dashStart(pat, period, offset)
+	idx, remain, on := dashStartWithSkip(pat, period, offset, dashSkip)
 	budget-- // The initial interval counts even if the contour ends inside it.
 	if len(pts) == 1 {
 		if on {

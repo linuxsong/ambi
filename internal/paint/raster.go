@@ -106,11 +106,32 @@ func (h *hasher) word(v uint64) {
 
 func (h *hasher) f32(v float32) { h.word(uint64(math.Float32bits(v))) }
 
+const (
+	hasherQuantLimit  = 1e12
+	hasherQuantEscape = uint64(1) << 63 // MinInt64; unreachable by int64(Round(d*64)) for |d| <= 1e12
+	canonicalNaNBits  = 0x7ff8000000000001
+)
+
+func canonicalFloat64Bits(v float64) uint64 {
+	if math.IsNaN(v) {
+		return canonicalNaNBits
+	}
+	return math.Float64bits(normZero(v))
+}
+
 // q quantizes a coordinate relative to an origin to 1/64 pixel, so the same
-// shape moved by whole pixels hashes the same despite rounding.
+// shape moved by whole pixels hashes the same despite rounding. Relative
+// coordinates outside [-1e12, 1e12] or non-finite values emit an unreachable
+// escape sentinel followed by canonical float64 bits to prevent saturation
+// collisions.
 func (h *hasher) q(v, origin float64) {
-	d := max(-1e12, min(1e12, v-origin))
-	h.word(uint64(int64(math.Round(d * 64))))
+	d := v - origin
+	if math.Abs(d) <= hasherQuantLimit {
+		h.word(uint64(int64(math.Round(d * 64))))
+		return
+	}
+	h.word(hasherQuantEscape)
+	h.word(canonicalFloat64Bits(d))
 }
 
 func (h *hasher) sum() uint64 {
@@ -139,6 +160,26 @@ func (h *hasher) matrix2x2(g *Gradient) {
 	h.word(math.Float64bits(b))
 	h.word(math.Float64bits(c))
 	h.word(math.Float64bits(d))
+}
+
+// dash hashes a stroke dash array in canonical form: invalid patterns hash
+// identically to nil/empty, and valid odd-length patterns hash identically to
+// their doubled even-length equivalent without allocating.
+func (h *hasher) dash(d []float64) {
+	if !hasValidDash(d) {
+		h.word(0)
+		return
+	}
+	reps := 1
+	if len(d)%2 == 1 {
+		reps = 2
+	}
+	h.word(uint64(len(d) * reps))
+	for range reps {
+		for _, v := range d {
+			h.word(math.Float64bits(normZero(v)))
+		}
+	}
 }
 
 // paint adds p with gradient coordinates relative to (ox, oy).
@@ -1390,40 +1431,82 @@ func linearGradientStep(g *Gradient) (gx, gy float64, ok bool) {
 	}
 	dx, dy := g.X1-g.X0, g.Y1-g.Y0
 	if !g.HasMatrix {
-		l2 := dx*dx + dy*dy
-		if !(l2 > 1e-12) || math.IsInf(l2, 0) {
+		l := math.Hypot(dx, dy)
+		if !(l > 1e-6) || !finite(l) {
 			return 0, 0, false
 		}
-		return dx / l2, dy / l2, true
+		gx, gy = (dx/l)/l, (dy/l)/l
+		if !finite(gx) || !finite(gy) {
+			return 0, 0, false
+		}
+		return gx, gy, true
 	}
 	ux, uy, vx, vy, s1, s2, detUV, ok := normalizeMatrix2x2(g.A, g.B, g.C, g.D)
 	if !ok {
 		return 0, 0, false
 	}
-	wx, wy := g.UX, g.UY
-	if g.HasUserDir {
-		if !finite(wx) || !finite(wy) {
-			return 0, 0, false
-		}
-	} else {
-		// Column-wise normalization preserves invertibility across extreme aspect
-		// ratios and pairs s1, s2 with lw before multiplying to avoid overflow.
-		px := (vy*dx - vx*dy) / detUV
-		py := (-uy*dx + ux*dy) / detUV
-		wx, wy = px/s1, py/s2
+	wx, wy, scaleRef, ok := linearGradientUserDir(g, dx, dy, ux, uy, vx, vy, s1, s2, detUV)
+	if !ok {
+		return 0, 0, false
 	}
 	lw := math.Hypot(wx, wy)
-	if !(lw > 1e-6) || !finite(lw) {
+	if !(lw > 0) || !finite(lw) {
 		return 0, 0, false
 	}
 	ex, ey := wx/lw, wy/lw
-	d1, d2 := s1*lw, s2*lw
+	d1, d2 := (s1/scaleRef)*lw, (s2/scaleRef)*lw
+	if !(d1 > 0 && d2 > 0) {
+		return 0, 0, false
+	}
+	var span1, span2 float64
+	if ex != 0 {
+		span1 = ex * d1
+	}
+	if ey != 0 {
+		span2 = ey * d2
+	}
+	physSpan := math.Hypot(ux*span1+vx*span2, uy*span1+vy*span2)
+	if !(physSpan > 1e-6) || !finite(physSpan) {
+		return 0, 0, false
+	}
 	gx = (vy*ex/d1 - uy*ey/d2) / detUV
 	gy = (-vx*ex/d1 + ux*ey/d2) / detUV
 	if !finite(gx) || !finite(gy) {
 		return 0, 0, false
 	}
 	return gx, gy, true
+}
+
+// linearGradientUserDir returns a scaled user-space gradient direction vector
+// (wx, wy) = scaleRef * w. When HasUserDir is false, prescaling by max(s1, s2)
+// prevents large column norms from underflowing (wx, wy) to zero before
+// direction normalization, falling back to min(s1, s2) when extreme aspect
+// ratios overflow max(s1, s2)/min(s1, s2).
+func linearGradientUserDir(g *Gradient, dx, dy, ux, uy, vx, vy, s1, s2, detUV float64) (wx, wy, scaleRef float64, ok bool) {
+	if g.HasUserDir {
+		if !finite(g.UX) || !finite(g.UY) {
+			return 0, 0, 0, false
+		}
+		return g.UX, g.UY, 1, true
+	}
+	px := (vy*dx - vx*dy) / detUV
+	py := (-uy*dx + ux*dy) / detUV
+	if !finite(px) || !finite(py) {
+		return 0, 0, 0, false
+	}
+	scaleRef = max(s1, s2)
+	if px != 0 {
+		wx = px * (scaleRef / s1)
+	}
+	if py != 0 {
+		wy = py * (scaleRef / s2)
+	}
+	if !finite(wx) || !finite(wy) {
+		scaleRef = min(s1, s2)
+		wx = px * (scaleRef / s1)
+		wy = py * (scaleRef / s2)
+	}
+	return wx, wy, scaleRef, finite(wx) && finite(wy)
 }
 
 func shadeLinearGradient(dst *image.RGBA, mask *image.Alpha, g *Gradient, st []Stop, cols []premul, ox, oy float64) {
@@ -1463,11 +1546,13 @@ func shadeRadialGradient(dst *image.RGBA, mask *image.Alpha, g *Gradient, st []S
 	}
 	ux, uy, vx, vy, s1, s2, detUV, matOK := normalizeMatrix2x2(a, b, c, d)
 	r := g.Radius
-	degenerate := !(r > 1e-12) || math.IsInf(r, 0) || !matOK || !finite(g.X0) || !finite(g.Y0)
+	pr1, pr2 := r*s1, r*s2
+	degenerate := !(r > 0) || !finite(r) || !matOK || !finite(g.X0) || !finite(g.Y0) ||
+		!(min(pr1, pr2) > 1e-12) || !finite(pr1) || !finite(pr2)
 	var qxx, qxy, qyx, qyy float64
 	if !degenerate {
-		inv1 := 1.0 / (r * s1 * detUV)
-		inv2 := 1.0 / (r * s2 * detUV)
+		inv1 := 1.0 / (pr1 * detUV)
+		inv2 := 1.0 / (pr2 * detUV)
 		qxx, qxy = vy*inv1, -vx*inv1
 		qyx, qyy = -uy*inv2, ux*inv2
 		if !finite(qxx) || !finite(qxy) || !finite(qyx) || !finite(qyy) {

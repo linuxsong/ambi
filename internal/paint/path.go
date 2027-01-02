@@ -222,9 +222,10 @@ func (t Transform) Finite() bool {
 // such as MoveTo, LineTo, curve/arc endpoints, command junctions and Close
 // seams are false).
 type Contour struct {
-	Pts    []Pt
-	Smooth []bool
-	Closed bool
+	Pts      []Pt
+	Smooth   []bool
+	Closed   bool
+	dashSkip float64 // extra dash phase advance from clipped invisible arc spans
 }
 
 // maxCurveSegments bounds the segments one curve or arc is flattened to, so
@@ -269,158 +270,352 @@ func markCurveSmooth(s []bool, startLen, endLen, capHint int, track bool) []bool
 	return s
 }
 
+type flattenOptions struct {
+	tol         float64
+	hw          float64
+	trackSmooth bool
+	stroke      bool
+	trackDash   bool
+}
+
 func flatten(p *Path, t Transform, tol, hw float64, trackSmooth bool) (cs []Contour, ok bool) {
+	return flattenClipped(p, t, flattenOptions{tol: tol, hw: hw, trackSmooth: trackSmooth}, nil)
+}
+
+type flattener struct {
+	t            Transform
+	opts         flattenOptions
+	clip         box
+	hasClip      bool
+	strokeCosH   float64
+	strokeCosS   float64
+	cs           []Contour
+	cur          []Pt
+	curSmooth    []bool
+	start, pen   Pt
+	have         bool
+	subpathSplit bool
+	headContour  int
+	subpathDist  float64
+	curDashSkip  float64
+}
+
+func badPt(p Pt) bool { return !finite(p.X) || !finite(p.Y) }
+
+func (fl *flattener) resetSubpath() {
+	fl.subpathSplit = false
+	fl.headContour = -1
+	fl.subpathDist = 0
+	fl.curDashSkip = 0
+}
+
+func (fl *flattener) flush(closed bool) {
+	if len(fl.cur) >= 2 {
+		if fl.curSmooth != nil {
+			fl.curSmooth = growSmooth(fl.curSmooth, len(fl.cur), len(fl.cur))
+		}
+		if fl.opts.trackDash && fl.hasClip {
+			fl.subpathDist += polylineLength(fl.cur)
+		}
+		fl.cs = append(fl.cs, Contour{
+			Pts:      fl.cur,
+			Smooth:   fl.curSmooth,
+			Closed:   closed,
+			dashSkip: fl.curDashSkip,
+		})
+	}
+	fl.cur = nil
+	fl.curSmooth = nil
+}
+
+// begin makes sure a subpath is open, starting it at q if there is no
+// current point.
+func (fl *flattener) begin(q Pt) {
+	if !fl.have {
+		fl.start, fl.pen, fl.have = q, q, true
+		fl.resetSubpath()
+	}
+	if fl.cur == nil {
+		fl.cur = []Pt{fl.pen}
+		fl.curDashSkip = fl.subpathDist
+	}
+}
+
+func (fl *flattener) addArc(cx, cy, r, a0, a1 float64) bool {
+	if !finite(cx) || !finite(cy) || !finite(r) || !finite(a0) || !finite(a1) {
+		return false
+	}
+	c := fl.t.Apply(cx, cy)
+	if badPt(c) {
+		return false
+	}
+	r = max(r, 0)
+	sweep := max(-2*math.Pi, min(2*math.Pi, a1-a0))
+	if !fl.t.hasMatrix && fl.t.Scale >= 0 {
+		pr := r * fl.t.Scale
+		if !finite(pr) {
+			return false
+		}
+		s := Pt{c.X + pr*math.Cos(a0), c.Y + pr*math.Sin(a0)}
+		if badPt(s) {
+			return false
+		}
+		if fl.hasClip && pr > 0 && arcExceedsSegmentCap(pr, sweep, fl.opts.tol, fl.opts.hw) {
+			spec := newCircleArcSpec(c, pr, a0, sweep, s)
+			return fl.emitClippedArc(&spec)
+		}
+		fl.begin(s)
+		fl.cur = append(fl.cur, s)
+		startLen := len(fl.cur)
+		fl.cur = arc(fl.cur, c, pr, a0, a1, fl.opts.tol, fl.opts.hw)
+		fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), fl.opts.trackSmooth)
+		fl.pen = fl.cur[len(fl.cur)-1]
+		return true
+	}
+	ta, tb, tc, td, _, _ := fl.t.Matrix()
+	ux, uy := ta*r, tc*r
+	vx, vy := tb*r, td*r
+	rEff := math.Hypot(math.Hypot(ux, uy), math.Hypot(vx, vy))
+	if !finite(ux) || !finite(uy) || !finite(vx) || !finite(vy) || !finite(rEff) {
+		return false
+	}
+	s := Pt{c.X + ux*math.Cos(a0) + vx*math.Sin(a0), c.Y + uy*math.Cos(a0) + vy*math.Sin(a0)}
+	if badPt(s) {
+		return false
+	}
+	if fl.hasClip && rEff > 0 && arcExceedsSegmentCap(rEff, sweep, fl.opts.tol, fl.opts.hw) {
+		spec := newAffineArcSpec(c, ux, uy, vx, vy, rEff, a0, sweep, s)
+		return fl.emitClippedArc(&spec)
+	}
+	fl.begin(s)
+	fl.cur = append(fl.cur, s)
+	startLen := len(fl.cur)
+	fl.cur = affineArc(fl.cur, c, ux, uy, vx, vy, rEff, a0, a1, fl.opts.tol, fl.opts.hw)
+	fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), fl.opts.trackSmooth)
+	fl.pen = fl.cur[len(fl.cur)-1]
+	return true
+}
+
+func (fl *flattener) emitClippedArc(spec *arcSpec) bool {
+	if !fl.opts.stroke {
+		fl.begin(spec.startPt)
+		fl.cur = append(fl.cur, spec.startPt)
+		startLen := len(fl.cur)
+		var ok bool
+		fl.cur, ok = spec.emitClippedFill(fl.cur, fl.clip, fl.opts.tol)
+		if !ok {
+			return false
+		}
+		fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), fl.opts.trackSmooth)
+		fl.pen = fl.cur[len(fl.cur)-1]
+		return true
+	}
+	return fl.emitClippedStrokeArc(spec)
+}
+
+func (fl *flattener) emitClippedStrokeArc(spec *arcSpec) bool {
+	if !fl.have {
+		fl.start, fl.pen, fl.have = spec.startPt, spec.startPt, true
+		fl.resetSubpath()
+	} else {
+		if fl.cur == nil {
+			fl.cur = []Pt{fl.pen}
+			fl.curDashSkip = fl.subpathDist
+		}
+		if fl.cur[len(fl.cur)-1] != spec.startPt {
+			fl.cur = append(fl.cur, spec.startPt)
+		}
+	}
+	intervals, n := spec.visibleIntervals(fl.clip)
+	step := arcStepAngle(spec.rEff, fl.opts.tol, fl.opts.hw)
+	for i := range n {
+		iv := intervals[i]
+		if !iv.visible {
+			fl.skipInvisibleStrokeInterval(spec, iv.s0, iv.s1)
+			continue
+		}
+		if fl.cur == nil {
+			p0 := spec.pointAt(iv.s0)
+			if badPt(p0) {
+				return false
+			}
+			fl.cur = []Pt{p0}
+			fl.curDashSkip = fl.subpathDist
+		}
+		startLen := len(fl.cur)
+		var ok bool
+		fl.cur, ok = spec.subdivideInterval(fl.cur, iv.s0, iv.s1, step)
+		if !ok {
+			return false
+		}
+		fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), fl.opts.trackSmooth)
+	}
+	endPt := spec.endPoint()
+	if badPt(endPt) {
+		return false
+	}
+	fl.pen = endPt
+	if spec.fullCircle && len(fl.cur) > 0 {
+		fl.cur[len(fl.cur)-1] = spec.startPt
+	}
+	return true
+}
+
+func (fl *flattener) skipInvisibleStrokeInterval(spec *arcSpec, s0, s1 float64) {
+	if len(fl.cur) >= 2 {
+		recordHead := !fl.subpathSplit && fl.headContour < 0 && fl.cur[0] == fl.start
+		fl.flush(false)
+		if recordHead {
+			fl.headContour = len(fl.cs) - 1
+		}
+	}
+	fl.cur = nil
+	fl.curSmooth = nil
+	fl.subpathSplit = true
+	if fl.opts.trackDash {
+		fl.subpathDist += spec.arcLength(s0, s1)
+	}
+}
+
+func (fl *flattener) closeSubpath() {
+	if !fl.subpathSplit {
+		if fl.cur != nil {
+			fl.flush(true)
+		}
+		fl.pen = fl.start
+		fl.resetSubpath()
+		return
+	}
+	if !fl.opts.trackDash && fl.headContour >= 0 {
+		fl.mergeSplitClose()
+	} else {
+		if fl.pen != fl.start {
+			if fl.cur == nil {
+				fl.cur = []Pt{fl.pen, fl.start}
+				fl.curDashSkip = fl.subpathDist
+			} else {
+				fl.cur = append(fl.cur, fl.start)
+			}
+		}
+		fl.flush(false)
+	}
+	fl.pen = fl.start
+	fl.resetSubpath()
+}
+
+func (fl *flattener) mergeSplitClose() {
+	head := &fl.cs[fl.headContour]
+	if fl.cur == nil {
+		if fl.pen != fl.start {
+			head.Pts = append([]Pt{fl.pen}, head.Pts...)
+			if head.Smooth != nil {
+				head.Smooth = append([]bool{false}, head.Smooth...)
+			}
+		}
+		return
+	}
+	headPts, headSmooth := head.Pts, head.Smooth
+	if fl.pen == fl.start && len(headPts) > 0 {
+		headPts = headPts[1:]
+		if len(headSmooth) > 0 {
+			headSmooth = headSmooth[1:]
+		}
+	}
+	mergedPts := make([]Pt, 0, len(fl.cur)+len(headPts))
+	mergedPts = append(mergedPts, fl.cur...)
+	mergedPts = append(mergedPts, headPts...)
+	var mergedSmooth []bool
+	if fl.curSmooth != nil || head.Smooth != nil {
+		mergedSmooth = make([]bool, len(mergedPts))
+		copy(mergedSmooth, fl.curSmooth)
+		copy(mergedSmooth[len(fl.cur):], headSmooth)
+	}
+	head.Pts = mergedPts
+	head.Smooth = mergedSmooth
+	fl.cur = nil
+	fl.curSmooth = nil
+}
+
+func flattenClipped(p *Path, t Transform, opts flattenOptions, clip *box) (cs []Contour, ok bool) {
 	if p == nil || !t.Finite() {
 		return nil, false
 	}
-	if !(tol > 0) {
-		tol = 0.25
+	if !(opts.tol > 0) {
+		opts.tol = 0.25
 	}
-	if !(hw > 0) || !finite(hw) {
-		hw = 0
+	if !(opts.hw > 0) || !finite(opts.hw) {
+		opts.hw = 0
 	}
-	var strokeCosHalf, strokeCosStep float64
-	if hw > 0 {
-		strokeCosHalf = arcHalfCosMax
-		if hw < math.MaxFloat64-tol {
-			strokeCosHalf = min(arcHalfCosMax, max(arcHalfCosMin, hw/(hw+tol)))
+	fl := flattener{t: t, opts: opts, headContour: -1}
+	if clip != nil && boxValid(*clip) {
+		fl.clip = *clip
+		fl.hasClip = true
+	}
+	if opts.hw > 0 {
+		fl.strokeCosH = arcHalfCosMax
+		if opts.hw < math.MaxFloat64-opts.tol {
+			fl.strokeCosH = min(arcHalfCosMax, max(arcHalfCosMin, opts.hw/(opts.hw+opts.tol)))
 		}
-		strokeCosStep = 2*strokeCosHalf*strokeCosHalf - 1
-	}
-	var cur []Pt
-	var curSmooth []bool
-	var start, pen Pt
-	have := false // pen is valid
-	flush := func(closed bool) {
-		if len(cur) >= 2 {
-			if curSmooth != nil {
-				curSmooth = growSmooth(curSmooth, len(cur), len(cur))
-			}
-			cs = append(cs, Contour{Pts: cur, Smooth: curSmooth, Closed: closed})
-		}
-		cur = nil
-		curSmooth = nil
-	}
-	xf := func(x, y float32) Pt {
-		return t.Apply(float64(x), float64(y))
-	}
-	bad := func(ps ...Pt) bool {
-		for _, q := range ps {
-			if !finite(q.X) || !finite(q.Y) {
-				return true
-			}
-		}
-		return false
-	}
-	// begin makes sure a subpath is open, starting it at q if there is no
-	// current point.
-	begin := func(q Pt) {
-		if !have {
-			start, pen, have = q, q, true
-		}
-		if cur == nil {
-			cur = []Pt{pen}
-		}
+		fl.strokeCosS = 2*fl.strokeCosH*fl.strokeCosH - 1
 	}
 	a := p.args
 	for _, v := range p.verbs {
 		switch v {
 		case vMove:
-			flush(false)
-			q := xf(a[0], a[1])
+			fl.flush(false)
+			q := t.Apply(float64(a[0]), float64(a[1]))
 			a = a[2:]
-			if bad(q) {
+			if badPt(q) {
 				return nil, false
 			}
-			start, pen, have = q, q, true
-			cur = []Pt{q}
+			fl.start, fl.pen, fl.have = q, q, true
+			fl.resetSubpath()
+			fl.cur = []Pt{q}
 		case vLine:
-			q := xf(a[0], a[1])
+			q := t.Apply(float64(a[0]), float64(a[1]))
 			a = a[2:]
-			if bad(q) {
+			if badPt(q) {
 				return nil, false
 			}
-			begin(q)
-			cur = append(cur, q)
-			pen = q
+			fl.begin(q)
+			fl.cur = append(fl.cur, q)
+			fl.pen = q
 		case vQuad:
-			c, q := xf(a[0], a[1]), xf(a[2], a[3])
+			c, q := t.Apply(float64(a[0]), float64(a[1])), t.Apply(float64(a[2]), float64(a[3]))
 			a = a[4:]
-			if bad(c, q) {
+			if badPt(c) || badPt(q) {
 				return nil, false
 			}
-			begin(c)
-			startLen := len(cur)
-			cur = quad(cur, pen, c, q, tol, strokeCosStep, hw > 0)
-			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
-			pen = q
+			fl.begin(c)
+			startLen := len(fl.cur)
+			fl.cur = quad(fl.cur, fl.pen, c, q, opts.tol, fl.strokeCosS, opts.hw > 0)
+			fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), opts.trackSmooth)
+			fl.pen = q
 		case vCubic:
-			c1, c2, q := xf(a[0], a[1]), xf(a[2], a[3]), xf(a[4], a[5])
+			c1 := t.Apply(float64(a[0]), float64(a[1]))
+			c2 := t.Apply(float64(a[2]), float64(a[3]))
+			q := t.Apply(float64(a[4]), float64(a[5]))
 			a = a[6:]
-			if bad(c1, c2, q) {
+			if badPt(c1) || badPt(c2) || badPt(q) {
 				return nil, false
 			}
-			begin(c1)
-			startLen := len(cur)
-			cur = cubic(cur, pen, c1, c2, q, tol, strokeCosHalf, hw > 0)
-			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
-			pen = q
+			fl.begin(c1)
+			startLen := len(fl.cur)
+			fl.cur = cubic(fl.cur, fl.pen, c1, c2, q, opts.tol, fl.strokeCosH, opts.hw > 0)
+			fl.curSmooth = markCurveSmooth(fl.curSmooth, startLen, len(fl.cur), cap(fl.cur), opts.trackSmooth)
+			fl.pen = q
 		case vArc:
-			cx, cy := float64(a[0]), float64(a[1])
-			r := float64(a[2])
-			a0, a1 := float64(a[3]), float64(a[4])
+			ok := fl.addArc(float64(a[0]), float64(a[1]), float64(a[2]), float64(a[3]), float64(a[4]))
 			a = a[5:]
-			if !finite(cx) || !finite(cy) || !finite(r) || !finite(a0) || !finite(a1) {
+			if !ok {
 				return nil, false
 			}
-			c := t.Apply(cx, cy)
-			if bad(c) {
-				return nil, false
-			}
-			r = max(r, 0)
-			if !t.hasMatrix && t.Scale >= 0 {
-				pr := r * t.Scale
-				if !finite(pr) {
-					return nil, false
-				}
-				s := Pt{c.X + pr*math.Cos(a0), c.Y + pr*math.Sin(a0)}
-				if bad(s) {
-					return nil, false
-				}
-				begin(s)
-				cur = append(cur, s)
-				startLen := len(cur)
-				cur = arc(cur, c, pr, a0, a1, tol, hw)
-				curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
-				pen = cur[len(cur)-1]
-				continue
-			}
-			ta, tb, tc, td, _, _ := t.Matrix()
-			ux, uy := ta*r, tc*r
-			vx, vy := tb*r, td*r
-			rEff := math.Hypot(math.Hypot(ux, uy), math.Hypot(vx, vy))
-			if !finite(ux) || !finite(uy) || !finite(vx) || !finite(vy) || !finite(rEff) {
-				return nil, false
-			}
-			s := Pt{c.X + ux*math.Cos(a0) + vx*math.Sin(a0), c.Y + uy*math.Cos(a0) + vy*math.Sin(a0)}
-			if bad(s) {
-				return nil, false
-			}
-			begin(s)
-			cur = append(cur, s)
-			startLen := len(cur)
-			cur = affineArc(cur, c, ux, uy, vx, vy, rEff, a0, a1, tol, hw)
-			curSmooth = markCurveSmooth(curSmooth, startLen, len(cur), cap(cur), trackSmooth)
-			pen = cur[len(cur)-1]
 		case vClose:
-			if cur != nil {
-				flush(true)
-			}
-			pen = start
+			fl.closeSubpath()
 		}
 	}
-	flush(false)
-	return cs, true
+	fl.flush(false)
+	return fl.cs, true
 }
 
 func segments(n float64) int {

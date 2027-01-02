@@ -148,30 +148,62 @@ func strokeWithEps(cs []Contour, st StrokeStyle, tol, eps float64) *Shape {
 	return s
 }
 
-func dashPattern(d []float64) []float64 {
+// inlineDashEntries is the stack buffer capacity for normalizing odd-length
+// dash patterns by repetition before falling back to a heap allocation.
+const inlineDashEntries = 32
+
+// hasValidDash reports whether d defines a valid non-empty dash pattern
+// (non-negative finite entries with a positive total) without allocating.
+func hasValidDash(d []float64) bool {
 	if len(d) == 0 {
-		return nil
+		return false
 	}
 	var sum float64
 	for _, v := range d {
 		if !(v >= 0) || math.IsInf(v, 0) {
-			return nil
+			return false
 		}
 		sum += v
 	}
-	if !(sum > 0) {
+	return sum > 0
+}
+
+// dashPattern validates d and normalizes odd-length patterns by repeating them
+// once to an even period. When an odd pattern's doubled length fits in inline,
+// inline is used directly so common dash arrays require zero heap allocations.
+func dashPattern(d []float64, inline *[inlineDashEntries]float64) []float64 {
+	if !hasValidDash(d) {
 		return nil
 	}
-	if len(d)%2 == 1 {
-		d = append(append([]float64(nil), d...), d...)
+	if len(d)%2 == 0 {
+		return d
 	}
-	return d
+	n := len(d)
+	need := n * 2
+	var dst []float64
+	if inline != nil && need <= len(inline) {
+		dst = inline[:need]
+	} else {
+		dst = make([]float64, need)
+	}
+	copy(dst, d)
+	copy(dst[n:], d)
+	return dst
 }
 
 func dashStart(pat []float64, period, offset float64) (idx int, remain float64, on bool) {
+	return dashStartWithSkip(pat, period, offset, 0)
+}
+
+func dashStartWithSkip(pat []float64, period, offset, skip float64) (idx int, remain float64, on bool) {
 	off := offset
 	if finite(period) {
 		off = math.Mod(offset, period)
+		if skip != 0 {
+			off = math.Mod(off+math.Mod(skip, period), period)
+		}
+	} else if skip != 0 {
+		off += skip
 	}
 	// SVG starts at the first cumulative length >= the offset. Keep a
 	// zero remainder: a dash there can still paint both of its caps.

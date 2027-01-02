@@ -1193,13 +1193,92 @@ func TestWidgetsIntegrationTextInputCommonBuilderChains(t *testing.T) {
 			Rows(2).MaxRows(3).AcceptsTab(true).
 			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-area").
 			ScopeID("area-scope").Key("area").GlobalKey(core.NewGlobalKey()).Element(),
+		widgets.PasswordField("").State(core.NewTextFieldState("")).Placeholder("Password").Label("Password").
+			Disabled(false).ReadOnly(false).Invalid(true).InputFilter(nil).
+			OnChange(onChange).OnSelectionChange(onSelection).OnEditEnd(onEditEnd).OnPaste(onPaste).
+			OnSubmit(onSubmit).Action(core.NewAction("password.submit", core.Mutate)).
+			ScrollController(core.NewScrollController()).OnScroll(onScroll).ScrollChain(core.ScrollChainPropagate).
+			RevealToggle(true).
+			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-password").
+			ScopeID("password-scope").Key("password").GlobalKey(core.NewGlobalKey()).Element(),
+		widgets.NumberField(0).State(core.NewTextFieldState("")).Label("Number").
+			Disabled(false).ReadOnly(false).Invalid(true).InputFilter(nil).
+			OnChange(func(*core.Cx, float64) {}).OnSelectionChange(onSelection).OnEditEnd(onEditEnd).OnPaste(onPaste).
+			OnSubmit(onSubmit).Action(core.NewAction("number.submit", core.Mutate)).
+			ScrollController(core.NewScrollController()).OnScroll(onScroll).ScrollChain(core.ScrollChainPropagate).
+			Min(0).Max(100).Step(1).Precision(2).Locale(core.Locale{RegionalFormat: "en-US"}).
+			Style(style).Paint(core.PaintBindings{}).Ref(newRef()).Private().ID("chain-number").
+			ScopeID("number-scope").Key("number").GlobalKey(core.NewGlobalKey()).Element(),
 	))
-	for _, rootPath := range []string{"field-scope/chain-field", "search-scope/chain-search", "area-scope/chain-area"} {
+	for _, rootPath := range []string{
+		"field-scope/chain-field",
+		"search-scope/chain-search",
+		"area-scope/chain-area",
+		"password-scope/chain-password",
+		"number-scope/chain-number",
+	} {
 		mustInspectTextInputRoot(t, h, rootPath)
 		semantic, ok := h.Find(rootPath + "/input")
 		if !ok || !semantic.Invalid() || !semantic.Private() {
 			t.Fatalf("common chain semantic %q = %+v ok=%v", rootPath+"/input", semantic, ok)
 		}
+	}
+	requireTextInputHealthy(t, h)
+}
+
+func TestWidgetsIntegrationPasswordAndNumberFieldSwapAndFieldContext(t *testing.T) {
+	t.Parallel()
+	kind := core.NewState(0) // 0: PasswordField, 1: TextField, 2: NumberField
+	pw := core.NewState("secret")
+	tf := core.NewState("public")
+	num := core.NewState(42.0)
+	var pwFC, numFC widgets.FieldContext
+
+	h := newTextInputHeadless(t, core.Func(func(cx *core.Cx) core.Element {
+		var child core.Element
+		switch kind.Get(cx) {
+		case 0:
+			child = widgets.PasswordField(pw.Get(cx)).ID("swap").
+				OnChange(func(ecx *core.Cx, next string) {
+					pwFC = widgets.ReadFieldContext(ecx)
+					pw.Set(next)
+				}).Element()
+		case 1:
+			child = widgets.TextField(tf.Get(cx)).ID("swap").
+				OnChange(func(_ *core.Cx, next string) { tf.Set(next) }).Element()
+		default:
+			child = widgets.NumberField(num.Get(cx)).ID("swap").
+				OnChange(func(ecx *core.Cx, next float64) {
+					numFC = widgets.ReadFieldContext(ecx)
+					num.Set(next)
+				}).Element()
+		}
+		return widgets.Field("Dynamic", child).Note("note").Error("bad").Required(true).Element()
+	}))
+
+	// Edit PasswordField inside Field -> callback sees FieldContext.
+	mustInspectTextInputRoot(t, h, "swap")
+	focusTextInput(t, h, "swap/input")
+	h.Type("!")
+	if pw.Peek() != "secret!" || !pwFC.Invalid || !pwFC.Required || pwFC.LabelRef == nil || pwFC.NoteRef == nil {
+		t.Fatalf("PasswordField FieldContext mismatch: pw=%q fc=%+v", pw.Peek(), pwFC)
+	}
+
+	// Swap to TextField -> Undo must never leak secret.
+	kind.Set(1)
+	h.Settle()
+	focusTextInput(t, h, "swap/input")
+	sendTextInputKey(t, h, "mod-z")
+	requireTextInputValue(t, h, "swap/input", "public")
+
+	// Swap to NumberField -> clean steady state & callback sees FieldContext.
+	kind.Set(2)
+	h.Settle()
+	mustInspectTextInputRoot(t, h, "swap")
+	focusTextInput(t, h, "swap/input")
+	h.Press(core.KeyUp)
+	if num.Peek() != 43 || !numFC.Invalid || !numFC.Required || numFC.LabelRef == nil || numFC.NoteRef == nil {
+		t.Fatalf("NumberField FieldContext mismatch: num=%v fc=%+v", num.Peek(), numFC)
 	}
 	requireTextInputHealthy(t, h)
 }

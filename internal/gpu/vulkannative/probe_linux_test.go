@@ -519,6 +519,7 @@ type fakeVulkanState struct {
 	observedWaitSemVals      []uint64
 	observedSigSemVals       []uint64
 	observedBarriers         []vkImageMemoryBarrier
+	observedCopyRegions      []vkBufferImageCopy
 	observedSwapchainInfos   []vkSwapchainCreateInfoKHR
 	observedSubmitCBCounts   []uint32
 	observedCreateDevFam     uint32
@@ -1438,7 +1439,11 @@ func (f *fakeVulkanState) getSemaphoreCounterValue(_ uintptr, sem uint64, outVal
 }
 
 func (f *fakeVulkanState) cmdCopyBufferToImage(_ uintptr, _, _ uint64, _, _ uint32, _ uintptr) {}
-func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, _ uint32, _ uintptr) {
+func (f *fakeVulkanState) cmdCopyImageToBuffer(_ uintptr, _ uint64, _ uint32, _ uint64, regionCount uint32, regionsAddr uintptr) {
+	if regionCount > 0 && regionsAddr != 0 {
+		regs := unsafe.Slice((*vkBufferImageCopy)(addrToUnsafePtr(regionsAddr)), regionCount)
+		f.observedCopyRegions = append(f.observedCopyRegions, regs...)
+	}
 }
 func (f *fakeVulkanState) cmdCopyImage(_ uintptr, _ uint64, _ uint32, _ uint64, _, _ uint32, _ uintptr) {
 }

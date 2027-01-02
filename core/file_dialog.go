@@ -621,7 +621,11 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		if handedOff {
 			return
 		}
-		a.releasePendingFilePanel(entry)
+		a.detachPendingFilePanel(entry)
+		if a.canAcceptWindow() {
+			a.modalSyncDirty = true
+			a.scheduleModalSyncSafepoint()
+		}
 	}()
 
 	a.syncModalState()
@@ -640,7 +644,6 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 		a.releasePendingFilePanel(entry)
 		handedOff = true
 		if a.canAcceptWindow() {
-			a.syncModalState()
 			a.postFileDialogImmediateResult(entry, ErrUnavailable)
 		}
 		return
@@ -650,14 +653,23 @@ func (a *App) startFileDialog(spec fileDialogStartSpec) {
 	handedOff = true
 }
 
-func (a *App) releasePendingFilePanel(entry *activeFilePanel) {
+func (a *App) detachPendingFilePanel(entry *activeFilePanel) {
 	entry.state = filePanelClosed
 	if entry.stopWatch != nil {
 		entry.stopWatch()
 		entry.stopWatch = nil
 	}
 	entry.cancelPanel()
-	a.removeFilePanel(entry)
+	if idx := slices.Index(a.filePanels, entry); idx >= 0 {
+		a.filePanels = slices.Delete(a.filePanels, idx, idx+1)
+	}
+}
+
+func (a *App) releasePendingFilePanel(entry *activeFilePanel) {
+	a.detachPendingFilePanel(entry)
+	if a.canAcceptWindow() {
+		a.syncModalState()
+	}
 }
 
 func (a *App) recheckFilePanelBeforeLaunch(entry *activeFilePanel) filePanelCancelCause {

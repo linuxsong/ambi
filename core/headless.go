@@ -935,7 +935,9 @@ func newHeadlessCore(cfg corebridge.HeadlessConfig) *headlessCore {
 	committed := false
 	defer func() {
 		if !committed {
-			hc.closeInternalWithMode(hc.ownsApp, true)
+			_ = callRecover(func() {
+				hc.closeInternalWithMode(hc.ownsApp, true)
+			})
 		}
 	}()
 
@@ -1011,6 +1013,7 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 	if win != nil && win.meta.modalFlags&winModalClosingTree != 0 {
 		return
 	}
+	rollback = rollback || (win != nil && win.meta.modalFlags&winModalRollbackClose != 0)
 	committed := false
 	if win != nil && !win.closed {
 		checkWindowStateWriteAllowed(app, win.pipeline, "Window.Close")
@@ -1025,7 +1028,7 @@ func (hc *headlessCore) closeInternalWithMode(closeOwnedApp, rollback bool) {
 				}
 			}
 		}()
-		win.closeChildrenPostOrder()
+		win.closeChildrenPostOrder(rollback)
 		if !win.closed {
 			win.meta.modalFlags |= winModalUnblockingForClose
 			if app != nil {

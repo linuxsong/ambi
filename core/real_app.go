@@ -1186,6 +1186,9 @@ func (w *Window) activateNested(permit outboundPermit) {
 	if w.closed || w.isHiddenTarget() {
 		return
 	}
+	if w.app != nil && w.app.syncingModal {
+		w.app.modalSyncDirty = true
+	}
 	if permit == outboundNative || permit == outboundHeadless {
 		// Unconditionally record pending reveal/activate op (never gated on
 		// !w.isModalBlocked()), so an outer Hide->Activate reversal whose w.show()

@@ -93,6 +93,7 @@ const (
 	winModalRequestingClose                                 // bit 4: reentrancy guard during OnCloseRequest query ONLY
 	winModalClosingTree                                     // bit 5: committing subtree close guard
 	winModalUnblockingForClose                              // bit 6: exited modal graph V right before native destroy
+	winModalRollbackClose                                   // bit 7: failed-open rollback propagating to subtree children
 
 	winModalPlatScopeMask = winModalPlatScopeLo | winModalPlatScopeHi
 )
@@ -926,7 +927,17 @@ func isLiveSubtreeDescendant(root, cand *Window) bool {
 	return cand != nil && cand != root && !cand.closed
 }
 
-func (w *Window) closeChildrenPostOrder() {
+func (w *Window) closeChildForRollback(c *Window) {
+	c.meta.modalFlags |= winModalRollbackClose
+	defer func() {
+		if !c.closed {
+			c.meta.modalFlags &^= winModalRollbackClose
+		}
+	}()
+	_ = callRecover(c.Close)
+}
+
+func (w *Window) closeChildrenPostOrder(rollback bool) {
 	if !w.hasLiveModalApp() {
 		return
 	}
@@ -937,8 +948,14 @@ func (w *Window) closeChildrenPostOrder() {
 			if !isLiveSubtreeDescendant(w, c) {
 				continue
 			}
-			c.Close()
-			closedAny = true
+			if rollback {
+				w.closeChildForRollback(c)
+			} else {
+				c.Close()
+			}
+			if c.closed || c.isClosingForModal() {
+				closedAny = true
+			}
 		}
 		if !closedAny {
 			break
@@ -1031,7 +1048,7 @@ func (w *Window) closeRealWindowTree() {
 			}
 		}
 	}()
-	w.closeChildrenPostOrder()
+	w.closeChildrenPostOrder(false)
 	if !w.isLiveRealWindowForClose() {
 		return
 	}
@@ -1108,14 +1125,16 @@ func (a *App) closeRemainingUtilityWindows(wasPrimary bool) {
 	for !a.hasPrimaryWindow() && a.quitOnLast && a.canAcceptWindow() {
 		closedAny := false
 		for _, u := range a.postOrderWindows(a.windows) {
-			if u == nil || u.closed || u.meta.kind != WindowKindUtility {
+			if u == nil || u.closed || u.meta.kind != WindowKindUtility || u.isClosingForModal() {
 				continue
 			}
 			if a.hasPrimaryWindow() || !a.quitOnLast || !a.canAcceptWindow() {
 				return
 			}
 			u.Close()
-			closedAny = true
+			if u.closed || u.isClosingForModal() {
+				closedAny = true
+			}
 		}
 		if !closedAny {
 			return
@@ -1162,7 +1181,7 @@ func (w *Window) collectVisibleSubtreePostOrder() []*Window {
 }
 
 func (c *Window) hideChildByParent() {
-	if _, permit := c.admitWindowOutbound(); permit == outboundNative {
+	if _, permit := c.admitWindowOutbound(); permit == outboundNative || permit == outboundHeadless {
 		c.ime.pendingNativeOp = imeNativeOpHide
 	}
 	completed := false

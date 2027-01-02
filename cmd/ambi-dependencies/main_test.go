@@ -2575,8 +2575,12 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 		if got, rerr := os.ReadFile(racePath); rerr != nil || !bytes.Equal(got, freshBytes) {
 			t.Fatalf("concurrently replaced file was deleted or modified: err=%v data=%q", rerr, got)
 		}
-		if fi, serr := os.Stat(racePath); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444) {
-			t.Fatalf("concurrently replaced file permissions changed: err=%v perm=%o", serr, fi.Mode().Perm())
+		fi, serr := os.Stat(racePath)
+		if serr != nil {
+			t.Fatalf("stat concurrently replaced file failed: %v", serr)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444 {
+			t.Fatalf("concurrently replaced file permissions changed: perm=%o", fi.Mode().Perm())
 		}
 
 		// 3. Single read-only file failing first Remove with ErrPermission (e.g.
@@ -2696,8 +2700,11 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 				t.Fatalf("outside symlink target was modified: err=%v data=%q", err, gotOutside)
 			}
 			outFI, err := os.Stat(outsideFile)
-			if err != nil || outFI.Mode().Perm() != 0o444 {
-				t.Fatalf("outside symlink target permissions changed: err=%v perm=%o", err, outFI.Mode().Perm())
+			if err != nil {
+				t.Fatalf("stat outside symlink target failed: %v", err)
+			}
+			if outFI.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed: perm=%o", outFI.Mode().Perm())
 			}
 		})
 	}
@@ -2738,8 +2745,11 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 				t.Fatalf("hardlinked cache entry still exists: %v", err)
 			}
 			extFI, err := os.Stat(externalFile)
-			if err != nil || extFI.Mode().Perm() != 0o444 {
-				t.Fatalf("external hardlink permissions changed on Unix cache removal: err=%v perm=%o", err, extFI.Mode().Perm())
+			if err != nil {
+				t.Fatalf("stat external hardlink failed: %v", err)
+			}
+			if extFI.Mode().Perm() != 0o444 {
+				t.Fatalf("external hardlink permissions changed on Unix cache removal: perm=%o", extFI.Mode().Perm())
 			}
 		})
 
@@ -2782,8 +2792,12 @@ func TestCorruptCacheAutoHealsWithoutTouchingFromSource(t *testing.T) {
 			if _, err := os.Lstat(corruptFile); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("corrupt cache file still exists after unlocking no-exec dir: %v", err)
 			}
-			if fi, serr := os.Stat(cacheSubdir); serr != nil || fi.Mode().Perm()&0o300 != 0o300 {
-				t.Fatalf("cache dir not unlocked to owner rwx: err=%v perm=%o", serr, fi.Mode().Perm())
+			fi, serr := os.Stat(cacheSubdir)
+			if serr != nil {
+				t.Fatalf("stat unlocked cache dir failed: %v", serr)
+			}
+			if fi.Mode().Perm()&0o300 != 0o300 {
+				t.Fatalf("cache dir not unlocked to owner rwx: perm=%o", fi.Mode().Perm())
 			}
 
 			// Verify writable+searchable directory is not redundantly chmodded when
@@ -3215,36 +3229,39 @@ func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
 
 		// 1. On case-insensitive volumes (e.g. macOS APFS), different-case
 		// CacheDir and outDir referencing the same -from dir must be blocked.
-		lowerFrom := filepath.Join(parent, "frommixedcase")
-		if fi1, err1 := os.Stat(fromDir); err1 == nil {
-			if fi2, err2 := os.Stat(lowerFrom); err2 == nil && os.SameFile(fi1, fi2) {
-				lowerDescendant := filepath.Join(lowerFrom, "nested-cache")
-				cfgCaseInstall := managerConfig{
-					RootDir:    t.TempDir(),
-					CacheDir:   lowerDescendant,
-					FromPath:   fromDir,
-					Stdout:     io.Discard,
-					Stderr:     io.Discard,
-					HTTPClient: client,
-				}
-				if err := cfgCaseInstall.installPackage(context.Background(), pkg); err != nil {
-					t.Fatalf("installPackage with case-aliased CacheDir failed: %v", err)
-				}
-				if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 0 {
-					t.Fatalf("writeVerifiedCache wrote into case-aliased -from dir: %v (err=%v)", entries, err)
-				}
-				cfgCaseDL := managerConfig{
-					CacheDir:   t.TempDir(),
-					FromPath:   fromDir,
-					Stdout:     io.Discard,
-					Stderr:     io.Discard,
-					HTTPClient: client,
-				}
-				if err := cfgCaseDL.downloadPackage(context.Background(), pkg, lowerDescendant); err == nil || !strings.Contains(err.Error(), "-from") {
-					t.Fatalf("downloadPackage to case-aliased -from descendant = %v, want -from refusal", err)
-				}
+		t.Run("case_insensitive_volume_blocks_mixed_case_alias", func(t *testing.T) {
+			lowerFrom := filepath.Join(parent, "frommixedcase")
+			fi1, err1 := os.Stat(fromDir)
+			fi2, err2 := os.Stat(lowerFrom)
+			if err1 != nil || err2 != nil || !os.SameFile(fi1, fi2) {
+				t.Skip("case-sensitive filesystem: mixed-case path does not alias -from")
 			}
-		}
+			lowerDescendant := filepath.Join(lowerFrom, "nested-cache")
+			cfgCaseInstall := managerConfig{
+				RootDir:    t.TempDir(),
+				CacheDir:   lowerDescendant,
+				FromPath:   fromDir,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+				HTTPClient: client,
+			}
+			if err := cfgCaseInstall.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("installPackage with case-aliased CacheDir failed: %v", err)
+			}
+			if entries, err := os.ReadDir(fromDir); err != nil || len(entries) != 0 {
+				t.Fatalf("writeVerifiedCache wrote into case-aliased -from dir: %v (err=%v)", entries, err)
+			}
+			cfgCaseDL := managerConfig{
+				CacheDir:   t.TempDir(),
+				FromPath:   fromDir,
+				Stdout:     io.Discard,
+				Stderr:     io.Discard,
+				HTTPClient: client,
+			}
+			if err := cfgCaseDL.downloadPackage(context.Background(), pkg, lowerDescendant); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage to case-aliased -from descendant = %v, want -from refusal", err)
+			}
+		})
 
 		// 2. Sibling path via parent traversal ("<from>/../allowed-out") is NOT
 		// falsely blocked because its resolved directory is outside -from.
@@ -3500,6 +3517,132 @@ func TestFromAliasProtectionPreventsWritesToReadOnlySource(t *testing.T) {
 			t.Fatalf("writeVerifiedCache wrote into cache when -from was missing: %v (err=%v)", entries, rerr)
 		}
 	})
+
+	t.Run("raw_path_prefix_preserves_windows_drive_relative", func(t *testing.T) {
+		for _, tc := range []struct {
+			baseDir, volName, sep, want string
+		}{
+			{"C:", "C:", `\`, "C:"},
+			{`C:\`, "C:", `\`, `C:\`},
+			{`C:\dir`, "C:", `\`, `C:\dir\`},
+			{"/", "", "/", "/"},
+			{"/tmp/out", "", "/", "/tmp/out/"},
+			{"/tmp/out/", "", "/", "/tmp/out/"},
+		} {
+			if got := rawPathPrefix(tc.baseDir, tc.volName, tc.sep); got != tc.want {
+				t.Fatalf("rawPathPrefix(%q, %q, %q) = %q, want %q", tc.baseDir, tc.volName, tc.sep, got, tc.want)
+			}
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("symlink_parent_traversal_and_from_symlink_parent_protection", func(t *testing.T) {
+			sep := string(filepath.Separator)
+
+			// 1. Existing /other/link/.. where link -> /real/from/a/b resolves to
+			// /real/from/a (inside -from, not -from itself): blocked for download and cache writeback.
+			realFrom1 := t.TempDir()
+			nestedB := filepath.Join(realFrom1, "a", "b")
+			if err := os.MkdirAll(nestedB, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link1 := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(nestedB, link1); err != nil {
+				t.Fatal(err)
+			}
+			parentViaLink := link1 + sep + ".."
+			cfgDL1 := managerConfig{CacheDir: t.TempDir(), FromPath: realFrom1, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgDL1.downloadPackage(context.Background(), pkg, parentViaLink); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage(%q) = %v, want -from refusal", parentViaLink, err)
+			}
+			cfgInst1 := managerConfig{RootDir: t.TempDir(), CacheDir: parentViaLink, FromPath: realFrom1, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgInst1.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("installPackage with link/.. CacheDir failed: %v", err)
+			}
+			if entries, err := os.ReadDir(filepath.Join(realFrom1, "a")); err != nil || len(entries) != 1 || entries[0].Name() != "b" {
+				t.Fatalf("writeVerifiedCache wrote into /real/from/a via link/..: %v (err=%v)", entries, err)
+			}
+
+			// 2. Existing /other/link/../newdir where link -> /real/from/sub (newdir does not exist).
+			realFrom2 := t.TempDir()
+			sub2 := filepath.Join(realFrom2, "sub")
+			if err := os.MkdirAll(sub2, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link2 := filepath.Join(t.TempDir(), "link")
+			if err := os.Symlink(sub2, link2); err != nil {
+				t.Fatal(err)
+			}
+			newDirViaLink := link2 + sep + ".." + sep + "newdir"
+			cfgDL2 := managerConfig{CacheDir: t.TempDir(), FromPath: realFrom2, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgDL2.downloadPackage(context.Background(), pkg, newDirViaLink); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage(%q) = %v, want -from refusal", newDirViaLink, err)
+			}
+			cfgInst2 := managerConfig{RootDir: t.TempDir(), CacheDir: newDirViaLink, FromPath: realFrom2, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgInst2.installPackage(context.Background(), pkg); err != nil {
+				t.Fatalf("installPackage with link/../newdir CacheDir failed: %v", err)
+			}
+			if entries, err := os.ReadDir(realFrom2); err != nil || len(entries) != 1 || entries[0].Name() != "sub" {
+				t.Fatalf("writeVerifiedCache created entries via link/../newdir: %v (err=%v)", entries, err)
+			}
+
+			// 3. Symlinked $PWD + relative ".." / "../newdir" inside -from blocked,
+			// while "../allowed-out" escaping -from root is allowed without false positive.
+			t.Chdir(link1)
+			if err := cfgDL1.downloadPackage(context.Background(), pkg, ".."); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage(..) under symlinked PWD inside -from = %v, want -from refusal", err)
+			}
+			if err := cfgDL1.downloadPackage(context.Background(), pkg, "../newdir"); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage(../newdir) under symlinked PWD inside -from = %v, want -from refusal", err)
+			}
+			parent3 := t.TempDir()
+			fromRoot3 := filepath.Join(parent3, "from")
+			if err := os.MkdirAll(fromRoot3, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			linkFromRoot3 := filepath.Join(t.TempDir(), "wd-from-root")
+			if err := os.Symlink(fromRoot3, linkFromRoot3); err != nil {
+				t.Fatal(err)
+			}
+			t.Chdir(linkFromRoot3)
+			cfgDL3 := managerConfig{CacheDir: t.TempDir(), FromPath: fromRoot3, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgDL3.downloadPackage(context.Background(), pkg, "../allowed-out"); err != nil {
+				t.Fatalf("downloadPackage(../allowed-out) from symlinked -from root falsely rejected: %v", err)
+			}
+			allowedFile := filepath.Join(parent3, "allowed-out", pkg.Component, pkg.Version, "demo.tar.gz")
+			if err := nativedeps.VerifyFileExact(allowedFile, sha256Hex(tarBytes), int64(len(tarBytes))); err != nil {
+				t.Fatalf("allowed sibling download via symlinked PWD failed verification: %v", err)
+			}
+
+			// 4. -from itself containing symlink/.. (/other/link/.. -> /real/from)
+			// must still collect /real/from/<comp> protected candidates.
+			realFrom4 := t.TempDir()
+			sub4 := filepath.Join(realFrom4, "sub")
+			if err := os.MkdirAll(sub4, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			externalBase4 := t.TempDir()
+			externalComp4 := filepath.Join(externalBase4, pkg.Component)
+			if err := os.MkdirAll(externalComp4, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(externalComp4, filepath.Join(realFrom4, pkg.Component)); err != nil {
+				t.Fatal(err)
+			}
+			link4 := filepath.Join(t.TempDir(), "from-link")
+			if err := os.Symlink(sub4, link4); err != nil {
+				t.Fatal(err)
+			}
+			fromViaLinkParent := link4 + sep + ".."
+			cfgDL4 := managerConfig{CacheDir: t.TempDir(), FromPath: fromViaLinkParent, Stdout: io.Discard, Stderr: io.Discard, HTTPClient: client}
+			if err := cfgDL4.downloadPackage(context.Background(), pkg, externalBase4); err == nil || !strings.Contains(err.Error(), "-from") {
+				t.Fatalf("downloadPackage with -from=/other/link/.. and symlinked <comp> = %v, want -from refusal", err)
+			}
+			if entries, err := os.ReadDir(externalComp4); err != nil || len(entries) != 0 {
+				t.Fatalf("refused download wrote through -from=/other/link/.. <comp>: %v (err=%v)", entries, err)
+			}
+		})
+	}
 }
 
 func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
@@ -3750,11 +3893,19 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 			t.Fatalf("outside symlink target altered or deleted: err=%v data=%q", err, got)
 		}
 		if runtime.GOOS != "windows" {
-			if fi, err := os.Stat(outsideFile); err != nil || fi.Mode().Perm() != 0o444 {
-				t.Fatalf("outside file permissions altered via symlink: err=%v perm=%o", err, fi.Mode().Perm())
+			fileFI, err := os.Stat(outsideFile)
+			if err != nil {
+				t.Fatalf("stat outside symlink target file failed: %v", err)
 			}
-			if fi, err := os.Stat(outsideSubdir); err != nil || fi.Mode().Perm() != 0o555 {
-				t.Fatalf("outside directory permissions altered via symlink: err=%v perm=%o", err, fi.Mode().Perm())
+			if fileFI.Mode().Perm() != 0o444 {
+				t.Fatalf("outside file permissions altered via symlink: perm=%o", fileFI.Mode().Perm())
+			}
+			dirFI, err := os.Stat(outsideSubdir)
+			if err != nil {
+				t.Fatalf("stat outside symlink target dir failed: %v", err)
+			}
+			if dirFI.Mode().Perm() != 0o555 {
+				t.Fatalf("outside directory permissions altered via symlink: perm=%o", dirFI.Mode().Perm())
 			}
 		}
 	})
@@ -3963,8 +4114,11 @@ func TestForceReinstallReplacesReadOnlyInstallTree(t *testing.T) {
 				t.Fatalf("victim directory still exists: %v", err)
 			}
 			extFI, err := os.Stat(externalFile)
-			if err != nil || extFI.Mode().Perm() != 0o444 {
-				t.Fatalf("external hardlink permissions mutated on Unix removal: err=%v perm=%o", err, extFI.Mode().Perm())
+			if err != nil {
+				t.Fatalf("stat external hardlink failed: %v", err)
+			}
+			if extFI.Mode().Perm() != 0o444 {
+				t.Fatalf("external hardlink permissions mutated on Unix removal: perm=%o", extFI.Mode().Perm())
 			}
 		})
 	}
@@ -4098,8 +4252,12 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 			if got, rerr := os.ReadFile(outsideFile); rerr != nil || !bytes.Equal(got, oldBytes) {
 				t.Fatalf("outside symlink target was modified: (%q, %v)", got, rerr)
 			}
-			if fi, serr := os.Stat(outsideFile); serr != nil || fi.Mode().Perm() != 0o444 {
-				t.Fatalf("outside symlink target permissions changed: err=%v perm=%o", serr, fi.Mode().Perm())
+			fi, serr := os.Stat(outsideFile)
+			if serr != nil {
+				t.Fatalf("stat outside symlink target failed: %v", serr)
+			}
+			if fi.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed: perm=%o", fi.Mode().Perm())
 			}
 			if entries, _ := os.ReadDir(dir); len(entries) != 1 || entries[0].Name() != "cache.bin" {
 				t.Fatalf("tmp residue left after symlink refusal: %v", entries)
@@ -4141,8 +4299,12 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 			if attempts != 1 {
 				t.Fatalf("rename attempts after symlink swap = %d, want 1", attempts)
 			}
-			if fi, serr := os.Stat(outsideFile); serr != nil || fi.Mode().Perm() != 0o444 {
-				t.Fatalf("outside symlink target permissions changed on retry race: err=%v perm=%o", serr, fi.Mode().Perm())
+			raceOutFI, serr := os.Stat(outsideFile)
+			if serr != nil {
+				t.Fatalf("stat outside symlink target failed on retry race: %v", serr)
+			}
+			if raceOutFI.Mode().Perm() != 0o444 {
+				t.Fatalf("outside symlink target permissions changed on retry race: perm=%o", raceOutFI.Mode().Perm())
 			}
 		})
 	}
@@ -4181,8 +4343,12 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 		if roAttempts != 1 {
 			t.Fatalf("readonly non-permission rename attempts = %d, want 1", roAttempts)
 		}
-		if fi, serr := os.Stat(roTarget); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444) {
-			t.Fatalf("readonly target permissions changed on EIO: err=%v perm=%o", serr, fi.Mode().Perm())
+		fi, serr := os.Stat(roTarget)
+		if serr != nil {
+			t.Fatalf("stat readonly target failed on EIO: %v", serr)
+		}
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o444 {
+			t.Fatalf("readonly target permissions changed on EIO: perm=%o", fi.Mode().Perm())
 		}
 
 		// 2. Writable (0o644) file with os.ErrPermission: must NOT chmod (mode
@@ -4202,8 +4368,12 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 		if rwAttempts != 1 {
 			t.Fatalf("writable permission rename attempts = %d, want 1", rwAttempts)
 		}
-		if fi, serr := os.Stat(rwTarget); serr != nil || (runtime.GOOS != "windows" && fi.Mode().Perm() != 0o644) {
-			t.Fatalf("writable target permissions changed on ErrPermission: err=%v perm=%o", serr, fi.Mode().Perm())
+		rwFI, serr := os.Stat(rwTarget)
+		if serr != nil {
+			t.Fatalf("stat writable target failed on ErrPermission: %v", serr)
+		}
+		if runtime.GOOS != "windows" && rwFI.Mode().Perm() != 0o644 {
+			t.Fatalf("writable target permissions changed on ErrPermission: perm=%o", rwFI.Mode().Perm())
 		}
 	})
 
@@ -4288,8 +4458,11 @@ func TestWriteReaderToRootVerifiedReadOnlyOverwriteAndSymlinkGuard(t *testing.T)
 				t.Fatalf("rename attempts on Unix default = %d, want 1", attempts)
 			}
 			fi, err := os.Stat(target)
-			if err != nil || fi.Mode().Perm() != 0o444 {
-				t.Fatalf("readonly file permissions mutated on Unix permission error: err=%v perm=%o", err, fi.Mode().Perm())
+			if err != nil {
+				t.Fatalf("stat readonly file failed on Unix permission error: %v", err)
+			}
+			if fi.Mode().Perm() != 0o444 {
+				t.Fatalf("readonly file permissions mutated on Unix permission error: perm=%o", fi.Mode().Perm())
 			}
 		})
 	}

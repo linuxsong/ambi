@@ -30,8 +30,11 @@ func TestWriteReaderToRootVerifiedRefusesFIFO(t *testing.T) {
 		t.Fatalf("writeReaderToRootVerified over FIFO = %v, want non-regular refusal", err)
 	}
 	fi, serr := os.Lstat(fifoPath)
-	if serr != nil || fi.Mode()&os.ModeNamedPipe == 0 {
-		t.Fatalf("FIFO was removed or replaced: err=%v mode=%v", serr, fi.Mode())
+	if serr != nil {
+		t.Fatalf("FIFO was removed or inaccessible: %v", serr)
+	}
+	if fi.Mode()&os.ModeNamedPipe == 0 {
+		t.Fatalf("FIFO was replaced with mode %v", fi.Mode())
 	}
 	if entries, rerr := os.ReadDir(dir); rerr != nil || len(entries) != 1 || entries[0].Name() != "named-pipe" {
 		t.Fatalf("unexpected residue after FIFO refusal: %v (err=%v)", entries, rerr)

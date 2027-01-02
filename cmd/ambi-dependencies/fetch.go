@@ -832,7 +832,7 @@ func (c *managerConfig) downloadPackage(ctx context.Context, pkg nativedeps.Pack
 
 		aliased, aliasErr := c.targetAliasesFrom(outDir, pkg, name)
 		if aliasErr != nil {
-			return fmt.Errorf("-from %q: %w", c.FromPath, aliasErr)
+			return aliasErr
 		}
 		if aliased {
 			return fmt.Errorf("refusing to modify read-only -from source %q via output %q", c.FromPath, destPath)
@@ -1098,17 +1098,21 @@ func (c *managerConfig) fromProtectedFileInfos(pkg nativedeps.Package, fileName 
 	// CacheDir or outDir resolves to the target inode and blocks self-deletion.
 	info, err := os.Stat(c.FromPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("-from %q: %w", c.FromPath, err)
 	}
 	protected := []os.FileInfo{info}
 	if !info.IsDir() {
 		return protected, nil
 	}
+	base := c.FromPath
+	if realFrom, rerr := filepath.EvalSymlinks(c.FromPath); rerr == nil {
+		base = realFrom
+	}
 	candidates := []string{
-		filepath.Join(c.FromPath, fileName),
-		filepath.Join(c.FromPath, pkg.Component),
-		filepath.Join(c.FromPath, pkg.Component, pkg.Version),
-		filepath.Join(c.FromPath, pkg.Component, pkg.Version, fileName),
+		filepath.Join(base, fileName),
+		filepath.Join(base, pkg.Component),
+		filepath.Join(base, pkg.Component, pkg.Version),
+		filepath.Join(base, pkg.Component, pkg.Version, fileName),
 	}
 	for _, p := range candidates {
 		if fi, serr := os.Stat(p); serr == nil {
@@ -1125,6 +1129,91 @@ func matchesAnyFileInfo(target os.FileInfo, protected []os.FileInfo) bool {
 		}
 	}
 	return false
+}
+
+func rawPathPrefix(baseDir, volName, sep string) string {
+	if strings.HasSuffix(baseDir, sep) || len(baseDir) == len(volName) {
+		return baseDir
+	}
+	return baseDir + sep
+}
+
+func ancestorsAliasProtectedWindows(baseDir string, protected []os.FileInfo) (bool, error) {
+	cur, err := filepath.Abs(baseDir)
+	if err != nil {
+		return false, err
+	}
+	resolved := false
+	for {
+		fi, serr := os.Stat(cur)
+		if serr == nil && matchesAnyFileInfo(fi, protected) {
+			return true, nil
+		}
+		if serr == nil && !resolved {
+			resolved = true
+			if realPath, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				if abs, aerr := filepath.Abs(realPath); aerr == nil {
+					cur = abs
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false, nil
+		}
+		cur = parent
+	}
+}
+
+func ancestorsAliasProtected(baseDir string, protected []os.FileInfo) (bool, error) {
+	if runtime.GOOS == "windows" {
+		return ancestorsAliasProtectedWindows(baseDir, protected)
+	}
+	cur := baseDir
+	if !filepath.IsAbs(cur) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return false, err
+		}
+		if realWD, rerr := filepath.EvalSymlinks(wd); rerr == nil {
+			wd = realWD
+		}
+		cur = strings.TrimRight(wd, "/") + "/" + cur
+	}
+	// Strip trailing raw segments from right to left (matching os.MkdirAll)
+	// without filepath.Clean so existing "symlink/.." prefixes resolve through
+	// the kernel before canonicalizing once and walking physical ancestors.
+	for {
+		if fi, serr := os.Stat(cur); serr == nil {
+			if matchesAnyFileInfo(fi, protected) {
+				return true, nil
+			}
+			if realPath, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+				cur = realPath
+			}
+			break
+		}
+		trimmed := strings.TrimRight(cur, "/")
+		if trimmed == "" {
+			return false, nil
+		}
+		i := strings.LastIndexByte(trimmed, '/')
+		if i <= 0 {
+			cur = "/"
+			continue
+		}
+		cur = trimmed[:i]
+	}
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false, nil
+		}
+		cur = parent
+		if fi, serr := os.Stat(cur); serr == nil && matchesAnyFileInfo(fi, protected) {
+			return true, nil
+		}
+	}
 }
 
 // targetAliasesFrom reports whether writing or deleting (pkg, fileName) under
@@ -1150,10 +1239,7 @@ func (c *managerConfig) targetAliasesFrom(baseDir string, pkg nativedeps.Package
 	// Check raw uncleaned paths first so existing "symlink/.." parents and
 	// single-file -from aliases resolve directly through the OS kernel.
 	sep := string(filepath.Separator)
-	prefix := baseDir
-	if !strings.HasSuffix(prefix, sep) {
-		prefix += sep
-	}
+	prefix := rawPathPrefix(baseDir, filepath.VolumeName(baseDir), sep)
 	compPath := prefix + pkg.Component
 	verPath := compPath + sep + pkg.Version
 	filePath := verPath + sep + fileName
@@ -1163,34 +1249,7 @@ func (c *managerConfig) targetAliasesFrom(baseDir string, pkg nativedeps.Package
 		}
 	}
 
-	// Walk existing ancestors via stdlib filepath.Abs + filepath.Dir,
-	// canonicalizing once at the first existing directory so symlinks
-	// (including symlinked $PWD), case-insensitive volumes, bind mounts, and
-	// non-existent subdirectories under -from all resolve via os.SameFile.
-	cur, err := filepath.Abs(baseDir)
-	if err != nil {
-		return false, err
-	}
-	resolved := false
-	for {
-		fi, serr := os.Stat(cur)
-		if serr == nil && matchesAnyFileInfo(fi, protected) {
-			return true, nil
-		}
-		if serr == nil && !resolved {
-			resolved = true
-			if realPath, rerr := filepath.EvalSymlinks(cur); rerr == nil {
-				if abs, aerr := filepath.Abs(realPath); aerr == nil {
-					cur = abs
-				}
-			}
-		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return false, nil
-		}
-		cur = parent
-	}
+	return ancestorsAliasProtected(baseDir, protected)
 }
 
 func isSameRegularFile(expected, actual os.FileInfo) bool {
